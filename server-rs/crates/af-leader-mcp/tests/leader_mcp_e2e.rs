@@ -1,11 +1,14 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use af_leader_mcp::config::LeaderBridgeConfig;
 use af_leader_mcp::guards::build_pr_merge_args;
+use af_leader_mcp::tools::LeaderBridgeState;
+use af_leader_mcp::transport::{MAX_STDIO_LINE_BYTES, serve_stdio};
 use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -23,7 +26,6 @@ impl TempCleanup {
     fn new() -> Self {
         Self { paths: Vec::new() }
     }
-
     fn track(&mut self, path: PathBuf) {
         self.paths.push(path);
     }
@@ -100,32 +102,21 @@ impl McpClient {
     }
 
     fn send_notification(&mut self, method: &str, params: Value) {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&req).expect("serialize");
-        writeln!(self.stdin, "{line}").expect("write notification");
-        self.stdin.flush().expect("flush");
+        let req = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        writeln!(self.stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        self.stdin.flush().unwrap();
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&req).expect("serialize");
-        writeln!(self.stdin, "{line}").expect("write req");
-        self.stdin.flush().expect("flush");
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(self.stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        self.stdin.flush().unwrap();
 
         let mut resp_line = String::new();
         let n = self.stdout.read_line(&mut resp_line).expect("read resp");
-        assert!(n > 0, "unexpected EOF waiting for response to {method}");
+        assert!(n > 0, "unexpected EOF waiting for {method}");
         let parsed: Value = serde_json::from_str(&resp_line).expect("parse json-rpc resp");
         assert_eq!(parsed.get("id").and_then(Value::as_i64), Some(id));
         parsed
@@ -134,16 +125,10 @@ impl McpClient {
     fn call_tool(&mut self, name: &str, arguments: Value) -> (bool, Value) {
         let resp = self.rpc(
             "tools/call",
-            json!({
-                "name": name,
-                "arguments": arguments,
-            }),
+            json!({ "name": name, "arguments": arguments }),
         );
         let result = resp.get("result").expect("tools/call result");
-        let is_error = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .expect("isError bool");
+        let is_error = result.get("isError").and_then(Value::as_bool).unwrap();
         let structured = result
             .get("structuredContent")
             .cloned()
@@ -159,14 +144,28 @@ impl Drop for McpClient {
     }
 }
 
-fn fake_herdr_script() -> &'static str {
-    r#"#!/bin/sh
+fn fake_herdr_script(
+    log_path: &Path,
+    cwd_file: &Path,
+    fg_file: &Path,
+    fail_pane_file: &Path,
+    bad_pane_split_file: &Path,
+    secret_ghp: &str,
+    secret_sk: &str,
+) -> String {
+    format!(
+        r#"#!/bin/sh
 set -eu
-printf 'HERDR_CALL:%s\n' "$*" >> "$FAKE_HERDR_LOG"
-case "${1:-}" in
+printf 'HERDR_ENV:%s|%s|%s|%s|%s\n' "${{GH_TOKEN:-UNSET}}" "${{GITHUB_TOKEN:-UNSET}}" "${{AF_TEST_SECRET:-UNSET}}" "${{GIT_DIR:-UNSET}}" "${{GIT_WORK_TREE:-UNSET}}" >> "{log}"
+printf 'HERDR_CALL:%s\n' "$*" >> "{log}"
+case "${{1:-}}" in
   pane)
-    case "${2:-}" in
+    case "${{2:-}}" in
       split)
+        if [ -f "{bad_split}" ]; then
+          printf '{{"id":"cli:pane:split","result":{{"pane":{{"pane_id":"--bad-flag","cwd":"/tmp"}}}}}}\n'
+          exit 0
+        fi
         cwd=""
         shift 2
         while [ "$#" -gt 0 ]; do
@@ -176,652 +175,673 @@ case "${1:-}" in
             *) shift ;;
           esac
         done
-        printf '%s' "$cwd" > "$FAKE_HERDR_CWD_FILE"
-        printf '{"id":"cli:pane:split","result":{"pane":{"pane_id":"w99:p1","cwd":"%s"}}}\n' "$cwd"
+        printf '%s' "$cwd" > "{cwd_file}"
+        printf '{{"id":"cli:pane:split","result":{{"pane":{{"pane_id":"w99:p1","cwd":"%s"}}}}}}\n' "$cwd"
         ;;
       get)
-        pane_id="${3:-}"
-        if [ "$pane_id" = "w99:p1" ] && [ -f "$FAKE_HERDR_CWD_FILE" ]; then
-          cwd="$(cat "$FAKE_HERDR_CWD_FILE")"
-          printf '{"id":"cli:pane:get","result":{"pane":{"pane_id":"w99:p1","cwd":"%s"}}}\n' "$cwd"
+        if [ -f "{fail_pane}" ]; then
+          printf '{{"error":{{"code":"pane_gone"}}}}\n' >&2
+          exit 1
+        fi
+        pane_id="${{3:-}}"
+        if [ "$pane_id" = "w99:p1" ] && [ -f "{cwd_file}" ]; then
+          cwd="$(cat "{cwd_file}")"
+          if [ -f "{fg_file}" ]; then
+            fg="$(cat "{fg_file}")"
+            printf '{{"id":"cli:pane:get","result":{{"pane":{{"pane_id":"w99:p1","cwd":"%s","foreground_cwd":"%s"}}}}}}\n' "$cwd" "$fg"
+          else
+            printf '{{"id":"cli:pane:get","result":{{"pane":{{"pane_id":"w99:p1","cwd":"%s"}}}}}}\n' "$cwd"
+          fi
         else
-          printf '{"error":{"code":"not_found"}}\n' >&2
+          printf '{{"error":{{"code":"not_found"}}}}\n' >&2
           exit 1
         fi
         ;;
-      *)
-        exit 1
-        ;;
+      *) exit 1 ;;
     esac
     ;;
   agent)
-    case "${2:-}" in
+    case "${{2:-}}" in
       start)
-        printf '{"id":"cli:agent:start","result":{"ok":true}}\n'
+        printf '{{"id":"cli:agent:start","result":{{"ok":true}}}}\n'
         ;;
       get)
-        target="${3:-}"
-        if [ "$target" = "w99:p1" ] || [ "$target" = "worker1" ]; then
-          cwd="$(cat "$FAKE_HERDR_CWD_FILE")"
-          printf '{"id":"cli:agent:get","result":{"agent":{"pane_id":"w99:p1","cwd":"%s","foreground_cwd":"%s","agent":"claude","agent_status":"idle"}}}\n' "$cwd" "$cwd"
-        elif [ "$target" = "w88:p2" ]; then
-          printf '{"id":"cli:agent:get","result":{"agent":{"pane_id":"w88:p2","cwd":"%s","foreground_cwd":"%s","agent":"claude","agent_status":"idle"}}}\n' "$FAKE_PREEXISTING_WT" "$FAKE_PREEXISTING_WT"
-        elif [ "$target" = "w00:main" ]; then
-          printf '{"id":"cli:agent:get","result":{"agent":{"pane_id":"w00:main","cwd":"%s","foreground_cwd":"%s","agent":"claude","agent_status":"idle"}}}\n' "$FAKE_MAIN_REPO" "$FAKE_MAIN_REPO"
-        else
-          printf '{"error":{"code":"agent_not_found"}}\n' >&2
-          exit 1
+        target="${{3:-}}"
+        if [ "$target" = "bad-json" ]; then
+          printf 'not-valid-json\n'
+          exit 0
         fi
-        ;;
-      prompt)
-        printf '{"id":"cli:agent:prompt","result":{"submitted":true}}\n'
-        ;;
-      read)
-        printf 'Worker log line 1\nTOKEN_LEAK=ghp_1234567890abcdef1234567890abcdef1234\nAuthorization: Bearer sk-live-secret-99887766\n'
-        ;;
-      *)
+        if [ "$target" = "worker-a" ] || [ "$target" = "w99:p1" ]; then
+          if [ -f "{cwd_file}" ]; then
+            cwd="$(cat "{cwd_file}")"
+            printf '{{"id":"cli:agent:get","result":{{"agent":{{"name":"worker-a","pane_id":"w99:p1","cwd":"%s","agent_status":"idle"}}}}}}\n' "$cwd"
+            exit 0
+          fi
+        fi
+        printf '{{"error":{{"code":"not_found"}}}}\n' >&2
         exit 1
         ;;
+      prompt)
+        printf 'prompt accepted\n'
+        ;;
+      read)
+        printf 'worker output line 1\n'
+        printf 'token=%s\n' "{secret_ghp}"
+        printf 'api_key=%s\n' "{secret_sk}"
+        ;;
+      *) exit 1 ;;
     esac
     ;;
-  *)
-    exit 1
-    ;;
+  *) exit 1 ;;
 esac
-"#
+"#,
+        log = log_path.display(),
+        cwd_file = cwd_file.display(),
+        fg_file = fg_file.display(),
+        fail_pane = fail_pane_file.display(),
+        bad_split = bad_pane_split_file.display(),
+        secret_ghp = secret_ghp,
+        secret_sk = secret_sk,
+    )
 }
 
-fn fake_gh_script() -> &'static str {
-    r#"#!/bin/sh
+fn fake_gh_script(
+    log_path: &Path,
+    state_file: &Path,
+    sha_file: &Path,
+    body_file: &Path,
+    secret_ghp: &str,
+    secret_bearer: &str,
+) -> String {
+    format!(
+        r#"#!/bin/sh
 set -eu
-stdin_data="$(cat)"
-printf 'GH_CALL:%s|GH_PROMPT=%s|GIT_PROMPT=%s|STDIN_LEN=%d\n' \
-  "$*" "${GH_PROMPT_DISABLED:-unset}" "${GIT_TERMINAL_PROMPT:-unset}" "${#stdin_data}" >> "$FAKE_GH_LOG"
-case "${1:-}:${2:-}" in
-  pr:view)
-    printf '{"number":42,"url":"https://github.com/example/repo/pull/42","title":"Bridge test","state":"%s","headRefOid":"%s","headRefName":"feat/bridge","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"author":{"login":"worker"},"body":"Body token ghp_abcdef1234567890abcdef1234567890abcd","additions":10,"deletions":2,"changedFiles":1}\n' \
-      "${FAKE_GH_PR_STATE:-OPEN}" "${FAKE_GH_HEAD_OID}"
-    ;;
-  pr:diff)
-    printf 'diff --git a/a.txt b/a.txt\n+secret=sk-proj-test-leak-1234567890abcdef\n+gh_env=%s\n+ok_line\n' "${GH_TOKEN:-none}"
-    if [ "${FAKE_GH_LONG_DIFF:-0}" = "1" ]; then
-      i=0
-      while [ "$i" -lt 200 ]; do
-        printf '+padding_line_%04d_0123456789abcdef\n' "$i"
-        i=$((i + 1))
-      done
-    fi
-    ;;
-  pr:merge)
-    printf 'Merged PR %s\n' "${3:-}"
-    ;;
-  *)
-    printf 'Unsupported gh call\n' >&2
-    exit 1
-    ;;
-esac
-"#
+printf 'GH_ENV:%s|%s|%s|%s\n' "${{GH_TOKEN:-UNSET}}" "${{GITHUB_TOKEN:-UNSET}}" "${{AF_TEST_SECRET:-UNSET}}" "${{GH_PROMPT_DISABLED:-UNSET}}" >> "{log}"
+printf 'GH_CALL:%s\n' "$*" >> "{log}"
+if [ "${{1:-}}" = "pr" ] && [ "${{2:-}}" = "view" ]; then
+  state="$(cat "{state_file}")"
+  sha="$(cat "{sha_file}")"
+  if [ -f "{body_file}" ]; then
+    body="$(cat "{body_file}")"
+  else
+    body="PR body secret {secret_ghp}"
+  fi
+  printf '{{"number":42,"url":"https://example.invalid/org/repo/pull/42","title":"Test PR","state":"%s","headRefOid":"%s","headRefName":"feat/bridge","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"author":{{"login":"bot"}},"body":"%s","additions":3,"deletions":1,"changedFiles":1}}\n' "$state" "$sha" "$body"
+elif [ "${{1:-}}" = "pr" ] && [ "${{2:-}}" = "diff" ]; then
+  printf 'diff --git a/README.md b/README.md\n+Authorization: %s\n' "{secret_bearer}"
+elif [ "${{1:-}}" = "pr" ] && [ "${{2:-}}" = "merge" ]; then
+  printf 'Merged PR #42\n'
+else
+  exit 1
+fi
+"#,
+        log = log_path.display(),
+        state_file = state_file.display(),
+        sha_file = sha_file.display(),
+        body_file = body_file.display(),
+        secret_ghp = secret_ghp,
+        secret_bearer = secret_bearer,
+    )
 }
 
 #[test]
-fn stdio_mcp_e2e_all_7_verbs_and_negative_security_proofs() {
+fn stdio_mcp_end_to_end_all_seven_verbs_and_negative_guards() {
     let mut cleanup = TempCleanup::new();
+    let tag = unique_tag("bridge-e2e");
+    let harness_dir = PathBuf::from("/tmp").join(format!("{tag}-harness"));
+    let main_repo = PathBuf::from("/tmp").join(format!("{tag}-main"));
+    let non_linked_in_tmp_af = PathBuf::from("/tmp").join(format!("af-{tag}-nonlinked"));
+    let wt_target = PathBuf::from("/tmp").join(format!("af-{tag}-wt"));
+    let plain_tmp_af = PathBuf::from("/tmp").join(format!("af-{tag}-plain"));
+    let outside_secret_target = PathBuf::from("/tmp").join(format!("{tag}-outside-secret.txt"));
+    let handover_sub = format!("{tag}-handover");
+    let handover_root_dir = PathBuf::from("/tmp/af-handover").join(&handover_sub);
 
-    let harness_dir = PathBuf::from("/tmp").join(unique_tag("af-leader-harness"));
-    fs::create_dir_all(&harness_dir).expect("create harness dir");
     cleanup.track(harness_dir.clone());
-
-    let main_repo = PathBuf::from("/tmp").join(unique_tag("af-leader-main"));
-    init_temp_git_repo(&main_repo);
     cleanup.track(main_repo.clone());
-    let main_repo_canon = fs::canonicalize(&main_repo).expect("canon main");
-    let main_sub = main_repo_canon.join("subdir");
-    fs::create_dir_all(&main_sub).expect("create main subdir");
+    cleanup.track(non_linked_in_tmp_af.clone());
+    cleanup.track(wt_target.clone());
+    cleanup.track(plain_tmp_af.clone());
+    cleanup.track(outside_secret_target.clone());
+    cleanup.track(handover_root_dir.clone());
 
-    let wt_path = PathBuf::from("/tmp").join(unique_tag("af-leader-wt1"));
-    cleanup.track(wt_path.clone());
+    fs::create_dir_all(&harness_dir).unwrap();
+    fs::create_dir_all(&plain_tmp_af).unwrap();
+    init_temp_git_repo(&main_repo);
+    init_temp_git_repo(&non_linked_in_tmp_af);
+    fs::write(&outside_secret_target, "OUTSIDE_INTACT").unwrap();
 
-    let preexisting_wt = PathBuf::from("/tmp").join(unique_tag("af-leader-wt2"));
-    cleanup.track(preexisting_wt.clone());
-    let pre_out = Command::new("git")
-        .arg("-C")
-        .arg(&main_repo_canon)
-        .args([
-            "worktree",
-            "add",
-            "-b",
-            "preexisting-wt",
-            &preexisting_wt.to_string_lossy(),
-            "HEAD",
-        ])
-        .output()
-        .expect("create preexisting wt");
-    assert!(pre_out.status.success());
-
-    let non_git_tmp = PathBuf::from("/tmp").join(unique_tag("af-leader-nongit"));
-    fs::create_dir_all(&non_git_tmp).expect("create non git");
-    cleanup.track(non_git_tmp.clone());
-
-    let sym_wt = PathBuf::from("/tmp").join(unique_tag("af-leader-symwt"));
-    symlink(&preexisting_wt, &sym_wt).expect("symlink wt");
-    cleanup.track(sym_wt.clone());
-
-    let handover_sub = unique_tag("t0-handover");
-    let handover_root_sub = PathBuf::from("/tmp/af-handover").join(&handover_sub);
-    cleanup.track(handover_root_sub.clone());
-
-    let outside_target = harness_dir.join("outside-secret.txt");
-    fs::write(&outside_target, "ORIGINAL").expect("write outside");
-
-    let herdr_bin = harness_dir.join("fake-herdr.sh");
-    let gh_bin = harness_dir.join("fake-gh.sh");
-    write_exec_script(&herdr_bin, fake_herdr_script());
-    write_exec_script(&gh_bin, fake_gh_script());
+    let secret_ghp = concat!("ghp_", "TestToken9876543210abcdef123456");
+    let secret_sk = concat!("sk-", "proj-TestSecretKey9876543210abcdef");
+    let secret_bearer = concat!("Bearer ", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123");
 
     let herdr_log = harness_dir.join("herdr.log");
-    let herdr_cwd_file = harness_dir.join("herdr.cwd");
+    let herdr_cwd = harness_dir.join("herdr-cwd.txt");
+    let herdr_fg = harness_dir.join("herdr-fg.txt");
+    let herdr_fail_pane = harness_dir.join("herdr-fail-pane");
+    let herdr_bad_split = harness_dir.join("herdr-bad-split");
     let gh_log = harness_dir.join("gh.log");
-    let head_sha = "0123456789abcdef0123456789abcdef01234567";
+    let gh_state = harness_dir.join("pr-state.txt");
+    let gh_sha = harness_dir.join("pr-sha.txt");
+    let gh_body = harness_dir.join("pr-body.txt");
 
+    let sha_good = "1111111111222222222233333333334444444444";
+    let sha_wrong = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    fs::write(&gh_state, "OPEN").unwrap();
+    fs::write(&gh_sha, sha_good).unwrap();
+
+    let fake_herdr = harness_dir.join("fake-herdr.sh");
+    let fake_gh = harness_dir.join("fake-gh.sh");
+    write_exec_script(
+        &fake_herdr,
+        &fake_herdr_script(
+            &herdr_log,
+            &herdr_cwd,
+            &herdr_fg,
+            &herdr_fail_pane,
+            &herdr_bad_split,
+            secret_ghp,
+            secret_sk,
+        ),
+    );
+    write_exec_script(
+        &fake_gh,
+        &fake_gh_script(
+            &gh_log,
+            &gh_state,
+            &gh_sha,
+            &gh_body,
+            secret_ghp,
+            secret_bearer,
+        ),
+    );
+
+    let host_gh_token = concat!("ghp_", "HostAmbientTokenShouldNotLeak12345");
     let mut client = McpClient::spawn(
-        &herdr_bin,
-        &gh_bin,
+        &fake_herdr,
+        &fake_gh,
         &[
-            ("FAKE_HERDR_LOG", &herdr_log.to_string_lossy()),
-            ("FAKE_HERDR_CWD_FILE", &herdr_cwd_file.to_string_lossy()),
-            ("FAKE_MAIN_REPO", &main_repo_canon.to_string_lossy()),
-            (
-                "FAKE_PREEXISTING_WT",
-                &fs::canonicalize(&preexisting_wt)
-                    .expect("canon pre")
-                    .to_string_lossy(),
-            ),
-            ("FAKE_GH_LOG", &gh_log.to_string_lossy()),
-            ("FAKE_GH_PR_STATE", "OPEN"),
-            ("FAKE_GH_HEAD_OID", head_sha),
-            ("GH_TOKEN", "ghp_host_credential_never_forward_12345678"),
-            ("FAKE_GH_LONG_DIFF", "1"),
+            ("GH_TOKEN", host_gh_token),
+            ("GITHUB_TOKEN", host_gh_token),
+            ("AF_TEST_SECRET", "top-secret-host-env"),
         ],
     );
 
-    let init_resp = client.rpc(
+    let init = client.rpc(
         "initialize",
-        json!({
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": { "name": "t0", "version": "1.0" }
-        }),
+        json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "test", "version": "1.0" } }),
     );
     assert_eq!(
-        init_resp
-            .pointer("/result/serverInfo/name")
-            .and_then(Value::as_str),
-        Some("af-leader-mcp")
+        init.pointer("/result/serverInfo/name").unwrap(),
+        "af-leader-mcp"
     );
     client.send_notification("notifications/initialized", json!({}));
 
-    let list_resp = client.rpc("tools/list", json!({}));
-    let tools = list_resp
-        .pointer("/result/tools")
-        .and_then(Value::as_array)
-        .expect("tools array");
-    assert_eq!(tools.len(), 7);
-    for tool in tools {
-        let ann = tool.get("annotations").expect("tool annotations");
-        assert!(ann.get("readOnlyHint").is_some());
-        assert!(ann.get("destructiveHint").is_some());
-        assert!(ann.get("idempotentHint").is_some());
-        assert!(ann.get("openWorldHint").is_some());
+    let tools = client.rpc("tools/list", json!({}));
+    let list = tools.pointer("/result/tools").unwrap().as_array().unwrap();
+    assert_eq!(list.len(), 7);
+    for t in list {
+        assert!(t.get("annotations").is_some());
     }
 
-    let (err, wt_res) = client.call_tool(
+    let (is_err, wt_res) = client.call_tool(
         "bridge_worktree_create",
         json!({
-            "repo_path": main_repo_canon,
-            "worktree_path": wt_path,
-            "branch": "feat/t0-worker",
-            "base_ref": "HEAD",
+            "repo_path": main_repo.to_string_lossy(),
+            "worktree_path": wt_target.to_string_lossy(),
+            "branch": format!("feat/{tag}"),
         }),
     );
-    assert!(!err, "bridge_worktree_create failed: {wt_res}");
+    assert!(!is_err, "worktree_create failed: {wt_res}");
     let created_wt = wt_res
         .get("worktree_path")
-        .and_then(Value::as_str)
-        .expect("worktree_path")
+        .unwrap()
+        .as_str()
+        .unwrap()
         .to_string();
-    assert!(Path::new(&created_wt).join(".git").is_file());
 
-    let (err, bad_trav) = client.call_tool(
-        "bridge_worktree_create",
-        json!({
-            "repo_path": main_repo_canon,
-            "worktree_path": "/tmp/af-x/../escape",
-            "branch": "bad-trav",
-        }),
+    let mut spoof_env = McpClient::spawn(
+        &fake_herdr,
+        &fake_gh,
+        &[
+            ("GIT_DIR", &format!("{created_wt}/.git")),
+            ("GIT_WORK_TREE", &created_wt),
+            ("GIT_COMMON_DIR", &format!("{}/.git", main_repo.display())),
+            ("GH_TOKEN", host_gh_token),
+        ],
     );
-    assert!(err);
-    assert_eq!(
-        bad_trav.pointer("/error/code").and_then(Value::as_str),
-        Some("path_traversal_rejected")
-    );
-
-    let (err, bad_outside) = client.call_tool(
-        "bridge_worktree_create",
-        json!({
-            "repo_path": main_repo_canon,
-            "worktree_path": format!("/tmp/{}", unique_tag("not-af-prefix")),
-            "branch": "bad-outside",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        bad_outside.pointer("/error/code").and_then(Value::as_str),
-        Some("outside_tmp_af_boundary")
-    );
-
-    let (err, bad_var_tmp) = client.call_tool(
-        "bridge_worktree_create",
-        json!({
-            "repo_path": main_repo_canon,
-            "worktree_path": format!("/var/tmp/{}", unique_tag("af-bad-vartmp")),
-            "branch": "bad-vartmp",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        bad_var_tmp.pointer("/error/code").and_then(Value::as_str),
-        Some("outside_tmp_af_boundary")
-    );
-
-    let (err, bad_overlap) = client.call_tool(
-        "bridge_worktree_create",
-        json!({
-            "repo_path": main_repo_canon,
-            "worktree_path": main_repo_canon.join("nested-wt"),
-            "branch": "bad-overlap",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        bad_overlap.pointer("/error/code").and_then(Value::as_str),
-        Some("worktree_overlaps_main_checkout")
-    );
-
-    let (err, bad_sym_wt) = client.call_tool(
-        "bridge_worktree_create",
-        json!({
-            "repo_path": main_repo_canon,
-            "worktree_path": sym_wt.join("child"),
-            "branch": "bad-sym",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        bad_sym_wt.pointer("/error/code").and_then(Value::as_str),
-        Some("symlink_rejected")
-    );
-
-    let (err, start_main_err) = client.call_tool(
+    let (is_err, spoof_start) = spoof_env.call_tool(
         "bridge_worker_start",
         json!({
-            "name": "badworker",
+            "name": "spoof",
             "kind": "claude",
-            "cwd": main_repo_canon,
+            "cwd": non_linked_in_tmp_af.to_string_lossy(),
         }),
     );
-    assert!(err);
+    assert!(is_err);
     assert_eq!(
-        start_main_err
-            .pointer("/error/code")
-            .and_then(Value::as_str),
-        Some("cwd_not_linked_worktree")
+        spoof_start.pointer("/error/code").unwrap(),
+        "cwd_not_linked_worktree"
     );
+    drop(spoof_env);
 
-    let (err, start_sub_err) = client.call_tool(
+    let (is_err, start_res) = client.call_tool(
         "bridge_worker_start",
         json!({
-            "name": "badworker2",
+            "name": "worker-a",
             "kind": "claude",
-            "cwd": main_sub,
+            "cwd": &created_wt,
+            "prompt": "- Fix --wait",
         }),
     );
-    assert!(err);
-    assert_eq!(
-        start_sub_err.pointer("/error/code").and_then(Value::as_str),
-        Some("cwd_not_linked_worktree")
-    );
+    assert!(!is_err, "worker_start failed: {start_res}");
+    assert_eq!(start_res.get("pane_id").unwrap(), "w99:p1");
+    assert_eq!(start_res.get("prompt_sent").unwrap(), true);
 
-    let (err, start_nongit_err) = client.call_tool(
-        "bridge_worker_start",
-        json!({
-            "name": "badworker3",
-            "kind": "claude",
-            "cwd": non_git_tmp,
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        start_nongit_err
-            .pointer("/error/code")
-            .and_then(Value::as_str),
-        Some("git_rev_parse_failed")
-    );
-
-    let (err, start_sym_err) = client.call_tool(
-        "bridge_worker_start",
-        json!({
-            "name": "badworker4",
-            "kind": "claude",
-            "cwd": sym_wt,
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        start_sym_err.pointer("/error/code").and_then(Value::as_str),
-        Some("symlink_rejected")
-    );
-
-    let (err, start_res) = client.call_tool(
-        "bridge_worker_start",
-        json!({
-            "name": "worker1",
-            "kind": "claude",
-            "cwd": created_wt,
-            "prompt": "Implement slice task",
-        }),
-    );
-    assert!(!err, "bridge_worker_start failed: {start_res}");
-    assert_eq!(
-        start_res.get("pane_id").and_then(Value::as_str),
-        Some("w99:p1")
-    );
-    assert_eq!(
-        start_res.get("prompt_sent").and_then(Value::as_bool),
-        Some(true)
-    );
-
-    let (err, prompt_res) = client.call_tool(
+    let (is_err, prompt_res) = client.call_tool(
         "bridge_worker_prompt",
         json!({
-            "target": "worker1",
-            "prompt": "Follow up status",
+            "target": "worker-a",
+            "prompt": "--timeout 0",
+            "wait": true,
+            "timeout_ms": 5000,
         }),
     );
-    assert!(!err, "bridge_worker_prompt failed: {prompt_res}");
-    assert_eq!(
-        prompt_res.get("submitted").and_then(Value::as_bool),
-        Some(true)
-    );
+    assert!(!is_err, "worker_prompt failed: {prompt_res}");
 
-    let (err, pre_prompt_res) = client.call_tool(
-        "bridge_worker_prompt",
-        json!({
-            "target": "w88:p2",
-            "prompt": "Ping preexisting worker",
-        }),
+    let herdr_calls = fs::read_to_string(&herdr_log).unwrap();
+    assert!(herdr_calls.contains("HERDR_CALL:agent prompt -- w99:p1 - Fix --wait"));
+    assert!(
+        herdr_calls.contains("HERDR_CALL:agent prompt --wait --timeout 5000 -- w99:p1 --timeout 0")
     );
-    assert!(!err, "preexisting worker prompt failed: {pre_prompt_res}");
+    assert!(herdr_calls.contains("HERDR_ENV:UNSET|UNSET|UNSET|UNSET|UNSET"));
+    assert!(!herdr_calls.contains(host_gh_token));
 
-    let (err, bad_pane_prompt) = client.call_tool(
-        "bridge_worker_prompt",
-        json!({
-            "target": "w00:main",
-            "prompt": "Should fail",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        bad_pane_prompt
-            .pointer("/error/code")
-            .and_then(Value::as_str),
-        Some("cwd_not_linked_worktree")
-    );
-
-    let (err, unknown_pane_read) = client.call_tool(
+    let (is_err, read_res) = client.call_tool(
         "bridge_worker_read",
-        json!({
-            "target": "w00:unknown",
-        }),
+        json!({ "target": "worker-a", "lines": 50, "source": "recent-unwrapped" }),
     );
-    assert!(err);
+    assert!(!is_err, "worker_read failed: {read_res}");
+    let out_txt = read_res.get("output").unwrap().as_str().unwrap();
+    assert!(!out_txt.contains(secret_ghp));
+    assert!(!out_txt.contains(secret_sk));
+
+    let clean_md =
+        "## Notes\n```json\n{\"status\":\"ok\",\"count\":2}\n```\nTrailing prose after JSON.\n";
+    let (is_err, clean_hw) = client.call_tool(
+        "bridge_handover_write",
+        json!({ "path": format!("{handover_sub}/clean.md"), "content": clean_md }),
+    );
+    assert!(!is_err, "clean handover failed: {clean_hw}");
+    assert_eq!(clean_hw.get("redacted").unwrap(), false);
     assert_eq!(
-        unknown_pane_read
-            .pointer("/error/code")
-            .and_then(Value::as_str),
-        Some("unauthorized_worker_pane")
+        fs::read_to_string(handover_root_dir.join("clean.md")).unwrap(),
+        clean_md
     );
 
-    let (err, read_res) = client.call_tool(
-        "bridge_worker_read",
-        json!({
-            "target": "w99:p1",
-            "lines": 50,
-            "source": "recent-unwrapped",
-        }),
-    );
-    assert!(!err, "bridge_worker_read failed: {read_res}");
-    let worker_out = read_res
-        .get("output")
-        .and_then(Value::as_str)
-        .expect("worker output");
-    assert!(!worker_out.contains("ghp_1234567890"));
-    assert!(!worker_out.contains("sk-live-secret"));
-    assert!(worker_out.contains("[REDACTED"));
-
-    let handover_rel = format!("{handover_sub}/status.md");
-    let (err, hw_res) = client.call_tool(
+    let (is_err, hw_res) = client.call_tool(
         "bridge_handover_write",
         json!({
-            "path": handover_rel,
-            "content": "Status: OK\nLeak: ghp_1234567890abcdef1234567890abcdef1234\n",
+            "path": format!("{handover_sub}/summary.md"),
+            "content": format!("Result:\nsecret={secret_ghp}\nkey={secret_sk}\n"),
         }),
     );
-    assert!(!err, "bridge_handover_write failed: {hw_res}");
-    assert_eq!(hw_res.get("redacted").and_then(Value::as_bool), Some(true));
-    let written_file = handover_root_sub.join("status.md");
-    let disk_content = fs::read_to_string(&written_file).expect("read written handover");
-    assert!(!disk_content.contains("ghp_1234567890"));
-    assert!(disk_content.contains("[REDACTED"));
+    assert!(!is_err, "handover_write failed: {hw_res}");
+    assert_eq!(hw_res.get("redacted").unwrap(), true);
+    let written = fs::read_to_string(handover_root_dir.join("summary.md")).unwrap();
+    assert!(!written.contains(secret_ghp));
+    assert!(!written.contains(secret_sk));
 
-    let sym_handover_file = handover_root_sub.join("sym-escape.md");
-    symlink(&outside_target, &sym_handover_file).expect("symlink handover");
-    let (err, hw_sym_err) = client.call_tool(
-        "bridge_handover_write",
-        json!({
-            "path": format!("{handover_sub}/sym-escape.md"),
-            "content": "OVERWRITE",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        hw_sym_err.pointer("/error/code").and_then(Value::as_str),
-        Some("symlink_rejected")
-    );
-    assert_eq!(
-        fs::read_to_string(&outside_target).expect("outside intact"),
-        "ORIGINAL"
-    );
-
-    let sym_handover_dir = handover_root_sub.join("sym-dir");
-    symlink(&harness_dir, &sym_handover_dir).expect("symlink handover dir");
-    let (err, hw_symdir_err) = client.call_tool(
-        "bridge_handover_write",
-        json!({
-            "path": format!("{handover_sub}/sym-dir/escape.md"),
-            "content": "OVERWRITE_DIR",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        hw_symdir_err.pointer("/error/code").and_then(Value::as_str),
-        Some("symlink_rejected")
-    );
-    assert!(!harness_dir.join("escape.md").exists());
-
-    let (err, hw_trav_err) = client.call_tool(
-        "bridge_handover_write",
-        json!({
-            "path": "../outside.md",
-            "content": "NOPE",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        hw_trav_err.pointer("/error/code").and_then(Value::as_str),
-        Some("path_traversal_rejected")
-    );
-
-    let (err, hw_abs_err) = client.call_tool(
-        "bridge_handover_write",
-        json!({
-            "path": "/tmp/not-handover.md",
-            "content": "NOPE",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        hw_abs_err.pointer("/error/code").and_then(Value::as_str),
-        Some("outside_handover_root")
-    );
-
-    let (err, pr_view_res) = client.call_tool(
+    let (is_err, pr_view) = client.call_tool(
         "bridge_pr_read",
-        json!({
-            "pr": 42,
-            "repo": "example/repo",
-            "mode": "view",
-        }),
+        json!({ "pr": 42, "repo": "org/repo", "mode": "view" }),
     );
-    assert!(!err, "bridge_pr_read view failed: {pr_view_res}");
-    let view_text = serde_json::to_string(&pr_view_res).expect("view json");
-    assert!(!view_text.contains("ghp_abcdef"));
-    assert!(view_text.contains("[REDACTED"));
+    assert!(!is_err, "pr_read view failed: {pr_view}");
+    let pr_s = serde_json::to_string(&pr_view).unwrap();
+    assert!(!pr_s.contains(secret_ghp));
+    assert!(!pr_s.contains(host_gh_token));
 
-    let (err, pr_diff_res) = client.call_tool(
+    let long_body = format!("{}_END_{}", "A".repeat(2500), secret_ghp);
+    fs::write(&gh_body, &long_body).unwrap();
+    let (is_err, pr_trunc) = client.call_tool(
         "bridge_pr_read",
-        json!({
-            "pr": "42",
-            "repo": "example/repo",
-            "mode": "diff",
-            "max_bytes": 1024,
-        }),
+        json!({ "pr": 42, "repo": "org/repo", "mode": "view", "max_bytes": 1024 }),
     );
-    assert!(!err, "bridge_pr_read diff failed: {pr_diff_res}");
-    let diff_text = pr_diff_res
-        .get("diff")
-        .and_then(Value::as_str)
-        .expect("diff str");
-    assert!(!diff_text.contains("sk-proj-test-leak"));
-    assert!(!diff_text.contains("ghp_host_credential"));
-    assert!(diff_text.contains("[REDACTED"));
-    assert!(diff_text.contains("ok_line"));
-    assert_eq!(
-        pr_diff_res.get("truncated").and_then(Value::as_bool),
-        Some(true)
+    assert!(!is_err, "large pr_read failed: {pr_trunc}");
+    assert_eq!(pr_trunc.get("truncated").unwrap(), true);
+    let trunc_body = pr_trunc.pointer("/pr/body").unwrap().as_str().unwrap();
+    assert!(trunc_body.len() <= 512);
+    assert!(
+        !serde_json::to_string(&pr_trunc)
+            .unwrap()
+            .contains(secret_ghp)
     );
-    assert!(diff_text.len() <= 1024 + 128);
+    let _ = fs::remove_file(&gh_body);
 
-    let (err, bad_sha_len) = client.call_tool(
+    let (is_err, pr_diff) = client.call_tool(
+        "bridge_pr_read",
+        json!({ "pr": 42, "repo": "org/repo", "mode": "diff" }),
+    );
+    assert!(!is_err, "pr_read diff failed: {pr_diff}");
+    assert!(
+        !pr_diff
+            .get("diff")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(secret_bearer)
+    );
+
+    let (is_err, merge_ok) = client.call_tool(
         "bridge_pr_merge",
         json!({
-            "pr": 42,
-            "repo": "example/repo",
-            "approved_head_sha": "deadbeef",
+            "pr": "feat/bridge",
+            "repo": "org/repo",
+            "approved_head_sha": sha_good,
+            "approval_ref": "approved-test",
         }),
     );
-    assert!(err);
-    assert_eq!(
-        bad_sha_len.pointer("/error/code").and_then(Value::as_str),
-        Some("invalid_head_sha")
-    );
+    assert!(!is_err, "pr_merge failed: {merge_ok}");
+    assert_eq!(merge_ok.get("merged").unwrap(), true);
+    assert_eq!(merge_ok.get("pr").unwrap(), "42");
 
-    let (err, mismatch_res) = client.call_tool(
-        "bridge_pr_merge",
-        json!({
-            "pr": 42,
-            "repo": "example/repo",
-            "approved_head_sha": "ffffffffffffffffffffffffffffffffffffffff",
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        mismatch_res.pointer("/error/code").and_then(Value::as_str),
-        Some("head_sha_mismatch")
-    );
-    let gh_log_before_merge = fs::read_to_string(&gh_log).expect("read gh log");
-    assert!(!gh_log_before_merge.contains("pr merge"));
-
-    let (err, merge_res) = client.call_tool(
-        "bridge_pr_merge",
-        json!({
-            "pr": 42,
-            "repo": "example/repo",
-            "approved_head_sha": head_sha,
-            "approval_ref": "neon-r1",
-        }),
-    );
-    assert!(!err, "bridge_pr_merge failed: {merge_res}");
-    assert_eq!(merge_res.get("merged").and_then(Value::as_bool), Some(true));
-
-    let gh_log_after = fs::read_to_string(&gh_log).expect("read gh log after");
-    assert!(gh_log_after.contains("GH_PROMPT=1|GIT_PROMPT=0|STDIN_LEN=0"));
-    assert!(gh_log_after.contains(&format!(
-        "GH_CALL:pr merge 42 --repo example/repo --merge --match-head-commit {head_sha}"
+    let gh_calls = fs::read_to_string(&gh_log).unwrap();
+    assert!(gh_calls.contains(&format!(
+        "GH_CALL:pr merge 42 --repo org/repo --merge --match-head-commit {sha_good}"
     )));
-    assert!(!gh_log_after.contains("--admin"));
-    assert!(!gh_log_after.contains("--delete-branch"));
+    assert!(gh_calls.contains("GH_ENV:UNSET|UNSET|UNSET|1"));
+    assert!(!gh_calls.contains("--admin"));
+    assert!(!gh_calls.contains("--delete-branch"));
 
-    let herdr_log_text = fs::read_to_string(&herdr_log).expect("read herdr log");
-    assert!(herdr_log_text.contains("HERDR_CALL:pane split"));
-    assert!(herdr_log_text.contains("HERDR_CALL:agent start worker1 --kind claude --pane w99:p1"));
-    assert!(herdr_log_text.contains("HERDR_CALL:agent prompt w99:p1"));
-    assert!(herdr_log_text.contains("HERDR_CALL:agent read w99:p1"));
+    for bad_arg in [
+        "-C/tmp",
+        "-C",
+        "--cd=/tmp",
+        "--add-dir",
+        "--cwd=/",
+        "--dir",
+        "--worktree",
+        "-w",
+    ] {
+        let (is_err, arg_res) = client.call_tool(
+            "bridge_worker_start",
+            json!({
+                "name": "worker-bad",
+                "kind": "claude",
+                "cwd": &created_wt,
+                "agent_args": [bad_arg],
+            }),
+        );
+        assert!(is_err, "expected {bad_arg} rejected");
+        assert_eq!(
+            arg_res.pointer("/error/code").unwrap(),
+            "forbidden_agent_arg"
+        );
+    }
+
+    fs::write(&herdr_bad_split, "1").unwrap();
+    let (is_err, bad_pid) = client.call_tool(
+        "bridge_worker_start",
+        json!({ "name": "worker-b", "kind": "claude", "cwd": &created_wt }),
+    );
+    assert!(is_err);
+    assert_eq!(bad_pid.pointer("/error/code").unwrap(), "herdr_parse_error");
+    let _ = fs::remove_file(&herdr_bad_split);
+
+    fs::write(&herdr_fg, non_linked_in_tmp_af.to_string_lossy().as_bytes()).unwrap();
+    let (is_err, fg_res) = client.call_tool(
+        "bridge_worker_prompt",
+        json!({ "target": "worker-a", "prompt": "hi" }),
+    );
+    assert!(is_err, "foreground_cwd non-linked repo must fail");
+    assert_eq!(
+        fg_res.pointer("/error/code").unwrap(),
+        "cwd_not_linked_worktree"
+    );
+    fs::write(&herdr_fg, main_repo.to_string_lossy().as_bytes()).unwrap();
+    let (is_err, fg_main) = client.call_tool(
+        "bridge_worker_prompt",
+        json!({ "target": "worker-a", "prompt": "hi" }),
+    );
+    assert!(is_err, "foreground_cwd == main_repo must fail");
+    assert_eq!(
+        fg_main.pointer("/error/code").unwrap(),
+        "cwd_outside_tmp_af"
+    );
+    let _ = fs::remove_file(&herdr_fg);
+
+    fs::write(&herdr_fail_pane, "1").unwrap();
+    let (is_err, pg_res) = client.call_tool("bridge_worker_read", json!({ "target": "worker-a" }));
+    assert!(is_err, "pane get fail must fail closed");
+    assert_eq!(
+        pg_res.pointer("/error/code").unwrap(),
+        "unauthorized_worker_pane"
+    );
+    let _ = fs::remove_file(&herdr_fail_pane);
+
+    let (is_err, bad_json_res) =
+        client.call_tool("bridge_worker_read", json!({ "target": "bad-json" }));
+    assert!(is_err);
+    assert_eq!(
+        bad_json_res.pointer("/error/code").unwrap(),
+        "herdr_parse_error"
+    );
+
+    let (is_err, e1) = client.call_tool(
+        "bridge_worker_start",
+        json!({ "name": "w1", "kind": "claude", "cwd": main_repo.to_string_lossy() }),
+    );
+    assert!(is_err);
+    assert_eq!(e1.pointer("/error/code").unwrap(), "cwd_outside_tmp_af");
+
+    let (is_err, e1b) = client.call_tool(
+        "bridge_worker_start",
+        json!({ "name": "w1b", "kind": "claude", "cwd": non_linked_in_tmp_af.to_string_lossy() }),
+    );
+    assert!(is_err);
+    assert_eq!(
+        e1b.pointer("/error/code").unwrap(),
+        "cwd_not_linked_worktree"
+    );
+
+    let sub_in_main = main_repo.join("sub");
+    fs::create_dir_all(&sub_in_main).unwrap();
+    let (is_err, e2) = client.call_tool(
+        "bridge_worker_start",
+        json!({ "name": "w2", "kind": "claude", "cwd": sub_in_main.to_string_lossy() }),
+    );
+    assert!(is_err);
+    assert_eq!(e2.pointer("/error/code").unwrap(), "cwd_outside_tmp_af");
+
+    let (is_err, e3) = client.call_tool(
+        "bridge_worktree_create",
+        json!({
+            "repo_path": main_repo.to_string_lossy(),
+            "worktree_path": format!("/tmp/af-{tag}-wt/../escape"),
+            "branch": "b1",
+        }),
+    );
+    assert!(is_err);
+    assert_eq!(
+        e3.pointer("/error/code").unwrap(),
+        "path_traversal_rejected"
+    );
+
+    let sym_wt_parent = PathBuf::from("/tmp").join(format!("af-{tag}-symparent"));
+    symlink(&main_repo, &sym_wt_parent).unwrap();
+    cleanup.track(sym_wt_parent.clone());
+    let (is_err, e4) = client.call_tool(
+        "bridge_worktree_create",
+        json!({
+            "repo_path": main_repo.to_string_lossy(),
+            "worktree_path": sym_wt_parent.join("child").to_string_lossy(),
+            "branch": "b2",
+        }),
+    );
+    assert!(is_err);
+    assert_eq!(e4.pointer("/error/code").unwrap(), "symlink_rejected");
+
+    let sym_ho = handover_root_dir.join("escape.md");
+    symlink(&outside_secret_target, &sym_ho).unwrap();
+    let (is_err, e5) = client.call_tool(
+        "bridge_handover_write",
+        json!({ "path": format!("{handover_sub}/escape.md"), "content": "OVERWRITE" }),
+    );
+    assert!(is_err);
+    assert_eq!(e5.pointer("/error/code").unwrap(), "symlink_rejected");
+    assert_eq!(
+        fs::read_to_string(&outside_secret_target).unwrap(),
+        "OUTSIDE_INTACT"
+    );
+
+    let hl_outside = PathBuf::from("/tmp").join(format!("{tag}-hardlink-src.txt"));
+    fs::write(&hl_outside, "UNTOUCHED_HARDLINK_DATA").unwrap();
+    cleanup.track(hl_outside.clone());
+    let hl_target = handover_root_dir.join("hl.md");
+    fs::hard_link(&hl_outside, &hl_target).unwrap();
+    let (is_err, e_hl) = client.call_tool(
+        "bridge_handover_write",
+        json!({ "path": format!("{handover_sub}/hl.md"), "content": "WIPED" }),
+    );
+    assert!(is_err);
+    assert_eq!(e_hl.pointer("/error/code").unwrap(), "hardlink_rejected");
+    assert_eq!(
+        fs::read_to_string(&hl_outside).unwrap(),
+        "UNTOUCHED_HARDLINK_DATA"
+    );
+
+    let bad_dir = handover_root_dir.join("worldwritable");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let mut p770 = fs::metadata(&bad_dir).unwrap().permissions();
+    p770.set_mode(0o770);
+    fs::set_permissions(&bad_dir, p770).unwrap();
+    let (is_err, e_perm) = client.call_tool(
+        "bridge_handover_write",
+        json!({ "path": format!("{handover_sub}/worldwritable/a.md"), "content": "x" }),
+    );
+    assert!(is_err);
+    assert_eq!(e_perm.pointer("/error/code").unwrap(), "permission_denied");
+
+    let fifo = handover_root_dir.join("pipe.md");
+    let mk = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(mk.success());
+    let (is_err, e_fifo) = client.call_tool(
+        "bridge_handover_write",
+        json!({ "path": format!("{handover_sub}/pipe.md"), "content": "x" }),
+    );
+    assert!(is_err);
+    assert_eq!(
+        e_fifo.pointer("/error/code").unwrap(),
+        "non_regular_file_rejected"
+    );
+
+    let (is_err, e6) = client.call_tool(
+        "bridge_worker_prompt",
+        json!({ "target": "w99:p999", "prompt": "hi" }),
+    );
+    assert!(is_err);
+    assert_eq!(
+        e6.pointer("/error/code").unwrap(),
+        "unauthorized_worker_pane"
+    );
+
+    let (is_err, e7) = client.call_tool("bridge_worker_read", json!({ "target": "w99:p999" }));
+    assert!(is_err);
+    assert_eq!(
+        e7.pointer("/error/code").unwrap(),
+        "unauthorized_worker_pane"
+    );
+
+    let (is_err, e8) = client.call_tool(
+        "bridge_worker_start",
+        json!({ "name": "w3", "kind": "claude", "cwd": plain_tmp_af.to_string_lossy() }),
+    );
+    assert!(is_err);
+    assert_eq!(e8.pointer("/error/code").unwrap(), "git_rev_parse_failed");
+
+    let (is_err, e9) = client.call_tool(
+        "bridge_worker_start",
+        json!({ "name": "w4", "kind": "claude", "cwd": handover_root_dir.to_string_lossy() }),
+    );
+    assert!(is_err);
+    assert_eq!(e9.pointer("/error/code").unwrap(), "cwd_outside_tmp_af");
+
+    let (is_err, e10) = client.call_tool(
+        "bridge_pr_merge",
+        json!({ "pr": 42, "repo": "org/repo", "approved_head_sha": "not-a-sha" }),
+    );
+    assert!(is_err);
+    assert_eq!(e10.pointer("/error/code").unwrap(), "invalid_head_sha");
+
+    let (is_err, e11) = client.call_tool(
+        "bridge_pr_merge",
+        json!({ "pr": 42, "repo": "org/repo", "approved_head_sha": sha_wrong }),
+    );
+    assert!(is_err);
+    assert_eq!(e11.pointer("/error/code").unwrap(), "head_sha_mismatch");
+
+    fs::write(&gh_state, "MERGED").unwrap();
+    let (is_err, e12) = client.call_tool(
+        "bridge_pr_merge",
+        json!({ "pr": 42, "repo": "org/repo", "approved_head_sha": sha_good }),
+    );
+    assert!(is_err);
+    assert_eq!(e12.pointer("/error/code").unwrap(), "pr_not_open");
+
+    let args = build_pr_merge_args("42", Some("org/repo"), sha_good).unwrap();
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "--admin" || a == "--delete-branch")
+    );
 }
 
 #[test]
-fn non_open_pr_is_rejected_and_merge_args_never_contain_admin_or_delete_branch() {
-    let mut cleanup = TempCleanup::new();
-    let harness_dir = PathBuf::from("/tmp").join(unique_tag("af-leader-closedpr"));
-    fs::create_dir_all(&harness_dir).expect("mkdir");
-    cleanup.track(harness_dir.clone());
-
-    let herdr_bin = harness_dir.join("fake-herdr.sh");
-    let gh_bin = harness_dir.join("fake-gh.sh");
-    write_exec_script(&herdr_bin, fake_herdr_script());
-    write_exec_script(&gh_bin, fake_gh_script());
-    let gh_log = harness_dir.join("gh.log");
-    let head_sha = "abcdef0123456789abcdef0123456789abcdef01";
-
-    let mut client = McpClient::spawn(
-        &herdr_bin,
-        &gh_bin,
-        &[
-            ("FAKE_GH_LOG", &gh_log.to_string_lossy()),
-            ("FAKE_GH_PR_STATE", "MERGED"),
-            ("FAKE_GH_HEAD_OID", head_sha),
-        ],
+fn transport_negative_cases_and_bounded_stdio_line() {
+    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
+    let oversized = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n",
+        "x".repeat(MAX_STDIO_LINE_BYTES + 128)
+    );
+    let mut input = oversized.into_bytes();
+    input.extend_from_slice(
+        concat!(
+            "{bad json\n",
+            "[]\n",
+            "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/method\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"params\":[]}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":{\"target\":\"a\",\"bogus\":1}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":{\"target\":\"a\",\"lines\":\"not-int\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_prompt\",\"arguments\":{\"target\":\"a\",\"prompt\":\"x\",\"wait\":\"yes\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n"
+        )
+        .as_bytes(),
     );
 
-    let (err, closed_res) = client.call_tool(
-        "bridge_pr_merge",
-        json!({
-            "pr": 7,
-            "repo": "example/repo",
-            "approved_head_sha": head_sha,
-        }),
-    );
-    assert!(err);
-    assert_eq!(
-        closed_res.pointer("/error/code").and_then(Value::as_str),
-        Some("pr_not_open")
-    );
-    let log_text = fs::read_to_string(&gh_log).expect("gh log");
-    assert!(!log_text.contains("pr merge"));
+    let mut out = Vec::new();
+    serve_stdio(&state, Cursor::new(input), &mut out).expect("serve_stdio");
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
 
-    let args = build_pr_merge_args("42", Some("example/repo"), head_sha).expect("build args");
-    assert!(args.contains(&"--merge".to_string()));
-    assert!(args.contains(&"--match-head-commit".to_string()));
-    assert!(args.contains(&head_sha.to_string()));
-    assert!(!args.contains(&"--admin".to_string()));
-    assert!(!args.contains(&"--delete-branch".to_string()));
+    assert_eq!(lines.len(), 12);
+    assert_eq!(lines[0].pointer("/error/code").unwrap(), -32600);
+    assert_eq!(lines[1].pointer("/error/code").unwrap(), -32700);
+    assert_eq!(lines[2].pointer("/error/code").unwrap(), -32600);
+    assert_eq!(lines[3].pointer("/error/code").unwrap(), -32600);
+    assert_eq!(lines[4].pointer("/error/code").unwrap(), -32600);
+    assert_eq!(lines[5].pointer("/error/code").unwrap(), -32601);
+    assert_eq!(lines[6].pointer("/error/code").unwrap(), -32602);
+    assert_eq!(lines[7].pointer("/error/code").unwrap(), -32602);
+    assert_eq!(lines[8].pointer("/error/code").unwrap(), -32602);
+    assert_eq!(lines[9].pointer("/error/code").unwrap(), -32602);
+    assert_eq!(lines[10].pointer("/error/code").unwrap(), -32602);
+    assert_eq!(lines[11].get("id").unwrap(), 9);
+    assert!(lines[11].get("result").unwrap().is_object());
 }

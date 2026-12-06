@@ -7,9 +7,6 @@ use serde_json::{Value, json};
 
 use crate::redact::redact_text;
 
-pub const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_MERGE_TIMEOUT_SECS: u64 = 60;
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_HANDOVER_WRITE_BYTES: usize = 1024 * 1024;
 pub const WORKER_DEFAULT_READ_LINES: usize = 120;
 pub const WORKER_MAX_READ_LINES: usize = 500;
@@ -21,36 +18,30 @@ pub struct BridgeError {
 }
 
 impl BridgeError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             code,
-            message: redact_text(&message.into()),
+            message: redact_text(&msg.into()),
         }
     }
-
-    pub fn err<T>(code: &'static str, message: impl Into<String>) -> Result<T, Self> {
-        Err(Self::new(code, message))
-    }
-
     pub fn to_json_value(&self) -> Value {
         json!({ "error": { "code": self.code, "message": self.message } })
     }
 }
-
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
-
 impl std::error::Error for BridgeError {}
-
-pub fn err<T>(code: &'static str, message: impl Into<String>) -> Result<T, BridgeError> {
-    Err(BridgeError::new(code, message))
+pub fn err<T>(c: &'static str, m: impl Into<String>) -> Result<T, BridgeError> {
+    Err(BridgeError::new(c, m))
 }
-
-pub fn map_err<T, E: fmt::Display>(r: Result<T, E>, code: &'static str) -> Result<T, BridgeError> {
-    r.map_err(|e| BridgeError::new(code, format!("{e}")))
+pub fn map_err<T, E: fmt::Display>(r: Result<T, E>, c: &'static str) -> Result<T, BridgeError> {
+    r.map_err(|e| BridgeError::new(c, format!("{e}")))
+}
+pub fn miss<T>(o: Option<T>, c: &'static str, m: &str) -> Result<T, BridgeError> {
+    o.ok_or_else(|| BridgeError::new(c, m))
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +58,7 @@ pub struct LeaderBridgeConfig {
 
 impl LeaderBridgeConfig {
     pub fn from_env() -> Self {
-        let env_or = |k: &str, d: &str| {
+        let env_or = |k, d: &str| {
             env::var(k)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -80,9 +71,9 @@ impl LeaderBridgeConfig {
             gh_bin: env_or("AF_LEADER_GH_BIN", "gh"),
             tmp_root: PathBuf::from("/tmp"),
             handover_root: PathBuf::from("/tmp/af-handover"),
-            cmd_timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
-            merge_timeout: Duration::from_secs(DEFAULT_MERGE_TIMEOUT_SECS),
-            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            cmd_timeout: Duration::from_secs(30),
+            merge_timeout: Duration::from_secs(60),
+            max_output_bytes: 64 * 1024,
         }
     }
 }

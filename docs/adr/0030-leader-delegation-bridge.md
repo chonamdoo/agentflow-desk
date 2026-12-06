@@ -31,7 +31,7 @@
 6. **`bridge_pr_read`**: 비대화형 `gh`(`GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, null stdin), 크기 상한, `af-redact` 마스킹, `gh` 자격 증명 비노출.
 7. **`bridge_pr_merge`**: 40-hex `approved_head_sha` 필수, `OPEN` 및 `headRefOid` 일치 확인 후 `gh pr merge --merge --match-head-commit <sha>` 실행(`--admin`·`--delete-branch` 금지).
 
-모든 도구는 MCP `annotations`(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)를 선언하며 `.agent-flow/` 원장을 건드리지 않는다.
+모든 도구는 MCP `annotations`(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)를 선언하며 `.agent-flow/` 원장을 건드리지 않는다. 모든 하위 프로세스(`git`·`herdr`·`gh`)는 `env_clear()`와 도구별 최소 환경 변수 허용 목록으로 실행해 `GIT_*` 우회 변수 및 `GH_TOKEN`/`GITHUB_TOKEN` 등 호스트 자격 증명을 전달하지 않는다(`gh`는 OS 키체인 또는 `GH_CONFIG_DIR` 인증 사용).
 
 ### 2.2 Class B (프로바이더 실행 레시피 및 Unship 트리거)
 

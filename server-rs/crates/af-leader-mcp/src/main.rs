@@ -8,11 +8,8 @@ use af_leader_mcp::tools::LeaderBridgeState;
 use af_leader_mcp::transport::serve_stdio;
 
 fn main() -> ExitCode {
-    let config = LeaderBridgeConfig::from_env();
-    let state = LeaderBridgeState::new(config);
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    if let Err(err) = serve_stdio(&state, stdin.lock(), stdout.lock()) {
+    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
+    if let Err(err) = serve_stdio(&state, io::stdin().lock(), io::stdout().lock()) {
         eprintln!("af-leader-mcp stdio transport error: {err}");
         return ExitCode::from(1);
     }

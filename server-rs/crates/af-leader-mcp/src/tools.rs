@@ -1,29 +1,23 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    BridgeError, LeaderBridgeConfig, WORKER_DEFAULT_READ_LINES, WORKER_MAX_READ_LINES, err, map_err,
+    BridgeError, LeaderBridgeConfig, WORKER_DEFAULT_READ_LINES, WORKER_MAX_READ_LINES, err,
+    map_err, miss,
 };
 use crate::guards::{
     build_pr_merge_args, normalize_abs_path, validate_head_sha_40_hex, verify_linked_worktree_cwd,
     verify_worktree_create_paths, write_handover_file_safe,
 };
-use crate::process::{CommandOutput, run_command_bounded};
+use crate::process::{CommandOutput, ToolEnvProfile, run_cmd_ok};
 use crate::redact::{redact_json_value, redact_text};
 
 type JsonMap = Map<String, Value>;
 
-const GH_ENV: &[(&str, &str)] = &[
-    ("GH_PROMPT_DISABLED", "1"),
-    ("GIT_TERMINAL_PROMPT", "0"),
-    ("NO_COLOR", "1"),
-    ("CLICOLOR", "0"),
-];
 const VIEW_FIELDS: &str = "number,url,title,state,headRefOid,headRefName,baseRefName,mergeable,isDraft,author,body,additions,deletions,changedFiles";
+const MAX_PR_VIEW_CAPTURE: usize = 512 * 1024;
 const TOOLS_SCHEMA_JSON: &str = r#"{"tools":[
 {"name":"bridge_worktree_create","description":"Create a linked git worktree strictly inside /tmp/af-*.","inputSchema":{"type":"object","properties":{"repo_path":{"type":"string"},"worktree_path":{"type":"string"},"branch":{"type":"string"},"base_ref":{"type":"string"}},"required":["repo_path","worktree_path","branch"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"bridge_worker_start","description":"Start a herdr worker agent in a /tmp/af-* linked git worktree.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string"},"cwd":{"type":"string"},"direction":{"type":"string","enum":["right","down"]},"source_pane":{"type":"string"},"prompt":{"type":"string"},"agent_args":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000}},"required":["name","kind","cwd"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
@@ -36,35 +30,44 @@ const TOOLS_SCHEMA_JSON: &str = r#"{"tools":[
 
 pub struct LeaderBridgeState {
     config: LeaderBridgeConfig,
-    started_workers: Mutex<HashMap<String, (String, PathBuf)>>,
 }
 
 impl LeaderBridgeState {
     pub fn new(config: LeaderBridgeConfig) -> Self {
-        Self {
-            config,
-            started_workers: Mutex::new(HashMap::new()),
-        }
+        Self { config }
     }
-
     pub fn tool_definitions() -> Value {
         serde_json::from_str(TOOLS_SCHEMA_JSON).unwrap_or_else(|_| json!({ "tools": [] }))
     }
 
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value, BridgeError> {
-        let obj = args
-            .as_object()
-            .ok_or_else(|| BridgeError::new("invalid_arguments", "Object expected"))?;
-        match name {
-            "bridge_worktree_create" => self.worktree_create(obj),
-            "bridge_worker_start" => self.worker_start(obj),
-            "bridge_worker_prompt" => self.worker_prompt(obj),
-            "bridge_worker_read" => self.worker_read(obj),
-            "bridge_handover_write" => self.handover_write(obj),
-            "bridge_pr_read" => self.pr_read(obj),
-            "bridge_pr_merge" => self.pr_merge(obj),
-            other => err("unknown_tool", format!("Unknown tool: {other}")),
+        let obj = miss(args.as_object(), "invalid_arguments", "Object expected")?;
+        type H = fn(&LeaderBridgeState, &JsonMap) -> Result<Value, BridgeError>;
+        let (allowed, f): (&str, H) = match name {
+            "bridge_worktree_create" => (
+                "repo_path worktree_path branch base_ref",
+                Self::worktree_create,
+            ),
+            "bridge_worker_start" => (
+                "name kind cwd direction source_pane prompt agent_args timeout_ms",
+                Self::worker_start,
+            ),
+            "bridge_worker_prompt" => ("target prompt wait timeout_ms", Self::worker_prompt),
+            "bridge_worker_read" => ("target lines source", Self::worker_read),
+            "bridge_handover_write" => ("path content", Self::handover_write),
+            "bridge_pr_read" => ("pr repo repo_path mode max_bytes", Self::pr_read),
+            "bridge_pr_merge" => (
+                "pr approved_head_sha repo repo_path approval_ref",
+                Self::pr_merge,
+            ),
+            other => return err("unknown_tool", format!("Unknown tool: {other}")),
+        };
+        for k in obj.keys() {
+            if !allowed.split(' ').any(|a| a == k) {
+                return err("invalid_arguments", format!("Unknown '{k}'"));
+            }
         }
+        f(self, obj)
     }
 
     fn verify_cwd(&self, cwd: &str) -> Result<PathBuf, BridgeError> {
@@ -72,7 +75,7 @@ impl LeaderBridgeState {
         verify_linked_worktree_cwd(&c.git_bin, cwd, &c.tmp_root, c.cmd_timeout)
     }
 
-    fn herdr_ok(
+    fn herdr_to(
         &self,
         args: &[&str],
         to_ms: Option<u64>,
@@ -82,50 +85,84 @@ impl LeaderBridgeState {
         let to = to_ms.map_or(c.cmd_timeout, |ms| {
             c.cmd_timeout.max(Duration::from_millis(ms + 5_000))
         });
-        let out = run_command_bounded(&c.herdr_bin, args, &[], None, to, c.max_output_bytes)?;
-        if out.success {
-            Ok(out)
-        } else {
-            err(code, out.stderr.trim())
-        }
+        run_cmd_ok(
+            &c.herdr_bin,
+            args,
+            ToolEnvProfile::Herdr,
+            None,
+            to,
+            c.max_output_bytes,
+            code,
+        )
     }
 
-    fn gh_ok(
+    fn herdr_json(&self, args: &[&str], code: &'static str) -> Result<Value, BridgeError> {
+        map_err(
+            serde_json::from_str(&self.herdr_to(args, None, code)?.stdout),
+            "herdr_parse_error",
+        )
+    }
+
+    fn gh<'a>(
         &self,
-        args: &[&str],
-        cwd: Option<&Path>,
-        max_b: usize,
-        merge: bool,
+        s: &'a PrScope,
+        mut args: Vec<&'a str>,
+        cap: usize,
+        to: Duration,
         code: &'static str,
     ) -> Result<CommandOutput, BridgeError> {
-        let c = &self.config;
-        let to = if merge {
-            c.merge_timeout
-        } else {
-            c.cmd_timeout
-        };
-        let out = run_command_bounded(&c.gh_bin, args, GH_ENV, cwd, to, max_b)?;
-        if out.success {
-            Ok(out)
-        } else {
-            err(code, out.stderr.trim())
+        if let Some(ref r) = s.repo {
+            args.extend(["--repo", r.as_str()]);
         }
+        run_cmd_ok(
+            &self.config.gh_bin,
+            &args,
+            ToolEnvProfile::Gh,
+            s.dir.as_deref(),
+            to,
+            cap,
+            code,
+        )
+    }
+
+    fn gh_view(
+        &self,
+        s: &PrScope,
+        flds: &str,
+        cap: usize,
+        code: &'static str,
+    ) -> Result<(Value, bool), BridgeError> {
+        let out = self.gh(
+            s,
+            vec!["pr", "view", &s.pr, "--json", flds],
+            cap,
+            self.config.cmd_timeout,
+            code,
+        )?;
+        Ok((
+            map_err(serde_json::from_str(&out.stdout), "gh_parse_error")?,
+            out.stdout_truncated,
+        ))
+    }
+
+    fn verify_pane(&self, obj: &JsonMap) -> Result<PathBuf, BridgeError> {
+        let canon = self.verify_cwd(req_j(obj, "cwd", "unauthorized_worker_pane")?)?;
+        if let Some(fg) = jstr(obj.get("foreground_cwd")) {
+            self.verify_cwd(fg)?;
+        }
+        Ok(canon)
     }
 
     fn worktree_create(&self, args: &JsonMap) -> Result<Value, BridgeError> {
         let c = &self.config;
-        let branch = validate_token(req_str(args, "branch")?, "invalid_git_ref", true)?;
-        let base_ref = opt_str(args, "base_ref")?
-            .map(|r| validate_token(r, "invalid_git_ref", true))
+        let br = val_tok(req(args, "branch")?, "invalid_git_ref", true)?;
+        let base = opt(args, "base_ref")?
+            .map(|r| val_tok(r, "invalid_git_ref", true))
             .transpose()?
             .unwrap_or_else(|| "HEAD".into());
-        let (repo, wt, main_co) = verify_worktree_create_paths(
-            &c.git_bin,
-            req_str(args, "repo_path")?,
-            req_str(args, "worktree_path")?,
-            &c.tmp_root,
-            c.cmd_timeout,
-        )?;
+        let (rp, wp) = (req(args, "repo_path")?, req(args, "worktree_path")?);
+        let (repo, wt, main_co) =
+            verify_worktree_create_paths(&c.git_bin, rp, wp, &c.tmp_root, c.cmd_timeout)?;
         let (rs, ts) = (
             repo.to_string_lossy().into_owned(),
             wt.to_string_lossy().into_owned(),
@@ -140,69 +177,67 @@ impl LeaderBridgeState {
             "worktree",
             "add",
             "-b",
-            &branch,
+            &br,
             &ts,
-            &base_ref,
+            &base,
         ];
-        let out = run_command_bounded(
+        run_cmd_ok(
             &c.git_bin,
             &ga,
-            &[("GIT_OPTIONAL_LOCKS", "0")],
+            ToolEnvProfile::Git,
             None,
             c.cmd_timeout,
             c.max_output_bytes,
+            "git_worktree_add_failed",
         )?;
-        if !out.success {
-            return err("git_worktree_add_failed", out.stderr.trim());
-        }
         let created = self.verify_cwd(&ts)?;
         Ok(redact_json_value(
-            json!({ "worktree_path": created.to_string_lossy(), "branch": branch, "base_ref": base_ref, "repo_root": main_co.to_string_lossy() }),
+            json!({ "worktree_path": created.to_string_lossy(), "branch": br, "base_ref": base, "repo_root": main_co.to_string_lossy() }),
         ))
     }
 
     fn worker_start(&self, args: &JsonMap) -> Result<Value, BridgeError> {
-        let name = validate_ident(req_str(args, "name")?, false, "invalid_identifier")?;
-        let kind = validate_ident(req_str(args, "kind")?, false, "invalid_identifier")?;
-        let dir = match opt_str(args, "direction")? {
+        let name = val_id(req(args, "name")?, false, "invalid_identifier")?;
+        let kind = val_id(req(args, "kind")?, false, "invalid_identifier")?;
+        let dir = match opt(args, "direction")? {
             Some("right") | None => "right",
             Some("down") => "down",
             Some(o) => return err("invalid_direction", o),
         };
-        let src_pane = opt_str(args, "source_pane")?
-            .map(|p| validate_ident(p, true, "invalid_target"))
+        let src = opt(args, "source_pane")?
+            .map(|p| val_id(p, true, "invalid_target"))
             .transpose()?;
-        let prompt = opt_str(args, "prompt")?;
-        let to_ms = parse_timeout_ms(args);
-        let agent_args = parse_string_array(args, "agent_args")?;
-        let canon_cwd = self.verify_cwd(req_str(args, "cwd")?)?;
-        let cwd_str = canon_cwd.to_string_lossy().into_owned();
+        let (prompt, agent_args) = (opt(args, "prompt")?, parse_agent_args(args)?);
+        let to_ms = opt_u64(args, "timeout_ms")?.map_or(30_000, |n| n.clamp(1_000, 300_000));
+        let cwd = self
+            .verify_cwd(req(args, "cwd")?)?
+            .to_string_lossy()
+            .into_owned();
 
-        let mut split: Vec<&str> = vec!["pane", "split"];
-        if let Some(ref p) = src_pane {
+        let mut split = vec!["pane", "split"];
+        if let Some(ref p) = src {
             split.extend(["--pane", p]);
         } else {
             split.push("--current");
         }
-        split.extend(["--direction", dir, "--cwd", &cwd_str, "--no-focus"]);
-        let split_out = self.herdr_ok(&split, None, "herdr_pane_split_failed")?;
-        let sj = map_err(
-            serde_json::from_str::<Value>(&split_out.stdout),
+        split.extend(["--direction", dir, "--cwd", &cwd, "--no-focus"]);
+        let sj = self.herdr_json(&split, "herdr_pane_split_failed")?;
+        let pane = ptr_obj(&sj, "/result/pane", "herdr_parse_error")?;
+        let pid = val_id(
+            req_j(pane, "pane_id", "herdr_parse_error")?,
+            true,
             "herdr_parse_error",
         )?;
-        let pane_id = jstr(sj.pointer("/result/pane/pane_id"))
-            .ok_or_else(|| BridgeError::new("herdr_parse_error", "Missing pane_id"))?
-            .to_string();
 
         let to_s = to_ms.to_string();
-        let mut start: Vec<&str> = vec![
+        let mut start = vec![
             "agent",
             "start",
             &name,
             "--kind",
             &kind,
             "--pane",
-            &pane_id,
+            &pid,
             "--timeout",
             &to_s,
         ];
@@ -210,294 +245,248 @@ impl LeaderBridgeState {
             start.push("--");
             start.extend(agent_args.iter().map(String::as_str));
         }
-        self.herdr_ok(&start, Some(to_ms), "herdr_agent_start_failed")?;
-
-        {
-            let mut g = map_err(self.started_workers.lock(), "state_lock_poisoned")?;
-            g.insert(pane_id.clone(), (pane_id.clone(), canon_cwd.clone()));
-            g.insert(name.clone(), (pane_id.clone(), canon_cwd));
-        }
-
-        let mut prompt_sent = false;
-        if let Some(text) = prompt
-            && !text.trim().is_empty()
-        {
-            self.herdr_ok(
-                &["agent", "prompt", &pane_id, text],
+        self.herdr_to(&start, Some(to_ms), "herdr_agent_start_failed")?;
+        if let Some(text) = prompt {
+            self.herdr_to(
+                &["agent", "prompt", "--", &pid, text],
                 None,
                 "herdr_initial_prompt_failed",
             )?;
-            prompt_sent = true;
         }
         Ok(redact_json_value(
-            json!({ "pane_id": pane_id, "worker_name": name, "kind": kind, "cwd": cwd_str, "prompt_sent": prompt_sent }),
+            json!({ "pane_id": pid, "worker_name": name, "kind": kind, "cwd": cwd, "prompt_sent": prompt.is_some() }),
         ))
     }
 
     fn authorize_worker(&self, raw_target: &str) -> Result<(String, String, String), BridgeError> {
-        let c = &self.config;
-        let target = validate_ident(raw_target, true, "invalid_target")?;
-        let known = map_err(self.started_workers.lock(), "state_lock_poisoned")?
-            .get(&target)
-            .cloned();
-        let get_out = run_command_bounded(
-            &c.herdr_bin,
-            &["agent", "get", &target],
-            &[],
-            None,
-            c.cmd_timeout,
-            c.max_output_bytes,
-        )?;
-        if !get_out.success {
-            let Some((pane_id, canon_cwd)) = known else {
-                return err("unauthorized_worker_pane", "Not an authorized worker");
-            };
-            let pane_out = run_command_bounded(
-                &c.herdr_bin,
-                &["pane", "get", &pane_id],
-                &[],
-                None,
-                c.cmd_timeout,
-                c.max_output_bytes,
-            )?;
-            if pane_out.success
-                && let Ok(pj) = serde_json::from_str::<Value>(&pane_out.stdout)
-                && let Some(cwd) = pj.pointer("/result/pane/cwd").and_then(Value::as_str)
-            {
-                self.verify_cwd(cwd)?;
-            }
-            return Ok((
-                pane_id,
-                canon_cwd.to_string_lossy().into_owned(),
-                "unknown".into(),
-            ));
-        }
-        let parsed = map_err(
-            serde_json::from_str::<Value>(&get_out.stdout),
-            "herdr_parse_error",
-        )?;
-        let agent = parsed
-            .pointer("/result/agent")
-            .and_then(Value::as_object)
-            .ok_or_else(|| BridgeError::new("unauthorized_worker_pane", "No active agent"))?;
-        let pane_id = jstr(agent.get("pane_id"))
-            .ok_or_else(|| BridgeError::new("herdr_parse_error", "Missing pane_id"))?
-            .to_string();
-        let canon = self.verify_cwd(
-            jstr(agent.get("cwd"))
-                .ok_or_else(|| BridgeError::new("unauthorized_worker_pane", "Missing cwd"))?,
-        )?;
-        if let Some(fg) = jstr(agent.get("foreground_cwd")) {
-            self.verify_cwd(fg)?;
-        }
-        let status = agent
+        let target = val_id(raw_target, true, "invalid_target")?;
+        let pj = self.herdr_json(&["agent", "get", &target], "unauthorized_worker_pane")?;
+        let agent = ptr_obj(&pj, "/result/agent", "unauthorized_worker_pane")?;
+        let raw_pid = req_j(agent, "pane_id", "herdr_parse_error")?;
+        let pid = val_id(raw_pid, true, "herdr_parse_error")?;
+        let canon = self.verify_pane(agent)?;
+        let pane_j = self.herdr_json(&["pane", "get", &pid], "unauthorized_worker_pane")?;
+        self.verify_pane(ptr_obj(
+            &pane_j,
+            "/result/pane",
+            "unauthorized_worker_pane",
+        )?)?;
+        let st = agent
             .get("agent_status")
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
-        Ok((pane_id, canon.to_string_lossy().into_owned(), status))
+        Ok((pid, canon.to_string_lossy().into_owned(), st))
     }
 
     fn worker_prompt(&self, args: &JsonMap) -> Result<Value, BridgeError> {
-        let target = req_str(args, "target")?;
-        let prompt = args
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| BridgeError::new("invalid_arguments", "Missing 'prompt'"))?;
-        let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
-        let to_ms = parse_timeout_ms(args);
-        let (pane_id, cwd, _) = self.authorize_worker(target)?;
+        let (target, prompt) = (req(args, "target")?, req(args, "prompt")?);
+        let wait = opt_bool(args, "wait")?.unwrap_or(false);
+        let to_ms = opt_u64(args, "timeout_ms")?.map_or(30_000, |n| n.clamp(1_000, 300_000));
+        let (pid, cwd, _) = self.authorize_worker(target)?;
         let ts = to_ms.to_string();
-        let mut cmd = vec!["agent", "prompt", &pane_id, prompt];
+        let mut cmd = vec!["agent", "prompt"];
         if wait {
             cmd.extend(["--wait", "--timeout", &ts]);
         }
-        let out = self.herdr_ok(&cmd, wait.then_some(to_ms), "herdr_agent_prompt_failed")?;
+        cmd.extend(["--", &pid, prompt]);
+        let out = self.herdr_to(&cmd, wait.then_some(to_ms), "herdr_agent_prompt_failed")?;
+        let msg = redact_text(out.stdout.trim());
         Ok(redact_json_value(
-            json!({ "target": target, "pane_id": pane_id, "cwd": cwd, "submitted": true, "output": redact_text(out.stdout.trim()) }),
+            json!({ "target": target, "pane_id": pid, "cwd": cwd, "submitted": true, "output": msg }),
         ))
     }
 
     fn worker_read(&self, args: &JsonMap) -> Result<Value, BridgeError> {
-        let target = req_str(args, "target")?;
-        let lines = args
-            .get("lines")
-            .and_then(Value::as_u64)
-            .map_or(WORKER_DEFAULT_READ_LINES, |n| {
-                n.clamp(1, WORKER_MAX_READ_LINES as u64) as usize
-            });
-        let source = match opt_str(args, "source")? {
+        let target = req(args, "target")?;
+        let n_or = opt_u64(args, "lines")?;
+        let lines = n_or.map_or(WORKER_DEFAULT_READ_LINES, |n| {
+            n.clamp(1, WORKER_MAX_READ_LINES as u64) as usize
+        });
+        let src = match opt(args, "source")? {
             Some("recent") => "recent",
             Some("recent-unwrapped") | None => "recent-unwrapped",
             Some("visible") => "visible",
             Some("detection") => "detection",
             Some(o) => return err("invalid_read_source", o),
         };
-        let (pane_id, cwd, status) = self.authorize_worker(target)?;
+        let (pid, cwd, status) = self.authorize_worker(target)?;
         let ls = lines.to_string();
-        let out = self.herdr_ok(
-            &[
-                "agent", "read", &pane_id, "--source", source, "--lines", &ls, "--format", "text",
-            ],
-            None,
-            "herdr_agent_read_failed",
-        )?;
+        let ga = [
+            "agent", "read", &pid, "--source", src, "--lines", &ls, "--format", "text",
+        ];
+        let out = self.herdr_to(&ga, None, "herdr_agent_read_failed")?;
+        let text = redact_text(&out.stdout);
         Ok(redact_json_value(
-            json!({ "target": target, "pane_id": pane_id, "cwd": cwd, "agent_status": status, "output": redact_text(&out.stdout), "truncated": out.stdout_truncated }),
+            json!({ "target": target, "pane_id": pid, "cwd": cwd, "agent_status": status, "output": text, "truncated": out.stdout_truncated }),
         ))
     }
 
     fn handover_write(&self, args: &JsonMap) -> Result<Value, BridgeError> {
-        let raw_path = req_str(args, "path")?;
-        let content = args
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BridgeError::new("invalid_arguments", "Missing 'content'"))?;
-        let (path, bytes_written, redacted) =
-            write_handover_file_safe(&self.config.handover_root, raw_path, content)?;
+        let content = miss(
+            args.get("content").and_then(Value::as_str),
+            "invalid_arguments",
+            "No content",
+        )?;
+        let (path, bw, red) =
+            write_handover_file_safe(&self.config.handover_root, req(args, "path")?, content)?;
         Ok(redact_json_value(
-            json!({ "path": path.to_string_lossy(), "bytes_written": bytes_written, "redacted": redacted }),
+            json!({ "path": path.to_string_lossy(), "bytes_written": bw, "redacted": red }),
         ))
     }
 
     fn pr_read(&self, args: &JsonMap) -> Result<Value, BridgeError> {
-        let (pr, repo, repo_dir) = parse_pr_scope(args)?;
-        let mode = match opt_str(args, "mode")? {
-            Some("view") | None => "view",
-            Some("diff") => "diff",
+        let s = parse_pr_scope(args)?;
+        let is_diff = match opt(args, "mode")? {
+            Some("view") | None => false,
+            Some("diff") => true,
             Some(o) => return err("invalid_pr_read_mode", o),
         };
-        let max_b = args
-            .get("max_bytes")
-            .and_then(Value::as_u64)
-            .map_or(self.config.max_output_bytes, |n| {
-                n.clamp(1024, self.config.max_output_bytes as u64) as usize
-            });
-        let mut ga = vec!["pr", mode, &pr];
-        if let Some(ref r) = repo {
-            ga.extend(["--repo", r]);
+        let cap = self.config.max_output_bytes;
+        let max_b = opt_u64(args, "max_bytes")?.map_or(cap, |n| n.clamp(1024, cap as u64) as usize);
+        if !is_diff {
+            let (raw, pre_t) =
+                self.gh_view(&s, VIEW_FIELDS, MAX_PR_VIEW_CAPTURE, "gh_pr_read_failed")?;
+            let (mut red, mut trunc) = (redact_json_value(raw), pre_t);
+            if serde_json::to_string(&red).map_or(0, |st| st.len()) > max_b {
+                trunc = true;
+                if let Some(obj) = red.as_object_mut() {
+                    let b: String = obj
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(max_b / 2)
+                        .collect();
+                    obj.insert("body".into(), Value::String(b));
+                }
+            }
+            return Ok(json!({ "mode": "view", "pr": red, "truncated": trunc }));
         }
-        if mode == "view" {
-            ga.extend(["--json", VIEW_FIELDS]);
-        }
-        let out = self.gh_ok(&ga, repo_dir.as_deref(), max_b, false, "gh_pr_read_failed")?;
-        if mode == "view" {
-            let parsed = map_err(serde_json::from_str::<Value>(&out.stdout), "gh_parse_error")?;
-            return Ok(redact_json_value(
-                json!({ "mode": "view", "pr": parsed, "truncated": out.stdout_truncated }),
-            ));
-        }
+        let out = self.gh(
+            &s,
+            vec!["pr", "diff", &s.pr],
+            max_b,
+            self.config.cmd_timeout,
+            "gh_pr_read_failed",
+        )?;
         Ok(redact_json_value(
-            json!({ "mode": "diff", "pr": pr, "diff": redact_text(&out.stdout), "truncated": out.stdout_truncated }),
+            json!({ "mode": "diff", "pr": s.pr, "diff": redact_text(&out.stdout), "truncated": out.stdout_truncated }),
         ))
     }
 
     fn pr_merge(&self, args: &JsonMap) -> Result<Value, BridgeError> {
-        let max_b = self.config.max_output_bytes;
-        let (pr, repo, repo_dir) = parse_pr_scope(args)?;
-        let approved_sha = validate_head_sha_40_hex(req_str(args, "approved_head_sha")?)?;
-        let approval_ref = opt_str(args, "approval_ref")?.map(redact_text);
-
-        let mut va = vec!["pr", "view", &pr];
-        if let Some(ref r) = repo {
-            va.extend(["--repo", r]);
-        }
-        va.extend(["--json", "number,url,state,headRefOid"]);
-        let view_out = self.gh_ok(&va, repo_dir.as_deref(), max_b, false, "gh_pr_view_failed")?;
-        let pr_json = map_err(
-            serde_json::from_str::<Value>(&view_out.stdout),
-            "gh_parse_error",
+        let c = &self.config;
+        let s = parse_pr_scope(args)?;
+        let sha = validate_head_sha_40_hex(req(args, "approved_head_sha")?)?;
+        let approval_ref = opt(args, "approval_ref")?.map(redact_text);
+        let (pj, _) = self.gh_view(
+            &s,
+            "number,url,state,headRefOid",
+            c.max_output_bytes,
+            "gh_pr_view_failed",
         )?;
-        let state = pr_json
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let state = pj.get("state").and_then(Value::as_str).unwrap_or_default();
         if state != "OPEN" {
             return err("pr_not_open", format!("PR state '{state}' != OPEN"));
         }
-        let live_sha = pr_json
+        let live = pj
             .get("headRefOid")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if live_sha != approved_sha {
-            return err(
-                "head_sha_mismatch",
-                format!("'{live_sha}' != '{approved_sha}'"),
-            );
+        if live != sha {
+            return err("head_sha_mismatch", format!("'{live}' != '{sha}'"));
         }
-
-        let merge_args = build_pr_merge_args(&pr, repo.as_deref(), &approved_sha)?;
-        let merge_refs: Vec<&str> = merge_args.iter().map(String::as_str).collect();
-        let merge_out = self.gh_ok(
-            &merge_refs,
-            repo_dir.as_deref(),
-            max_b,
-            true,
+        let num = pj.get("number").and_then(Value::as_u64).filter(|&n| n > 0);
+        let n = miss(num, "gh_parse_error", "No PR#")?.to_string();
+        let ma = build_pr_merge_args(&n, s.repo.as_deref(), &sha)?;
+        let mr: Vec<&str> = ma.iter().map(String::as_str).collect();
+        let mout = run_cmd_ok(
+            &c.gh_bin,
+            &mr,
+            ToolEnvProfile::Gh,
+            s.dir.as_deref(),
+            c.merge_timeout,
+            c.max_output_bytes,
             "gh_pr_merge_failed",
         )?;
-        Ok(redact_json_value(json!({
-            "merged": true, "pr": pr, "url": pr_json.get("url").cloned().unwrap_or(Value::Null),
-            "approved_head_sha": approved_sha, "approval_ref": approval_ref, "output": redact_text(merge_out.stdout.trim()),
-        })))
+        let url = pj.get("url").cloned().unwrap_or(Value::Null);
+        let out = redact_text(mout.stdout.trim());
+        Ok(redact_json_value(
+            json!({ "merged": true, "pr": n, "url": url, "approved_head_sha": sha, "approval_ref": approval_ref, "output": out }),
+        ))
     }
 }
 
+struct PrScope {
+    pr: String,
+    repo: Option<String>,
+    dir: Option<PathBuf>,
+}
+fn ptr_obj<'a>(v: &'a Value, p: &str, c: &'static str) -> Result<&'a JsonMap, BridgeError> {
+    miss(v.pointer(p).and_then(Value::as_object), c, p)
+}
+fn req_j<'a>(o: &'a JsonMap, k: &str, c: &'static str) -> Result<&'a str, BridgeError> {
+    miss(jstr(o.get(k)), c, k)
+}
 fn jstr(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
-
-fn req_str<'a>(args: &'a JsonMap, key: &str) -> Result<&'a str, BridgeError> {
-    jstr(args.get(key))
-        .ok_or_else(|| BridgeError::new("invalid_arguments", format!("Missing '{key}'")))
+fn req<'a>(args: &'a JsonMap, k: &str) -> Result<&'a str, BridgeError> {
+    req_j(args, k, "invalid_arguments")
 }
-
-fn opt_str<'a>(args: &'a JsonMap, key: &str) -> Result<Option<&'a str>, BridgeError> {
-    match args.get(key) {
+fn opt<'a>(args: &'a JsonMap, k: &str) -> Result<Option<&'a str>, BridgeError> {
+    match args.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok((!s.trim().is_empty()).then_some(s.trim())),
-        Some(_) => err("invalid_arguments", format!("'{key}' must be string")),
+        Some(_) => err("invalid_arguments", format!("'{k}' must be str")),
     }
 }
-
-fn parse_timeout_ms(args: &JsonMap) -> u64 {
-    args.get("timeout_ms")
-        .and_then(Value::as_u64)
-        .map_or(30_000, |n| n.clamp(1_000, 300_000))
+fn opt_u64(args: &JsonMap, k: &str) -> Result<Option<u64>, BridgeError> {
+    match args.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => miss(v.as_u64(), "invalid_arguments", k).map(Some),
+    }
 }
-
-fn parse_string_array(args: &JsonMap, key: &str) -> Result<Vec<String>, BridgeError> {
-    let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+fn opt_bool(args: &JsonMap, k: &str) -> Result<Option<bool>, BridgeError> {
+    match args.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => miss(v.as_bool(), "invalid_arguments", k).map(Some),
+    }
+}
+fn parse_agent_args(args: &JsonMap) -> Result<Vec<String>, BridgeError> {
+    let Some(val) = args.get("agent_args").filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };
-    let arr = val
-        .as_array()
-        .ok_or_else(|| BridgeError::new("invalid_arguments", format!("'{key}' must be array")))?;
-    arr.iter()
-        .map(|v| {
-            let s = v
-                .as_str()
-                .ok_or_else(|| BridgeError::new("invalid_arguments", "Strings expected"))?;
-            if s.contains('\0') {
-                err("invalid_arguments", "NUL in entry")
-            } else {
-                Ok(s.to_string())
-            }
-        })
-        .collect()
+    let arr = miss(val.as_array(), "invalid_arguments", "agent_args array")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = miss(item.as_str(), "invalid_arguments", "agent_args str")?;
+        if s.contains('\0') {
+            return err("invalid_arguments", "NUL in agent_args");
+        }
+        let t = s.trim();
+        let low = t.to_ascii_lowercase();
+        let flag = low.split('=').next().unwrap_or("");
+        if t.starts_with("-C")
+            || matches!(
+                flag,
+                "--cd" | "--add-dir" | "--cwd" | "--dir" | "--worktree" | "-w"
+            )
+        {
+            return err("forbidden_agent_arg", format!("Forbidden arg: {t}"));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
-
-fn validate_token(
-    raw: &str,
-    code: &'static str,
-    reject_dotdot: bool,
-) -> Result<String, BridgeError> {
+fn val_tok(raw: &str, code: &'static str, dotdot: bool) -> Result<String, BridgeError> {
     let t = raw.trim();
     if t.is_empty()
         || t.starts_with('-')
-        || (reject_dotdot && t.contains(".."))
+        || (dotdot && t.contains(".."))
         || t.contains('\0')
         || t.chars().any(|c| c.is_whitespace() || c.is_control())
     {
@@ -505,14 +494,8 @@ fn validate_token(
     }
     Ok(t.to_string())
 }
-
-fn validate_ident(
-    raw: &str,
-    allow_target: bool,
-    code: &'static str,
-) -> Result<String, BridgeError> {
-    let t = raw.trim();
-    let b = t.as_bytes();
+fn val_id(raw: &str, allow_target: bool, code: &'static str) -> Result<String, BridgeError> {
+    let (t, b) = (raw.trim(), raw.trim().as_bytes());
     let ok = if allow_target {
         !t.is_empty()
             && !t.starts_with('-')
@@ -533,46 +516,35 @@ fn validate_ident(
         err(code, format!("Invalid ident: {t}"))
     }
 }
-
-fn parse_pr_scope(
-    args: &JsonMap,
-) -> Result<(String, Option<String>, Option<PathBuf>), BridgeError> {
+fn valid_slug_part(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('-')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+fn parse_pr_scope(args: &JsonMap) -> Result<PrScope, BridgeError> {
     let pr = match args.get("pr") {
         Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => n.to_string(),
-        Some(Value::String(s)) => validate_token(s, "invalid_pr", false)?,
-        _ => return err("invalid_pr", "Invalid or missing 'pr'"),
+        Some(Value::String(s)) => val_tok(s, "invalid_pr", false)?,
+        _ => return err("invalid_pr", "Invalid 'pr'"),
     };
-    let repo = match opt_str(args, "repo")? {
-        None => None,
-        Some(raw) => {
-            let (o, n) = raw
-                .split_once('/')
-                .ok_or_else(|| BridgeError::new("invalid_repo", "Need owner/name"))?;
-            let ok = |p: &str| {
-                !p.is_empty()
-                    && !p.starts_with('-')
-                    && !p.contains("..")
-                    && p.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            };
-            if !ok(o) || !ok(n) || n.contains('/') {
-                return err("invalid_repo", "Invalid owner/name");
-            }
-            Some(raw.to_string())
+    let mut repo = None;
+    if let Some(raw) = opt(args, "repo")? {
+        let (o, n) = miss(raw.split_once('/'), "invalid_repo", "Need owner/name")?;
+        if !valid_slug_part(o) || !valid_slug_part(n) || n.contains('/') {
+            return err("invalid_repo", "Invalid owner/name");
         }
-    };
-    let repo_dir = match opt_str(args, "repo_path")? {
-        None => None,
-        Some(raw) => {
-            let c = map_err(
-                std::fs::canonicalize(normalize_abs_path(raw)?),
-                "invalid_repo_path",
-            )?;
-            if !c.is_dir() {
-                return err("invalid_repo_path", "repo_path not dir");
-            }
-            Some(c)
+        repo = Some(raw.to_string());
+    }
+    let mut dir = None;
+    if let Some(raw) = opt(args, "repo_path")? {
+        let p = normalize_abs_path(raw)?;
+        let c = map_err(std::fs::canonicalize(p), "invalid_repo_path")?;
+        if !c.is_dir() {
+            return err("invalid_repo_path", "repo_path not dir");
         }
-    };
-    Ok((pr, repo, repo_dir))
+        dir = Some(c);
+    }
+    Ok(PrScope { pr, repo, dir })
 }
