@@ -723,10 +723,21 @@ pub struct EffectiveInstructions(Option<String>);
 impl EffectiveInstructions {
     /// Loads effective instructions with symlink guards and 10+8 baseline fallback.
     pub fn load(data_dir: &Path, project_dir: Option<&Path>) -> Self {
-        Self(crate::agent_instructions::load_effective_instructions(
-            data_dir,
-            project_dir,
-        ))
+        Self::load_for_project(data_dir, project_dir, false)
+    }
+
+    pub fn load_for_project(
+        data_dir: &Path,
+        project_dir: Option<&Path>,
+        no_comment_policy: bool,
+    ) -> Self {
+        Self(
+            crate::agent_instructions::load_effective_instructions_with_options(
+                data_dir,
+                project_dir,
+                no_comment_policy,
+            ),
+        )
     }
 
     pub(crate) fn empty_for_compat() -> Self {

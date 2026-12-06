@@ -678,6 +678,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다.
 
+- **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
+
 ---
 
 ### 7.5 같은 동작 — "Codex 앱과 Codex CLI처럼" (요구 2의 정의)
@@ -1182,12 +1184,13 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 
 ### 20.2 서버 DB
 
-- 더하는 것은 `sessions`의 표시용 열 셋뿐이다: `af_run TEXT`, `af_task TEXT`, `af_attempt INTEGER`.
+- `sessions`에 더하는 af 투영 표시용 열은 셋뿐이다: `af_run TEXT`, `af_task TEXT`, `af_attempt INTEGER`.
 - **이 DB를 지워도 af 카드의 동작은 같다.** 붙이기 루프의 대상(§7.3), 대기열의 입력(§15.2의 `start_args`)은 제어 원장에 있다. 사라지는 것은 대화 기록과 화면 설정이다.
 - **af 세션의 프로세스 사건(종료, 충돌)은 세션을 `failed`로 바꾸지 않고 INBOX 행을 만들지 않는다**(§7.5의 P3). 화면의 상태는 투영의 `card_state`뿐이다.
 - 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `server-rs/crates/af-desk-db`가 관리: 열기 `src/migrate.rs`의 `DeskDb::open`, SQL 마이그레이션 `server-rs/crates/af-desk-db/migrations/`)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
 - **지속 대화 저장 경계 (`ADR-0005` `DC1`).** `<home>/agentflow.db` 단일 Drizzle 스키마에 지속 대화 식별자, 메시지, 재전송 방지 키 및 원본 작업 참조를 보존할 수 있다. 기존 세션 기록은 참조로 재사용한다. 평문 응답은 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 - **공장 장부 경계 (§7.7, H2).** `<home>/agentflow.db`의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 이슈 접수·게이트 검사·감사 장부다. run에 달린 판단은 pass마다 `af status --board`에서 다시 읽고 DB 값으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지워도 `origin`(`issue:<번호>`)과 board 매칭으로 중복 없이 이어 간다.
+- **프로젝트 주석 금지 정책 설정 (`projects.no_comment_policy`).** `<home>/agentflow.db`의 `projects` 테이블에 `no_comment_policy INTEGER DEFAULT 0 NOT NULL`을 둔다(JSON `noCommentPolicy?: bool`, 기본·부재·`null` 읽기 시 `false`). `POST /api/projects`와 `PATCH /api/projects/:id`는 비불리언 값을 `400 invalid_no_comment_policy`로 거절한다. 켜진 프로젝트의 코딩·PM 세션과 `af` 붙이기 워커에는 실행 지침 조립 시점에 메모리에서만 주석 금지 규칙 블록을 덧붙이며, 사용자 저장소 파일은 수정하지 않고 코딩 상태 변경은 `af` 동사만 수행한다.
 
 ### 20.3 서버 메모리의 계산 INBOX (B)
 
@@ -1497,6 +1500,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-06, 설계 결정 (사용자 프로젝트 주석 금지 정책, `ncp`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.4`에 `POST /api/sessions/:id/diff`의 선택적 읽기 전용 필드 `commentPolicy`(`checked`, `violations[]`, `totalCount`, `truncated`, `partialContext`)를 더했다 | 프로젝트별 주석 금지 정책(`ncp`)이 켜진 프로젝트에서 `af-adr-lint`와 동일한 규칙으로 diff 추가 줄을 결정적으로 검사해 표시 전용으로 보여 주기 위함(`SPEC/notes/user-project-no-comment-policy.md` §4–§5) | `af-adr-lint`, `af-desk-server`, `desk-protocol`, `desk-gpui` |
+| 2 | `§20.2`의 `sessions` af 투영 표시용 열 문구 범위를 명확히 하고, `projects.no_comment_policy`(`noCommentPolicy`, 기본 `false`, 비불리언 `400 invalid_no_comment_policy`) 및 메모리 조립 전용 지침 주입 경계를 더했다 | 기존 `projects` 테이블 패턴을 재사용해 프로젝트별 선택 설정을 저장하되, 꺼진 프로젝트의 기존 동작과 `af` 코어 단일 소유권을 유지하기 위함(같은 문서 §2–§3) | `af-desk-db`, `af-desk-server`, `desk-protocol`, `desk-gpui` |
 
 ### 2026-12-06, 설계 변경 (공장 루프 호스트 계약, `issue:<번호>` origin, T9 부분 개정 — `df-h2h3`, H1·H2·H3, 이슈 번호는 PR 발행 시 연결)
 

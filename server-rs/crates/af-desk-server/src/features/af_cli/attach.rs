@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::settings::{AfAttachSettingsData, read_af_attach_settings, read_settings_json};
 use af_desk_db::write::new_uuid;
+use af_desk_db::{DeskDb, ProjectRecord};
 use af_redact::redact_sensitive_text_untruncated;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -325,10 +326,25 @@ pub fn build_headless_worker_argv(
     exec_args: &[String],
     worktree: &Path,
 ) -> Result<Vec<String>, &'static str> {
+    build_headless_worker_argv_with_policy(provider_bin, provider, exec_args, worktree, false)
+}
+
+pub fn build_headless_worker_argv_with_policy(
+    provider_bin: &Path,
+    provider: SupportedProvider,
+    exec_args: &[String],
+    worktree: &Path,
+    no_comment_policy: bool,
+) -> Result<Vec<String>, &'static str> {
     if !provider.descriptor().capabilities.af_coding_delegation {
         return Err("unsupported");
     }
-    let instructions = TurnInstructions::empty();
+    let instructions = if no_comment_policy {
+        TurnInstructions::empty()
+            .with_section(crate::agent_instructions::NO_COMMENT_POLICY_INSTRUCTION_BLOCK)
+    } else {
+        TurnInstructions::empty()
+    };
     let account_env = AccountRuntimeEnv::default();
     let permission = ResolvedPermission::from_parts(
         ToolProfile::WriteWorker,
@@ -791,8 +807,47 @@ pub fn attach_contract_json(supervisor: Option<&AfAttachSupervisor>) -> Value {
     })
 }
 
+pub fn resolve_attach_project_no_comment_policy(
+    projects: &[ProjectRecord],
+    project_id: &str,
+    project_path: Option<&str>,
+) -> bool {
+    if let Some(proj) = projects.iter().find(|p| p.id == project_id) {
+        return proj.archived_at.is_none() && proj.no_comment_policy;
+    }
+    let Some(path) = project_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let mut matches = projects
+        .iter()
+        .filter(|p| p.archived_at.is_none() && p.path == path);
+    let Some(proj) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    proj.no_comment_policy
+}
+
+pub fn resolve_project_no_comment_policy_from_db(
+    db: &DeskDb,
+    project_id: &str,
+    project_path: Option<&str>,
+) -> bool {
+    if let Ok(proj) = db.get_project(project_id) {
+        return proj.archived_at.is_none() && proj.no_comment_policy;
+    }
+    db.list_projects(false)
+        .map(|projects| {
+            resolve_attach_project_no_comment_policy(&projects, project_id, project_path)
+        })
+        .unwrap_or(false)
+}
+
 pub struct AfAttachSupervisor {
     home_dir: PathBuf,
+    db: Option<Arc<DeskDb>>,
     host_mode: HostModeHandle,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -817,6 +872,24 @@ impl AfAttachSupervisor {
         shutdown_rx: watch::Receiver<bool>,
         config: AfAttachConfig,
     ) -> Arc<Self> {
+        Self::new_with_db(
+            home_dir,
+            host_mode,
+            publish_credential,
+            shutdown_rx,
+            config,
+            None,
+        )
+    }
+
+    pub fn new_with_db(
+        home_dir: PathBuf,
+        host_mode: HostModeHandle,
+        publish_credential: Option<Arc<PublishCredentialHandle>>,
+        shutdown_rx: watch::Receiver<bool>,
+        config: AfAttachConfig,
+        db: Option<Arc<DeskDb>>,
+    ) -> Arc<Self> {
         if host_mode.current_mode() == HostMode::Normal {
             cleanup_stale_status_files(&home_dir);
         }
@@ -825,6 +898,7 @@ impl AfAttachSupervisor {
         let limits = Mutex::new(AttachLimits::from_host_settings(&home_dir));
         Arc::new(Self {
             home_dir,
+            db,
             host_mode,
             publish_credential,
             shutdown_rx,
@@ -851,6 +925,23 @@ impl AfAttachSupervisor {
 
     pub fn term_signals_sent(&self) -> u64 {
         self.term_signals_sent.load(Ordering::SeqCst)
+    }
+
+    async fn resolve_no_comment_policy(
+        &self,
+        project_id: &str,
+        project_path: Option<&str>,
+    ) -> bool {
+        let Some(db) = self.db.clone() else {
+            return false;
+        };
+        let pid = project_id.to_string();
+        let ppath = project_path.map(ToString::to_string);
+        tokio::task::spawn_blocking(move || {
+            resolve_project_no_comment_policy_from_db(&db, &pid, ppath.as_deref())
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -1416,7 +1507,7 @@ impl AfAttachSupervisor {
                     report.skipped.push((key, reason.as_str().to_string()));
                 }
                 AttachDecision::Attach(target) => {
-                    self.attach_target(target, &mut report).await;
+                    self.attach_target(*target, &mut report).await;
                 }
             }
         }
@@ -1453,11 +1544,16 @@ impl AfAttachSupervisor {
             }
         };
 
-        let worker_argv = match build_headless_worker_argv(
+        let no_comment_policy = self
+            .resolve_no_comment_policy(&target.project_id, target.project_path.as_deref())
+            .await;
+
+        let worker_argv = match build_headless_worker_argv_with_policy(
             &provider_bin,
             target.provider,
             &target.exec_args,
             worktree_path,
+            no_comment_policy,
         ) {
             Ok(argv) => argv,
             Err(reason) => {

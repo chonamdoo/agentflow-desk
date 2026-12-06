@@ -36,6 +36,23 @@ pub struct DiffHunk {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactSynthesizedContent {
+    pub content: String,
+    pub synthetic_to_original: Vec<Option<usize>>,
+    pub added_synthetic_lines: BTreeSet<usize>,
+}
+
+impl CompactSynthesizedContent {
+    pub fn original_line(&self, synthetic_line: usize) -> Option<usize> {
+        synthetic_line
+            .checked_sub(1)
+            .and_then(|idx| self.synthetic_to_original.get(idx))
+            .copied()
+            .flatten()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     pub old_path: Option<String>,
     pub new_path: Option<String>,
@@ -108,6 +125,73 @@ impl FileDiff {
             }
         }
         out
+    }
+
+    pub fn synthesize_compact_content(&self) -> Option<CompactSynthesizedContent> {
+        let mut by_line: BTreeMap<usize, Vec<(&str, bool)>> = BTreeMap::new();
+        for hunk in &self.hunks {
+            for line in &hunk.lines {
+                match line {
+                    HunkLine::Added { line_no, text } if *line_no > 0 => {
+                        let entry = by_line.entry(*line_no).or_default();
+                        if *line_no == usize::MAX {
+                            entry.push((text.as_str(), true));
+                        } else {
+                            entry.clear();
+                            entry.push((text.as_str(), true));
+                        }
+                    }
+                    HunkLine::Context { line_no, text } if *line_no > 0 => {
+                        let entry = by_line.entry(*line_no).or_default();
+                        if *line_no == usize::MAX {
+                            entry.push((text.as_str(), false));
+                        } else {
+                            entry.clear();
+                            entry.push((text.as_str(), false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if by_line.is_empty() {
+            return None;
+        }
+
+        let mut content = String::new();
+        let mut synthetic_to_original: Vec<Option<usize>> = Vec::new();
+        let mut added_synthetic_lines = BTreeSet::new();
+        let mut prev_orig: Option<usize> = None;
+
+        for (orig_line, entries) in by_line {
+            let needs_gap = match prev_orig {
+                None => orig_line > 1,
+                Some(prev) => orig_line > prev.saturating_add(1),
+            };
+            if needs_gap {
+                if !synthetic_to_original.is_empty() {
+                    content.push('\n');
+                }
+                synthetic_to_original.push(None);
+            }
+            for (text, is_added) in entries {
+                if !synthetic_to_original.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(text);
+                synthetic_to_original.push(Some(orig_line));
+                if is_added {
+                    added_synthetic_lines.insert(synthetic_to_original.len());
+                }
+            }
+            prev_orig = Some(orig_line);
+        }
+
+        Some(CompactSynthesizedContent {
+            content,
+            synthetic_to_original,
+            added_synthetic_lines,
+        })
     }
 }
 
@@ -265,7 +349,14 @@ pub fn load_source_tree_rs_files(
         DiffSource::Staged => {
             if let Ok(list) = run_git(
                 repo_root,
-                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-files",
+                    "-z",
+                    "--",
+                    dir_rel,
+                ],
             ) {
                 let paths: Vec<String> = list
                     .split('\0')
@@ -278,7 +369,14 @@ pub fn load_source_tree_rs_files(
         DiffSource::Base(_) => {
             if let Ok(list) = run_git(
                 repo_root,
-                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-files",
+                    "-z",
+                    "--",
+                    dir_rel,
+                ],
             ) {
                 for raw_path in list.split('\0').filter(|p| p.ends_with(".rs")) {
                     let full = repo_root.join(raw_path);
@@ -299,8 +397,7 @@ pub fn load_source_tree_rs_files(
             }
         }
         DiffSource::Range(range) => {
-            let right_ref = range_right_ref(repo_root, range)
-                .unwrap_or_else(|| "HEAD".to_string());
+            let right_ref = range_right_ref(repo_root, range).unwrap_or_else(|| "HEAD".to_string());
             if let Ok(list) = run_git(
                 repo_root,
                 &[
@@ -466,7 +563,7 @@ fn load_disk_rs_files(
     }
 }
 
-fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {
+pub(crate) fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {
     let lines: Vec<&str> = content.split('\n').map(strip_cr).collect();
     for (line_no, expected) in file_diff.added_lines() {
         let Some(actual) = line_no.checked_sub(1).and_then(|idx| lines.get(idx)) else {
@@ -552,7 +649,7 @@ pub fn parse_unified_diff(input: &str) -> Vec<FileDiff> {
                     line_no: new_line_no,
                     text: added.to_string(),
                 });
-                new_line_no += 1;
+                new_line_no = new_line_no.saturating_add(1);
                 remaining_new = remaining_new.saturating_sub(1);
                 continue;
             }
@@ -568,7 +665,7 @@ pub fn parse_unified_diff(input: &str) -> Vec<FileDiff> {
                     line_no: new_line_no,
                     text: context.to_string(),
                 });
-                new_line_no += 1;
+                new_line_no = new_line_no.saturating_add(1);
                 remaining_old = remaining_old.saturating_sub(1);
                 remaining_new = remaining_new.saturating_sub(1);
                 continue;
@@ -581,7 +678,7 @@ pub fn parse_unified_diff(input: &str) -> Vec<FileDiff> {
                     line_no: new_line_no,
                     text: String::new(),
                 });
-                new_line_no += 1;
+                new_line_no = new_line_no.saturating_add(1);
                 remaining_old = remaining_old.saturating_sub(1);
                 remaining_new = remaining_new.saturating_sub(1);
                 continue;

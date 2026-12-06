@@ -37,9 +37,20 @@ pub struct GlobalFactoryState {
 impl GlobalFactoryState {
     fn from_settings(settings: &Value) -> Result<Self, DbError> {
         let factory = &settings["factory"];
-        match (factory["killSwitch"].as_bool(), factory["killSwitchRevision"].as_u64()) {
-            (Some(kill_switch), Some(revision)) => Ok(Self { ok: true, kill_switch, revision }),
-            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Missing factory stop state").into()),
+        match (
+            factory["killSwitch"].as_bool(),
+            factory["killSwitchRevision"].as_u64(),
+        ) {
+            (Some(kill_switch), Some(revision)) => Ok(Self {
+                ok: true,
+                kill_switch,
+                revision,
+            }),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Missing factory stop state",
+            )
+            .into()),
         }
     }
 }
@@ -207,6 +218,23 @@ fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbE
     Ok(format!("{base_slug}-{}", &new_uuid()[..8]))
 }
 
+fn parse_optional_bool_field(
+    obj: &Value,
+    field: &str,
+    code: &'static str,
+) -> Result<Option<bool>, DbError> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(val) => match val.as_bool() {
+            Some(b) => Ok(Some(b)),
+            None => Err(DbError::InvalidInput {
+                code,
+                message: format!("Field '{field}' must be a boolean"),
+            }),
+        },
+    }
+}
+
 impl DeskDb {
     /// Runs `f` inside an immediate SQLite write transaction on the connection mutex.
     pub fn with_write_tx<T>(
@@ -233,6 +261,9 @@ impl DeskDb {
     }
 
     pub fn create_project(&self, input: &Value) -> Result<(ProjectRecord, bool), DbError> {
+        let no_comment_policy =
+            parse_optional_bool_field(input, "noCommentPolicy", "invalid_no_comment_policy")?
+                .unwrap_or(false);
         let path_str = input
             .get("path")
             .and_then(Value::as_str)
@@ -312,8 +343,9 @@ impl DeskDb {
                         id, kind, name, slug, path, is_git_repo, default_branch, default_provider,
                         default_model, default_effort, autonomy, autonomy_mode, vision_path,
                         factory_limits, kill_switch, timezone, agent_ci_env, execution_backend,
-                        pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL)",
+                        pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at,
+                        no_comment_policy
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL, ?16)",
                     params![
                         proj_id,
                         kind,
@@ -330,6 +362,7 @@ impl DeskDb {
                         max_sort,
                         github_json,
                         now,
+                        i64::from(no_comment_policy),
                     ],
                 )?;
                 let proj = get_project_on_conn(tx, &proj_id)?;
@@ -346,6 +379,8 @@ impl DeskDb {
     }
 
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
+        let no_comment_policy =
+            parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let _ = self.get_project(id)?;
         let now = now_iso();
         let pid = id.to_string();
@@ -368,6 +403,12 @@ impl DeskDb {
                     tx.execute(
                         "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ks), now, pid],
+                    )?;
+                }
+                if let Some(ncp) = no_comment_policy {
+                    tx.execute(
+                        "UPDATE projects SET no_comment_policy = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![i64::from(ncp), now, pid],
                     )?;
                 }
                 if let Some(val) = patch_clone.get("defaultBranch") {
@@ -579,15 +620,24 @@ impl DeskDb {
         self.with_write_tx(|tx| {
             let mut settings = try_read_settings_json(data_dir)?;
             let mut state = GlobalFactoryState::from_settings(&settings)?;
-            state.kill_switch = match command {
-                GlobalFactoryCommand::Stop => true,
-                GlobalFactoryCommand::Resume { expected_revision } if expected_revision == state.revision => false,
-                GlobalFactoryCommand::Resume { .. } => return Err(DbError::Conflict {
-                    code: "factory_revision_conflict",
-                    message: "The global stop setting changed. Read it again before releasing it.".into(),
-                }),
-            };
-            state.revision = state.revision.checked_add(1)
+            state.kill_switch =
+                match command {
+                    GlobalFactoryCommand::Stop => true,
+                    GlobalFactoryCommand::Resume { expected_revision }
+                        if expected_revision == state.revision =>
+                    {
+                        false
+                    }
+                    GlobalFactoryCommand::Resume { .. } => return Err(DbError::Conflict {
+                        code: "factory_revision_conflict",
+                        message:
+                            "The global stop setting changed. Read it again before releasing it."
+                                .into(),
+                    }),
+                };
+            state.revision = state
+                .revision
+                .checked_add(1)
                 .ok_or_else(|| std::io::Error::other("Factory stop revision exhausted"))?;
             settings["factory"]["killSwitch"] = state.kill_switch.into();
             settings["factory"]["killSwitchRevision"] = state.revision.into();
@@ -1675,7 +1725,11 @@ impl DeskDb {
                      ORDER BY created_at ASC LIMIT 1"
                 );
                 let existing = tx
-                    .query_row(&sql, params![params.project_id, params.af_run], row_to_qa_request_json)
+                    .query_row(
+                        &sql,
+                        params![params.project_id, params.af_run],
+                        row_to_qa_request_json,
+                    )
                     .optional()?;
                 if let Some(existing_val) = existing {
                     let existing_id = existing_val
@@ -1777,12 +1831,12 @@ impl DeskDb {
             })?;
 
             match outcome {
-                TxResult::Created(rid) => {
-                    Ok(CreateQaRequestOutcome::Created(get_qa_request_on_conn(conn, &rid)?))
-                }
-                TxResult::Grouped(rid) => {
-                    Ok(CreateQaRequestOutcome::Grouped(get_qa_request_on_conn(conn, &rid)?))
-                }
+                TxResult::Created(rid) => Ok(CreateQaRequestOutcome::Created(
+                    get_qa_request_on_conn(conn, &rid)?,
+                )),
+                TxResult::Grouped(rid) => Ok(CreateQaRequestOutcome::Grouped(
+                    get_qa_request_on_conn(conn, &rid)?,
+                )),
                 TxResult::SpecMismatch(existing, message) => {
                     Ok(CreateQaRequestOutcome::SpecMismatch { existing, message })
                 }
@@ -2440,10 +2494,7 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
     })
 }
 
-fn insert_qa_request_tx(
-    tx: &Connection,
-    params: &QaRequestCreateParams,
-) -> Result<(), DbError> {
+fn insert_qa_request_tx(tx: &Connection, params: &QaRequestCreateParams) -> Result<(), DbError> {
     let now = now_iso();
     let platforms_json = serde_json::to_string(&params.required_platforms)?;
     let participants_json = serde_json::to_string(&params.participants)?;
@@ -2755,7 +2806,9 @@ pub(crate) fn get_qa_attempt_on_conn(
 
 fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let plats: Value = serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!([]));
-    let participants_raw: String = r.get::<_, Option<String>>(16)?.unwrap_or_else(|| "[]".to_string());
+    let participants_raw: String = r
+        .get::<_, Option<String>>(16)?
+        .unwrap_or_else(|| "[]".to_string());
     let participants: Value = serde_json::from_str(&participants_raw)
         .ok()
         .filter(Value::is_array)
@@ -2868,7 +2921,11 @@ fn apply_settings_patch_on_conn(
     Ok(base)
 }
 
-fn persist_settings_on_conn(tx: &Connection, data_dir: &Path, settings: &Value) -> Result<(), DbError> {
+fn persist_settings_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+) -> Result<(), DbError> {
     #[derive(serde::Serialize)]
     struct SettingsUpdated<'a> {
         settings: &'a Value,

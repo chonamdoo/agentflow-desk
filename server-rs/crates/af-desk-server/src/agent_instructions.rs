@@ -27,6 +27,17 @@ pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = "";
 
 pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
 
+pub const NO_COMMENT_POLICY_SECTION_HEADER: &str = "[Project Policy: No-Comments]";
+
+pub const NO_COMMENT_POLICY_INSTRUCTION_BLOCK: &str = r#"[Project Policy: No-Comments]
+Do not add explanatory comments, section banners, commented-out code, or comment-based lint/type suppression directives (e.g. `eslint-disable`, `biome-ignore`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `swiftlint:disable`, `# noqa`, `# type: ignore`, `# pyright: ignore`, `# pyre-ignore`) to newly added or modified code. Express intent through clear names, structure, and types.
+Allowed exceptions only (remove if unclear):
+1. Legal or license headers (`SPDX-License-Identifier:`, `Copyright ...`).
+2. Non-obvious behavior forced by an external vendor, OS, kernel, or protocol with an explicit citation (`VENDOR(<name>):`, `OS(<name>):`, `KERNEL(<name>):`, `PROTOCOL(<name>):` plus URL, RFC, CVE, POSIX, `rdar://`, or `FB<n>`).
+3. Pure formatter directives only (`prettier-ignore`, `prettier-ignore-start`, `prettier-ignore-end`, `rustfmt::skip`).
+4. Public API doc comments (`///`, `//!`, `/** ... */` on public declarations only; never inside function/closure/init/getter bodies or on non-public items).
+5. Standalone concise issue, RFC, ADR, SPEC, or URL pointers without surrounding prose."#;
+
 pub const DEFAULT_RESPONSE_STYLE_PROMPT_MD: &str = r#"## 기본 응답 말투 (쉬운 설명 · 간결체)
 
 - **결론 먼저**: 서론·인사·미사여구 없이 첫 1~2문장에 핵심 답과 상태를 먼저 쓴다.
@@ -772,6 +783,14 @@ pub fn load_global_instructions_for_cli_sync(
 }
 
 pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
+    load_effective_instructions_with_options(data_dir, project_dir, false)
+}
+
+pub fn load_effective_instructions_with_options(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+) -> Option<String> {
     let mut sections = Vec::new();
     let (_, style_prompt) = load_active_response_style(data_dir);
     if let Some(style) = style_prompt {
@@ -800,6 +819,9 @@ pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) 
                 sections.push(format!("[Project Instructions]\n{trimmed}"));
             }
         }
+    }
+    if no_comment_policy && project_dir.is_some() {
+        sections.push(NO_COMMENT_POLICY_INSTRUCTION_BLOCK.to_string());
     }
     if sections.is_empty() {
         None
@@ -2393,7 +2415,10 @@ mod tests {
         assert_eq!(raw_sync, "Global raw text\n");
 
         fs::remove_file(global_instructions_path(&data_dir)).unwrap();
-        assert_eq!(load_global_instructions_for_cli_sync(&data_dir).unwrap(), "");
+        assert_eq!(
+            load_global_instructions_for_cli_sync(&data_dir).unwrap(),
+            ""
+        );
 
         let outside = root.join("secret.txt");
         fs::write(&outside, "secret").unwrap();
