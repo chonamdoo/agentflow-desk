@@ -74,8 +74,8 @@ use crate::selectable_text::{
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
-    dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
-    type_scale,
+    dashed_unfilled_pill, motion, primary_action_style, radius, space, spacing, status_badge,
+    status_pill, type_scale,
 };
 use crate::thread_pane::{
     MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
@@ -12799,7 +12799,7 @@ impl BotsPane {
                                 } else {
                                     div()
                                         .id("bots-run-submit-btn")
-                                        .size(px(32.0))
+                                        .size(px(space::S7U))
                                         .rounded(px(radius::MD))
                                         .flex()
                                         .items_center()

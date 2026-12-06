@@ -7385,7 +7385,12 @@ impl AddBotModal {
             )
             .child(tab_bar.flex_shrink_0());
 
-        let mut import_scroll_body = div().w_full().py(px(8.0)).flex().flex_col().gap_3();
+        let mut import_scroll_body = div()
+            .w_full()
+            .py(px(space::S2U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         match active_tab {
             AddBotTab::Gallery => {

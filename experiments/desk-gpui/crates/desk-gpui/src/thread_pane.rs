@@ -60,7 +60,7 @@ use crate::task_pane::normalize_session_title;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
     badge_for_session_status, danger_pill_colors, primary_action_style, radius, space, spacing,
-    status_badge, status_pill, type_scale,
+    status_badge, status_pill, thread_layout, type_scale,
 };
 use crate::ui_components::{
     BotMentionCandidate, ChildLayoutProbe, HoverPausableTimer, MentionSegment,
@@ -77,7 +77,7 @@ use crate::working_card::{
     format_done_summary, render_working_card,
 };
 
-pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
+pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
 const THREAD_COMPOSER_FONT_SIZE_PX: f32 = 14.0;
 const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = 22.0;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 2.0;
@@ -947,7 +947,12 @@ pub fn render_markdown_list_block(
     text_ctx: Option<&MarkdownBlockTextCtx>,
 ) -> Div {
     let palette = style.palette;
-    let mut list = div().w_full().flex().flex_col().gap(px(4.0)).pl(px(4.0));
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .pl(px(space::S1U));
     for (item_ix, item) in items.iter().enumerate() {
         let marker = if ordered {
             format!("{}.", item_ix + 1)
@@ -5153,13 +5158,18 @@ fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
 }
 
 fn centered_reading_row(content: impl IntoElement) -> Div {
-    div().w_full().px_6().flex().justify_center().child(
-        div()
-            .w_full()
-            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-            .min_w_0()
-            .child(content),
-    )
+    div()
+        .w_full()
+        .px(px(space::S6U))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .min_w_0()
+                .child(content),
+        )
 }
 
 impl Render for ThreadPane {
@@ -5438,7 +5448,7 @@ impl Render for ThreadPane {
             let pane_dismiss = cx.entity().clone();
             let pane_hover = cx.entity().clone();
             root = root.child(
-                centered_reading_row(div().mt_2().child(render_restart_recovery_card(
+                centered_reading_row(div().mt(px(space::S2U)).child(render_restart_recovery_card(
                     "thread-restart-recovery",
                     &label,
                     self.resuming_recovery,
@@ -5666,43 +5676,48 @@ impl Render for ThreadPane {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .pt_4()
+                    .pt(px(space::S4U))
                     .pb(px(spacing::CHAT_TAIL_BREATHING_PX)),
                 )
                 .when(show_jump, |body| {
                     body.child(
-                        div().flex_shrink_0().py_1().flex().justify_center().child(
-                            div()
-                                .id("thread-jump-to-latest")
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_1()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .bg(rgb(palette.s2))
-                                .hover(|button| button.bg(rgb(palette.s3)))
-                                .shadow(palette.lift_1())
-                                .text_xs()
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.snap_to_bottom();
-                                    cx.notify();
-                                }))
-                                .child(icon_svg(
-                                    IconName::ChevronDown,
-                                    14.0,
-                                    Hsla::from(rgb(palette.fg2)),
-                                ))
-                                .child(if self.unread_message_id.is_some() {
-                                    "새 메시지 보기"
-                                } else {
-                                    "최신 메시지"
-                                }),
-                        ),
+                        div()
+                            .flex_shrink_0()
+                            .py(px(space::S1U))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("thread-jump-to-latest")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1U))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|button| button.bg(rgb(palette.s3)))
+                                    .shadow(palette.lift_1())
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.snap_to_bottom();
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(
+                                        IconName::ChevronDown,
+                                        14.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child(if self.unread_message_id.is_some() {
+                                        "새 메시지 보기"
+                                    } else {
+                                        "최신 메시지"
+                                    }),
+                            ),
                     )
                 })
         };
@@ -6076,7 +6091,7 @@ impl Render for ThreadPane {
                                 } else {
                                     div()
                                         .id("thread-send-btn")
-                                        .size(px(32.0))
+                                        .size(px(space::S7U))
                                         .flex_shrink_0()
                                         .rounded(px(radius::MD))
                                         .flex()
@@ -6112,7 +6127,7 @@ impl Render for ThreadPane {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(8.0));
+                .gap(px(space::S2U));
             for (ix, record) in self.folded_approvals.iter().rev().take(1).enumerate() {
                 approvals_col =
                     approvals_col.child(render_folded_approval_row(ix, record, palette));
@@ -7641,7 +7656,7 @@ fn render_other_row(
     };
 
     centered_reading_row(
-        div().w_full().py_1().child(
+        div().w_full().py(px(space::S1U)).child(
             base_card
                 .id(("thread-other", ix))
                 .w_full()
@@ -7649,8 +7664,12 @@ fn render_other_row(
                 .border_color(border_color)
                 .flex()
                 .flex_col()
-                .gap(px(if is_approval { 6.0 } else { 4.0 }))
-                .text_xs()
+                .gap(px(if is_approval {
+                    space::S1_5U
+                } else {
+                    space::S1U
+                }))
+                .text_size(px(type_scale::legacy::T12))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();
@@ -7689,7 +7708,7 @@ fn render_other_row(
                     div()
                         .w_full()
                         .min_w_0()
-                        .line_height(px(19.0))
+                        .line_height(px(thread_layout::OTHER_BODY_LINE_HEIGHT_PX))
                         .text_color(if is_approval {
                             rgb(palette.fg)
                         } else {
