@@ -52,7 +52,8 @@ pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--c
                          | af skill user put <name> --from <dir> --signature <file> | af skill user remove <name> \
                          | af skill user trust-key add <file> | remove <key id> | list [--json] \
                          | af skill list [--node <path>] [--composition <id@ver>] [--run <uuidv7>] [--all] [--json] \
-                         | af skill show <name> | af skill check [--composition <id@ver>]";
+                         | af skill show <name> | af skill check [--composition <id@ver>] \
+                         | af skill mcp (--run <uuidv7> | --worktree <int-<run>|path> | --pin-manifest <path>)";
 
 type Outcome = Result<(String, u8), (String, u8)>;
 
@@ -113,6 +114,7 @@ pub enum Verb {
     Preset(crate::playbook::PresetVerb),
     /// `user put|remove|trust-key …` (§32.x `feat/178-managed-user-skills`).
     User(crate::skill_user::Verb),
+    Mcp(crate::skill_mcp::Opts),
     Help,
 }
 
@@ -176,6 +178,8 @@ const HELP_VALUE_FLAGS: &[&str] = &[
     "--to",
     "--drop",
     "--project",
+    "--worktree",
+    "--pin-manifest",
 ];
 
 pub fn is_help_args(args: &[String]) -> bool {
@@ -203,6 +207,9 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
     }
     if verb == "user" {
         return crate::skill_user::parse(rest).map(Verb::User);
+    }
+    if verb == "mcp" {
+        return crate::skill_mcp::parse(rest).map(Verb::Mcp);
     }
     if verb == "add" {
         // Subjects first, then options (skill-sources §16.3); the first
@@ -1618,6 +1625,7 @@ pub fn run(args: &[String]) -> Outcome {
             *json,
         ),
         Verb::User(v) => crate::skill_user::run(v),
+        Verb::Mcp(opts) => crate::skill_mcp::run(opts),
         Verb::Apply(v) => crate::skill_apply::run(v),
         Verb::Source(v) => crate::skill_source::run(v),
         Verb::Preset(v) => crate::playbook::run_preset(match v {

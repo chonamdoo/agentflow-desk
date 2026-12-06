@@ -1,0 +1,667 @@
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use af_core::ledger::sha256_hex;
+use serde_json::{Value, json};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+struct TempWorkspace {
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        let root = loop {
+            let index = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{index}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path.canonicalize().unwrap(),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let home = root.join("home");
+        let state = root.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        Self { root, home, state }
+    }
+
+    fn run_af(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af"));
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("AGENT_FLOW_STATE_ROOT", &self.state)
+            .current_dir(cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(input) = stdin_data {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).unwrap();
+            drop(stdin);
+        }
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn parse_ndjson(stdout: &[u8]) -> Vec<Value> {
+    let text = std::str::from_utf8(stdout).unwrap();
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn init_git_repo(ws: &TempWorkspace, name: &str) -> PathBuf {
+    let repo = ws.root.join(name);
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &ws.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    fs::write(repo.join("README.md"), "# test\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "init"]] {
+        let out = Command::new("git")
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &ws.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let install = ws.run_af(&repo, &["install"], None, &[]);
+    assert_eq!(install.status.code(), Some(0), "{install:?}");
+    repo
+}
+
+#[test]
+fn pin_manifest_dual_protocol_and_raw_bytes_e2e() {
+    let ws = TempWorkspace::new("af-skill-mcp-pin");
+    let skill_dir = ws.root.join("skills/alpha-skill");
+    let refs_dir = skill_dir.join("references");
+    fs::create_dir_all(&refs_dir).unwrap();
+
+    let skill_bytes = b"\xef\xbb\xbf---\r\nname: alpha-skill\r\ndescription: Alpha helper\r\nlicense: MIT\r\nmetadata:\r\n  tier: test\r\n---\r\n# Alpha\r\nHello world\r\n";
+    let ref_bytes = b"# Guide\nUse alpha carefully.\n";
+    let skill_path = skill_dir.join("SKILL.md");
+    let ref_path = refs_dir.join("guide.md");
+    fs::write(&skill_path, skill_bytes).unwrap();
+    fs::write(&ref_path, ref_bytes).unwrap();
+
+    let skill_sha = sha256_hex(skill_bytes);
+    let ref_sha = sha256_hex(ref_bytes);
+    let manifest_path = ws.root.join("pin-manifest.json");
+    let manifest = json!({
+        "schema": 1,
+        "skills": [{
+            "name": "alpha-skill",
+            "description": "Manifest fallback description",
+            "sha256": skill_sha,
+            "path": skill_path,
+            "mandatory": true,
+            "bytes": skill_bytes.len(),
+            "files": [{
+                "rel": "references/guide.md",
+                "path": ref_path,
+                "sha256": ref_sha,
+                "bytes": ref_bytes.len()
+            }]
+        }]
+    });
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "server/discover"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "skills_list", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": "alpha-skill"}}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"id": "alpha-skill", "file": "references/guide.md"}}}),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "skills/list"}),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "skills/get", "params": {"uri": "skill://run/alpha-skill/SKILL.md"}}),
+        json!({"jsonrpc": "2.0", "id": 9, "method": "resources/list"}),
+        json!({"jsonrpc": "2.0", "id": 10, "method": "resources/read", "params": {"uri": "skill://run/alpha-skill/references/guide.md"}}),
+        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": "alpha-skill", "expectedDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}),
+        json!({"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": {"uri": "skill://run/alpha-skill/../secret"}}),
+        json!({"jsonrpc": "2.0", "id": 13, "method": "unknown/method"}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+        Some(&requests),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let responses = parse_ndjson(&out.stdout);
+    assert_eq!(responses.len(), 13, "{responses:?}");
+
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2026-07-28");
+    assert_eq!(
+        responses[0]["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"],
+        json!({})
+    );
+    assert!(responses[0]["result"]["instructions"].as_str().is_some());
+
+    assert_eq!(responses[1]["result"]["resultType"], "complete");
+    assert_eq!(
+        responses[1]["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+
+    let tools = responses[2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+    }
+
+    let list_sc = &responses[3]["result"]["structuredContent"]["skills"];
+    assert_eq!(list_sc[0]["name"], "alpha-skill");
+    assert_eq!(list_sc[0]["description"], "Alpha helper");
+    assert_eq!(list_sc[0]["sha256"], skill_sha);
+    assert_eq!(list_sc[0]["mandatory"], true);
+
+    let expected_skill_text = std::str::from_utf8(skill_bytes).unwrap();
+    let expected_ref_text = std::str::from_utf8(ref_bytes).unwrap();
+    assert_eq!(
+        responses[4]["result"]["content"][0]["text"],
+        expected_skill_text
+    );
+    assert_eq!(
+        responses[4]["result"]["structuredContent"]["sha256"],
+        skill_sha
+    );
+    assert_eq!(
+        responses[5]["result"]["content"][0]["text"],
+        expected_ref_text
+    );
+
+    assert_eq!(responses[6]["result"]["resultType"], "complete");
+    assert_eq!(responses[6]["result"]["ttlMs"], 300_000);
+    assert_eq!(responses[6]["result"]["cacheScope"], "private");
+    assert_eq!(
+        responses[6]["result"]["skills"][0]["frontmatter"],
+        json!({
+            "name": "alpha-skill",
+            "description": "Alpha helper",
+            "license": "MIT",
+            "metadata": {"tier": "test"}
+        })
+    );
+
+    assert_eq!(responses[7]["result"]["skill"]["text"], expected_skill_text);
+    assert_eq!(
+        responses[7]["result"]["skill"]["frontmatter"]["metadata"],
+        json!({"tier": "test"})
+    );
+
+    let res_list = responses[8]["result"]["resources"].as_array().unwrap();
+    assert_eq!(res_list.len(), 2);
+    assert_eq!(
+        responses[9]["result"]["contents"][0]["text"],
+        expected_ref_text
+    );
+
+    assert_eq!(responses[10]["error"]["code"], -32602);
+    assert_eq!(responses[11]["error"]["code"], -32602);
+    assert_eq!(responses[12]["error"]["code"], -32601);
+}
+
+#[test]
+fn pin_manifest_legacy_2025_omits_sep_2026_envelope_fields() {
+    let ws = TempWorkspace::new("af-skill-mcp-2025");
+    let skill_dir = ws.root.join("skills/beta-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let skill_bytes = b"---\nname: beta-skill\ndescription: Beta\n---\n# Beta\n";
+    let skill_path = skill_dir.join("SKILL.md");
+    fs::write(&skill_path, skill_bytes).unwrap();
+    let manifest_path = ws.root.join("pin.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "beta-skill",
+                "description": "Beta",
+                "sha256": sha256_hex(skill_bytes),
+                "path": skill_path,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "skills/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "skills/get", "params": {"uri": "skill://run/beta-skill/SKILL.md"}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "skill://run/beta-skill/SKILL.md"}}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+        Some(&requests),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let responses = parse_ndjson(&out.stdout);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
+    for resp in &responses[1..] {
+        assert!(resp["result"].get("resultType").is_none(), "{resp:?}");
+        assert!(resp["result"].get("ttlMs").is_none(), "{resp:?}");
+        assert!(resp["result"].get("cacheScope").is_none(), "{resp:?}");
+    }
+}
+
+#[test]
+fn tamper_and_symlink_fail_closed_with_zero_bytes_leaked() {
+    let ws = TempWorkspace::new("af-skill-mcp-tamper");
+    let skill_dir = ws.root.join("skills/gamma-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let original = b"---\nname: gamma-skill\ndescription: Gamma\n---\n# Clean\n";
+    let secret_marker = "TAMPERED_SECRET_SHOULD_NEVER_LEAK";
+    let skill_path = skill_dir.join("SKILL.md");
+    fs::write(&skill_path, original).unwrap();
+    let expected_sha = sha256_hex(original);
+
+    let manifest_path = ws.root.join("pin.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "gamma-skill",
+                "description": "Gamma",
+                "sha256": expected_sha,
+                "path": skill_path,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        &skill_path,
+        format!("---\nname: gamma-skill\ndescription: Gamma\n---\n{secret_marker}\n"),
+    )
+    .unwrap();
+    let reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": "gamma-skill"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "skills/get", "params": {"uri": "skill://run/gamma-skill/SKILL.md"}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "skill://run/gamma-skill/SKILL.md"}}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+        Some(&reqs),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout_str.contains(secret_marker), "{stdout_str}");
+    assert!(!stderr_str.contains(secret_marker), "{stderr_str}");
+    let responses = parse_ndjson(&out.stdout);
+    assert_eq!(responses.len(), 3);
+    for resp in &responses {
+        assert_eq!(resp["error"]["code"], -32002, "{resp:?}");
+        assert!(resp.get("result").is_none(), "{resp:?}");
+    }
+
+    let real_target = ws.root.join("outside-secret.md");
+    fs::write(&real_target, original).unwrap();
+    fs::remove_file(&skill_path).unwrap();
+    symlink(&real_target, &skill_path).unwrap();
+    let sym_out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+        Some(&reqs),
+        &[],
+    );
+    assert_eq!(sym_out.status.code(), Some(2), "{sym_out:?}");
+    assert!(sym_out.stdout.is_empty());
+
+    let bad_manifest = ws.root.join("bad-traversal.json");
+    fs::write(
+        &bad_manifest,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "gamma-skill",
+                "description": "Gamma",
+                "sha256": expected_sha,
+                "path": "/tmp/../etc/passwd",
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let trav_out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            bad_manifest.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(trav_out.status.code(), Some(2), "{trav_out:?}");
+    assert!(trav_out.stdout.is_empty());
+}
+
+#[test]
+fn run_and_worktree_mode_and_scope_enforcement_e2e() {
+    let ws = TempWorkspace::new("af-skill-mcp-run");
+    let repo = init_git_repo(&ws, "repo");
+
+    let custom_skill = repo.join(".agent-flow/local-skills/local-check");
+    fs::create_dir_all(custom_skill.join("references")).unwrap();
+    let skill_bytes = b"---\nname: local-check\ndescription: Local verification rule\n---\n# Local Check\nVerify carefully.\n";
+    let ref_bytes = b"# Ref\nDetails here.\n";
+    fs::write(custom_skill.join("SKILL.md"), skill_bytes).unwrap();
+    fs::write(custom_skill.join("references/detail.md"), ref_bytes).unwrap();
+    fs::write(
+        custom_skill.join("manifest.yaml"),
+        b"inject:\n  - references/detail.md\n",
+    )
+    .unwrap();
+    let add = ws.run_af(
+        &repo,
+        &[
+            "skill",
+            "add",
+            ".agent-flow/local-skills/local-check",
+            "--node",
+            "work",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(add.status.code(), Some(0), "{add:?}");
+    let apply = ws.run_af(
+        &repo,
+        &["skill", "apply"],
+        None,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(apply.status.code(), Some(0), "{apply:?}");
+
+    let spec_path = ws.root.join("spec.md");
+    fs::write(
+        &spec_path,
+        "# Spec\n\n- S1: Verify skill mcp behavior (verify: manual)\n",
+    )
+    .unwrap();
+    let start = ws.run_af(
+        &repo,
+        &[
+            "start",
+            "--composition",
+            "core-stage1",
+            "--spec",
+            spec_path.to_str().unwrap(),
+        ],
+        None,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(start.status.code(), Some(0), "{start:?}");
+    let first_line = std::str::from_utf8(&start.stdout)
+        .unwrap()
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap();
+    let start_json: Value = serde_json::from_str(first_line).unwrap();
+    let run_id = start_json["run"].as_str().unwrap().to_owned();
+    let int_ws = format!("int-{run_id}");
+    let ledger_path = repo
+        .join(".git/agent-flow/runs")
+        .join(&run_id)
+        .join("ledger.jsonl");
+    let ledger_before = fs::read(&ledger_path).unwrap();
+
+    let scope_cfg = serde_json::to_vec(&json!({
+        "schema": 1,
+        "grade": "D",
+        "delegated": false,
+        "root": ws.root.join("scope"),
+        "state_root": &ws.state
+    }))
+    .unwrap();
+    fs::write(ws.state.join("scope.json"), &scope_cfg).unwrap();
+    fs::write(
+        repo.join(".git/agent-flow/runs")
+            .join(&run_id)
+            .join("scope.json"),
+        &scope_cfg,
+    )
+    .unwrap();
+
+    let reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "skills_list", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": "local-check"}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": "local-check", "file": "references/detail.md"}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "skill://run/local-check/SKILL.md"}}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out_run = ws.run_af(&repo, &["skill", "mcp", "--run", &run_id], Some(&reqs), &[]);
+    assert_eq!(out_run.status.code(), Some(0), "{out_run:?}");
+    let res_run = parse_ndjson(&out_run.stdout);
+    assert_eq!(
+        res_run[2]["result"]["content"][0]["text"],
+        std::str::from_utf8(skill_bytes).unwrap()
+    );
+    assert_eq!(
+        res_run[3]["result"]["content"][0]["text"],
+        std::str::from_utf8(ref_bytes).unwrap()
+    );
+    assert_eq!(
+        res_run[4]["result"]["contents"][0]["text"],
+        std::str::from_utf8(skill_bytes).unwrap()
+    );
+
+    let out_ws = ws.run_af(
+        &repo,
+        &["skill", "mcp", "--worktree", &int_ws],
+        Some(&reqs),
+        &[],
+    );
+    assert_eq!(out_ws.status.code(), Some(0), "{out_ws:?}");
+    let res_ws = parse_ndjson(&out_ws.stdout);
+    assert_eq!(
+        res_ws[2]["result"]["content"][0]["text"],
+        std::str::from_utf8(skill_bytes).unwrap()
+    );
+
+    let out_own_leaf = ws.run_af(
+        &repo,
+        &["skill", "mcp", "--run", &run_id],
+        Some(&reqs),
+        &[("AF_SCOPE_LEAF", "worker-1"), ("AF_RUN", &run_id)],
+    );
+    assert_eq!(out_own_leaf.status.code(), Some(0), "{out_own_leaf:?}");
+
+    let foreign_run = "0192f3a4-5b6c-7000-8000-000000000099";
+    let out_foreign = ws.run_af(
+        &repo,
+        &["skill", "mcp", "--run", &run_id],
+        Some(""),
+        &[("AF_SCOPE_LEAF", "worker-1"), ("AF_RUN", foreign_run)],
+    );
+    assert_eq!(out_foreign.status.code(), Some(2), "{out_foreign:?}");
+    assert!(String::from_utf8_lossy(&out_foreign.stderr).contains("forbidden_in_leaf"));
+
+    let out_role = ws.run_af(
+        &repo,
+        &["skill", "mcp", "--run", &run_id],
+        Some(""),
+        &[("AF_SCOPE_LEAF", "role-pm-1")],
+    );
+    assert_eq!(out_role.status.code(), Some(2), "{out_role:?}");
+    assert!(String::from_utf8_lossy(&out_role.stderr).contains("forbidden_role"));
+
+    let manifest_path = ws.root.join("outside-only.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({"schema": 1, "skills": []})).unwrap(),
+    )
+    .unwrap();
+    for (leaf, expected_err) in [
+        ("worker-1", "forbidden_in_leaf"),
+        ("role-pm-1", "forbidden_role"),
+    ] {
+        let out_pin_in_scope = ws.run_af(
+            &repo,
+            &[
+                "skill",
+                "mcp",
+                "--pin-manifest",
+                manifest_path.to_str().unwrap(),
+            ],
+            Some(""),
+            &[("AF_SCOPE_LEAF", leaf), ("AF_RUN", &run_id)],
+        );
+        assert_eq!(
+            out_pin_in_scope.status.code(),
+            Some(2),
+            "{out_pin_in_scope:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out_pin_in_scope.stderr).contains(expected_err),
+            "{out_pin_in_scope:?}"
+        );
+    }
+
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger_before);
+
+    let bundle_skill = repo
+        .join(".git/agent-flow/runs")
+        .join(&run_id)
+        .join("bundle/skill-local-check.md");
+    let tampered_marker = "RUN_BUNDLE_TAMPERED_SECRET";
+    fs::write(&bundle_skill, tampered_marker).unwrap();
+    let tampered_out = ws.run_af(&repo, &["skill", "mcp", "--run", &run_id], Some(&reqs), &[]);
+    assert_eq!(tampered_out.status.code(), Some(0), "{tampered_out:?}");
+    let t_stdout = String::from_utf8_lossy(&tampered_out.stdout);
+    assert!(!t_stdout.contains(tampered_marker), "{t_stdout}");
+    let t_res = parse_ndjson(&tampered_out.stdout);
+    assert_eq!(t_res[2]["error"]["code"], -32002, "{t_res:?}");
+    assert_eq!(t_res[4]["error"]["code"], -32002, "{t_res:?}");
+
+    fs::remove_file(&bundle_skill).unwrap();
+    symlink(repo.join("README.md"), &bundle_skill).unwrap();
+    let sym_out = ws.run_af(&repo, &["skill", "mcp", "--run", &run_id], Some(&reqs), &[]);
+    assert_eq!(sym_out.status.code(), Some(0), "{sym_out:?}");
+    let s_res = parse_ndjson(&sym_out.stdout);
+    assert_eq!(s_res[2]["error"]["code"], -32002, "{s_res:?}");
+
+    fs::remove_file(repo.join(".agent-flow/bin/af")).unwrap();
+    let non_relayed_out = ws.run_af(
+        &repo,
+        &["skill", "mcp", "--worktree", &int_ws],
+        Some(&reqs),
+        &[],
+    );
+    assert_eq!(
+        non_relayed_out.status.code(),
+        Some(0),
+        "{non_relayed_out:?}"
+    );
+    let nr_res = parse_ndjson(&non_relayed_out.stdout);
+    assert_eq!(nr_res[0]["result"]["serverInfo"]["name"], "af-skill-mcp");
+}

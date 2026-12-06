@@ -89,6 +89,7 @@ mod scope;
 mod seams;
 mod skill_apply;
 mod skill_cmd;
+mod skill_mcp;
 mod skill_source;
 mod skill_user;
 mod skillset;
@@ -165,6 +166,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
                      | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
                      | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check \
+                     | af skill mcp (--run <uuidv7> | --worktree <int-<run>|path> | --pin-manifest <path>) \
                      | af remote add <alias> --ssh <user@host> [--af <abs-path>] | af remote list | af remote remove <alias> \
                      | af --remote <alias> <verb> [args...]\n\
                      At the project root, spec confirm and spec approve require --run <uuidv7>. \
@@ -540,7 +542,13 @@ fn relayable(args: &[String]) -> bool {
         }
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
-        Some("skill") if args.get(1).is_some_and(|a| a == "preset" || a == "user") => false,
+        Some("skill")
+            if args
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "preset" | "user" | "mcp")) =>
+        {
+            false
+        }
         Some(_) => !is_dir_shorthand(args),
     }
 }
@@ -1334,9 +1342,9 @@ fn run(
             | Command::VerifyDone(_)
             | Command::Gc(true)
             | Command::Stack(_)
-            | Command::Skill(_)
             | Command::Publish(_)
-    ) || matches!(command, Command::Merge(opts) if !opts.is_helper())
+    ) || matches!(command, Command::Skill(args) if !args.first().is_some_and(|a| a == "mcp"))
+        || matches!(command, Command::Merge(opts) if !opts.is_helper())
     {
         reconcile::sweep_current_repo();
     }
@@ -1573,6 +1581,7 @@ pub(crate) fn flag_takes_val(flag: &str) -> bool {
             | "--effort"
             | "--transcript"
             | "--path"
+            | "--pin-manifest"
             | "--status-file"
             | "--status-fd"
             | "--toolchain"
@@ -2618,6 +2627,8 @@ mod tests {
             &["skill", "search", "term"],
             &["skill", "source", "list"],
             &["skill", "completion", "bash"],
+            &["skill", "mcp", "--run", ID],
+            &["skill", "mcp", "--pin-manifest", "/tmp/pin.json"],
             &["stack", "list"],
             &["stack", "check"],
             &["stack", "detect"],
@@ -2805,6 +2816,13 @@ mod tests {
         ])));
         assert!(!relayable(&words(&["cancel", "--run", "r1", "--task=t1"])));
         assert!(relayable(&words(&["cancel", "--run", "r1"])));
+        assert!(!relayable(&words(&["skill", "mcp", "--run", ID])));
+        assert!(!relayable(&words(&[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            "/tmp/pin.json"
+        ])));
     }
 
     #[test]
