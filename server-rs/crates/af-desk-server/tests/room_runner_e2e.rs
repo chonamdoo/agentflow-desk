@@ -2239,6 +2239,19 @@ async fn room_identity_marks_untrusted_speakers_propagates_taint_neutralizes_ste
     assert_eq!(st, StatusCode::CREATED, "{created}");
     assert_eq!(created["taint"], 0);
 
+    let (st, invalid_origin) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-identity-e2e/messages",
+            json!({
+                "originClass": 123,
+                "content": "Non-string originClass"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{invalid_origin}");
+    assert_eq!(invalid_origin["error"]["code"], "invalid_origin_class");
+
     let (st, guest_post) = fixture
         .request(
             Method::POST,
