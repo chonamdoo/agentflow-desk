@@ -128,7 +128,8 @@ fi
 
 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec
 
-echo "[stage 7/10] Node af boundary & single-core lints"
+echo "[stage 7/10] Rust repo guards & Node af boundary/single-core lints"
+sh "$REPO_ROOT/tools/lint-diff.sh" --repo-root "$REPO_ROOT" --check-repo-guards --repo-guards-base "$BASE_REF"
 STAGE7_SKIPPED=0
 STAGE7_SKIP_REASON=""
 if ! command -v node >/dev/null 2>&1; then
