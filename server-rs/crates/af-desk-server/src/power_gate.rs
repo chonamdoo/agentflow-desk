@@ -6,11 +6,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::timeout;
 
 const DEFAULT_SETTLE_COOLDOWN_MS: u64 = 10_000;
+const DEFAULT_PROBE_TTL_MS: u64 = 1_000;
 const MACOS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
 const MACOS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,18 @@ pub trait PowerStateProvider: Send + Sync {
     fn hold_awake(&self, reason: &str) -> AwakeHoldGuard;
     fn awake_now_ms(&self) -> u64;
     fn wall_now_ms(&self) -> u64;
+
+    fn state_snapshot(&self) -> PowerGateSnapshot {
+        let settled = self.is_settled();
+        let dark_wake = self.is_dark_wake();
+        PowerGateSnapshot {
+            settled,
+            full_wake: settled && !dark_wake,
+            epoch: self.epoch(),
+            awake_now: self.awake_now_ms(),
+            wall_now: self.wall_now_ms(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,13 +268,7 @@ impl BackgroundRunPower {
     }
 
     pub fn snapshot(&self) -> PowerGateSnapshot {
-        PowerGateSnapshot {
-            settled: self.settled(),
-            full_wake: self.check_full_wake(),
-            epoch: self.current_epoch(),
-            awake_now: self.awake_now_ms(),
-            wall_now: self.wall_now_ms(),
-        }
+        self.provider.state_snapshot()
     }
 
     pub fn hold_awake(&self, reason: &str) -> AwakeHoldGuard {
@@ -584,6 +592,7 @@ struct MacOsCachedState {
     epoch: u64,
     last_wake_token: Option<WakeToken>,
     last_transition_awake_ms: Option<u64>,
+    last_probe_awake_ms: Option<u64>,
 }
 
 impl Default for MacOsCachedState {
@@ -594,6 +603,7 @@ impl Default for MacOsCachedState {
             epoch: 0,
             last_wake_token: None,
             last_transition_awake_ms: None,
+            last_probe_awake_ms: None,
         }
     }
 }
@@ -604,10 +614,24 @@ struct CaffeinateHoldPool {
     child: Option<Child>,
 }
 
+fn reap_child_off_runtime(mut child: Child) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        }));
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 pub struct MacOsPowerStateProvider {
     started_at: Instant,
     settle_cooldown_ms: u64,
+    probe_ttl_ms: u64,
     state: Mutex<MacOsCachedState>,
+    refresh_lock: AsyncMutex<()>,
     caffeinate_pool: Arc<Mutex<CaffeinateHoldPool>>,
 }
 
@@ -619,16 +643,35 @@ impl Default for MacOsPowerStateProvider {
 
 impl MacOsPowerStateProvider {
     pub fn new() -> Self {
-        Self::with_settle_cooldown_ms(DEFAULT_SETTLE_COOLDOWN_MS)
+        Self::with_settle_and_ttl(DEFAULT_SETTLE_COOLDOWN_MS, DEFAULT_PROBE_TTL_MS)
     }
 
     pub fn with_settle_cooldown_ms(settle_cooldown_ms: u64) -> Self {
+        Self::with_settle_and_ttl(settle_cooldown_ms, DEFAULT_PROBE_TTL_MS)
+    }
+
+    pub fn with_settle_and_ttl(settle_cooldown_ms: u64, probe_ttl_ms: u64) -> Self {
         Self {
             started_at: Instant::now(),
             settle_cooldown_ms,
+            probe_ttl_ms,
             state: Mutex::new(MacOsCachedState::default()),
+            refresh_lock: AsyncMutex::new(()),
             caffeinate_pool: Arc::new(Mutex::new(CaffeinateHoldPool::default())),
         }
+    }
+
+    fn is_probe_fresh(&self, now_awake_ms: u64) -> bool {
+        if self.probe_ttl_ms == 0 {
+            return false;
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .last_probe_awake_ms
+            .is_some_and(|t| now_awake_ms.saturating_sub(t) < self.probe_ttl_ms)
     }
 
     fn apply_probe_sample(
@@ -641,6 +684,7 @@ impl MacOsPowerStateProvider {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.last_probe_awake_ms = Some(now_awake_ms);
         let Some(sample) = sample else {
             guard.dark_wake = true;
             guard.settled = false;
@@ -676,9 +720,21 @@ impl MacOsPowerStateProvider {
         guard.settled = !dark_wake && !kernel_cooling && !transition_cooling;
     }
 
-    pub async fn refresh(&self) {
-        let sample = run_macos_power_probe().await;
+    async fn refresh_with_probe<F, Fut>(&self, probe: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<MacOsProbeSample>>,
+    {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if self.is_probe_fresh(self.awake_now_ms()) {
+            return;
+        }
+        let sample = probe().await;
         self.apply_probe_sample(sample, self.awake_now_ms(), self.wall_now_ms());
+    }
+
+    pub async fn refresh(&self) {
+        self.refresh_with_probe(run_macos_power_probe).await;
     }
 }
 
@@ -690,9 +746,8 @@ impl Drop for MacOsPowerStateProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .child
             .take();
-        if let Some(mut c) = child {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some(c) = child {
+            reap_child_off_runtime(c);
         }
     }
 }
@@ -721,14 +776,17 @@ impl PowerStateProvider for MacOsPowerStateProvider {
 
     fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
         let pool = Arc::clone(&self.caffeinate_pool);
-        {
+        let stale_child = {
             let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.active_count = guard.active_count.saturating_add(1);
-            let needs_spawn = match guard.child.as_mut() {
-                None => true,
-                Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            let stale = match guard.child.as_mut() {
+                None => None,
+                Some(child) => match child.try_wait() {
+                    Ok(None) => None,
+                    Ok(Some(_)) | Err(_) => guard.child.take(),
+                },
             };
-            if needs_spawn {
+            if guard.child.is_none() {
                 let pid = std::process::id().to_string();
                 guard.child = StdCommand::new("/usr/bin/caffeinate")
                     .args(["-i", "-s", "-w", &pid])
@@ -738,6 +796,10 @@ impl PowerStateProvider for MacOsPowerStateProvider {
                     .spawn()
                     .ok();
             }
+            stale
+        };
+        if let Some(old) = stale_child {
+            reap_child_off_runtime(old);
         }
         let released = AtomicBool::new(false);
         AwakeHoldGuard::new(move || {
@@ -753,9 +815,8 @@ impl PowerStateProvider for MacOsPowerStateProvider {
                     None
                 }
             };
-            if let Some(mut child) = child_to_kill {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(child) = child_to_kill {
+                reap_child_off_runtime(child);
             }
         })
     }
@@ -766,6 +827,20 @@ impl PowerStateProvider for MacOsPowerStateProvider {
 
     fn wall_now_ms(&self) -> u64 {
         current_wall_ms()
+    }
+
+    fn state_snapshot(&self) -> PowerGateSnapshot {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        PowerGateSnapshot {
+            settled: guard.settled,
+            full_wake: guard.settled && !guard.dark_wake,
+            epoch: guard.epoch,
+            awake_now: self.awake_now_ms(),
+            wall_now: self.wall_now_ms(),
+        }
     }
 }
 
@@ -1046,6 +1121,17 @@ impl PowerStateProvider for FakePowerStateProvider {
 
     fn wall_now_ms(&self) -> u64 {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).wall_ms
+    }
+
+    fn state_snapshot(&self) -> PowerGateSnapshot {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        PowerGateSnapshot {
+            settled: guard.settled,
+            full_wake: guard.settled && !guard.dark_wake,
+            epoch: guard.epoch,
+            awake_now: guard.awake_ms,
+            wall_now: guard.wall_ms,
+        }
     }
 }
 
@@ -1382,5 +1468,95 @@ mod tests {
         provider.apply_probe_sample(None, 20_000, 1_700_000_023_000);
         assert!(provider.is_dark_wake());
         assert!(!provider.is_settled());
+    }
+
+    #[tokio::test]
+    async fn refresh_serializes_concurrent_probes_and_coalesces_within_ttl() {
+        let provider = Arc::new(MacOsPowerStateProvider::with_settle_and_ttl(10_000, 5_000));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active_probes = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_probes = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for idx in 0..5 {
+            let prov = Arc::clone(&provider);
+            let calls_ref = Arc::clone(&calls);
+            let active_ref = Arc::clone(&active_probes);
+            let max_ref = Arc::clone(&max_concurrent_probes);
+            handles.push(tokio::spawn(async move {
+                prov.refresh_with_probe(|| async move {
+                    let concurrent = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_ref.fetch_max(concurrent, Ordering::SeqCst);
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                    Some(MacOsProbeSample {
+                        pmset: PmsetSystemState {
+                            power_state: 4,
+                            has_graphics: true,
+                        },
+                        ioreg: IoregRootDomainState {
+                            sleep_wake_uuid: Some(format!("UUID-{idx}")),
+                            wake_type: Some("UserActivity Assertion".to_string()),
+                            system_capabilities: Some(15),
+                            current_power_state: Some(4),
+                        },
+                        wake_time_ms: 0,
+                    })
+                })
+                .await;
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("join refresh task");
+        }
+
+        assert_eq!(max_concurrent_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.epoch(), 1);
+        assert!(!provider.is_dark_wake());
+        assert!(provider.is_settled());
+
+        let uncached = Arc::new(MacOsPowerStateProvider::with_settle_and_ttl(0, 0));
+        let uncached_calls = Arc::new(AtomicUsize::new(0));
+        let uncached_active = Arc::new(AtomicUsize::new(0));
+        let uncached_max = Arc::new(AtomicUsize::new(0));
+        let mut h2 = Vec::new();
+        for _ in 0..3 {
+            let prov = Arc::clone(&uncached);
+            let calls_ref = Arc::clone(&uncached_calls);
+            let active_ref = Arc::clone(&uncached_active);
+            let max_ref = Arc::clone(&uncached_max);
+            h2.push(tokio::spawn(async move {
+                prov.refresh_with_probe(|| async move {
+                    let concurrent = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_ref.fetch_max(concurrent, Ordering::SeqCst);
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                    Some(MacOsProbeSample {
+                        pmset: PmsetSystemState {
+                            power_state: 4,
+                            has_graphics: true,
+                        },
+                        ioreg: IoregRootDomainState {
+                            sleep_wake_uuid: Some("STABLE-UUID".to_string()),
+                            wake_type: Some("UserActivity Assertion".to_string()),
+                            system_capabilities: Some(15),
+                            current_power_state: Some(4),
+                        },
+                        wake_time_ms: 0,
+                    })
+                })
+                .await;
+            }));
+        }
+        for h in h2 {
+            h.await.expect("join uncached refresh task");
+        }
+        assert_eq!(uncached_max.load(Ordering::SeqCst), 1);
+        assert_eq!(uncached_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(uncached.epoch(), 1);
     }
 }

@@ -1660,6 +1660,7 @@ pub struct DueRoutineSlot {
     pub bot_id: String,
     pub routine_id: String,
     pub prompt: String,
+    pub slot_ms: i64,
 }
 
 pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
@@ -1773,6 +1774,7 @@ pub fn collect_due_routine_slots(
                 bot_id: bot_id.to_string(),
                 routine_id: routine_id.to_string(),
                 prompt: prompt.clone(),
+                slot_ms,
             });
             state
                 .last_dispatched_slot_ms
@@ -2540,6 +2542,20 @@ async fn execute_dispatched_routine_run(
     deep_drill: bool,
     gated_lease: Option<(Arc<PowerGate>, BackgroundRunLease)>,
 ) {
+    if let Some((ref pg, ref lease)) = gated_lease {
+        pg.refresh().await;
+        if let PowerGateDecision::Deferred { reason, .. } = lease.before_delivery() {
+            let summary = format!("power_gate_deferred:{reason}");
+            let finish_id = run_id.clone();
+            let _ = run_db(&runtime.db, move |db| {
+                db.finish_bot_run(&finish_id, "CANCELLED", Some(&summary))
+            })
+            .await;
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return;
+        }
+    }
+
     let prep_bot_id = bot_id.clone();
     let prep_body = json!({
         "content": prompt,
@@ -2603,6 +2619,9 @@ async fn execute_dispatched_routine_run(
         Some((ref pg, ref lease)) => {
             pg.refresh().await;
             if let PowerGateDecision::Deferred { reason, .. } = lease.before_delivery() {
+                let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+                let _ = cancel_tx.send(());
+                let _ = execute_bot_turn(&runtime, &turn, Some(&mut cancel_rx)).await;
                 let summary = format!("power_gate_deferred:{reason}");
                 let finish_id = run_id.clone();
                 let _ = run_db(&runtime.db, move |db| {
@@ -2666,21 +2685,30 @@ pub(crate) async fn run_routine_scheduler_tick(
     .await;
     match res {
         Ok((next_state, Ok(due_slots))) => {
+            if due_slots.is_empty() {
+                *scheduler_state = next_state;
+                return;
+            }
             power_gate.refresh().await;
             let current_power = power_gate.power();
             if !current_power.check_full_wake() || current_power.current_epoch() != initial_epoch {
                 return;
             }
-            *scheduler_state = next_state;
+            let mut dispatched_slots = Vec::new();
+            let mut interrupted = false;
             for slot in due_slots {
                 if *shutdown_rx.borrow() {
+                    interrupted = true;
                     break;
                 }
                 let reason = format!("routine:{}:{}", slot.bot_id, slot.routine_id);
                 let Ok(lease) = current_power.begin_run(&reason) else {
+                    interrupted = true;
                     break;
                 };
-                let _ = dispatch_bot_routine_run_inner(
+                let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
+                let slot_ms = slot.slot_ms;
+                let dispatched = dispatch_bot_routine_run_inner(
                     BotChatRuntime {
                         db: Arc::clone(&runtime.db),
                         state: Arc::clone(&runtime.state),
@@ -2693,6 +2721,24 @@ pub(crate) async fn run_routine_scheduler_tick(
                     Some((Arc::clone(power_gate), lease)),
                 )
                 .await;
+                if dispatched.is_ok() {
+                    dispatched_slots.push((slot_key, slot_ms));
+                }
+            }
+            if !interrupted {
+                *scheduler_state = next_state;
+            } else {
+                for (key, slot_ms) in dispatched_slots {
+                    scheduler_state
+                        .last_dispatched_slot_ms
+                        .entry(key)
+                        .and_modify(|prev| {
+                            if slot_ms > *prev {
+                                *prev = slot_ms;
+                            }
+                        })
+                        .or_insert(slot_ms);
+                }
             }
         }
         Ok((next_state, Err(_))) => {
@@ -3967,6 +4013,36 @@ mod tests {
                 .count(),
             1,
             "deferred run must not invoke provider CLI"
+        );
+        let msgs = db
+            .list_bot_chat_messages(&bot_id, None)
+            .expect("list chat messages");
+        assert!(
+            !msgs.iter().any(|m| {
+                let text = m["content"].as_str().unwrap_or("");
+                text.contains("생각 중") || text.contains("실행 실패")
+            }),
+            "deferred run must never persist pending placeholder or abandoned failure: {msgs:?}"
+        );
+
+        let (_shutdown_tx, shutdown_active) = watch::channel(true);
+        let mut cursor_state = RoutineSchedulerState::new(t0 - 10_000);
+        run_routine_scheduler_tick(
+            &tick_runtime,
+            &power_gate,
+            &mut cursor_state,
+            t0 + 905_000,
+            &shutdown_active,
+        )
+        .await;
+        assert_eq!(
+            cursor_state.last_tick_ms,
+            t0 - 10_000,
+            "interrupted dispatch loop must not advance scheduler cursor"
+        );
+        assert!(
+            cursor_state.last_dispatched_slot_ms.is_empty(),
+            "interrupted dispatch loop must not mark undispatched slots as dispatched"
         );
 
         drop(db);
