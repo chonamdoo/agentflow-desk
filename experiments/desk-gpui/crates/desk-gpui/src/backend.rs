@@ -9217,6 +9217,37 @@ mod tests {
         second.wait().await;
     }
 
+    #[tokio::test]
+    async fn workflow_progress_settings_order_runs_reserved_turns_in_issue_order_when_tasks_start_reversed()
+     {
+        let mut queue = SettingsOrder::default();
+        let mut first = queue.reserve(1);
+        let mut second = queue.reserve(1);
+        let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let second_log = Arc::clone(&log);
+        let second_task = tokio::spawn(async move {
+            let _ = second_started_tx.send(());
+            second.wait().await;
+            second_log.lock().expect("order log").push(2u8);
+        });
+
+        second_started_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(log.lock().expect("order log").is_empty());
+
+        let first_log = Arc::clone(&log);
+        let first_task = tokio::spawn(async move {
+            first.wait().await;
+            first_log.lock().expect("order log").push(1u8);
+        });
+
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+        assert_eq!(*log.lock().expect("order log"), vec![1, 2]);
+    }
+
     #[test]
     fn backend_manual_probe_sends_manual_refresh_and_emits_started_and_result() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9815,6 +9846,123 @@ mod tests {
                     assert_eq!(
                         backend.accepts_factory_settings(connection, request),
                         expected
+                    );
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn workflow_progress_settings_requests_follow_issue_order_when_spawned_tasks_run_reversed() {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = Arc::new(BackendController::new(runtime.clone(), tx));
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let probe_order = Arc::new(Mutex::new(Vec::new()));
+                let probe_for_worker = Arc::clone(&probe_order);
+                let probe_runtime = Arc::clone(&runtime);
+                let (first_probe, second_probe) = runtime
+                    .spawn(async move {
+                        let first_log = Arc::clone(&probe_for_worker);
+                        let second_log = Arc::clone(&probe_for_worker);
+                        let first = probe_runtime.spawn(async move {
+                            first_log.lock().expect("probe order").push(1u8);
+                        });
+                        let second = probe_runtime.spawn(async move {
+                            second_log.lock().expect("probe order").push(2u8);
+                        });
+                        (first, second)
+                    })
+                    .await
+                    .unwrap();
+                first_probe.await.unwrap();
+                second_probe.await.unwrap();
+                assert_eq!(
+                    *probe_order.lock().expect("probe order"),
+                    vec![2, 1],
+                    "single-worker multi-thread runtime must poll LIFO-spawned tasks in reverse order"
+                );
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client =
+                    DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let connection =
+                    install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+                let issuer_backend = Arc::clone(&backend);
+                runtime
+                    .spawn(async move {
+                        assert!(issuer_backend.update_factory_settings(
+                            connection,
+                            Some(true),
+                            None,
+                        ));
+                        issuer_backend.refresh_factory_settings();
+                        assert!(issuer_backend.update_factory_settings(
+                            connection,
+                            Some(false),
+                            None,
+                        ));
+                    })
+                    .await
+                    .unwrap();
+
+                let (first_patch, first_body) =
+                    settings_http(&listener, "PATCH /api/settings").await;
+                assert_eq!(first_body, serde_json::json!({"factory":{"enabled":true}}));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                        .await
+                        .is_err(),
+                    "subsequent settings request reached the server before the first PATCH ack"
+                );
+                let enabled_body = r#"{"factory":{"enabled":true}}"#;
+                settings_reply(first_patch, "200 OK", enabled_body).await;
+
+                let (get, _) = settings_http(&listener, "GET /api/settings").await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                        .await
+                        .is_err(),
+                    "second PATCH reached the server before the GET ack"
+                );
+                settings_reply(get, "200 OK", enabled_body).await;
+
+                let (second_patch, second_body) =
+                    settings_http(&listener, "PATCH /api/settings").await;
+                assert_eq!(
+                    second_body,
+                    serde_json::json!({"factory":{"enabled":false}})
+                );
+                let disabled_body = r#"{"factory":{"enabled":false}}"#;
+                settings_reply(second_patch, "200 OK", disabled_body).await;
+
+                for (expected_enabled, expected_accepted) in
+                    [(true, false), (true, false), (false, true)]
+                {
+                    let BackendMsg::FactorySettingsLoaded {
+                        connection: msg_connection,
+                        request,
+                        result,
+                    } = rx.recv().await.unwrap()
+                    else {
+                        panic!("expected factory settings")
+                    };
+                    assert_eq!(msg_connection, connection);
+                    assert_eq!(result.unwrap().enabled, expected_enabled);
+                    assert_eq!(
+                        backend.accepts_factory_settings(msg_connection, request),
+                        expected_accepted
                     );
                 }
             })
