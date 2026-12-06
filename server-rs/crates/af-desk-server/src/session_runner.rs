@@ -776,25 +776,32 @@ fn prior_conversation_messages<'a>(
     exclude_turn_id: &'a str,
     include_attachment_paths: bool,
 ) -> Vec<(i64, &'a str, &'static str, String)> {
-    let excluded_turn_ids: HashSet<&'a str> = turns
-        .iter()
-        .filter(|turn| turn["status"].as_str() == Some("queued"))
-        .filter_map(|turn| turn["id"].as_str())
-        .collect();
-    let failed_turn_errors: HashMap<&'a str, &'a str> = turns
-        .iter()
-        .filter(|turn| turn["status"].as_str() == Some("failed"))
-        .filter_map(|turn| {
-            let id = turn["id"].as_str()?;
-            let code = turn
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("error");
-            Some((id, code))
-        })
-        .collect();
+    let mut excluded_turn_ids: HashSet<&'a str> = HashSet::new();
+    let mut failed_turn_errors: HashMap<&'a str, &'a str> = HashMap::new();
+    for turn in turns {
+        let Some(id) = turn["id"].as_str() else {
+            continue;
+        };
+        match turn["status"].as_str() {
+            Some("queued") => {
+                excluded_turn_ids.insert(id);
+            }
+            Some("failed") => {
+                let code = turn
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("error");
+                if is_resume_poisoning_failure_code(Some(code)) {
+                    excluded_turn_ids.insert(id);
+                } else {
+                    failed_turn_errors.insert(id, code);
+                }
+            }
+            _ => {}
+        }
+    }
     let current_position = items
         .iter()
         .filter(|record| record["turnId"].as_str() == Some(exclude_turn_id))
@@ -12108,6 +12115,119 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(
             delta_without_anchor.contains("@UI 디자인 레이아웃 고쳐줘"),
             "{delta_without_anchor}"
+        );
+    }
+
+    #[test]
+    fn handoff_and_structured_reseed_exclude_resume_poisoning_failed_turns() {
+        for poisoning_code in [
+            "turn_timeout",
+            "cli_missing_result",
+            "cli_wait_failed",
+            "cli_startup_timeout",
+            "session_not_found",
+            "context_full",
+        ] {
+            let turns = vec![
+                json!({ "id": "t1", "status": "completed" }),
+                json!({
+                    "id": "t2",
+                    "status": "failed",
+                    "error": { "code": poisoning_code, "message": "poisoned" }
+                }),
+                json!({
+                    "id": "t3",
+                    "status": "failed",
+                    "error": { "code": "unsupported_model", "message": "retryable" }
+                }),
+                json!({ "id": "t4", "status": "running" }),
+            ];
+            let items = vec![
+                json!({
+                    "turnId": "t1",
+                    "position": 1,
+                    "item": { "kind": "user_message", "input": { "text": "keep completed goal" } }
+                }),
+                json!({
+                    "turnId": "t1",
+                    "position": 2,
+                    "item": { "kind": "assistant_message", "text": "goal recorded" }
+                }),
+                json!({
+                    "turnId": "t2",
+                    "position": 3,
+                    "item": { "kind": "user_message", "input": { "text": "poisoned prompt url" } }
+                }),
+                json!({
+                    "turnId": "t2",
+                    "position": 4,
+                    "item": { "kind": "assistant_message", "text": "partial poisoned output" }
+                }),
+                json!({
+                    "turnId": "t3",
+                    "position": 5,
+                    "item": { "kind": "user_message", "input": { "text": "retryable prompt" } }
+                }),
+                json!({
+                    "turnId": "t4",
+                    "position": 6,
+                    "item": { "kind": "user_message", "input": { "text": "follow up" } }
+                }),
+            ];
+
+            let reseed = super::build_structured_reseed_handoff_context(&items, &turns, "t4")
+                .expect("reseed context");
+            assert!(reseed.contains("keep completed goal"), "{reseed}");
+            assert!(!reseed.contains("poisoned prompt url"), "{reseed}");
+            assert!(!reseed.contains("partial poisoned output"), "{reseed}");
+            assert!(!reseed.contains(poisoning_code), "{reseed}");
+            assert!(reseed.contains("retryable prompt"), "{reseed}");
+            assert!(
+                reseed.contains("[Previous attempt failed: unsupported_model]"),
+                "{reseed}"
+            );
+
+            let handoff = super::build_conversation_handoff_context(&items, &turns, "t4")
+                .expect("handoff context");
+            assert!(handoff.contains("keep completed goal"), "{handoff}");
+            assert!(!handoff.contains("poisoned prompt url"), "{handoff}");
+            assert!(!handoff.contains(poisoning_code), "{handoff}");
+
+            let delta = super::build_resumed_unseen_activity_delta(&items, &turns, "t4", None)
+                .delta_prompt
+                .expect("delta context");
+            assert!(!delta.contains("poisoned prompt url"), "{delta}");
+            assert!(!delta.contains(poisoning_code), "{delta}");
+            assert!(delta.contains("retryable prompt"), "{delta}");
+        }
+
+        let only_poisoned_turns = vec![
+            json!({
+                "id": "t1",
+                "status": "failed",
+                "error": { "code": "turn_timeout" }
+            }),
+            json!({ "id": "t2", "status": "running" }),
+        ];
+        let only_poisoned_items = vec![
+            json!({
+                "turnId": "t1",
+                "position": 1,
+                "item": { "kind": "user_message", "input": { "text": "timed out prompt" } }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 2,
+                "item": { "kind": "user_message", "input": { "text": "new prompt" } }
+            }),
+        ];
+        assert_eq!(
+            super::build_structured_reseed_handoff_context(
+                &only_poisoned_items,
+                &only_poisoned_turns,
+                "t2",
+            ),
+            None
         );
     }
 
