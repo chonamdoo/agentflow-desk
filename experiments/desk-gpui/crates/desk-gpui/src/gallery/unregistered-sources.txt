@@ -1,17 +1,8 @@
 automations_pane.rs
-composer.rs
-diff_pane.rs
-features/qa/browser_field.rs
-features/qa/browser_frame.rs
-features/qa/browser_panel.rs
-features/qa/pane.rs
 inbox_pane.rs
 limit_switch_modal.rs
 main.rs
 media_preview.rs
 reports_pane.rs
 schedule_pane.rs
-studios_think_pane.rs
-task_pane.rs
 theme.rs
-workbench_git_pane.rs
