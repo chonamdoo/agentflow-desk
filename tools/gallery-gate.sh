@@ -12,8 +12,10 @@ elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
 else
   CACHE_ROOT="$PRODUCT/target/gallery-cache"
 fi
-COPY="$TARGET/gallery-copy"
-BASE_COPY="$TARGET/gallery-base-copy"
+COPY_ROOT="$TARGET/gallery-copy"
+COPY="$COPY_ROOT/experiments/desk-gpui"
+BASE_COPY_ROOT="$TARGET/gallery-base-copy"
+BASE_COPY="$BASE_COPY_ROOT/experiments/desk-gpui"
 PATCHED_DIR="$TARGET/gpui-observe"
 BASE_PATCHED_DIR="$TARGET/base-patch/gpui-observe"
 BASE_STAGE="$TARGET/gallery-base-stage"
@@ -22,7 +24,7 @@ BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
 BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
-CACHE_SCHEMA_SALT="tree-v1"
+CACHE_SCHEMA_SALT="tree-v2"
 CACHE_TMP=""
 
 usage() {
@@ -88,11 +90,16 @@ if [ -z "$BASE_SHA" ]; then
   echo "gallery-gate: FAIL could not compute merge-base for '$BASE_REF'" >&2
   exit 1
 fi
-BASE_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:experiments/desk-gpui" 2>/dev/null || true)
-if [ -z "$BASE_TREE_HASH" ]; then
+BASE_GPUI_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:experiments/desk-gpui" 2>/dev/null || true)
+if [ -z "$BASE_GPUI_TREE_HASH" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA has no experiments/desk-gpui tree" >&2
   exit 1
 fi
+BASE_PROTOCOL_TREE_HASH="none"
+if [ "$(git -C "$ROOT" cat-file -t "${BASE_SHA}:server-rs/crates/af-protocol" 2>/dev/null || true)" = "tree" ]; then
+  BASE_PROTOCOL_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:server-rs/crates/af-protocol")
+fi
+BASE_TREE_HASH="${BASE_GPUI_TREE_HASH}-${BASE_PROTOCOL_TREE_HASH}"
 BASE_PATCH_BLOB=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:tools/gallery/gpui-observe.patch" 2>/dev/null || true)
 if [ -z "$BASE_PATCH_BLOB" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/gpui-observe.patch" >&2
@@ -105,12 +112,12 @@ if [ -z "$BASE_APPLY_BLOB" ]; then
 fi
 
 HEAD_DIRTY=0
-if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui server-rs/crates/af-protocol tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
   HEAD_DIRTY=1
 fi
 BASE_EQUALS_WORKTREE=0
-if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
-  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui server-rs/crates/af-protocol tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
+  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui server-rs/crates/af-protocol tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
   BASE_EQUALS_WORKTREE=1
 fi
 
@@ -160,6 +167,60 @@ check_copy_lock_gpui_only() {
   return 0
 }
 
+clean_structured_copy_root() {
+  _root=$1
+  if [ -e "$_root" ] && [ ! -d "$_root" ]; then
+    rm -rf "$_root"
+  elif [ -d "$_root" ]; then
+    find "$_root" -mindepth 1 -maxdepth 1 ! -name experiments ! -name server-rs -exec rm -rf {} +
+    if [ -e "$_root/experiments" ] && [ ! -d "$_root/experiments" ]; then
+      rm -rf "$_root/experiments"
+    elif [ -d "$_root/experiments" ]; then
+      find "$_root/experiments" -mindepth 1 -maxdepth 1 ! -name desk-gpui -exec rm -rf {} +
+      [ -e "$_root/experiments/desk-gpui" ] && [ ! -d "$_root/experiments/desk-gpui" ] && rm -rf "$_root/experiments/desk-gpui"
+    fi
+    if [ -e "$_root/server-rs" ] && [ ! -d "$_root/server-rs" ]; then
+      rm -rf "$_root/server-rs"
+    elif [ -d "$_root/server-rs" ]; then
+      find "$_root/server-rs" -mindepth 1 -maxdepth 1 ! -name crates -exec rm -rf {} +
+      if [ -e "$_root/server-rs/crates" ] && [ ! -d "$_root/server-rs/crates" ]; then
+        rm -rf "$_root/server-rs/crates"
+      elif [ -d "$_root/server-rs/crates" ]; then
+        find "$_root/server-rs/crates" -mindepth 1 -maxdepth 1 ! -name af-protocol -exec rm -rf {} +
+        [ -e "$_root/server-rs/crates/af-protocol" ] && [ ! -d "$_root/server-rs/crates/af-protocol" ] && rm -rf "$_root/server-rs/crates/af-protocol"
+      fi
+    fi
+  fi
+}
+
+sync_structured_copy() {
+  _src_root=$1
+  _dst_root=$2
+  _log_file=$3
+  _dst_gpui="$_dst_root/experiments/desk-gpui"
+  _src_protocol="$_src_root/server-rs/crates/af-protocol"
+  _dst_protocol="$_dst_root/server-rs/crates/af-protocol"
+  clean_structured_copy_root "$_dst_root"
+  mkdir -p "$_dst_gpui"
+  rsync -rlpc --delete --exclude 'target/' "$_src_root/experiments/desk-gpui/" "$_dst_gpui/" >> "$_log_file" 2>&1 || return 1
+  if [ -d "$_src_protocol" ]; then
+    mkdir -p "$_dst_protocol"
+    rsync -rlpc --delete --exclude 'target/' "$_src_protocol/" "$_dst_protocol/" >> "$_log_file" 2>&1 || return 1
+  else
+    rm -rf "$_dst_root/server-rs"
+  fi
+}
+
+extract_baseline_copy() {
+  if [ "$BASE_PROTOCOL_TREE_HASH" != "none" ]; then
+    git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui server-rs/crates/af-protocol > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
+  else
+    git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
+  fi
+  tar -xmf "$OUT/base.tar" -C "$BASE_STAGE" 2>> "$OUT/base-archive.log" || return 1
+  sync_structured_copy "$BASE_STAGE" "$BASE_COPY_ROOT" "$OUT/base-archive.log" || return 1
+}
+
 LOCK_BEFORE=$(lock_sha "$LOCK")
 GPUI_VER=$(gpui_version_of "$LOCK")
 
@@ -169,8 +230,8 @@ if ! PATCHED=$(sh "$ROOT/tools/gallery/apply-gpui-observe.sh" "$PATCHED_DIR" 2> 
   echo "gallery-gate: FAIL the gpui observe patch did not apply (see $OUT/apply.log)" >&2
   exit 1
 fi
-mkdir -p "$COPY"
-if ! rsync -rlpc --delete --exclude 'target/' "$PRODUCT/" "$COPY/" > "$OUT/copy.log" 2>&1; then
+: > "$OUT/copy.log"
+if ! sync_structured_copy "$ROOT" "$COPY_ROOT" "$OUT/copy.log"; then
   cat "$OUT/copy.log" >&2
   echo "gallery-gate: FAIL could not copy $PRODUCT to $COPY" >&2
   exit 1
@@ -282,10 +343,9 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
     else
       CACHE_STATUS="miss"
       rm -rf "$BASE_STAGE" "$CACHE_TMP" "$OUT/base.tar" "$OUT/base-archive.log" "$OUT/base-build.log" "$OUT/base-check.log"
-      mkdir -p "$BASE_STAGE" "$BASE_COPY"
-      if ! git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui > "$OUT/base.tar" 2> "$OUT/base-archive.log" \
-        || ! tar -xmf "$OUT/base.tar" -C "$BASE_STAGE" 2>> "$OUT/base-archive.log" \
-        || ! rsync -rlpc --delete --exclude 'target/' "$BASE_STAGE/experiments/desk-gpui/" "$BASE_COPY/" >> "$OUT/base-archive.log" 2>&1; then
+      mkdir -p "$BASE_STAGE"
+      : > "$OUT/base-archive.log"
+      if ! extract_baseline_copy; then
         cat "$OUT/base-archive.log" >&2
         echo "gallery-gate: FAIL could not extract baseline commit $BASE_SHA" >&2
         BASE_RC=1
