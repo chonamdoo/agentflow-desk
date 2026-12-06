@@ -1,8 +1,8 @@
-import type { HostMode } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, PauseCircle, Play, RefreshCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import type { HostMode } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
 import { formatDisconnectClock, probeHostHealth } from "@/lib/host-connection";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";

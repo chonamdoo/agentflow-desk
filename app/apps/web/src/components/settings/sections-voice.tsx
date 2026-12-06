@@ -1,4 +1,3 @@
-import { READ_ALOUD_FULL_MAX_CHARS } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -12,6 +11,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { READ_ALOUD_FULL_MAX_CHARS } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";

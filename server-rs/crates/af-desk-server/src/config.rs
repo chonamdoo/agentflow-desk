@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+pub use af_protocol::host_mode::HostMode;
 use thiserror::Error;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -31,37 +31,9 @@ pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HostMode {
-    Normal,
-    BootHold,
-    Quarantine,
-    Adopting,
-}
-
-impl HostMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::BootHold => "boot-hold",
-            Self::Quarantine => "quarantine",
-            Self::Adopting => "adopting",
-        }
-    }
-}
-
-impl FromStr for HostMode {
-    type Err = ConfigError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "normal" => Ok(Self::Normal),
-            "boot-hold" => Ok(Self::BootHold),
-            "quarantine" => Ok(Self::Quarantine),
-            "adopting" => Ok(Self::Adopting),
-            other => Err(ConfigError::InvalidHostMode(other.to_string())),
-        }
+impl From<af_protocol::ParseHostModeError> for ConfigError {
+    fn from(err: af_protocol::ParseHostModeError) -> Self {
+        Self::InvalidHostMode(err.0)
     }
 }
 

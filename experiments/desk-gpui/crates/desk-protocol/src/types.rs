@@ -1,3 +1,10 @@
+pub use af_protocol::capabilities::{
+    CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
+};
+pub use af_protocol::host_mode::{
+    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -53,6 +60,8 @@ pub struct Snapshot {
     pub host_mode: Option<HostMode>,
     #[serde(default)]
     pub features: Option<SnapshotFeatures>,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
 }
 
 impl Snapshot {
@@ -280,41 +289,6 @@ impl ProviderRegistry {
             .map(|d| d.id.as_str())
             .collect()
     }
-}
-
-/// Operating mode of a headless cloud Desk host (`§7.4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HostMode {
-    Normal,
-    BootHold,
-    Quarantine,
-    Adopting,
-}
-
-/// Response from `GET /api/host/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostStatusResponse {
-    pub mode: HostMode,
-    #[serde(default)]
-    pub headless_host: bool,
-    #[serde(default)]
-    pub can_resume: bool,
-    #[serde(default)]
-    pub instance_id: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-/// Response from `POST /api/host/resume`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostResumeResponse {
-    pub ok: bool,
-    pub mode: HostMode,
-    #[serde(default)]
-    pub restarting: bool,
 }
 
 /// Authenticated session scope mirroring `MobileScope` in `@codeden/contracts`.
@@ -1121,5 +1095,35 @@ mod tests {
         }))
         .expect("empty snapshot");
         assert!(empty.provider_registry().is_empty());
+    }
+
+    #[test]
+    fn snapshot_decodes_typed_capabilities_and_host_mode_from_af_protocol() {
+        let snap: Snapshot = serde_json::from_value(json!({
+            "seq": 7,
+            "hostMode": "boot-hold",
+            "capabilities": {
+                "schema": 1,
+                "items": {
+                    "images.remote_fetch": { "state": "available" },
+                    "github.sync": { "state": "unavailable", "reason": "not_built" }
+                }
+            },
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("snapshot with typed capabilities");
+        assert_eq!(snap.host_mode, Some(HostMode::BootHold));
+        let caps = snap.capabilities.expect("capabilities");
+        assert_eq!(caps.schema, CAPABILITIES_SCHEMA);
+        assert_eq!(
+            caps.items.get("images.remote_fetch"),
+            Some(&CapabilityState::Available)
+        );
+        assert_eq!(
+            caps.items.get("github.sync"),
+            Some(&CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            })
+        );
     }
 }

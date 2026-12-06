@@ -15,6 +15,7 @@ af-adr-lint = { path = "../af-adr-lint" }
 af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-factory-core = { path = "../af-factory-core" }
+af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
 af-skill-bundle = { path = "../af-skill-bundle" }
 af-skills-mcp = { path = "../af-skills-mcp" }

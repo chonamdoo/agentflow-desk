@@ -32,22 +32,7 @@ pub struct HealthResponse {
     pub host_mode: HostMode,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostStatusResponse {
-    pub mode: HostMode,
-    pub headless_host: bool,
-    pub can_resume: bool,
-    pub instance_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostResumeResponse {
-    pub ok: bool,
-    pub mode: HostMode,
-    pub restarting: bool,
-}
+pub use af_protocol::host_mode::{HostResumeResponse, HostStatusResponse};
 
 #[derive(Debug, Serialize)]
 pub struct ErrorBody<'a> {
@@ -377,6 +362,7 @@ pub async fn try_handle_wave0(
             headless_host: ctx.headless_host,
             can_resume: mode == HostMode::BootHold,
             instance_id: ctx.instance_id.to_string(),
+            reason: None,
         };
         return Some(json_response_opts(
             StatusCode::OK,

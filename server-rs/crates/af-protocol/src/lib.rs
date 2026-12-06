@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+
+pub mod capabilities;
+pub mod host_mode;
+pub mod settings;
+
+pub use capabilities::{
+    CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
+};
+pub use host_mode::{
+    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
+};
+pub use settings::{
+    AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
+    AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
+    AF_ATTACH_MAX_STALLED_TURNS_LIMIT, AF_ATTACH_SAFE_INTEGER_MAX, AfAttachBackoffSettings,
+    AfProgressSettings, ImageEngineSetting, MAX_ATTACHMENTS_PER_MESSAGE, MAX_FACTORY_FIX_ATTEMPTS,
+    MAX_REVIEW_ROUNDS, READ_ALOUD_FULL_MAX_CHARS, READ_ALOUD_SUMMARY_MAX_CHARS,
+    RESPONSE_STYLE_DEFAULT_PRESET, RESPONSE_STYLE_MAX_CUSTOM_CHARS, RESPONSE_STYLE_PRESETS,
+    ReadAloudContent, ResponseStylePreset, UiLanguage,
+};

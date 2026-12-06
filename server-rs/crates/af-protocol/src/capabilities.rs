@@ -1,0 +1,169 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub const CAPABILITIES_SCHEMA: u32 = 1;
+pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
+
+macro_rules! define_capability_ids {
+    ($($variant:ident => $wire:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+        pub enum CapabilityId {
+            $(#[serde(rename = $wire)] $variant,)*
+        }
+
+        impl CapabilityId {
+            pub const ALL: &'static [CapabilityId] = &[$(CapabilityId::$variant,)*];
+
+            pub const fn id(self) -> &'static str {
+                match self {
+                    $(CapabilityId::$variant => $wire,)*
+                }
+            }
+        }
+    };
+}
+
+define_capability_ids!(
+    SessionsSideChat => "sessions.side_chat",
+    SessionsReview => "sessions.review",
+    SessionsHandoff => "sessions.handoff",
+    SessionsPromote => "sessions.promote",
+    SessionsCheckpoints => "sessions.checkpoints",
+    WorkbenchBrowser => "workbench.browser",
+    VoiceSpeech => "voice.speech",
+    VoiceLocalStt => "voice.local_stt",
+    StudiosBackupVerify => "studios.backup_verify",
+    StudiosBotCommand => "studios.bot_command",
+    BotsBrowser => "bots.browser",
+    BotsComputerControl => "bots.computer_control",
+    BotsWorkflowDefinitions => "bots.workflow_definitions",
+    BotsTemplates => "bots.templates",
+    BotsActionTickets => "bots.action_tickets",
+    BotsBackupRestore => "bots.backup_restore",
+    BotsLibraryIndex => "bots.library_index",
+    BotsOnboarding => "bots.onboarding",
+    MobileBiometric => "mobile.biometric",
+    MobilePush => "mobile.push",
+    ChannelsDelivery => "channels.delivery",
+    ConnectorsRuntime => "connectors.runtime",
+    GithubSync => "github.sync",
+    GithubPrMerge => "github.pr_merge",
+    FactorySetType => "factory.set_type",
+    FactoryFollowUps => "factory.follow_ups",
+    ImagesRemoteFetch => "images.remote_fetch",
+    ImagesConnectionTest => "images.connection_test",
+    AppSelfUpdate => "app.self_update",
+    QaSummaryModel => "qa.summary_model",
+    AutomationsImport => "automations.import",
+    AutomationsStarter => "automations.starter",
+    AutomationsTemplates => "automations.templates",
+    AutomationsUpcoming => "automations.upcoming",
+    AutomationsPowerGate => "automations.power_gate",
+    AgentConfigDiff => "agent_config.diff",
+    McpMarketplacePreview => "mcp_marketplace.preview",
+    SetupClaudeSdk => "setup.claude_sdk",
+    ProvidersHistory => "providers.history",
+    McpMarketplaceInstallTest => "mcp_marketplace.install_test",
+    QaHeadlessBrowser => "qa.headless_browser",
+    QaMobileTooling => "qa.mobile_tooling",
+    QaIosSimulatorInput => "qa.ios_simulator_input",
+    OncallRepro => "oncall.repro",
+    AfGcRun => "af.gc_run",
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityUnavailableReason {
+    NotBuilt,
+    UnsupportedPlatform,
+    MissingDependency,
+    Disabled,
+}
+
+impl CapabilityUnavailableReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotBuilt => "not_built",
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::MissingDependency => "missing_dependency",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CapabilityState {
+    Available,
+    Unavailable { reason: CapabilityUnavailableReason },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+pub struct Capabilities {
+    pub schema: u32,
+    pub items: BTreeMap<String, CapabilityState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+pub struct CapabilityUnavailableErrorBody {
+    #[cfg_attr(feature = "ts-gen", ts(type = "\"capability_unavailable\""))]
+    pub code: String,
+    pub message: String,
+    pub capability: String,
+    pub reason: CapabilityUnavailableReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+pub struct CapabilityUnavailableError {
+    pub error: CapabilityUnavailableErrorBody,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_id_and_snapshot_roundtrip_json() {
+        for &cap in CapabilityId::ALL {
+            let encoded = serde_json::to_string(&cap).expect("encode id");
+            assert_eq!(encoded, format!("\"{}\"", cap.id()));
+            assert_eq!(
+                serde_json::from_str::<CapabilityId>(&encoded).expect("decode id"),
+                cap
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(CapabilityState::Available).expect("available"),
+            serde_json::json!({ "state": "available" })
+        );
+        let unavailable = CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::NotBuilt,
+        };
+        assert_eq!(
+            serde_json::to_value(unavailable).expect("unavailable"),
+            serde_json::json!({ "state": "unavailable", "reason": "not_built" })
+        );
+        let caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::ImagesRemoteFetch.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (CapabilityId::GithubSync.id().to_string(), unavailable),
+            ]),
+        };
+        let encoded = serde_json::to_value(&caps).expect("encode caps");
+        assert_eq!(
+            serde_json::from_value::<Capabilities>(encoded).expect("decode caps"),
+            caps
+        );
+    }
+}

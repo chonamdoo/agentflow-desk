@@ -1,0 +1,10 @@
+export const CAPABILITIES_SCHEMA = 1 as const;
+export const CAPABILITY_UNAVAILABLE_CODE = "capability_unavailable" as const;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 4 as const;
+export const MAX_FACTORY_FIX_ATTEMPTS = 2 as const;
+export const MAX_REVIEW_ROUNDS = 3 as const;
+export const READ_ALOUD_FULL_MAX_CHARS = 5000 as const;
+export const READ_ALOUD_SUMMARY_MAX_CHARS = 220 as const;
+export const RESPONSE_STYLE_DEFAULT_PRESET = "default" as const;
+export const RESPONSE_STYLE_MAX_CUSTOM_CHARS = 4000 as const;
+export const RESPONSE_STYLE_PRESETS = ["default", "concise", "friendly", "custom", "none"] as const;
