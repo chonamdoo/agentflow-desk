@@ -110,6 +110,7 @@ public struct UsageLimitsDTO: Decodable, Sendable {
         public let status: String
         public let usedPercent: Double?
         public let resetsAt: FlexibleTimestamp?
+        public let stale: Bool?
     }
 
     public let windows: [Window]

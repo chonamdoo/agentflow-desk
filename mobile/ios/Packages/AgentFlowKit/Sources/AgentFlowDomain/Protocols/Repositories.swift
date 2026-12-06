@@ -473,6 +473,7 @@ public enum DeskSessionEvent: Sendable, Equatable {
 public protocol RoomRealtimeClient: Sendable {
     func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent>
     func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent>
+    func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent>
 }
 
 public extension RoomRealtimeClient {
@@ -481,6 +482,21 @@ public extension RoomRealtimeClient {
             continuation.finish()
         }
     }
+
+    func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+}
+
+public protocol AccountFailoverRepository: Sendable {
+    func load() async throws -> AccountFailoverSnapshot
+    func patchPolicy(
+        provider: AccountFailoverProvider,
+        autoSwitchOnLimit: Bool?,
+        backupAccountIds: [String]?
+    ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData]
 }
 
 public protocol InboxRepository: Sendable {

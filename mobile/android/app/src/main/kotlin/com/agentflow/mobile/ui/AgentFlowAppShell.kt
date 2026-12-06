@@ -1,6 +1,7 @@
 package com.agentflow.mobile.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -16,7 +17,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -67,6 +70,8 @@ import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
+import com.agentflow.mobile.ui.screens.FailoverToastBanner
+import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
@@ -149,6 +154,9 @@ fun AgentFlowAppShell(
     val usageState by usageViewModel.state.collectAsStateWithLifecycle()
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
+    val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
+    val activeFailoverToast by settingsViewModel.activeFailoverToast.collectAsStateWithLifecycle()
+    val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val botCatalogState by botCatalogViewModel.state.collectAsStateWithLifecycle()
@@ -350,7 +358,13 @@ fun AgentFlowAppShell(
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
     val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
-    val connected = homeState.activeHost != null
+    val activeHost = homeState.activeHost
+    val connected = activeHost != null
+    val realtimeConnected = connected && !homeState.authExpired
+    LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
+        settingsViewModel.resetAccountFailoverForConnectionChange()
+        settingsViewModel.syncRealtime(realtimeConnected)
+    }
     val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
         ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
         ?.let { mode ->
@@ -381,14 +395,17 @@ fun AgentFlowAppShell(
             }
         },
     ) { innerPadding ->
-        NavDisplay(
-            backStack = backStack,
-            onBack = { pop() },
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
-            entryProvider = entryProvider {
+        ) {
+            NavDisplay(
+                backStack = backStack,
+                onBack = { pop() },
+                modifier = Modifier.fillMaxSize(),
+                entryProvider = entryProvider {
                 entry<AppDestination.Home> {
                     DisposableEffect(lifecycle, briefingViewModel) {
                         val observer = LifecycleEventObserver { _, event ->
@@ -935,6 +952,7 @@ fun AgentFlowAppShell(
                         if (activeHostUrl != null) {
                             connectionViewModel.probeActiveHost()
                             connectorsViewModel.load()
+                            settingsViewModel.loadAccountFailover()
                         }
                     }
                     val reachable = (snapshot != null && homeState.errorMessage == null) ||
@@ -965,6 +983,12 @@ fun AgentFlowAppShell(
                         onRegisterBiometric = devicesViewModel::registerBiometricKey,
                         onBack = ::pop,
                         connectorsState = connectorsState,
+                        accountFailoverState = { accountFailoverState },
+                        onLoadAccountFailover = settingsViewModel::loadAccountFailover,
+                        onToggleAccountFailover = settingsViewModel::setAutoSwitchOnLimit,
+                        onMoveBackupAccount = settingsViewModel::moveBackupAccount,
+                        onAddBackupAccount = settingsViewModel::addBackupAccount,
+                        onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
                     )
                 }
                 entry<AppDestination.Reference> { key ->
@@ -1086,6 +1110,32 @@ fun AgentFlowAppShell(
                     )
                 }
             },
+            )
+            activeFailoverToast?.let { toastEvent ->
+                FailoverToastBanner(
+                    event = toastEvent,
+                    onOpenSettings = {
+                        settingsViewModel.dismissFailoverToast()
+                        push(AppDestination.Settings)
+                    },
+                    onDismiss = settingsViewModel::dismissFailoverToast,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(16.dp),
+                )
+            }
+        }
+    }
+
+    activeLimitNotice?.let { limitNotice ->
+        LimitNoticeDialog(
+            notice = limitNotice,
+            onEnableAutoSwitch = { settingsViewModel.enableAutoSwitchFromLimitNotice(limitNotice) },
+            onOpenSettings = {
+                settingsViewModel.dismissLimitNotice()
+                push(AppDestination.Settings)
+            },
+            onDismiss = settingsViewModel::dismissLimitNotice,
         )
     }
 

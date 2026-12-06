@@ -399,10 +399,49 @@ data class RoleSessionsDto(
 )
 
 @Serializable
+data class ProviderAccountFailoverPolicyDto(
+    val autoSwitchOnLimit: Boolean = false,
+    val backupAccountIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class ProvidersSettingsDto(
+    val accountFailover: Map<String, ProviderAccountFailoverPolicyDto> = emptyMap(),
+)
+
+@Serializable
+data class DeskSettingsDto(
+    val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
+)
+
+@Serializable
+data class ProviderAccountDetailDto(
+    val id: String = "",
+    val providerKind: String = "",
+    val label: String = "",
+    val authMode: String = "subscription_cli",
+    val enabled: Boolean = true,
+    val priority: Int = 0,
+    val archivedAt: String? = null,
+)
+
+@Serializable
+data class ProviderAccountEnvelopeDto(
+    val id: String = "",
+    val account: ProviderAccountDetailDto = ProviderAccountDetailDto(),
+)
+
+@Serializable
+data class ProviderAccountsResponseDto(
+    val accounts: List<ProviderAccountEnvelopeDto> = emptyList(),
+)
+
+@Serializable
 data class SnapshotResponseDto(
     val seq: Long = 0L,
     val serverVersion: String = "",
     val generatedAt: String = "",
+    val settings: DeskSettingsDto? = null,
     val projects: List<ProjectDto> = emptyList(),
     val sessions: List<SessionDto> = emptyList(),
     val inbox: List<InboxItemDto> = emptyList(),

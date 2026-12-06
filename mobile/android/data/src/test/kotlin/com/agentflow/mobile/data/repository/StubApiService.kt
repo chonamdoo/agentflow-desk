@@ -89,9 +89,11 @@ import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
 import com.agentflow.mobile.core.network.dto.BotSkillHealthSummaryDto
 import com.agentflow.mobile.core.network.dto.CreateOncallReproPlanRequestDto
+import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.HillClimbRunsResponseDto
 import com.agentflow.mobile.core.network.dto.OncallReproPlanEnvelopeDto
 import com.agentflow.mobile.core.network.dto.OncallReproRunsResponseDto
+import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
 import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
@@ -200,6 +202,9 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getOncallReproRuns(limit: Int): Response<OncallReproRunsResponseDto> = unused()
     override suspend fun createOncallReproPlan(request: CreateOncallReproPlanRequestDto): Response<OncallReproPlanEnvelopeDto> = unused()
     override suspend fun getHillClimbRuns(limit: Int): Response<HillClimbRunsResponseDto> = unused()
+    override suspend fun getSettings(): Response<DeskSettingsDto> = unused()
+    override suspend fun patchSettings(body: JsonObject): Response<DeskSettingsDto> = unused()
+    override suspend fun getProviderAccounts(): Response<ProviderAccountsResponseDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

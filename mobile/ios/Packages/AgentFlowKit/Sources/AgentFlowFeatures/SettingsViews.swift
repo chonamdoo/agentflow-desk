@@ -10,6 +10,7 @@ import LocalAuthentication
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let connection: ConnectionStore
+    private let accountFailover: AccountFailoverStore?
     private let mcpInstalls: [McpInstallSummary]
     private let connectors: [ConnectorHealthSummary]
     private let connectorsError: String?
@@ -33,6 +34,7 @@ public struct SettingsView: View {
 
     public init(
         connection: ConnectionStore,
+        accountFailover: AccountFailoverStore? = nil,
         mcpInstalls: [McpInstallSummary] = [],
         connectors: [ConnectorHealthSummary] = [],
         connectorsError: String? = nil,
@@ -46,6 +48,7 @@ public struct SettingsView: View {
         onPair: @escaping () -> Void
     ) {
         self.connection = connection
+        self.accountFailover = accountFailover
         self.mcpInstalls = mcpInstalls
         self.connectors = connectors
         self.connectorsError = connectorsError
@@ -135,6 +138,10 @@ public struct SettingsView: View {
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 } else {
                     EmptyStateCard(title: "연결된 Desk가 없습니다", detail: "기기를 연결하면 호스트와 권한이 여기에 나옵니다.", actionTitle: "기기 연결", action: onPair)
+                }
+
+                if state.activeProfile != nil, let accountFailover {
+                    AccountFailoverSettingsContainer(store: accountFailover)
                 }
 
                 SectionHeading(text: "보기")
