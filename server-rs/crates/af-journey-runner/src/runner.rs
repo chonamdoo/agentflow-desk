@@ -665,7 +665,8 @@ pub async fn run_journey_t0(
     if !spec.tiers.contains(&JourneyTier::T0Fake) {
         return Err(format!("journey '{}' does not support T0_fake", spec.id));
     }
-    let sites = LocalSitesHarness::start(&spec.fixtures.local_sites).await?;
+    let sites =
+        LocalSitesHarness::start(&spec.fixtures.local_sites, paths.fixtures_dir.clone()).await?;
     let mut sb =
         OutOfProcessSandbox::start(build_cfg(spec.id.to_ascii_lowercase(), Some(spec), paths))
             .await?;
@@ -988,7 +989,7 @@ pub async fn serve_for_l2(
     exit_with_stdin: bool,
 ) -> Result<(), String> {
     let kinds = spec.map_or_else(|| ALL_SITES.to_vec(), |s| s.fixtures.local_sites.clone());
-    let sites = LocalSitesHarness::start(&kinds).await?;
+    let sites = LocalSitesHarness::start(&kinds, paths.fixtures_dir.clone()).await?;
     let sb = OutOfProcessSandbox::start(build_cfg("serve-l2".into(), spec, paths)).await?;
     let repos: BTreeMap<_, _> = sb
         .repos

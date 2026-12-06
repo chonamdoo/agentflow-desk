@@ -50,6 +50,7 @@ pub struct RunnerPaths {
     pub server_bin: PathBuf,
     pub runner_bin: PathBuf,
     pub migrations_dir: PathBuf,
+    pub fixtures_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -626,7 +627,8 @@ impl OutOfProcessSandbox {
             let gh_sh = format!("#!/bin/sh\nexec {rq} fake-gh --state-dir {sq} -- \"$@\"\n");
             write_mode(&gh_bin, gh_sh.as_bytes(), Some(0o755))?;
         }
-        let staged_skills = stage_skill_fixtures(&root, &cfg.stage_skills)?;
+        let staged_skills =
+            stage_skill_fixtures(cfg.paths.fixtures_dir.as_deref(), &root, &cfg.stage_skills)?;
         let tok_file = root.join("install-token");
         write_mode(
             &tok_file,
@@ -1164,15 +1166,82 @@ fn stage_skill_fixtures_from(
 }
 
 fn stage_skill_fixtures(
+    fixtures_dir: Option<&Path>,
     root: &Path,
     specs: &[StageSkillFixture],
 ) -> Result<BTreeMap<String, StagedSkillInfo>, String> {
     if specs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let repo_root = find_repo_root().ok_or("repo root not found for stageSkills")?;
-    let fixtures_root = repo_root.join("tests/journeys/fixtures");
-    stage_skill_fixtures_from(&fixtures_root, root, specs)
+    let fixtures_root = fixtures_dir.ok_or("fixtures_dir not configured for stageSkills")?;
+    if !fixtures_root.is_dir() {
+        return Err(format!(
+            "missing fixtures_dir for stageSkills '{}'",
+            fixtures_root.display()
+        ));
+    }
+    stage_skill_fixtures_from(fixtures_root, root, specs)
+}
+
+fn selected_journey_dir(selected: &Path) -> &Path {
+    if selected.is_file()
+        || selected
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".journey.json"))
+    {
+        match selected.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    } else {
+        selected
+    }
+}
+
+fn is_journey_tree_root(dir: &Path) -> bool {
+    dir.file_name().and_then(|n| n.to_str()) == Some("journeys")
+        || dir.join("schema/journey.v1.schema.json").is_file()
+        || dir.join("TEMPLATE.journey.json").is_file()
+}
+
+fn resolve_journey_root(selected: &Path) -> Option<PathBuf> {
+    let base = selected_journey_dir(selected);
+    if is_journey_tree_root(base) {
+        return Some(base.to_path_buf());
+    }
+    for anc in base.ancestors().skip(1) {
+        if anc.as_os_str().is_empty()
+            || anc.parent().is_none()
+            || anc.join(".git").exists()
+            || anc.join("Cargo.toml").exists()
+        {
+            break;
+        }
+        if is_journey_tree_root(anc) {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+pub fn resolve_fixtures_dir_for_journey_path(selected: &Path) -> PathBuf {
+    let base = selected_journey_dir(selected);
+    let direct = base.join("fixtures");
+    if direct.is_dir() {
+        return direct;
+    }
+    if let Some(root) = resolve_journey_root(selected) {
+        return root.join("fixtures");
+    }
+    direct
+}
+
+pub fn resolve_schema_path_for_journey_path(selected: &Path) -> Option<PathBuf> {
+    let root = resolve_journey_root(selected)
+        .unwrap_or_else(|| selected_journey_dir(selected).to_path_buf());
+    let schema = root.join("schema/journey.v1.schema.json");
+    schema.is_file().then_some(schema)
 }
 
 pub fn find_repo_root() -> Option<PathBuf> {
@@ -1223,6 +1292,7 @@ pub fn resolve_default_paths(
         server_bin,
         runner_bin,
         migrations_dir,
+        fixtures_dir: None,
     })
 }
 
@@ -1340,7 +1410,12 @@ mod tests {
             source: "synthetic-draft-writer-skill".into(),
             bot_id: Some("u6-bot".into()),
         }];
-        let staged = stage_skill_fixtures(&root, &specs).expect("stage");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("repo root")
+            .join("tests/journeys/fixtures");
+        let staged = stage_skill_fixtures(Some(&fixtures), &root, &specs).expect("stage");
         let info = staged.get("blog-draft").expect("blog-draft");
         assert_eq!(info.tree_sha256.len(), 64);
         assert!(
@@ -1350,6 +1425,64 @@ mod tests {
         );
         assert!(info.dir.join("SKILL.md").is_file());
         assert!(info.dir.join("scripts/format-draft.sh").is_file());
+
+        assert!(stage_skill_fixtures(None, &root, &specs).is_err());
+        assert!(stage_skill_fixtures(Some(&root.join("missing-fixtures")), &root, &specs).is_err());
+        assert!(
+            stage_skill_fixtures(None, &root, &[])
+                .expect("empty")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_fixtures_and_schema_anchor_strictly_without_parent_bleed() {
+        let base = std::env::temp_dir().join(format!("af-anchor-test-{}", std::process::id()));
+        let _guard = TempRootGuard(base.clone());
+        let with_fix = base.join("with-fix/tests/journeys");
+        let no_fix = base.join("no-fix/tests/journeys");
+        let bare = base.join("no-fix/bare-dir");
+        fs::create_dir_all(with_fix.join("fixtures/research-pages")).expect("wf");
+        fs::create_dir_all(with_fix.join("usecase")).expect("wu");
+        fs::create_dir_all(with_fix.join("schema")).expect("ws");
+        fs::write(with_fix.join("schema/journey.v1.schema.json"), "{}").expect("sc");
+        fs::write(with_fix.join("usecase/u04.journey.json"), "{}").expect("u4");
+
+        fs::create_dir_all(base.join("no-fix/fixtures")).expect("parent fix");
+        fs::create_dir_all(no_fix.join("usecase")).expect("nu");
+        fs::write(no_fix.join("usecase/u04.journey.json"), "{}").expect("nu4");
+        fs::create_dir_all(&bare).expect("bare");
+        fs::write(bare.join("u01.journey.json"), "{}").expect("bu1");
+
+        assert_eq!(
+            resolve_fixtures_dir_for_journey_path(&with_fix),
+            with_fix.join("fixtures")
+        );
+        assert_eq!(
+            resolve_fixtures_dir_for_journey_path(&with_fix.join("usecase")),
+            with_fix.join("fixtures")
+        );
+        assert_eq!(
+            resolve_fixtures_dir_for_journey_path(&with_fix.join("usecase/u04.journey.json")),
+            with_fix.join("fixtures")
+        );
+        assert_eq!(
+            resolve_schema_path_for_journey_path(&with_fix.join("usecase")),
+            Some(with_fix.join("schema/journey.v1.schema.json"))
+        );
+
+        let no_fix_resolved = resolve_fixtures_dir_for_journey_path(&no_fix);
+        assert_eq!(no_fix_resolved, no_fix.join("fixtures"));
+        assert!(!no_fix_resolved.exists());
+
+        let no_fix_sub = resolve_fixtures_dir_for_journey_path(&no_fix.join("usecase"));
+        assert_eq!(no_fix_sub, no_fix.join("fixtures"));
+        assert!(!no_fix_sub.exists());
+
+        let bare_resolved = resolve_fixtures_dir_for_journey_path(&bare);
+        assert_eq!(bare_resolved, bare.join("fixtures"));
+        assert!(!bare_resolved.exists());
+        assert_eq!(resolve_schema_path_for_journey_path(&bare), None);
     }
 
     #[test]

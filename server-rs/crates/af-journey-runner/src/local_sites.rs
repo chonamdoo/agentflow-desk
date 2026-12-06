@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
@@ -37,9 +38,13 @@ fn lock(st: &Mutex<FakeSitesState>) -> MutexGuard<'_, FakeSitesState> {
 }
 
 impl LocalSitesHarness {
-    pub async fn start(kinds: &[LocalSiteKind]) -> Result<Self, String> {
+    pub async fn start(
+        kinds: &[LocalSiteKind],
+        fixtures_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let state = Arc::new(Mutex::new(FakeSitesState::default()));
         let (shutdown_tx, _) = watch::channel(false);
+        let fixtures = Arc::new(fixtures_dir);
         let mut urls = BTreeMap::new();
         for kind in kinds.iter().copied().collect::<BTreeSet<_>>() {
             let l = TcpListener::bind("127.0.0.1:0")
@@ -55,7 +60,11 @@ impl LocalSitesHarness {
                 LocalResearchFixtures => "research",
             };
             urls.insert(key.into(), format!("http://127.0.0.1:{}", addr.port()));
-            let (st, mut stop) = (Arc::clone(&state), shutdown_tx.subscribe());
+            let (st, mut stop, fdir) = (
+                Arc::clone(&state),
+                shutdown_tx.subscribe(),
+                Arc::clone(&fixtures),
+            );
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -63,10 +72,12 @@ impl LocalSitesHarness {
                         acc = l.accept() => {
                             let Ok((stream, _)) = acc else { break; };
                             let s = Arc::clone(&st);
+                            let fd = Arc::clone(&fdir);
                             tokio::spawn(async move {
                                 let svc = service_fn(move |r| {
                                     let s = Arc::clone(&s);
-                                    async move { Ok::<_, Infallible>(handle(kind, r, s).await) }
+                                    let fd = Arc::clone(&fd);
+                                    async move { Ok::<_, Infallible>(handle(kind, r, s, fd.as_deref()).await) }
                                 });
                                 let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
                             });
@@ -143,21 +154,83 @@ async fn body_json(req: Request<Incoming>) -> Value {
     serde_json::from_slice(&b).unwrap_or_else(|_| json!({}))
 }
 
-fn research_page(name: &str, fallback: &str) -> Result<String, String> {
-    match crate::sandbox::find_repo_root() {
-        Some(root) => {
-            let path = root
-                .join("tests/journeys/fixtures/research-pages")
-                .join(name);
-            std::fs::read_to_string(&path)
-                .map_err(|e| format!("missing research fixture '{}': {e}", path.display()))
-        }
-        None => Ok(fallback.to_string()),
-    }
+fn is_single_normal_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
 }
 
-fn research_resp(name: &str, fallback: &str) -> Response<Full<Bytes>> {
-    match research_page(name, fallback) {
+fn research_page(fixtures_dir: Option<&Path>, name: &str) -> Result<String, String> {
+    if !is_single_normal_filename(name) {
+        return Err(format!("invalid research fixture name '{name}'"));
+    }
+    let root = fixtures_dir.ok_or_else(|| "research fixtures_dir not configured".to_string())?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("missing research fixtures dir '{}': {e}", root.display()))?;
+    let pages_dir = canon_root.join("research-pages");
+    let pages_meta = std::fs::symlink_metadata(&pages_dir).map_err(|e| {
+        format!(
+            "missing research fixture dir '{}': {e}",
+            pages_dir.display()
+        )
+    })?;
+    if pages_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink research fixture blocked '{}'",
+            pages_dir.display()
+        ));
+    }
+    if !pages_meta.file_type().is_dir() {
+        return Err(format!(
+            "research fixture dir is not a directory '{}'",
+            pages_dir.display()
+        ));
+    }
+    let canon_pages = std::fs::canonicalize(&pages_dir).map_err(|e| {
+        format!(
+            "missing research fixture dir '{}': {e}",
+            pages_dir.display()
+        )
+    })?;
+    if !canon_pages.starts_with(&canon_root) {
+        return Err(format!(
+            "research fixture escapes root '{}'",
+            pages_dir.display()
+        ));
+    }
+    let path = canon_pages.join(name);
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("missing research fixture '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink research fixture blocked '{}'",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "research fixture is not a file '{}'",
+            path.display()
+        ));
+    }
+    let canon_file = std::fs::canonicalize(&path)
+        .map_err(|e| format!("missing research fixture '{}': {e}", path.display()))?;
+    if !canon_file.starts_with(&canon_pages) {
+        return Err(format!(
+            "research fixture escapes root '{}'",
+            path.display()
+        ));
+    }
+    std::fs::read_to_string(&canon_file)
+        .map_err(|e| format!("missing research fixture '{}': {e}", canon_file.display()))
+}
+
+fn research_resp(fixtures_dir: Option<&Path>, name: &str) -> Response<Full<Bytes>> {
+    match research_page(fixtures_dir, name) {
         Ok(html) => resp(S::OK, "text/html", html),
         Err(err) => resp(S::INTERNAL_SERVER_ERROR, "text/plain", err),
     }
@@ -167,6 +240,7 @@ async fn handle(
     k: LocalSiteKind,
     req: Request<Incoming>,
     st: Arc<Mutex<FakeSitesState>>,
+    fixtures_dir: Option<&Path>,
 ) -> Response<Full<Bytes>> {
     let (m, path) = (req.method().clone(), req.uri().path().to_string());
     match (k, m, path.as_str()) {
@@ -255,14 +329,108 @@ async fn handle(
             )
         }
         (LocalResearchFixtures, M::GET, "/page-1" | "/page-1.html") => {
-            research_resp("page-1.html", "<html><p>FACT-ALPHA-101</p></html>")
+            research_resp(fixtures_dir, "page-1.html")
         }
         (LocalResearchFixtures, M::GET, "/page-2" | "/page-2.html") => {
-            research_resp("page-2.html", "<html><p>FACT-BETA-202</p></html>")
+            research_resp(fixtures_dir, "page-2.html")
         }
         (LocalResearchFixtures, M::GET, "/page-3" | "/page-3.html") => {
-            research_resp("page-3.html", "<html><p>FACT-GAMMA-303</p></html>")
+            research_resp(fixtures_dir, "page-3.html")
         }
         _ => jresp(S::NOT_FOUND, &json!({"error":"not_found"})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::sandbox::loopback_http;
+
+    #[tokio::test]
+    async fn research_fixtures_require_anchored_dir_and_reject_missing_or_symlink_escape() {
+        let none_sites = LocalSitesHarness::start(&[LocalResearchFixtures], None)
+            .await
+            .expect("none harness");
+        let base_none = &none_sites.urls["research"];
+        for p in ["/page-1", "/page-2", "/page-3"] {
+            let (st, body) = loopback_http(M::GET, &format!("{base_none}{p}"), None, None)
+                .await
+                .expect("http none");
+            assert_eq!(st, S::INTERNAL_SERVER_ERROR);
+            let raw = body["raw"].as_str().unwrap_or("");
+            assert!(!raw.contains("FACT-"));
+        }
+        none_sites.shutdown();
+
+        let tmp = std::env::temp_dir().join(format!("af-local-sites-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let missing = tmp.join("does-not-exist");
+        let missing_sites = LocalSitesHarness::start(&[LocalResearchFixtures], Some(missing))
+            .await
+            .expect("missing harness");
+        let (st_miss, body_miss) = loopback_http(
+            M::GET,
+            &format!("{}/page-1", missing_sites.urls["research"]),
+            None,
+            None,
+        )
+        .await
+        .expect("http miss");
+        assert_eq!(st_miss, S::INTERNAL_SERVER_ERROR);
+        assert!(!body_miss["raw"].as_str().unwrap_or("").contains("FACT-"));
+        missing_sites.shutdown();
+
+        let fixtures = tmp.join("fixtures");
+        let pages = fixtures.join("research-pages");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&pages).expect("pages");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.html"), "<html>OUTSIDE-SECRET</html>").expect("out");
+        fs::write(pages.join("page-2.html"), "<html>CUSTOM-BETA</html>").expect("p2");
+        symlink(outside.join("secret.html"), pages.join("page-1.html")).expect("sym file");
+
+        let sites = LocalSitesHarness::start(&[LocalResearchFixtures], Some(fixtures.clone()))
+            .await
+            .expect("fixtures harness");
+        let u = &sites.urls["research"];
+        let (st1, b1) = loopback_http(M::GET, &format!("{u}/page-1"), None, None)
+            .await
+            .expect("p1");
+        assert_eq!(st1, S::INTERNAL_SERVER_ERROR);
+        assert!(!b1["raw"].as_str().unwrap_or("").contains("OUTSIDE-SECRET"));
+        let (st2, b2) = loopback_http(M::GET, &format!("{u}/page-2"), None, None)
+            .await
+            .expect("p2");
+        assert_eq!(st2, S::OK);
+        assert!(b2["raw"].as_str().unwrap_or("").contains("CUSTOM-BETA"));
+        let (st3, _) = loopback_http(M::GET, &format!("{u}/page-3"), None, None)
+            .await
+            .expect("p3");
+        assert_eq!(st3, S::INTERNAL_SERVER_ERROR);
+        sites.shutdown();
+
+        fs::remove_dir_all(&pages).expect("rm pages");
+        symlink(&outside, &pages).expect("sym dir");
+        let sym_dir_sites = LocalSitesHarness::start(&[LocalResearchFixtures], Some(fixtures))
+            .await
+            .expect("sym dir harness");
+        let (st_dir, _) = loopback_http(
+            M::GET,
+            &format!("{}/page-1", sym_dir_sites.urls["research"]),
+            None,
+            None,
+        )
+        .await
+        .expect("sym dir req");
+        assert_eq!(st_dir, S::INTERNAL_SERVER_ERROR);
+        sym_dir_sites.shutdown();
+
+        assert!(research_page(None, "page-1.html").is_err());
+        assert!(research_page(Some(&tmp), "../outside/secret.html").is_err());
+        assert!(research_page(Some(&tmp), "sub/page-1.html").is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
