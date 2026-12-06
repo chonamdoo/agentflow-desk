@@ -48,7 +48,10 @@ pub fn spoofed_flag(text: &str) -> Option<String> {
 
 pub fn or_pattern_match_arm_block(routing: BotRouting, text: &str) -> Option<String> {
     match routing {
-        BotRouting::DeskMcpTools | BotRouting::ResponseTags => parse_subagent_plan(text),
+        BotRouting::DeskMcpTools | BotRouting::ResponseTags => {
+            let res = parse_subagent_plan(text);
+            res
+        }
     }
 }
 
