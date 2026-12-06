@@ -15,7 +15,7 @@
 - 에이전트(봇, 그룹 룸, 데스크 코어)가 사용자에게 선택지를 제시하는 결정 카드에 옵션별 `impact`·`pros`·`cons`(각 주장에 `evidence[]`), 카드 수준 `unverified[]`(`[미확인]` 목록)와 `recommendation { optionId, reason, evidence[] }`를 싣는다.
 - 근거는 4종이다: `file_line`, `command_output`, `measured_value`, `link`.
 - 호스트(결정적 Rust 코드)는 근거 없는 주장을 `unverified[]`로 강제 이동하고, 근거 없는 추천과 옵션 불일치 추천을 제거한다.
-- 호스트는 `dc1` 단계에서 근거의 **형식**만 검증한다(`dc2`에서 `file:line`·명령의 결정적 해석 검증 `evidenceCheck`가 추가된다). 렌더러는 근거에 "검증됨"·"확신"·"정답" 계열 표현을 쓰지 않는다.
+- 호스트는 `dc1` 단계에서 근거의 **형식**만 순수 검증(IO 0건)한다. `dc2` 단계에서는 Class B 모듈이 `file_line`의 읽기 전용 존재·줄 범위 확인(`evidenceCheck`)을 추가하며, 에이전트 명령은 절대 실행하지 않고 외부 URL도 조회하지 않는다. 렌더러는 근거에 "검증됨"·"확신"·"정답" 계열 표현을 쓰지 않는다.
 - 모든 신규 필드는 선택적(`#[serde(default)]`)이다. 신규 필드가 없는 구 카드는 저장 바이트와 렌더가 오늘과 같다.
 - GPUI `rustfmt` / Stage 2 블로커는 실측 결과(`genui_view.rs` 10건, `bots_pane.rs` 1건)를 바탕으로 **안 A-1**(`dc1-genui-fmt` 선행 PR + 신규 클린 모듈 `evidence_decision_card.rs`, `bots_pane.rs` 미수정)이 2026-12-06 승인됐다(§6.7).
 - 삼각검증(`dc2`)은 **안 (A)**(호스트 실행, 고위험 액션 자동·나머지 수동 버튼, 단일 구독 기본 `off`, Class B 격리 모듈, 선택 필드 `triangulation`)이 2026-12-06 승인됐다(§13).
@@ -38,7 +38,7 @@
 
 - **`af` 코어 사람 대기 질문**: `waiting.kind == "human"`(`design/SPEC/CONTRACTS.md:1124`). `af` 코어 저장소는 읽기 전용이므로 변경하지 않는다.
 - **TypeScript·모바일**: 전역 영구 제약(Rust-only)에 따라 `app/apps/web`, `app/packages/contracts`, `mobile/android`, `mobile/ios`의 코드 변경과 신규 필드 렌더링은 범위 밖이다(follow-up / retirement-gap으로 기록). 이들 클라이언트는 신규 필드를 무시하고 오늘과 같이 렌더한다(§3.3).
-- **`dc1` 단계의 근거 진위 실행 검증**: `dc1` 호스트는 파일 존재·명령 재실행·외부 URL 조회를 하지 않고 형식만 검증한다. (`file:line`·명령의 결정적 해석 검증 `evidenceCheck`는 Class B 모듈 `dc2`에서 수행한다, §13.)
+- **`dc1` 단계의 근거 진위 실행 검증 및 명령 실행/URL 조회 영구 금지**: `dc1` 호스트는 파일 존재·명령 실행·외부 URL 조회를 하지 않고 순수 형식만 검증한다. `dc2` Class B 모듈의 `evidenceCheck`도 등록 저장소 루트 안 `file_line`의 읽기 전용 존재·줄 수 확인만 수행하며, 에이전트 명령 실행과 외부 URL 조회는 `dc1`·`dc2` 모두 영구 금지한다(§13.2.2).
 - **`bots_pane.rs` 변경**: 승인된 안 A-1에 따라 1차 `dc1-gpui`에서 `bots_pane.rs`를 수정하지 않는다. 근거 링크 직접 열기(`room_link_handler`, `bots_pane.rs:10808`)와 서버 `bot_genui` `on_select_choice`(`bots_pane.rs:9803`) 배선은 후속 과제로 둔다.
 - **본 PR**: Rust 구현과 `design/SPEC/CONTRACTS.md` 실제 편집을 하지 않는다. §9는 diff 초안이다.
 
@@ -65,7 +65,7 @@
 | 워크스페이스 분리 | `experiments/desk-gpui`는 독립 Cargo 워크스페이스이며 `desk-protocol`은 `server-rs`·`af_redact`에 의존하지 않음 | `experiments/desk-gpui/Cargo.toml`, `crates/desk-protocol/Cargo.toml` |
 | 프롬프트 언어 | `ROOM_RESPONSE_GUIDANCE`, `RESPONSE_GUIDANCE`, PM/Orchestrator 프롬프트 모두 영어 지침 + 한국어 응답 유도 | `room_runner.rs:49`, `bot_chat_runner.rs:155`, `session_runner.rs:537-576` |
 | GPUI 토큰·갤러리 | `design_tokens.rs` 부재(`b3cdf1d0c` 삭제), `theme.rs`가 유일 정본; `genui_view.rs`는 `unregistered-sources.txt:23`에 등재; `unregistered-sources.txt`는 shrink-only | `theme.rs:202-990`, `gallery/unregistered-sources.txt:23`, `af-adr-lint/src/rules/gallery_pending.rs:4-79` |
-| `usage_limits` / Class B | `GET /api/usage/limits` → `db.usage_limits()` (`rate_limit_windows.used_percent`); `CLASS_B_OFF_ENV = "AFDESK_B_OFF"` | `features/read_api/usage.rs:148-154`, `af-desk-db/src/read.rs:2071-2112`, `models.rs:484-505`, `desk-protocol/src/usage.rs:808-810`, `oncall_repro_switch.rs:1` |
+| `usage_limits` / Class B / 프로바이더 능력 | `GET /api/usage/limits` → `db.usage_limits()` (`rate_limit_windows.used_percent`, `stale`); `db.list_provider_accounts()` (`archived_at IS NULL`, `priority ASC, created_at ASC`); `CLASS_B_OFF_ENV = "AFDESK_B_OFF"`; `agy`(`DeskMcpTools`, `text_only_one_shot: false`), `codex`(`ResponseTags`, `text_only_one_shot: false`), `claude`(`ResponseTags`, `text_only_one_shot: true`) | `features/read_api/usage.rs:148-154`, `af-desk-db/src/read.rs:2071-2148`, `models.rs:484-505`, `af-desk-db/src/write.rs:634-651`, `desk-protocol/src/usage.rs:808-810`, `oncall_repro_switch.rs:1`, `providers/{agy.rs:100-104,codex.rs:184-188,claude.rs:821-825}`, `qa_summary_turn.rs:136-138,156-173` |
 
 ## 2. JSON 형태
 
@@ -423,7 +423,7 @@ pub struct CardEvidence {
 - 신규 디렉터리 `server-rs/crates/af-desk-db/migrations/<타임스탬프>_room_owner_card_evidence/migration.sql`
 - 내용: `ALTER TABLE p4_room_owner_cards ADD COLUMN evidence_json TEXT;`
 - `server-rs/crates/af-desk-db/src/migrate.rs:698-735`의 `p4_room_owner_cards` 블록에 `add_column_if_missing(conn, &mut card_cols, "p4_room_owner_cards", "evidence_json", "TEXT")?;` 1건을 추가한다.
-- 실시간 이벤트: `create_p4_room_action_proposal_card`(`rooms.rs:2051-2060`)와 `commit_p4_room_bot_turn`(`:2315-2324`) 모두 `insert_owner_card_tx`가 `serialize_owner_card`로 만든 `card`를 그대로 `room.card_created`에 싣으므로 추가 배선 없이 `evidenceJson`이 실시간 전송된다.
+- 실시간 이벤트: `create_p4_room_action_proposal_card`(`rooms.rs:2051-2060`)와 `commit_p4_room_bot_turn`(`:2315-2324`) 모두 `insert_owner_card_tx`가 `serialize_owner_card`로 만든 `card`를 그대로 `room.card_created`에 싣으므로 추가 배선 없이 `evidenceJson`이 실시간 전송된다. (`dc2`의 비동기 사후 갱신 이벤트 `room.card_updated`는 §13.2.3에 정의한다.)
 
 ### 3.3 호환 매트릭스
 
@@ -475,11 +475,20 @@ G2에는 서버 검증 지점이 없다(§1.3). 그래서 정규화 함수가 `d
 
 | 단 | 조건 | R (MCP) | R' (태그) | G1·G2 |
 |---|---|---|---|---|
-| **S (구조)** | 알 수 없는 키, 컨테이너 타입 불일치(`impact`가 배열이 아님 등), 에이전트 배열 개수 초과, 총 바이트 초과, 입력에 호스트 전용 키(`origin`·`code`·`unverifiedOverflow`·`triangulation`) 포함 | `Err(String)` → `isError: true`, 같은 턴 재호출 가능(`agy_routing.rs:1460-1483`) | 카드 폐기(현행 동작, `room_runner.rs:414-417`) | 근거 필드 전부 제거 후 `unverified`에 `{ origin: "host", code: "evidence_rejected" }` 1건 기록. 블록의 나머지는 오늘과 같이 렌더 |
+| **S-코어 (기존 카드 구조)** | `reason`·`options`·`actionKind`·`label`·`optionId`·`params` 및 최상위 비근거 허용 키 위반 | `Err(String)` → `isError: true`, 같은 턴 재호출 가능(`agy_routing.rs:1460-1483`) | 카드 폐기(현행 동작 유지, `room_runner.rs:414-417`) | 기존 GenUI 정책 유지 |
+| **S-근거 (신규 근거 구조)** | 근거 하위 객체의 알 수 없는 키, 컨테이너 타입 불일치(`impact`가 배열이 아님 등), 에이전트 배열 개수 초과(예: `pros` 4개), 총 바이트 초과, 입력에 호스트 전용 키(`origin`·`code`·`unverifiedOverflow`·`triangulation`) 포함 | `Err(String)` → `isError: true`, 같은 턴 재호출 가능(`agy_routing.rs:1460-1483`) | **근거 축소 후 카드 보존 (추천, 아래 표)**: 근거 필드 전부 제거 + `unverified`에 `{ origin: "host", code: "evidence_rejected" }` 1건 기록, 카드 본체(`reason`·`options`)는 유지 | 근거 필드 전부 제거 후 `unverified`에 `{ origin: "host", code: "evidence_rejected" }` 1건 기록. 블록의 나머지는 오늘과 같이 렌더 |
 | **E (근거·의미)** | 근거 항목의 kind별 규칙 위반, 주장에 유효 근거 0개, 추천 근거 0개, 추천 옵션 불일치 | 거부하지 않는다. 항목 제거 또는 이동 후 수락 | 동일 | 동일 |
 
 - D1은 근거 없는 주장을 "호스트가 강제 이동"한다고 정했으므로 E단은 거부가 아니라 이동이다.
-- G 경로에는 관측된 재시도 채널이 없어 S단도 폐기 대신 축소한다.
+- **R'(태그 경로) S-근거 처리 대안 비교**:
+
+| | R'-A: 카드 전체 무음 폐기 | R'-B: 근거 필드 축소 + `evidence_rejected` 기록, 카드 본체 보존 (**추천**) |
+|---|---|---|
+| 영향 범위 | `validate_action_proposal` 단일 모드 | `validate_action_proposal_with_mode(args, EvidenceStrictness::{RejectOnError, ShrinkEvidence})` |
+| 장점 | R과 R'가 동일한 `Err` 분기 | `claude`/`codex` 태그 경로는 재시도 채널이 없어(`room_runner.rs:414-417`) 사소한 근거 개수 초과(예: `pros` 4개)로 사용자의 실행 카드 자체가 사라지는 UX 손실을 막는다. G1·G2와 동일한 축소 규칙을 공유한다 |
+| 단점 | 재시도 없는 태그 경로에서 카드가 조용히 증발한다 | R(MCP, `isError` 재시도 가능)과 R'(재시도 불가) 사이에 S-근거 분기 1개가 생긴다 |
+
+- **추천: R'-B.** MCP `R`만 `isError` 재시도 루프가 있으므로(`ADR-0011:67`) `R`에서는 S-근거를 거부해 같은 턴 수정을 유도하고, 재시도가 없는 `R'`·`G1`·`G2`는 근거만 축소·격리해 카드를 살린다. 코어 필드 오류(S-코어)는 `R'`에서도 기존대로 폐기한다. 이하 §4.3~§8에서 `S단`은 `S-근거`를 뜻한다.
 
 ### 4.3 정규화 알고리즘 (`AgentInput`)
 
@@ -717,7 +726,7 @@ evidence_normalized moved=<n> dropped_evidence=<n> dropped_claims=<n> recommenda
      - `:1085` P1 `.min_h(px(34.0))` → `theme.rs`에 치수 상수(`34.0`, `ADR-0008:76` 허용) 추가(0px 차이)
      - `:1086` P4 `.px_3()` (`12.0px`) → `px(px(space::S3U))` (`theme.rs:208`, 0px 차이)
      - `:1087` P4 `.py_1p5()` (`6.0px`) → `py(px(space::S1_5U))` (`theme.rs:205`, 0px 차이)
-     - `:1090` P4 `.rounded_md()` (`6.0px`, `scan.rs:125`) → `theme.rs`에 6.0 반경 상수 추가(0px 차이, 승인된 픽셀 동일 치환)
+     - `:1090` P4 `.rounded_md()` (`6.0px`, `scan.rs:125`) → `theme.rs`에 6.0 반경 상수 추가(0px 차이, 승인된 픽셀 동일 치환; 단 `theme.rs:271-279,1261`의 `RADIUS_SCALE` 7원소 단언을 깨지 않도록 `radius::legacy` 또는 별도 치수 모듈에 배치)
      - `:1094` P4 `.text_sm()` (`14.0px`, `scan.rs:133`) → `text_size(px(type_scale::BODY))` (`theme.rs:334`, 0px 차이)
   2. `render_room_action_proposal_card_inner` (`genui_view.rs:2454-2465`, 포맷 후 `:2457, :2467`, 2건):
      - `:2454` P1 `.gap(px(10.0))` → `gap(px(space::S2_5U))` (`theme.rs:207`, 0px 차이)
@@ -853,7 +862,7 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
 `(false, _, true)`(`:978`) 문자열 끝에 덧붙인다.
 
 ```text
- Each option may also carry "impact", "pros", and "cons" arrays of {"text":"...","evidence":[...]}, and the proposal may carry "recommendation":{"optionId":"opt-1","reason":"...","evidence":[...]} and "unverified":[{"text":"..."}]. Evidence items are one of {"kind":"file_line","path":"...","line":1}, {"kind":"command_output","command":"...","output":"..."}, {"kind":"measured_value","metric":"...","value":"..."}, {"kind":"link","url":"https://..."}. Do not infer: a claim without evidence is moved to [미확인] by the host. Options without "optionId" are opt-1, opt-2, ... in order. Unknown keys reject the whole proposal.
+ Each option may also carry "impact", "pros", and "cons" arrays of {"text":"...","evidence":[...]}, and the proposal may carry "recommendation":{"optionId":"opt-1","reason":"...","evidence":[...]} and "unverified":[{"text":"..."}]. Evidence items are one of {"kind":"file_line","path":"...","line":1}, {"kind":"command_output","command":"...","output":"..."}, {"kind":"measured_value","metric":"...","value":"..."}, {"kind":"link","url":"https://..."}. Do not infer: a claim without evidence is moved to [미확인] by the host. Options without "optionId" are opt-1, opt-2, ... in order. Unknown keys or oversize evidence arrays strip the evidence fields to [미확인] (unknown top-level keys still reject the proposal).
 ```
 
 `ROOM_RESPONSE_GUIDANCE`(`room_runner.rs:49`)에는 이미 외부 사실의 근거 확보와 미확인 항목 명시가 있다. 끝에 한 문장만 덧붙인다.
@@ -918,7 +927,8 @@ When you ask the user to choose between options, structure the message per optio
 | S18 | 필드 상한 안에서 `options_json` > 32 KiB | `Err` | N7 바이트 검사 |
 | S19 | 신규 필드 없는 기존 입력 | `options_json`이 고정 골든 문자열과 바이트 일치, `evidence_json`은 `None` | `skip_serializing_if`, `CardEvidence`의 `None` 반환 |
 | S20 | `FORBIDDEN_TITLE_PHRASES` 문구를 넣은 주장 | 주장이 `pros`에도 `unverified`에도 없음 | N2 금지 문구 제거 |
-| S21 | S01 입력을 태그 경로 `parse_room_response`로 | S01과 같은 결과 | 두 경로의 같은 함수 사용 |
+| S21 | S01 입력을 태그 경로 `parse_room_response`로 | S01과 같은 결과 | 두 경로의 같은 정규화 로직 사용 |
+| S21b | S16(`pros` 4개) 또는 근거 내 알 수 없는 키 입력을 태그 경로 `parse_room_response`로 | 카드 본체 유지, 근거 필드 전부 제거 + `unverified`에 `evidence_rejected` 1건 (단, S-코어 오류는 여전히 `None` 폐기) | R'-B 축소 분기 (`EvidenceStrictness::ShrinkEvidence`) |
 | S22 | MCP `call_tool`에 S01 입력 | `isError`가 아님, 요약 줄에 `moved=1` | E단 비거부, 요약 출력 |
 | S23 | MCP `call_tool`에 S13 입력 | `isError: true`, 결정 슬롯 비어 있음 | S단 거부 |
 | S24 | 도구 정의 JSON 전체 순회 | 모든 중첩 객체 스키마에 `additionalProperties: false`, `oneOf`/`anyOf`/`allOf`/`if`/`$ref` 키 0건 | 각 스키마의 `additionalProperties`, 평평한 구조 |
@@ -971,6 +981,9 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 - 매트릭스: `DEFAULT_VIEWPORTS` 5종(`900x640`, `1024x700`, `1120x720`, `1280x800`, `1440x900`) × `DEFAULT_THEMES` 2종(`Dark`, `Light`).
 - 판정: `L01 window-overflow`, `L02 text-crush`, `L03 text-clipped` 위반 0건(`gallery/rules.rs:13-28`, `TOLERANCE = 0.5`).
 - 픽스처는 `sources: &["genui_view.rs", "evidence_decision_card.rs"]`를 등록하고 `gallery/unregistered-sources.txt:23`의 `genui_view.rs` 줄을 제거한다(`gallery_pending.rs:67-76` shrink-only 규칙 준수; 신규 파일 `evidence_decision_card.rs`는 `unregistered-sources.txt`에 절대 추가하지 않는다).
+- **구현 착수 전 결정 게이트 (`AGENTS.md` §3, 멈추고 묻기):**
+  - 순서 1(`dc1-server-protocol`)은 §9.4의 미승인 세부 항목인 **Q1(S2 `evidence_json`/`evidenceJson` 저장·와이어 필드)**, **Q3(근거 미제시 룸 카드 표시)**, **Q5(§5 수치 상한)**, **Q7(`impact` 강제 이동 여부)** 확정에 게이트된다. 구현자는 착수 전 해당 결정을 `/tmp/af-handover/decisions/`로 확인받아 확정하고(필요 시 §9 `CONTRACTS.md` §26.8 diff에 반영한 뒤) 코딩을 시작한다.
+  - 순서 4(`dc2-server-protocol`)는 §13.2.1의 **`agy` 2차 확인자 경로**(안 (a) `submit_triangulation_vote` MCP 도구 추가 및 `ADR-0011` 도구 표 개정 vs 안 (b) `agy` 확인자 제외) 확정에 게이트된다.
 - 수락 명령: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --locked -p desk-protocol -p desk-gpui`, `--features gallery`, `sh tools/gallery-gate.sh --only '*'`.
 
 | ID | 점검 | 끄면 실패하는 장치 |
@@ -1036,7 +1049,7 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 +4. 카드 수준 추천은 `recommendation { optionId, reason, evidence[] }`다.
 +5. 추론 금지. 유효한 근거가 없는 주장은 호스트가 `unverified`로 옮긴다. 옮긴 항목은 `origin: "host"`다. `origin`과 `triangulation`은 호스트만 쓴다.
 +6. `optionId`가 옵션과 맞지 않거나 근거가 없는 추천은 호스트가 제거하고 그 사유를 `unverified`로 옮긴다. 호스트는 추천을 만들어 내지 않는다.
-+7. 선택 필드 `triangulation`(Class B, `ADR-0002` §2.3)은 호스트 교차 확인 결과를 담는다. 두 번째 판정에는 제안자의 `recommendation`을 넘기지 않고, `split` 시 3차 투표 없이 사용자에게 넘기며, `abstain`은 `"교차 확인 실패"`로 표시하고 합의로 세지 않는다. UI는 `"확신"`·`"정답"`을 쓰지 않고 `"합의"`·`"갈림"`·`"교차 확인 실패"`와 독립성 표기(`same_provider`는 `"같은 프로바이더 확인"`)만 표시한다.
++7. 선택 필드 `triangulation`(Class B, `ADR-0002` §2.3)은 호스트 교차 확인 결과를 담는다. 2차 판정 턴은 §26.7(소유자 전용, 자동 계정 전환 금지, `agy`는 도구 없는 텍스트 해석 금지)을 따른다. 2차 판정에는 제안자의 `recommendation`과 `field: "recommendation"` 미확인 항목을 넘기지 않고, `split` 시 3차 투표 없이 사용자에게 넘기며, `abstain`은 `"교차 확인 실패"`로 표시하고 합의로 세지 않는다. `evidenceCheck`는 등록 저장소 루트 안 `file_line`의 읽기 전용 확인만 수행하며 명령 실행·외부 URL 조회를 금지한다. UI는 `"확신"`·`"정답"`을 쓰지 않고 `"합의"`·`"갈림"`·`"교차 확인 실패"`와 독립성 표기(`same_provider`는 `"같은 프로바이더 확인"`)만 표시한다.
 +8. 에이전트 입력은 닫힌 스키마다(`additionalProperties: false`). 저장·전송 형태의 신규 필드는 모두 선택적이고 `#[serde(default)]`로 읽는다. 신규 필드가 없는 카드는 이전과 같이 저장되고 렌더된다.
 +
 +세부(정규화 순서, 상한, 렌더링, 시험, 삼각검증 트리거·Unship 조건)는 `design/SPEC/notes/evidence-decision-cards.md`에 있다.
@@ -1083,6 +1096,9 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 | 4 | Lane 2 | `dc2-server-protocol` (`af-desk-server`, `desk-protocol`) | `dc1-server-protocol` 병합 후 착수: Class B 삼각검증 모듈(`triangulation.rs`, `AFDESK_B_OFF=1`), 2차 판정기, 트리거·90% 쿼터 가드, `evidenceCheck`, `CardTriangulation` 프로토콜 | T01~T06 (가짜 2차 투표, 유료 호출 0건) |
 | 5 | Lane 1 | `dc2-gpui` (`evidence_decision_card.rs`, `gallery/`) | `dc1-gpui` 병합 후 착수: `합의`·`갈림`·`교차 확인 실패`·`같은 프로바이더 확인`·수동 `"교차 확인"` 버튼·`split` 차이 강조 렌더링 + 갤러리 상태 | T03, T07, G01~G05 |
 
+- **구현 착수 전 결정 게이트 (`AGENTS.md` §3, 멈추고 묻기):**
+  - 순서 1(`dc1-server-protocol`)은 §9.4의 미승인 세부 항목인 **Q1(S2 `evidence_json`/`evidenceJson` 저장·와이어 필드)**, **Q3(근거 미제시 룸 카드 표시)**, **Q5(§5 수치 상한)**, **Q7(`impact` 강제 이동 여부)** 확정에 게이트된다. 구현자는 착수 전 해당 결정을 `/tmp/af-handover/decisions/`로 확인받아 확정하고(필요 시 §9 `CONTRACTS.md` §26.8 diff에 반영한 뒤) 코딩을 시작한다.
+  - 순서 4(`dc2-server-protocol`)는 §13.2.1의 **`agy` 2차 확인자 경로**(안 (a) `submit_triangulation_vote` MCP 도구 추가 및 `ADR-0011` 도구 표 개정 vs 안 (b) `agy` 확인자 제외) 확정에 게이트된다.
 - 수락 명령:
   - 서버/DB: `cargo test --manifest-path server-rs/Cargo.toml --locked -p af-desk-db -p af-desk-server`
   - 프로토콜/GPUI: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --locked -p desk-protocol -p desk-gpui` (및 `--features gallery`), `sh tools/gallery-gate.sh --only '*'`
@@ -1129,30 +1145,80 @@ D1이 세부 값을 정하지 않아 본 문서가 제안한 항목이다. §9 `
 
 ### 13.2 4-꼭짓점 흐름 (Flow)
 
-1. **제안자 카드 (꼭짓점 1):** 에이전트가 `dc1` 형태로 카드를 생성한다. 제안자의 `recommendation`이 첫 번째 투표(`source: "proposer"`)가 된다.
+1. **제안자 카드 (꼭짓점 1):** 에이전트가 `dc1` 형태로 카드를 생성한다. 제안자의 유효한 `recommendation`이 첫 번째 투표(`source: "proposer"`)가 된다.
+   - **제안자 추천 부재 시 처리 (P-B 제거 또는 누락):** 카드에 유효한 `recommendation`이 없어 꼭짓점 1이 비어 있으면 **`auto` 트리거는 발동하지 않는다**(비교할 제안자 투표가 없으므로 `mode`는 구독 수에 따라 `manual` 또는 `off`). 사용자가 수동 `"교차 확인"` 버튼을 누르면 2차 판정기가 독립 의견 1건(`votes.len() == 1`, `proposer` 투표 없음)을 남기되, 비교 대상이 없으므로 `outcome`은 절대 `"agree"`가 될 수 없고 성공 시 `"split"`(단독 참고 의견, 사람 결정 필요), 실패 시 `"abstain"`으로 기록한다.
 2. **독립 확인 (꼭짓점 2):**
    - 호스트가 새 컨텍스트(fresh context)로 같은 질문, 옵션 목록, 근거 묶음(`impact`·`pros`·`cons`·`evidence`)을 보낸다.
-   - **제안자의 `recommendation`은 반드시 제거한다.** 앵커링과 자기 선호 편향을 막기 위함이다(Panickssery 2024, `[미확인: 리포트 인용]`).
+   - **앵커링 차단 필수 제거 목록:** 호스트는 2차 판정기 입력에서 **① 카드 수준 `recommendation`**과 **② `unverified[]` 중 `field == "recommendation"`인 항목 전부**를 반드시 제거한다(§4.5 P-B가 옮긴 제안자 `reason` 문구를 통한 앵커링 유출 방지; Panickssery 2024, `[미확인: 리포트 인용]`).
    - 사용 가능한 구독이 **2개 이상**이면 다른 프로바이더를 호출한다(`independence: "cross_provider"`, `source: "provider:<id>"`).
    - 사용 가능한 구독이 **1개**이면 같은 프로바이더에 질문을 다시 표현하고 반박(refuter) 입장을 부여해 호출한다(`independence: "same_provider"`, `source: "paraphrase"`; SPUQ, arXiv `2403.02509`).
 3. **적응 중단 (Adaptive Stop):** 판정은 최대 2회까지만 수행한다.
    - 두 투표의 `optionId`가 일치하면 `outcome: "agree"`(UI 표기 `"합의"`).
    - 다르면 `outcome: "split"`(UI 표기 `"갈림"`)으로 즉시 사람에게 넘긴다. **3차 투표와 다수결은 두지 않는다**(pal-mcp-server `tools/consensus.py:402-409`, promptfoo `Different` 필터와 동일 원칙).
-   - 2차 확인 프로바이더가 사용 불가·시간 초과·오류로 답하지 못하면 `outcome: "abstain"`(UI 표기 `"교차 확인 실패"`). `abstain`은 절대 합의로 표시하거나 집계하지 않는다(inspect_ai식 abstain).
-4. **근거 확인 (꼭짓점 3):** 호스트가 인용된 `file:line`과 명령이 해석 가능한지 결정적으로 검사해 `evidenceCheck: { verified[], failed[] }`에 기록한다(`dc1` 검증 로직 재사용).
+   - 2차 확인 프로바이더가 사용 불가·시간 초과·오류·파싱 실패·허용되지 않은 `optionId` 반환으로 답하지 못하면 `outcome: "abstain"`(UI 표기 `"교차 확인 실패"`). `abstain`은 절대 합의로 표시하거나 집계하지 않는다(inspect_ai식 abstain).
+4. **근거 확인 (꼭짓점 3):** Class B 모듈이 인용된 `file_line`의 존재·줄 범위를 읽기 전용으로 결정적 검사해 `evidenceCheck: { verified[], failed[] }`에 기록한다(§13.2.2).
 5. **사람 결정 (꼭짓점 4):** 사용자가 최종 선택한다. `split`일 때 카드는 각 투표가 고른 옵션과 서로 다른 근거만 강조 표시하고, 사용자의 선택을 기존 카드 정산 경로로 기록한다.
+
+#### 13.2.1 2차 판정 턴 실행 경계 및 `CONTRACTS.md` §26.7 준수
+
+2차 판정 턴은 Desk가 띄우는 프로바이더 턴이므로 `CONTRACTS.md` §26.7(`:1384-1388`)을 예외 없이 준수한다.
+
+- **소유자 전용:** 소유자가 시작한 요청에서만 자동·수동 삼각검증을 실행한다. 비소유자 발신 채널 메시지·미승인 외부 이벤트는 턴을 띄우기 전에 거절한다(`subscription_owner_only_required`).
+- **자동 계정 전환 금지:** 선택된 프로바이더의 사용자가 고른 활성 계정 1개만 사용한다. 한도·인증 오류가 나면 같은 프로바이더의 다른 계정으로 재시도하지 않고 즉시 `outcome: "abstain"`으로 종결한다.
+- **`execute_text_only_one_shot` 금지:** `agy`(`providers/agy.rs:104`)와 `codex`(`providers/codex.rs:188`) 모두 `text_only_one_shot: false`이며 `qa_summary_turn.rs:173`은 이를 `capability_unavailable`로 거절한다. `dc2`는 `execute_text_only_one_shot`으로 `agy`를 호출하지 않는다.
+- **프로바이더별 투표 수집 경로 (`BotRouting` 분기):**
+  - `claude`(`claude.rs:821`)·`codex`(`codex.rs:184`, 둘 다 `BotRouting::ResponseTags`): 기존 드라이버 `run_turn`(`ToolProfile::NoTools`, 새 컨텍스트)으로 실행하고 응답의 `<triangulation_vote>{"optionId":"...","reason":"...","evidenceRefs":[...]}</triangulation_vote>` 태그만 파싱한다. 태그 누락·파싱 실패·옵션 불일치는 `abstain`.
+  - `agy`(`agy.rs:100`, `BotRouting::DeskMcpTools`, `CONTRACTS.md:1387` 도구 없는 텍스트 해석 금지): 아래 두 안 중 **안 (a)**를 기본 설계로 채택하며, `dc2-server-protocol` 착수 전 `ADR-0011` 도구 표 개정 범위를 결정 게이트로 확인한다(§10).
+
+| | (a) `agy` 전용 턴 단위 Desk MCP 도구 `submit_triangulation_vote` (**추천**) | (b) `agy`를 2차 확인자에서 제외 |
+|---|---|---|
+| 영향 범위 | `agy_routing.rs` `RoutingToolset`에 `Triangulation` 변형과 평평한 도구 `submit_triangulation_vote`(`optionId`, `reason`, `evidenceRefs[]`, `additionalProperties: false`) 추가 + `ADR-0011` §2.1·§2.3 도구 표 개정 | `decision_triangulation.rs`에서 `agy` 제외; `agy` 단독 구독 사용자는 `mode: "off"` + 수동 버튼 비활성화 |
+| 장점 | `CONTRACTS.md:1387`과 D-T2(`text_only_one_shot: false`, 응답 텍스트 무해석)를 100% 준수하면서 `agy` 구독 사용자도 `cross_provider` 및 `same_provider` 교차 확인을 쓸 수 있다. 기존 `RoutingMcpServer`(`ADR-0011` §2.2)의 1회성 슬롯·`allow_once`·64 KiB 제한을 그대로 재사용한다 | `agy_routing.rs`와 `ADR-0011`을 건드리지 않는다 |
+| 단점 | `ADR-0011` 도구 표 개정이 선행되어야 한다 | `claude`+`agy` 2-구독 사용자가 `cross_provider` 확인을 못 쓰고 `agy` 단독 구독자는 수동 버튼도 쓸 수 없다 |
+
+#### 13.2.2 꼭짓점 3: `evidenceCheck` 결정적 검증 규칙 및 IO 경계
+
+- **IO 격리:** `dc1` 정규화(`decision_evidence`)는 IO가 없는 순수 형식 검증으로 유지한다. `evidenceCheck`의 읽기 전용 파일 시스템 IO는 오직 Class B 모듈(`decision_triangulation.rs`)에만 둔다(`dc1`의 `file_line` 경로·라인 형식 검증 함수만 사전 필터로 재사용).
+- **명령 실행 및 외부 네트워크 조회 영구 금지:**
+  - 에이전트가 제시한 `command_output.command`는 **절대 실행하지 않는다**(임의 명령 실행 차단). 따라서 `command_output`은 `evidenceCheck.verified`에 절대 들어갈 수 없다.
+  - `link.url`은 외부로 조회하지 않고, `measured_value`는 재측정하지 않으므로 둘 다 `evidenceCheck.verified`에 들어가지 않는다.
+- **`file_line` 읽기 전용 확인 규칙 (`CONTRACTS.md` §26.5 `read_project_file` 경계 준용):**
+  1. **기준 루트(`repo_root`):** 카드가 연결된 등록 프로젝트의 저장소 루트(`projects.path`)만 허용한다. 등록 프로젝트가 없는 룸/1:1 봇 카드(룸 워크스페이스만 있는 경우 포함)는 검증 기준 루트가 없으므로 파일을 열지 않고 `failed`에 `no_repo_root`로 기록한다.
+  2. **사전 형식 검증:** `dc1` `file_line` 규칙(선두 `/`·`~`·`..`·`://`·개행/NUL 금지, `1 <= line <= MAX_EVIDENCE_LINE`)을 통과해야 한다.
+  3. **정규화 및 심볼릭 링크 탈출 차단:** `canonical_root = fs::canonicalize(repo_root)`와 `canonical_target = fs::canonicalize(repo_root.join(path))`를 비교해 `canonical_target.starts_with(&canonical_root)`가 아니면 거부(`failed: path_escape`).
+  4. **금지 경로 차단 (`AGENTS.md` §3):** 정규화 상대 경로에 `.git`, `.agent-flow` 세그먼트가 있거나 비밀·환경 파일(`.env`, `.env.*`, `*.pem`, `*.key`, `credentials*`, `*.p12`)이면 열지 않고 거부(`failed: forbidden_path`).
+  5. **읽기 전용 크기·줄 범위 상한:** 일반 파일(`is_file()`)만 `fs::File::open`으로 읽기 전용 열람하며, 메타데이터 크기가 **`2 MiB` (`2_097_152` B)** 초과이면 열지 않고 거부(`failed: too_large`). 줄 수를 세어 `1 <= line <= actual_lines` 및 (`lineEnd` 존재 시) `line <= lineEnd <= actual_lines`이면 `verified`에, 아니면 `failed: line_out_of_range`에 기록한다. 파일 없음·읽기 오류는 `failed: not_found`.
+- **`evidenceRefs` 및 `verified[]` / `failed[]` 정본 문자열 형식:**
+  - `file_line`: `"file:<path>:<line>"` 또는 `"file:<path>:<line>-<lineEnd>"` (`evidenceCheck` 검증 대상: 위 1~5 통과 시 `verified[]`, 위반 시 `failed[]`에 `"<ref> (<reason_code>)"` 기록)
+  - `command_output`: `"cmd:<trimmed_command_max_120_chars>"` (`evidenceRefs` 표기 전용; 실행 금지이므로 `evidenceCheck.verified` 진입 불가, `evidenceCheck`가 실행하지 않음)
+  - `measured_value`: `"metric:<metric>=<value>"` (`evidenceRefs` 표기 전용; 재측정 금지이므로 `evidenceCheck.verified` 진입 불가)
+  - `link`: `"link:<url>"` (`evidenceRefs` 표기 전용; 외부 조회 금지이므로 `evidenceCheck.verified` 진입 불가)
+  - `reason_code` 닫힌 집합(`file_line` 실패 전용): `no_repo_root`, `path_escape`, `forbidden_path`, `not_found`, `too_large`, `line_out_of_range`, `invalid_format`.
+
+#### 13.2.3 비동기 갱신 경로 및 정산 비침범
+
+- **룸 카드 DB 갱신:** `auto`·`manual` 삼각검증은 카드 생성 이후 비동기로 완료된다. DB 갱신은 반드시 **`UPDATE p4_room_owner_cards SET evidence_json = ?1 WHERE room_id = ?2 AND card_id = ?3 AND status = 'pending'`** 조건부 갱신으로 수행해 **열린(`pending`) 카드의 `evidence_json` 안 `triangulation` 키만** 병합한다. `status`, `committed_action`, `committed_ref`, `options_json`은 절대 수정하지 않는다(이미 `committed`·`dismissed`·`expired`된 카드면 변경 0행으로 버리고 이벤트를 내지 않는다).
+- **실시간 이벤트:** DB 갱신 1행 성공 시 기존 `room.card_created`(`rooms.rs:2054`)·`room.card_settled`(`:2162`) 네이밍에 맞춰 **`room.card_updated`**(`{ roomId, cardId, card }`)와 `emit_room_updated_event_tx`를 발행한다.
+- **G1 인메모리 저장소 (`ctx.state.bot_genui`, `bots_platform.rs:4589-4787`):** `bot_genui` 락 안에서 대상 블록의 `status == "open"`일 때만 `triangulation`을 병합하고 `bot.genui_block` WS 이벤트(`genui.rs:1425-1474`)를 재발행한다(`submitted`/`submitting`이면 무시).
 
 ### 13.3 결정적 트리거 및 쿼터 가드 (`AGENTS.md` #10)
 
 트리거는 프롬프트가 아니라 호스트 Rust 코드가 결정적으로 평가한다.
 
+- **사용 가능한 구독 프로바이더 목록 (`usable_subscription_providers`):** `db.list_provider_accounts()`(`af-desk-db/src/write.rs:634-651`: `archived_at IS NULL`, `ORDER BY priority ASC, created_at ASC`)에서 `enabled == true`이고 `auth_mode == "host_cli_login"`이며 대응 `SupportedProvider`가 호스트에 설치·실행 가능하고 §13.2.1 실행 규약을 지원하는 항목을 추출한 뒤, 고유 `provider_kind`로 중복 제거한다(같은 프로바이더의 계정 2개는 `CONTRACTS.md` §15.2·§26.7과 동일하게 **1개 프로바이더**로 센다).
+- **3개 이상 구독 시 확인자(checker) 결정 규칙:** `usable_subscription_providers`에서 제안자 프로바이더를 제외한 뒤, `list_provider_accounts()` 정렬 순서(`priority ASC, created_at ASC, id ASC`)상 첫 번째 활성 계정의 프로바이더를 결정적으로 선택한다.
+- **90% 쿼터 가드 평가 창 및 결측 시 fail-closed:** `db.usage_limits()`(`af-desk-db/src/read.rs:2071-2148`)의 `windows`에서 `w.provider == checker_provider && !w.stale`인 활성 창들의 `used_percent` 중 **최댓값(`max`)**을 계산한다.
+  - `max >= 90.0`이면 `auto`를 실행하지 않고 `manual` 버튼으로 폴백한다(90%는 승인된 기준값).
+  - 해당 확인 프로바이더의 **활성 창이 0개이거나 모든 활성 창의 `used_percent`가 `None`이면 fail-closed로 `auto`를 실행하지 않고 `manual` 버튼으로 폴백**한다(사용량 미관측 상태의 자동 쿼터 소진 방지).
+
 | 조건 | `mode` | 동작 |
 |---|---|---|
 | `AFDESK_B_OFF=1` | `off` | 삼각검증 비활성화 |
-| 사용 가능한 구독 2개 이상 + 카드 옵션 중 `actionKind`가 `{start_coding_new_branch, create_new_project}`(`agy_routing.rs:37-44`)에 포함 + 확인 대상 프로바이더 사용량 `< 90%` | `auto` | 호스트가 자동으로 2차 확인 실행 |
-| 위 자동 조건이지만 확인 대상 프로바이더의 활성 창 사용량이 `>= 90%` (`db.usage_limits()` `af-desk-db/src/read.rs:2071-2112`, `RateLimitWindowRecord.used_percent` `models.rs:484`, HTTP `GET /api/usage/limits` `features/read_api/usage.rs:148`·`desk-protocol/src/usage.rs:808-810`) | `manual` | 자동 실행을 건너뛰고 `"교차 확인"` 버튼으로 폴백 (90%는 승인된 기준값) |
-| 사용 가능한 구독 2개 이상 + 위 두 `actionKind` 외의 모든 카드 | `manual` | `"교차 확인"` 버튼 제공 |
-| 사용 가능한 구독 1개 | `off` (기본값) | 자동 실행 없음, `"교차 확인"` 버튼은 사용자가 원하면 수동 실행 가능(`same_provider`) |
+| 카드에 유효한 제안자 `recommendation`(꼭짓점 1) 없음 | `manual`(구독 ≥ 2) 또는 `off`(구독 1) | `auto` 미발동(비교 대상 없음) |
+| `usable_subscription_providers.len() >= 2` + 카드 옵션 중 `actionKind` ∈ `{start_coding_new_branch, create_new_project}`(`agy_routing.rs:37-44`) + 유효 `recommendation` 있음 + 확인자 활성 창 `max(used_percent) < 90.0` | `auto` | 호스트가 자동으로 2차 확인 실행 |
+| 위 자동 조건이지만 확인자 활성 창 `max(used_percent) >= 90.0` 또는 활성 창 데이터 결측/전부 `stale` | `manual` | fail-closed로 자동 실행 건너뛰고 `"교차 확인"` 버튼으로 폴백 |
+| `usable_subscription_providers.len() >= 2` + 위 두 `actionKind` 외의 모든 카드 | `manual` | `"교차 확인"` 버튼 제공 |
+| `usable_subscription_providers.len() == 1` | `off` (기본값) | 자동 실행 없음, `"교차 확인"` 버튼은 사용자가 원하면 수동 실행 가능(`same_provider`; 단 §13.2.1 안 (b) 채택 시 `agy` 단독 사용자는 버튼 비활성화) |
 
 ### 13.4 UI 문구 및 표시 규칙
 
@@ -1181,13 +1247,13 @@ Kim et al. (ICML 2025, arXiv `2506.07962`) 및 Ding 2026 (arXiv `2607.08065`)에
 
 | ID | 검증 대상 | 기대 | 끄면 실패하는 장치 |
 |---|---|---|---|
-| T01 | 2차 판정기 입력 프롬프트/컨텍스트 | 제안자의 `recommendation`이 2차 투표 입력에 절대 포함되지 않음 | 추천 제거 필터 |
-| T02 | `proposer` ≠ 2차 투표 (`split`) | `outcome == "split"`, 총 투표 수 2, 3차 호출 0회, 사람 결정으로 전달 | 적응 중단(2회 상한) |
+| T01 | 2차 판정기 입력 프롬프트/컨텍스트 (제안자 `recommendation` + P-B 이동 `unverified[{ field: "recommendation" }]` 포함 카드) | 제안자의 `recommendation`과 `field == "recommendation"` 미확인 항목(사유 텍스트 포함)이 2차 투표 입력에 절대 포함되지 않음 | 추천 및 `field: "recommendation"` 제거 필터 |
+| T02 | `proposer` ≠ 2차 투표 (`split`), 및 제안자 추천 부재 수동 확인 | `outcome == "split"`, 총 투표 수 최대 2, 3차 호출 0회, 사람 결정으로 전달(제안자 추천 부재 시 `auto` 미발동·단독 투표 `agree` 불가) | 적응 중단(2회 상한) 및 꼭짓점 1 존재 검사 |
 | T03 | 2차 투표 오류/타임아웃 (`abstain`) | `outcome == "abstain"`, 합의 집계 0, UI 표기 `"교차 확인 실패"`(합의 문구 미노출) | `abstain` 분리 처리 |
-| T04 | 자동 트리거 `actionKind`·구독 수 매트릭스 | 구독 ≥ 2이고 `{start_coding_new_branch, create_new_project}` 포함 시에만 `auto`; 그 외 `actionKind`는 `manual` | 결정적 트리거 목록 |
-| T05 | 확인 프로바이더 사용량 89% vs 90% vs 95% | `>= 90%`에서 `auto`가 `manual` 버튼으로 폴백 | 90% 쿼터 가드 |
-| T06 | 단일 구독 설정 | 기본 `mode == "off"`, 자동 호출 0회, 수동 호출 시 `independence == "same_provider"` | 단일 구독 기본 `off` 분기 |
-| T07 | GPUI 렌더 출력(`agree`/`split`/`abstain` × `cross_provider`/`same_provider`) | 출력 텍스트에 `"확신"`·`"정답"` 0건; `same_provider`에 `"같은 프로바이더 확인"` 포함 | UI 문구 규칙 |
+| T04 | 자동 트리거 `actionKind`·구독 수(1·2·3개)·동일 프로바이더 다중 계정 매트릭스 | 고유 구독 프로바이더 ≥ 2이고 `{start_coding_new_branch, create_new_project}` 포함 시에만 `auto`(3개 이상은 `priority ASC` 결정적 선택); 그 외 `actionKind`는 `manual` | 결정적 트리거 목록 및 고유 프로바이더 집계 |
+| T05 | 확인 프로바이더 활성 창 `max(used_percent)` 89% vs 90% vs 95% vs 창 없음/전부 `stale`·`None` | `89%`만 `auto`; `>= 90%` 및 사용량 결측/`stale`은 전부 `manual` 버튼으로 fail-closed 폴백 | 90% 쿼터 가드 및 결측 fail-closed 분기 |
+| T06 | 단일 구독 설정 + `agy` §26.7 경계 | 단일 구독 기본 `mode == "off"`, 자동 호출 0회, 수동 호출 시 `independence == "same_provider"`; `agy`는 `execute_text_only_one_shot`·텍스트 태그 미사용, `file_line` 탈출(`../`·심볼릭 링크·`.git`) 거부 및 `command_output` 비실행 확인 | 단일 구독 기본 `off`, §26.7 경계, `evidenceCheck` 보안 가드 |
+| T07 | GPUI 렌더 출력(`agree`/`split`/`abstain` × `cross_provider`/`same_provider`) | 출력 텍스트에 `"확신"`·`"정답"` 0건; `same_provider`에 `"같은 프로바이더 확인"` 포함; 정산 완료(`committed`) 카드에 `room.card_updated` 미적용 | UI 문구 규칙 및 `pending`-only 갱신 가드 |
 
 ### 13.7 삭제 조건 및 재검토 트리거 (`ADR-0002` §2.3 Unship Trigger)
 
