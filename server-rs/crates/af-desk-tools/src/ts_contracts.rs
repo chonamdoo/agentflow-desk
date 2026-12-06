@@ -1,8 +1,10 @@
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 
 use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
@@ -19,14 +21,14 @@ use af_protocol::settings::{
 };
 use ts_rs::{Config, TS, TypeVisitor};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DriftKind {
     Missing,
     Modified,
     Unexpected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DriftEntry {
     pub file: String,
     pub kind: DriftKind,
@@ -78,7 +80,14 @@ impl ContractRegistry {
     }
 
     pub fn register_type<T: TS + 'static>(&mut self, module_file: &str) {
-        assert!(validate_generated_filename(module_file).is_ok());
+        assert!(
+            validate_generated_filename(module_file).is_ok(),
+            "invalid filename: {module_file}"
+        );
+        assert!(
+            module_file != "index.ts" && module_file != "constants.ts",
+            "reserved generated filename: {module_file}"
+        );
         let type_id = TypeId::of::<T>();
         let ts_name = T::ident(&self.cfg);
         assert!(!self.type_locations.contains_key(&type_id));
@@ -257,35 +266,270 @@ pub fn render_default_contracts() -> BTreeMap<String, String> {
     build_default_registry().render_files()
 }
 
-fn list_existing_ts_files(out_dir: &Path) -> Result<BTreeSet<String>, String> {
-    let mut existing = BTreeSet::new();
-    if !out_dir.is_dir() {
-        return Ok(existing);
+pub fn validate_generated_filename(name: &str) -> Result<(), String> {
+    let Some(stem) = name.strip_suffix(".ts") else {
+        return Err(format!("invalid generated filename: {name}"));
+    };
+    let valid_stem = !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.ends_with('.')
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid_stem {
+        return Err(format!("invalid generated filename: {name}"));
     }
-    for entry in fs::read_dir(out_dir).map_err(|e| format!("read {}: {e}", out_dir.display()))? {
-        let path = entry.map_err(|e| format!("read dir entry: {e}"))?.path();
-        if path.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("ts")
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        {
-            existing.insert(name.to_string());
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("invalid generated filename: {name}")),
+    }
+}
+
+fn normalize_out_dir(out_dir: &Path) -> Result<PathBuf, String> {
+    let normalized: PathBuf = out_dir.components().collect();
+    if normalized.as_os_str().is_empty() {
+        return Err("output directory path must not be empty".to_string());
+    }
+    Ok(normalized)
+}
+
+fn ensure_non_symlink_dir(out_dir: &Path, create_if_missing: bool) -> Result<bool, String> {
+    match fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink output directory: {}",
+                    out_dir.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "output path is not a directory: {}",
+                    out_dir.display()
+                ));
+            }
+            Ok(true)
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(false);
+            }
+            fs::create_dir_all(out_dir)
+                .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+            let meta = fs::symlink_metadata(out_dir)
+                .map_err(|e| format!("stat {}: {e}", out_dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "output path is not a real directory: {}",
+                    out_dir.display()
+                ));
+            }
+            Ok(false)
+        }
+        Err(err) => Err(format!("stat {}: {err}", out_dir.display())),
     }
-    Ok(existing)
+}
+
+struct ScannedEntry {
+    name: String,
+    is_regular_file: bool,
+}
+
+fn scan_dir_no_symlinks(out_dir: &Path) -> Result<Vec<ScannedEntry>, String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(out_dir).map_err(|e| format!("read {}: {e}", out_dir.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("file_type {}: {e}", entry.path().display()))?;
+        if ft.is_symlink() {
+            return Err(format!(
+                "refusing symlink entry: {}",
+                entry.path().display()
+            ));
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("non-UTF-8 entry in {}", out_dir.display()))?;
+        out.push(ScannedEntry {
+            name,
+            is_regular_file: ft.is_file(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn read_regular_utf8_no_follow(path: &Path) -> Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("stat {}: {err}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink file: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("expected regular file: {}", path.display()));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("open {}: {err}", path.display())),
+    };
+    let open_meta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !open_meta.is_file() {
+        return Err(format!("expected regular file: {}", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
+}
+
+fn write_regular_no_follow(path: &Path, content: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(format!("refusing non-regular target: {}", path.display()));
+        }
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return Err(format!("stat {}: {err}", path.display()));
+        }
+        _ => {}
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open {} for write: {e}", path.display()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn is_valid_ts_ident(ident: &str) -> bool {
+    let mut bytes = ident.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+            bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }
+        _ => false,
+    }
+}
+
+fn parse_owned_barrel_files(index_content: &str) -> Option<BTreeSet<String>> {
+    let mut owned = BTreeSet::new();
+    for line in index_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (is_type_export, rest) = if let Some(r) = trimmed.strip_prefix("export type { ") {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("export { ") {
+            (false, r)
+        } else {
+            return None;
+        };
+        let (idents, from_part) = rest.split_once(" } from \"./")?;
+        if idents.is_empty() || !idents.split(", ").all(is_valid_ts_ident) {
+            return None;
+        }
+        let stem = from_part.strip_suffix("\";")?;
+        let file_name = format!("{stem}.ts");
+        if file_name == "index.ts" || validate_generated_filename(&file_name).is_err() {
+            return None;
+        }
+        if is_type_export && file_name == "constants.ts" {
+            return None;
+        }
+        if !is_type_export && file_name != "constants.ts" {
+            return None;
+        }
+        owned.insert(file_name);
+    }
+    if owned.is_empty() {
+        return None;
+    }
+    owned.insert("index.ts".to_string());
+    Some(owned)
 }
 
 pub fn write_contracts(out_dir: &Path, files: &BTreeMap<String, String>) -> Result<usize, String> {
-    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-    for stale in list_existing_ts_files(out_dir)? {
-        if !files.contains_key(&stale) {
-            let p = out_dir.join(&stale);
-            fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+    let out_dir = normalize_out_dir(out_dir)?;
+    for name in files.keys() {
+        validate_generated_filename(name)?;
+    }
+    let existed = ensure_non_symlink_dir(&out_dir, true)?;
+    let owned_before = if existed {
+        let entries = scan_dir_no_symlinks(&out_dir)?;
+        for entry in &entries {
+            if files.contains_key(&entry.name) && !entry.is_regular_file {
+                return Err(format!(
+                    "refusing non-regular target: {}",
+                    out_dir.join(&entry.name).display()
+                ));
+            }
+        }
+        if entries.is_empty() {
+            BTreeSet::new()
+        } else {
+            let idx = read_regular_utf8_no_follow(&out_dir.join("index.ts"))?.ok_or_else(|| {
+                format!(
+                    "refusing to write into non-empty unowned directory {}",
+                    out_dir.display()
+                )
+            })?;
+            parse_owned_barrel_files(&idx).ok_or_else(|| {
+                format!(
+                    "refusing to write into non-empty unowned directory {}",
+                    out_dir.display()
+                )
+            })?
+        }
+    } else {
+        BTreeSet::new()
+    };
+
+    for (name, content) in files {
+        if name != "index.ts" {
+            write_regular_no_follow(&out_dir.join(name), content)?;
         }
     }
-    for (name, content) in files {
-        validate_generated_filename(name)?;
-        let target = out_dir.join(name);
-        fs::write(&target, content).map_err(|e| format!("write {}: {e}", target.display()))?;
+    if let Some(index_content) = files.get("index.ts") {
+        write_regular_no_follow(&out_dir.join("index.ts"), index_content)?;
+    }
+
+    for stale in owned_before {
+        if !files.contains_key(&stale) {
+            let stale_path = out_dir.join(&stale);
+            match fs::symlink_metadata(&stale_path) {
+                Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+                    fs::remove_file(&stale_path)
+                        .map_err(|e| format!("remove {}: {e}", stale_path.display()))?;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to remove non-regular stale path: {}",
+                        stale_path.display()
+                    ));
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("stat {}: {err}", stale_path.display())),
+            }
+        }
     }
     Ok(files.len())
 }
@@ -294,43 +538,45 @@ pub fn check_contracts(
     out_dir: &Path,
     files: &BTreeMap<String, String>,
 ) -> Result<Vec<DriftEntry>, String> {
-    let mut drift = Vec::new();
-    let existing = list_existing_ts_files(out_dir)?;
-    for (name, expected) in files {
+    let out_dir = normalize_out_dir(out_dir)?;
+    for name in files.keys() {
         validate_generated_filename(name)?;
-        let kind = match fs::read_to_string(out_dir.join(name)) {
-            Ok(actual) if actual != *expected => Some(DriftKind::Modified),
-            Ok(_) => None,
-            Err(_) => Some(DriftKind::Missing),
-        };
-        if let Some(kind) = kind {
-            drift.push(DriftEntry {
-                file: name.clone(),
-                kind,
-            });
-        }
     }
-    for extra in existing {
-        if !files.contains_key(&extra) {
+    if !ensure_non_symlink_dir(&out_dir, false)? {
+        return Ok(files
+            .keys()
+            .map(|file| DriftEntry {
+                file: file.clone(),
+                kind: DriftKind::Missing,
+            })
+            .collect());
+    }
+
+    let mut drift = Vec::new();
+    for entry in scan_dir_no_symlinks(&out_dir)? {
+        if !entry.is_regular_file || !files.contains_key(&entry.name) {
             drift.push(DriftEntry {
-                file: extra,
+                file: entry.name,
                 kind: DriftKind::Unexpected,
             });
         }
     }
-    Ok(drift)
-}
 
-fn validate_generated_filename(name: &str) -> Result<(), String> {
-    let invalid = name.is_empty()
-        || !name.ends_with(".ts")
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..");
-    if invalid {
-        return Err(format!("invalid generated filename: {name}"));
+    for (name, expected) in files {
+        match read_regular_utf8_no_follow(&out_dir.join(name))? {
+            Some(actual) if actual != *expected => drift.push(DriftEntry {
+                file: name.clone(),
+                kind: DriftKind::Modified,
+            }),
+            Some(_) => {}
+            None => drift.push(DriftEntry {
+                file: name.clone(),
+                kind: DriftKind::Missing,
+            }),
+        }
     }
-    Ok(())
+    drift.sort();
+    Ok(drift)
 }
 
 pub fn run_cli<W1: Write + ?Sized, W2: Write + ?Sized>(

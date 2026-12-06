@@ -15,6 +15,39 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_snapshot_capabilities<'de, D>(
+    deserializer: D,
+) -> Result<Option<Capabilities>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(mut obj)) = raw else {
+        return Ok(None);
+    };
+    let schema = obj
+        .get("schema")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    if schema != Some(CAPABILITIES_SCHEMA) {
+        return Ok(None);
+    }
+    let Some(Value::Object(raw_items)) = obj.remove("items") else {
+        return Ok(None);
+    };
+    let fallback = CapabilityState::Unavailable {
+        reason: CapabilityUnavailableReason::NotBuilt,
+    };
+    let items = raw_items
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(fallback)))
+        .collect();
+    Ok(Some(Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items,
+    }))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotFeatures {
@@ -60,7 +93,7 @@ pub struct Snapshot {
     pub host_mode: Option<HostMode>,
     #[serde(default)]
     pub features: Option<SnapshotFeatures>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_snapshot_capabilities")]
     pub capabilities: Option<Capabilities>,
 }
 
@@ -1125,5 +1158,53 @@ mod tests {
                 reason: CapabilityUnavailableReason::NotBuilt,
             })
         );
+    }
+
+    #[test]
+    fn snapshot_capabilities_degrade_leniently_on_unknown_schema_state_and_reason() {
+        let newer: Snapshot = serde_json::from_value(json!({
+            "seq": 8,
+            "capabilities": {
+                "schema": 2,
+                "items": { "images.remote_fetch": { "state": "available" } }
+            },
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("unknown schema must not fail snapshot decode");
+        assert_eq!(newer.capabilities, None);
+
+        let bad_shape: Snapshot = serde_json::from_value(json!({
+            "seq": 9,
+            "capabilities": "not-an-object",
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("malformed capabilities must not fail snapshot decode");
+        assert_eq!(bad_shape.capabilities, None);
+
+        let forward_items: Snapshot = serde_json::from_value(json!({
+            "seq": 10,
+            "capabilities": {
+                "schema": 1,
+                "items": {
+                    "images.remote_fetch": { "state": "available" },
+                    "future.state": { "state": "degraded" },
+                    "future.reason": { "state": "unavailable", "reason": "quota_exhausted" },
+                    "bad.entry": 42
+                }
+            },
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("unknown capability state/reason must degrade to unavailable(not_built)");
+        let caps = forward_items.capabilities.expect("schema 1 capabilities");
+        let unknown = CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::NotBuilt,
+        };
+        assert_eq!(
+            caps.items.get("images.remote_fetch"),
+            Some(&CapabilityState::Available)
+        );
+        assert_eq!(caps.items.get("future.state"), Some(&unknown));
+        assert_eq!(caps.items.get("future.reason"), Some(&unknown));
+        assert_eq!(caps.items.get("bad.entry"), Some(&unknown));
     }
 }

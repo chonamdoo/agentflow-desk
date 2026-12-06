@@ -365,4 +365,112 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn server_wire_envelopes_decode_into_af_protocol_dtos() {
+        use af_protocol::host_mode::{
+            HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+        };
+        use af_protocol::settings::{AfAttachBackoffSettings, ResponseStylePreset, UiLanguage};
+        use http::Method;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let resp = unavailable_response(Capability::GithubSync, Reason::NotBuilt, None, true);
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        let err_dto: af_protocol::CapabilityUnavailableError =
+            serde_json::from_slice(&raw).expect("decode CapabilityUnavailableError");
+        assert_eq!(err_dto.error.code, CAPABILITY_UNAVAILABLE_CODE);
+        assert_eq!(err_dto.error.capability, Capability::GithubSync.id());
+        assert_eq!(err_dto.error.reason, Reason::NotBuilt);
+        assert!(!err_dto.error.message.is_empty());
+
+        let caps = snapshot_capabilities(&ProbeCtx::default());
+        let val = snapshot_value(&ProbeCtx::default());
+        let decoded: Capabilities = serde_json::from_value(val).expect("decode Capabilities");
+        assert_eq!(decoded, caps);
+
+        let host_state = crate::routes_wave0::HostRuntimeState::new(HostMode::BootHold);
+        let resume_handler: crate::routes_wave0::ResumeHandler = Arc::new(|| {
+            Box::pin(async {
+                Ok(HostResumeResponse {
+                    ok: true,
+                    mode: HostMode::Normal,
+                    restarting: true,
+                })
+            })
+        });
+        let ctx = crate::routes_wave0::Wave0Context {
+            version: "0.0.0-test",
+            started_at: Instant::now(),
+            instance_id: "inst-wire-1",
+            host_state: &host_state,
+            headless_host: true,
+            resume_handler: Some(&resume_handler),
+            csp_host: None,
+            skip_csp: true,
+            proxy_only: false,
+            has_upstream: false,
+        };
+        let status_resp =
+            crate::routes_wave0::try_handle_wave0(&Method::GET, "/api/host/status", &ctx)
+                .await
+                .expect("status response");
+        let status_bytes = status_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("status body")
+            .to_bytes();
+        let status_dto: HostStatusResponse =
+            serde_json::from_slice(&status_bytes).expect("decode HostStatusResponse");
+        assert_eq!(status_dto.mode, HostMode::BootHold);
+        assert!(status_dto.headless_host && status_dto.can_resume);
+        assert_eq!(status_dto.instance_id, "inst-wire-1");
+
+        let resume_resp =
+            crate::routes_wave0::try_handle_wave0(&Method::POST, "/api/host/resume", &ctx)
+                .await
+                .expect("resume response");
+        let resume_bytes = resume_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("resume body")
+            .to_bytes();
+        let resume_val: serde_json::Value =
+            serde_json::from_slice(&resume_bytes).expect("resume json");
+        assert_eq!(
+            resume_val,
+            serde_json::json!({"ok": true, "mode": "normal", "restarting": true})
+        );
+        let resume_dto: HostResumeResponse =
+            serde_json::from_slice(&resume_bytes).expect("decode HostResumeResponse");
+        assert!(resume_dto.ok && resume_dto.restarting && resume_dto.mode == HostMode::Normal);
+
+        let changed = HostModeChangedPayload {
+            mode: HostMode::Normal,
+            instance_id: "inst-wire-1".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&changed).expect("serialize HostModeChangedPayload"),
+            serde_json::json!({"mode": "normal", "instanceId": "inst-wire-1"})
+        );
+
+        let defaults = af_desk_db::settings::default_settings_json();
+        let attach: AfAttachBackoffSettings =
+            serde_json::from_value(defaults["af"]["attach"].clone()).expect("decode af.attach");
+        assert_eq!(
+            attach,
+            af_desk_db::settings::read_af_attach_settings(&defaults)
+        );
+        let preset: ResponseStylePreset =
+            serde_json::from_value(defaults["responseStyle"]["preset"].clone())
+                .expect("decode responseStyle.preset");
+        assert_eq!(preset, ResponseStylePreset::Default);
+        let locale: UiLanguage =
+            serde_json::from_value(defaults["locale"].clone()).expect("decode locale");
+        assert_eq!(locale, UiLanguage::Ko);
+    }
 }

@@ -73,9 +73,12 @@ pub struct HostStatusResponse {
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct HostResumeResponse {
+    #[cfg_attr(feature = "ts-gen", ts(type = "true"))]
     pub ok: bool,
+    #[cfg_attr(feature = "ts-gen", ts(type = "\"normal\""))]
     pub mode: HostMode,
     #[serde(default)]
+    #[cfg_attr(feature = "ts-gen", ts(type = "true"))]
     pub restarting: bool,
 }
 

@@ -176,10 +176,12 @@ if [ -n "$ZERO_PY_FILES" ]; then
   exit 1
 fi
 cargo test --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-tools
-cargo run --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" \
+if ! cargo run --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" \
   -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts \
-  --out "$REPO_ROOT/app/apps/web/src/generated/contracts"
-git -C "$REPO_ROOT" diff --exit-code -- app/apps/web/src/generated/contracts
+  --out "$REPO_ROOT/app/apps/web/src/generated/contracts" --check; then
+  echo "check-adr-ci.sh: Stage 10 failed (generated TS contracts drifted; run af-desk-tools gen-ts-contracts --out app/apps/web/src/generated/contracts)" >&2
+  exit 1
+fi
 UNTRACKED_CONTRACTS="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- app/apps/web/src/generated/contracts)"
 if [ -n "$UNTRACKED_CONTRACTS" ]; then
   echo "check-adr-ci.sh: Stage 10 failed (untracked generated contract files detected):" >&2
