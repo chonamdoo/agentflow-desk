@@ -1,40 +1,60 @@
-== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX) ==
-설계(모든 불변식 활성)                                상태     3916  전이     10486  반례 0
+== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT) ==
+설계(모든 불변식 활성)                                상태    17808  전이     58545  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-mut_terminal_escape 종결 상태에서 전이 허용            상태     3916  전이     11714  반례: I1
+mut_terminal_escape 종결 상태에서 전이 허용            상태    17808  전이     64585  반례: I1
     기대 성질 I1: 나옴
-mut_no_pre_request_id request_id 사전 기록 생략    상태     3724  전이     10160  반례: I2
+mut_no_pre_request_id request_id 사전 기록 생략    상태    17064  전이     56535  반례: I2
     기대 성질 I2: 나옴
-mut_exit0_verifying RunDone 없이 verifying 진입  상태     7268  전이     18338  반례: I3
+mut_exit0_verifying RunDone 없이 verifying 진입  상태    34568  전이    105960  반례: I3
     기대 성질 I3: 나옴
-mut_unobserved_merge MergedObserved 없이 merged 진입 상태     4060  전이     10798  반례: I3
+mut_unobserved_merge MergedObserved 없이 merged 진입 상태    18528  전이     60105  반례: I3
     기대 성질 I3: 나옴
-mut_auto_retry_aborted 사람 중단 run 자동 재시작      상태     3916  전이     10550  반례: I4
+mut_auto_retry_aborted 사람 중단 run 자동 재시작      상태    17808  전이     58865  반례: I4
     기대 성질 I4: 나옴
-mut_restart_without_resume Resume 없이 kill 중단 항목 재시작 상태     3916  전이     10502  반례: I4
+mut_restart_without_resume Resume 없이 kill 중단 항목 재시작 상태    17808  전이     58625  반례: I4
     기대 성질 I4: 나옴
-mut_protected_automerge 보호 경로 항목 자동 병합 허용    상태     3916  전이     12022  반례: I5
+mut_protected_automerge 보호 경로 항목 자동 병합 허용    상태    17808  전이     65577  반례: I5
     기대 성질 I5: 나옴
-mut_admitted_automerge admitted 항목 자동 병합 허용  상태     4636  전이     14012  반례: I5
+mut_admitted_automerge admitted 항목 자동 병합 허용  상태    21552  전이     79713  반례: I5
     기대 성질 I5: 나옴
-mut_kill_switch_plan kill switch 중 AfStart/AfPublish 허용 상태     3916  전이     10532  반례: I6
+mut_kill_switch_plan kill switch 중 AfStart/AfPublish 허용 상태    17808  전이     58775  반례: I6
     기대 성질 I6: 나옴
-mut_kill_switch_no_abort kill switch 중 미발행 빌드 중단 생략 상태     3396  전이      9018  반례: I6
+mut_kill_switch_no_abort kill switch 중 미발행 빌드 중단 생략 상태    15528  전이     50421  반례: I6
     기대 성질 I6: 나옴
-mut_head_move_no_recheck head 이동 뒤 재검증 생략    상태     2836  전이      7592  반례: HEAD
+mut_head_move_no_recheck head 이동 뒤 재검증 생략    상태    12840  전이     41886  반례: HEAD
     기대 성질 HEAD: 나옴
-mut_retry_while_live_run 실행 중 run이 있는 Held에서 Retry 허용 상태     4076  전이     11182  반례: I2
+mut_retry_while_live_run 실행 중 run이 있는 Held에서 Retry 허용 상태    18480  전이     61873  반례: I2
     기대 성질 I2: 나옴
-mut_retry_ignores_unattached_board_run run 미부착 Held에서 board run 확인 생략 상태     4076  전이     11134  반례: I2
+mut_retry_ignores_unattached_board_run run 미부착 Held에서 board run 확인 생략 상태    18352  전이     61133  반례: I2
     기대 성질 I2: 나옴
-mut_kill_switch_ignores_held_budget_closed Held(ItemBudget/IssueClosed) kill 중단 누락 상태     3852  전이     10220  반례: I6
+mut_kill_switch_ignores_held_budget_closed Held(ItemBudget/IssueClosed) kill 중단 누락 상태    17488  전이     56991  반례: I6
     기대 성질 I6: 나옴
-mut_kill_switch_drops_blocking_hold kill switch가 Held(ItemBudget/IssueClosed)를 queued로 전환 상태     6348  전이     17682  반례: HOLD
+mut_kill_switch_drops_blocking_hold kill switch가 Held(ItemBudget/IssueClosed)를 queued로 전환 상태    29808  전이    103384  반례: HOLD
     기대 성질 HOLD: 나옴
-mut_crash_recovery_self_blocks 크래시 복구가 자기 빌드 슬롯에 막힘 상태     3916  전이     10456  반례: RECOVERY
+mut_crash_recovery_self_blocks 크래시 복구가 자기 빌드 슬롯에 막힘 상태    17808  전이     58455  반례: RECOVERY
     기대 성질 RECOVERY: 나옴
-mut_kill_switch_bypasses_gate boot_hold/estop보다 kill switch 우선 상태     3916  전이     10582  반례: M07
+mut_kill_switch_bypasses_gate boot_hold/estop보다 kill switch 우선 상태    17808  전이     58929  반례: M07
     기대 성질 M07: 나옴
-mut_stale_inbox_not_resolved 비종결 전이에서 기존 INBOX 미정리 상태     3916  전이     10186  반례: INBOX
+mut_stale_inbox_not_resolved 비종결 전이에서 기존 INBOX 미정리 상태    17808  전이     57169  반례: INBOX
     기대 성질 INBOX: 나옴
+mut_defer_while_live_run 실행 중·board live run에서 StartDeferred 허용 상태    31048  전이    106212  반례: I2
+    기대 성질 I2: 나옴
+mut_defer_leaks_build_slot StartDeferred 후 active_builds 슬롯 미반환 상태    19008  전이     62625  반례: SLOT
+    기대 성질 SLOT: 나옴
+mut_queued_closed_issue_skips_reject 닫힌 queued 이슈 IssueClosedObserved 누락 상태    17808  전이     58453  반례: CLOSED
+    기대 성질 CLOSED: 나옴
+mut_start_closed_queued_issue 닫힌 queued 이슈에서 AfStart 실행 상태    17808  전이     58605  반례: CLOSED
+    기대 성질 CLOSED: 나옴
+mut_building_closed_issue_skips_hold 닫힌 building 이슈 IssueClosedObserved 누락 상태    16384  전이     52565  반례: CLOSED, RECOVERY
+    기대 성질 CLOSED: 나옴
+mut_vision_missing_passes_gates VISION.md 누락·공백·오류 시 게이트 통과 허용 상태    17808  전이     58545  반례: VISION
+    기대 성질 VISION: 나옴
+mut_vision_missing_stalls_gates VISION.md 누락·공백·오류 시 fail-closed 보류 누락 상태    17808  전이     58460  반례: VISION
+    기대 성질 VISION: 나옴
+mut_manual_admit_trusted_trust 수동 admit 항목이 Trusted로 입수되어 자동 병합 허용 상태    18960  전이     64981  반례: I5
+    기대 성질 I5: 나옴
+mut_issue_closed_cross_repo_local 로컬·타저장소 항목에 프로젝트 GitHub IssueClosed 오적용 상태    21720  전이     75942  반례: SCOPE
+    기대 성질 SCOPE: 나옴
+mut_admit_under_kill_switch kill switch 활성 중 수동 Admitted 허용 상태    17808  전이     58549  반례: ADMIT
+    기대 성질 ADMIT: 나옴
 결과: 기대대로

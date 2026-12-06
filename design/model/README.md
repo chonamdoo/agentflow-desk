@@ -7,7 +7,7 @@
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
 - `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
 - `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
-- `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, 변이 18개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
+- `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT, 변이 28개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F7`, 4개 교차 단계 전이, 변이 15개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, #322).
 - `failover_output.txt`: `failover_model`의 출력이다.
@@ -105,7 +105,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(여섯 바이너리를 합쳐 143개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 18). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(여섯 바이너리를 합쳐 153개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 28). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -156,7 +156,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin review_gate_model
 
 ## 공장 루프 모델 (`src/bin/factory_loop_model.rs`, `df-h2h3`)
 
-공장 루프 호스트 계약(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3)의 항목 상태 기계와 불변식(`I1`–`I6`, `HEAD`, `HOLD`, `RECOVERY`, `M07`, `INBOX`)을 검증한다. `src/lib.rs`의 탐색기(`explore`, `found`, `report`)를 공유한다.
+공장 루프 호스트 계약(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3)의 항목 상태 기계와 불변식(`I1`–`I6`, `HEAD`, `HOLD`, `RECOVERY`, `M07`, `INBOX`, `SLOT`, `CLOSED`, `VISION`, `SCOPE`, `ADMIT`)을 검증한다. `src/lib.rs`의 탐색기(`explore`, `found`, `report`)를 공유한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin factory_loop_model > /tmp/fl.txt; echo "rc=$?"
@@ -166,7 +166,7 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin factory_loop_
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리) | 3,916 | 10,486 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX (반례 0) | 18 / 18 |
+| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리, `StartDeferred` 미부착 복귀·빌드 슬롯 반환 `SLOT`, `queued`/`building` 닫힌 이슈 `IssueClosedObserved` 처리 `CLOSED`, `VISION.md` 누락·공백·정책오류 fail-closed 게이트 차단 `VISION`, 수동 admit `Admitted` 신뢰·로컬 저장소 격리 `SCOPE`·kill switch 중 입수 차단 `ADMIT`) | 17,808 | 58,545 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX SLOT CLOSED VISION SCOPE ADMIT (반례 0) | 28 / 28 |
 
 ## 복수 계정 페일오버 모델 (`src/bin/failover_model.rs`, `s26-7`, #322)
 
@@ -269,7 +269,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `qa_lease_model` | `1837b60db` | `af-desk-db/src/qa_nodes_leases.rs`, `af-qa-node/src/{journal,runner}.rs`, `tests/qa_node_lease_and_room_dedup.rs` | `claim_qa_job`, `start_qa_job_lease`, `report_qa_attempt_with_evidence`, `JobJournal::reserve_exclusive`, `QaNodeRunner::recover_stale_journals` | 없음 | 동기화됨 |
 | `custom_workflow_model` | `1837b60db` | `features/af_cli/compositions.rs`, `tests/batch2_control_crud.rs` | `CUSTOM_WORKFLOW_CAPABILITY`, `read_kit_and_active_runs`, `run_decl_check_on_file`, `handle_put` | `external_repo:agentFlow/crates/af-cli/src/{start,lifecycle}.rs` | 동기화됨 |
 | `review_gate_model` | `1837b60db` | `af-review-gate/src/{rounds,judge,submission,disposition,breaker,position,tier,eligibility,policy,conform}.rs`, `tests/review_gate.rs` | `apply_round_event`, `MAX_REVIEW_ROUNDS`, `evaluate_breaker`, `ModelOracle` | 없음 | 동기화됨 |
-| `factory_loop_model` | `54a03444d` | `af-factory-core/src/{state,events,plan,checks,limits,metrics}.rs`, `factory/loop_task.rs`, `tests/state_machine_and_plan.rs` | `events::next`, `handle_start_deferred`, `handle_run_done`, `plan::plan` | 없음 | **인지된 드리프트** (`1837b60db`까지): `724324576`(`StartDeferred`)·`e51325882`(`loop_task.rs`) 반영 후속 모델 갱신 대기 |
+| `factory_loop_model` | `098a27fb5` | `af-factory-core/src/{state,events,plan,checks,limits,metrics,vision}.rs`, `factory/{loop_task,mod,vision}.rs`, `tests/state_machine_and_plan.rs` | `events::next`, `handle_start_deferred`, `handle_run_done`, `handle_gates_evaluated`, `handle_issue_closed`, `evaluate_gates_with_vision`, `resolve_project_effective_limits`, `fail_closed_vision_gate_report`, `handle_project_admit`, `plan::plan` | 없음 | 동기화됨 (`098a27fb5`: `S6a` `StartDeferred`·`e51325882` `IssueClosedObserved`·`G-25` `VISION.md` fail-closed 게이트·`G-24` 수동 admit/저장소 격리 반영) |
 | `failover_model` | `20a66f477` | `af-desk-db/src/settings.rs`, `account_failover.rs`, `bot_chat_runner.rs`, `tests/account_failover_bot_e2e.rs` | `is_bot_failover_candidate_allowed`, `TurnFailoverHistory::record`, `run_bot_passes` | 없음 | 동기화됨 |
 | `resume_reseed_model` | `1837b60db` | `af-desk-db/src/write_bots.rs`, `af-desk-db/tests/bot_resume_reseed.rs`, `bot_chat_runner.rs`, `turn_order.rs`, `tests/bot_resume_reseed_e2e.rs` | `consume_bot_conversation_resume_token`, `complete_bot_chat_message_and_rotate_resume`, `TurnOrderRegistry` | 없음 | 동기화됨 |
 | `stream_fanout_model` | `1837b60db` | `event_hub.rs`, `realtime/{sse_streams,ws_hub}.rs`, `af-desk-db/src/write_bots.rs`, `bot_chat_runner.rs`, `tests/stream_drain_resilience.rs` | `Batch4State::subscribe`, `handle_ag_ui_stream`, `TerminalProgressGate`, `set_estop`, `shared_bot_turn_semaphore` | 없음 | 동기화됨 |
