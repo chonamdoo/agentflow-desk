@@ -5,8 +5,8 @@ use serde_json::Map;
 
 use crate::SkillBundleError;
 use crate::lock::{
-    SkillLock, SkillRelease, parse_skill_lock_str, validate_release_metadata, verify_release_bytes,
-    verify_release_files,
+    SkillLock, SkillLockEntry, SkillRelease, parse_skill_lock_str, validate_release_metadata,
+    verify_release_bytes, verify_release_files,
 };
 use crate::skill_md::ParsedDeskSkillMd;
 use crate::store::SKILL_MD;
@@ -42,6 +42,23 @@ fn purged_tombstone_parsed(skill_id: &str, release: &SkillRelease) -> ParsedDesk
     }
 }
 
+fn validate_purged_entry_successor(entry: &SkillLockEntry) -> Result<(), SkillBundleError> {
+    let has_active_release = entry.releases.iter().any(|r| !r.revoked && !r.purged);
+    if let Some(purged_rel) = entry.releases.iter().find(|r| r.purged)
+        && !has_active_release
+    {
+        validate_release_metadata(&entry.id, purged_rel)?;
+        return Err(SkillBundleError::rejected(
+            "purged_without_active_successor",
+            format!(
+                "Purged release {}@{} requires an active non-revoked successor of the same skill",
+                entry.id, purged_rel.version
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds and verifies reviewed single-file releases against custom bytes (used by tamper/revocation tests).
 pub fn build_reviewed_registry_with(
     lock: &SkillLock,
@@ -49,6 +66,7 @@ pub fn build_reviewed_registry_with(
 ) -> Result<Vec<ReviewedRelease>, SkillBundleError> {
     let mut out = Vec::new();
     for entry in &lock.skills {
+        validate_purged_entry_successor(entry)?;
         for release in &entry.releases {
             if release.purged {
                 validate_release_metadata(&entry.id, release)?;
@@ -101,6 +119,7 @@ pub fn build_reviewed_registry_with_files(
 ) -> Result<Vec<ReviewedRelease>, SkillBundleError> {
     let mut out = Vec::new();
     for entry in &lock.skills {
+        validate_purged_entry_successor(entry)?;
         for release in &entry.releases {
             if release.purged {
                 validate_release_metadata(&entry.id, release)?;
