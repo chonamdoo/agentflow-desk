@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use desk_protocol::genui::{
@@ -18,9 +18,11 @@ use gpui::{
 
 use crate::evidence_decision_card::{
     GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, build_genui_option_labels,
-    genui_choice_has_evidence, genui_form_has_evidence, render_genui_evidence_header,
-    render_option_claims_section, render_recommendation_badge, render_room_evidence_header,
+    can_trigger_manual_triangulation, genui_choice_has_evidence, genui_form_has_evidence,
+    render_genui_evidence_header, render_option_claims_section, render_option_decision_badges,
+    render_recommendation_badge, render_room_evidence_header, render_triangulation_action_row,
     render_unverified_section, sanitize_single_line_text, valid_recommended_option_id,
+    valid_split_option_ids,
 };
 
 use crate::theme::{
@@ -57,6 +59,8 @@ pub type GenUiChoiceHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 /// Callback invoked when the user flips a GenUI toggle `(block_id, toggle_id, enabled)`.
 pub type GenUiToggleHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
 
+pub type GenUiTriangulateHandler = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Callbacks wired by the host pane when rendering interactive GenUI blocks.
 #[derive(Clone, Default)]
 pub struct GenUiCallbacks {
@@ -75,6 +79,8 @@ pub struct GenUiRenderContext<'a> {
     pub form_values: Option<&'a HashMap<String, String>>,
     pub breakdown_values: Option<&'a HashMap<String, f64>>,
     pub on_submit_typed: Option<GenUiTypedSubmitHandler>,
+    pub on_triangulate: Option<GenUiTriangulateHandler>,
+    pub triangulating: bool,
     pub selected_choice_id: Option<&'a str>,
     pub toggle_overrides: Option<&'a HashMap<String, bool>>,
     pub banner_override: Option<&'a str>,
@@ -96,6 +102,8 @@ impl<'a> GenUiRenderContext<'a> {
             form_values: None,
             breakdown_values: None,
             on_submit_typed: None,
+            on_triangulate: None,
+            triangulating: false,
             selected_choice_id: None,
             toggle_overrides: None,
             banner_override: None,
@@ -1259,6 +1267,11 @@ fn render_choice_list_body(
     } else {
         None
     };
+    let split_option_ids = if has_evidence {
+        valid_split_option_ids(evidence.evidence, &option_labels)
+    } else {
+        HashSet::new()
+    };
     if has_evidence
         && let Some(header) =
             render_genui_evidence_header(evidence.evidence, true, &option_labels, palette)
@@ -1320,7 +1333,13 @@ fn render_choice_list_body(
             });
 
         let opt_key = sanitize_single_line_text(&option.id);
-        if recommended_option_id.as_deref() == Some(opt_key.as_str()) {
+        let is_recommended = recommended_option_id.as_deref() == Some(opt_key.as_str());
+        let is_split_choice = split_option_ids.contains(&opt_key);
+        if is_split_choice {
+            row =
+                row.flex_wrap()
+                    .child(render_option_decision_badges(is_recommended, true, palette));
+        } else if is_recommended {
             row = row.child(render_recommendation_badge(palette));
         }
 
@@ -1356,6 +1375,22 @@ fn render_choice_list_body(
             render_unverified_section(evidence.evidence, &option_labels, palette)
         {
             container = container.child(unverified_el);
+        }
+        if ctx.triangulating
+            || (ctx.on_triangulate.is_some()
+                && can_trigger_manual_triangulation(evidence.evidence, &option_labels))
+        {
+            let trigger = ctx.on_triangulate.clone().map(|cb| {
+                let id_owned = block_id.to_string();
+                Arc::new(move || cb(id_owned.clone())) as Arc<dyn Fn() + Send + Sync>
+            });
+            container = container.child(render_triangulation_action_row(
+                SharedString::from(format!("genui-triangulate-{block_id}")),
+                true,
+                ctx.triangulating,
+                palette,
+                trigger,
+            ));
         }
     }
 
@@ -2518,6 +2553,16 @@ pub struct RoomActionProposalRenderCtx<'a> {
 
 pub type RoomActionProposalRerequestHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 
+pub type RoomActionProposalTriangulateHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+
+#[derive(Default)]
+struct RoomProposalExtras {
+    on_rerequest: Option<RoomActionProposalRerequestHandler>,
+    on_triangulate: Option<RoomActionProposalTriangulateHandler>,
+    triangulating: bool,
+    options_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+}
+
 pub fn format_expired_proposal_rerequest_prompt(bot_name: &str, title: &str) -> String {
     let trimmed_bot = bot_name.trim();
     let trimmed_title = title.trim();
@@ -2547,7 +2592,34 @@ pub fn render_room_action_proposal_card_with_rerequest(
     ctx: &RoomActionProposalRenderCtx<'_>,
     on_rerequest: Option<RoomActionProposalRerequestHandler>,
 ) -> Div {
-    render_room_action_proposal_card_inner(card, ctx, on_rerequest, None)
+    if on_rerequest.is_none() {
+        return render_room_action_proposal_card_with_triangulate(card, ctx, None, false);
+    }
+    render_room_action_proposal_card_inner(
+        card,
+        ctx,
+        RoomProposalExtras {
+            on_rerequest,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn render_room_action_proposal_card_with_triangulate(
+    card: &RoomOwnerCard,
+    ctx: &RoomActionProposalRenderCtx<'_>,
+    on_triangulate: Option<RoomActionProposalTriangulateHandler>,
+    triangulating: bool,
+) -> Div {
+    render_room_action_proposal_card_inner(
+        card,
+        ctx,
+        RoomProposalExtras {
+            on_triangulate,
+            triangulating,
+            ..Default::default()
+        },
+    )
 }
 
 pub fn render_room_action_proposal_card_observed(
@@ -2555,15 +2627,27 @@ pub fn render_room_action_proposal_card_observed(
     ctx: &RoomActionProposalRenderCtx<'_>,
     options_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
 ) -> Div {
-    render_room_action_proposal_card_inner(card, ctx, None, options_bounds_out)
+    render_room_action_proposal_card_inner(
+        card,
+        ctx,
+        RoomProposalExtras {
+            options_bounds_out,
+            ..Default::default()
+        },
+    )
 }
 
 fn render_room_action_proposal_card_inner(
     card: &RoomOwnerCard,
     ctx: &RoomActionProposalRenderCtx<'_>,
-    on_rerequest: Option<RoomActionProposalRerequestHandler>,
-    options_bounds_out: Option<std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>>,
+    extras: RoomProposalExtras,
 ) -> Div {
+    let RoomProposalExtras {
+        on_rerequest,
+        on_triangulate,
+        triangulating,
+        options_bounds_out,
+    } = extras;
     let palette = ctx.palette;
     let state = resolve_room_action_proposal_state(card, ctx.now_ms, ctx.in_flight);
     let title = card
@@ -2746,6 +2830,7 @@ fn render_room_action_proposal_card_inner(
             }
             let ev_ctx = RoomDecisionEvidenceContext::from_card(card, &options);
             let recommended_option_id = ev_ctx.recommended_option_id();
+            let split_option_ids = ev_ctx.split_option_ids();
             if let Some(header_el) =
                 render_room_evidence_header(ev_ctx.state, &ev_ctx.evidence, &ev_ctx.labels, palette)
             {
@@ -2832,7 +2917,15 @@ fn render_room_action_proposal_card_inner(
                     .child(label_col);
 
                 let opt_key = sanitize_single_line_text(&option.option_id);
-                if recommended_option_id.as_deref() == Some(opt_key.as_str()) {
+                let is_recommended = recommended_option_id.as_deref() == Some(opt_key.as_str());
+                let is_split_choice = split_option_ids.contains(&opt_key);
+                if is_split_choice {
+                    row = row.flex_wrap().child(render_option_decision_badges(
+                        is_recommended,
+                        true,
+                        palette,
+                    ));
+                } else if is_recommended {
                     row = row.child(render_recommendation_badge(palette));
                 }
 
@@ -2868,6 +2961,25 @@ fn render_room_action_proposal_card_inner(
                     render_unverified_section(&ev_ctx.evidence, &ev_ctx.labels, palette)
             {
                 body = body.child(unverified_el);
+            }
+            if ev_ctx.state == RoomCardEvidenceState::Present
+                && (triangulating
+                    || (on_triangulate.is_some() && ev_ctx.can_trigger_manual_triangulation()))
+            {
+                let can_triangulate = ctx.enabled && state.is_actionable();
+                let trigger = on_triangulate.clone().map(|cb| {
+                    let room_id = card.room_id.clone();
+                    let card_id = card.card_id.clone();
+                    Arc::new(move || cb(room_id.clone(), card_id.clone()))
+                        as Arc<dyn Fn() + Send + Sync>
+                });
+                body = body.child(render_triangulation_action_row(
+                    ("room-action-triangulate", ctx.card_ix),
+                    can_triangulate,
+                    triangulating,
+                    palette,
+                    trigger,
+                ));
             }
         }
     }

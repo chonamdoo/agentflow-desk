@@ -1,18 +1,22 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use desk_protocol::decision_evidence::{
-    EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, validate_file_line_path,
-    validate_readonly_web_url,
+    EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, TRIANGULATION_BUTTON_LABEL,
+    TriangulationMode, TriangulationOutcome, validate_file_line_path, validate_readonly_web_url,
 };
 use desk_protocol::{
     CardEvidence, EvidenceClaim, EvidenceItem, GenUiOption, OptionClaims, Recommendation,
     RoomActionKind, RoomActionProposalOption, RoomCardEvidenceState, RoomOwnerCard, UnverifiedItem,
 };
-use gpui::{Div, FontWeight, ParentElement, Styled, div, px, rgb, rgba};
+use gpui::{
+    Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+};
 
 use crate::theme::{
-    MONO_FONT_FAMILY, ThemePalette, dashed_unfilled_pill, genui, neutral_chip, radius, space,
-    type_scale, well_surface,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, dashed_unfilled_pill, genui, neutral_chip, radius,
+    space, status_pill, type_scale, well_surface,
 };
 
 pub const EVIDENCE_PROVENANCE_NOTICE_KO: &str = "에이전트 제시 근거 · 호스트는 형식만 확인";
@@ -22,9 +26,19 @@ pub const SECTION_PROS_KO: &str = "장점";
 pub const SECTION_CONS_KO: &str = "단점";
 pub const RECOMMENDATION_BADGE_KO: &str = "추천";
 pub const UNVERIFIED_HEADING_KO: &str = "[미확인]";
+pub const TRIANGULATION_SPLIT_BADGE_KO: &str = "교차 확인 선택";
+pub const TRIANGULATION_SOURCE_PROPOSER_KO: &str = "제안자";
+pub const TRIANGULATION_SOURCE_PARAPHRASE_KO: &str = "재질의 확인";
+pub const TRIANGULATION_SOURCE_FALLBACK_KO: &str = "확인자";
+pub const TRIANGULATION_DIFF_CHIP_KO: &str = "차이";
+pub const TRIANGULATION_CHECK_VERIFIED_CHIP_KO: &str = "파일";
+pub const TRIANGULATION_CHECK_FAILED_CHIP_KO: &str = "불일치";
+pub const TRIANGULATION_IN_FLIGHT_KO: &str = "교차 확인 중…";
 
 const MAX_SOURCE_CHIP_OPTION_CHARS: usize = 18;
 const MAX_UNKNOWN_KIND_CHIP_CHARS: usize = 24;
+const MAX_VOTE_SOURCE_CHARS: usize = 16;
+const MAX_VOTE_PROVIDER_CHARS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceChipView {
@@ -52,6 +66,33 @@ pub struct RecommendationView {
 pub struct UnverifiedRowView {
     pub source_chip: Option<String>,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriangulationRefView {
+    pub text: String,
+    pub is_diff: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriangulationVoteView {
+    pub source_label: String,
+    pub option_id: String,
+    pub option_label: String,
+    pub reason: String,
+    pub evidence_refs: Vec<TriangulationRefView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriangulationView {
+    pub outcome: TriangulationOutcome,
+    pub outcome_label: String,
+    pub independence_label: Option<String>,
+    pub votes: Vec<TriangulationVoteView>,
+    pub split_option_ids: Vec<String>,
+    pub verified_refs: Vec<String>,
+    pub failed_refs: Vec<String>,
+    pub evidence_check_summary: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +162,14 @@ impl RoomDecisionEvidenceContext {
 
     pub fn recommended_option_id(&self) -> Option<String> {
         valid_recommended_option_id(&self.evidence, &self.labels)
+    }
+
+    pub fn split_option_ids(&self) -> HashSet<String> {
+        valid_split_option_ids(&self.evidence, &self.labels)
+    }
+
+    pub fn can_trigger_manual_triangulation(&self) -> bool {
+        can_trigger_manual_triangulation(&self.evidence, &self.labels)
     }
 }
 
@@ -338,6 +387,171 @@ pub fn format_unverified_overflow(overflow: u32) -> Option<String> {
     (overflow > 0).then(|| format!("외 {overflow}건"))
 }
 
+pub fn format_triangulation_source_label(raw: &str) -> String {
+    if raw == "proposer" {
+        return TRIANGULATION_SOURCE_PROPOSER_KO.into();
+    }
+    if raw == "paraphrase" {
+        return TRIANGULATION_SOURCE_PARAPHRASE_KO.into();
+    }
+    if let Some(rest) = raw.strip_prefix("provider:") {
+        let p = sanitize_single_line_text(rest);
+        if p.is_empty() {
+            return TRIANGULATION_SOURCE_FALLBACK_KO.into();
+        }
+        return format!("{} 확인", trunc(&p, MAX_VOTE_PROVIDER_CHARS));
+    }
+    let cleaned = sanitize_single_line_text(raw);
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("proposer")
+        || cleaned.eq_ignore_ascii_case("paraphrase")
+        || cleaned.to_ascii_lowercase().starts_with("provider:")
+    {
+        return TRIANGULATION_SOURCE_FALLBACK_KO.into();
+    }
+    trunc(&cleaned, MAX_VOTE_SOURCE_CHARS)
+}
+
+pub fn format_evidence_check_summary(verified: usize, failed: usize) -> Option<String> {
+    match (verified, failed) {
+        (0, 0) => None,
+        (v, 0) => Some(format!("파일 확인 {v}건")),
+        (0, f) => Some(format!("파일 불일치 {f}건")),
+        (v, f) => Some(format!("파일 확인 {v}건 · 파일 불일치 {f}건")),
+    }
+}
+
+fn dedup_clean_refs(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let clean = sanitize_single_line_text(raw);
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+pub fn build_triangulation_view(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+) -> Option<TriangulationView> {
+    if labels.is_empty() {
+        return None;
+    }
+    let tri = evidence.triangulation.as_ref()?;
+    if !tri.is_renderable() {
+        return None;
+    }
+    let outcome = tri.parsed_outcome()?;
+    let has_proposer_rec = valid_recommended_option_id(evidence, labels).is_some();
+    let has_proposer_vote = tri.votes.iter().any(|v| v.source == "proposer");
+    if !has_proposer_rec && !has_proposer_vote {
+        return None;
+    }
+
+    let cleaned_ref_lists: Vec<Vec<String>> = tri
+        .votes
+        .iter()
+        .map(|v| dedup_clean_refs(&v.evidence_refs))
+        .collect();
+    let ref_sets: Vec<HashSet<&str>> = cleaned_ref_lists
+        .iter()
+        .map(|list| list.iter().map(String::as_str).collect())
+        .collect();
+    let diff_refs: HashSet<String> =
+        if outcome == TriangulationOutcome::Split && ref_sets.len() >= 2 {
+            cleaned_ref_lists
+                .iter()
+                .flatten()
+                .filter(|r| ref_sets.iter().any(|s| !s.contains(r.as_str())))
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+    let mut votes = Vec::new();
+    let mut split_option_ids = Vec::new();
+    for (vote, refs) in tri.votes.iter().zip(cleaned_ref_lists) {
+        let opt_id = sanitize_single_line_text(&vote.option_id);
+        let option_label = if opt_id.is_empty() {
+            String::new()
+        } else {
+            label_for(labels, opt_id.clone())
+        };
+        let reason = sanitize_single_line_text(&vote.reason);
+        if vote.source.is_empty() && opt_id.is_empty() && reason.is_empty() && refs.is_empty() {
+            continue;
+        }
+        if outcome == TriangulationOutcome::Split
+            && !opt_id.is_empty()
+            && labels.contains_key(&opt_id)
+            && !split_option_ids.contains(&opt_id)
+        {
+            split_option_ids.push(opt_id.clone());
+        }
+        let evidence_refs = refs
+            .into_iter()
+            .map(|text| {
+                let is_diff = outcome == TriangulationOutcome::Split && diff_refs.contains(&text);
+                TriangulationRefView { text, is_diff }
+            })
+            .collect();
+        votes.push(TriangulationVoteView {
+            source_label: format_triangulation_source_label(&vote.source),
+            option_id: opt_id,
+            option_label,
+            reason,
+            evidence_refs,
+        });
+    }
+
+    let verified_refs = dedup_clean_refs(&tri.evidence_check.verified);
+    let failed_refs = dedup_clean_refs(&tri.evidence_check.failed);
+    let evidence_check_summary =
+        format_evidence_check_summary(verified_refs.len(), failed_refs.len());
+
+    Some(TriangulationView {
+        outcome,
+        outcome_label: outcome.display_label().into(),
+        independence_label: tri.independence_label().map(str::to_string),
+        votes,
+        split_option_ids,
+        verified_refs,
+        failed_refs,
+        evidence_check_summary,
+    })
+}
+
+pub fn valid_split_option_ids(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+) -> HashSet<String> {
+    build_triangulation_view(evidence, labels)
+        .map(|v| v.split_option_ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn can_trigger_manual_triangulation(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+) -> bool {
+    if labels.is_empty() || valid_recommended_option_id(evidence, labels).is_none() {
+        return false;
+    }
+    match &evidence.triangulation {
+        None => true,
+        Some(tri) => {
+            if tri.parsed_mode() == Some(TriangulationMode::Off) {
+                return false;
+            }
+            !tri.is_renderable() || tri.parsed_outcome() == Some(TriangulationOutcome::Abstain)
+        }
+    }
+}
+
 pub fn build_genui_option_labels(options: &[GenUiOption]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for o in options {
@@ -353,7 +567,11 @@ pub fn genui_choice_has_evidence(
     options: &[GenUiOption],
     ev: GenUiDecisionEvidenceRef<'_>,
 ) -> bool {
-    !ev.evidence.is_empty()
+    let labels = build_genui_option_labels(options);
+    ev.evidence.recommendation.is_some()
+        || !ev.evidence.unverified.is_empty()
+        || ev.evidence.unverified_overflow > 0
+        || build_triangulation_view(ev.evidence, &labels).is_some()
         || !ev.block_claims.is_empty()
         || options
             .iter()
@@ -420,6 +638,15 @@ fn mono(s: String, c: u32) -> Div {
     clamp1(tbox(s, Tone::Mono, c).w_full())
 }
 
+fn flex_mono(s: String, c: u32) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+        .max_w_full()
+        .overflow_hidden()
+        .child(mono(s, c))
+}
+
 pub fn render_recommendation_badge(p: &ThemePalette) -> Div {
     tbox(RECOMMENDATION_BADGE_KO.into(), Tone::Xs2, p.fg)
         .flex_shrink_0()
@@ -431,6 +658,204 @@ pub fn render_recommendation_badge(p: &ThemePalette) -> Div {
         .border_1()
         .border_color(p.tint_border(p.ember))
         .font_weight(FontWeight::SEMIBOLD)
+}
+
+pub fn render_split_choice_badge(p: &ThemePalette) -> Div {
+    status_pill(p, "⇄", TRIANGULATION_SPLIT_BADGE_KO, StatusTone::Needs)
+}
+
+pub fn render_option_decision_badges(
+    is_recommended: bool,
+    is_split_choice: bool,
+    p: &ThemePalette,
+) -> Div {
+    let mut row = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1U));
+    if is_recommended {
+        row = row.child(render_recommendation_badge(p));
+    }
+    if is_split_choice {
+        row = row.child(render_split_choice_badge(p));
+    }
+    row
+}
+
+fn render_triangulation_ref_row(r: &TriangulationRefView, p: &ThemePalette) -> Div {
+    if r.is_diff {
+        wrap_row(space::S1_5U)
+            .items_center()
+            .child(status_pill(
+                p,
+                "!",
+                TRIANGULATION_DIFF_CHIP_KO,
+                StatusTone::Needs,
+            ))
+            .child(flex_mono(r.text.clone(), p.fg))
+    } else {
+        mono(r.text.clone(), p.fg3)
+    }
+}
+
+pub fn render_triangulation_block(tri: &TriangulationView, p: &ThemePalette) -> Div {
+    let (outcome_pill, border_color) = match tri.outcome {
+        TriangulationOutcome::Agree => (
+            status_pill(p, "⇄", tri.outcome_label.clone(), StatusTone::Human),
+            p.tint_border(p.human),
+        ),
+        TriangulationOutcome::Split => (
+            status_pill(p, "!", tri.outcome_label.clone(), StatusTone::Needs),
+            p.tint_border(p.needs),
+        ),
+        TriangulationOutcome::Abstain => (
+            dashed_unfilled_pill(p, "!", tri.outcome_label.clone()),
+            rgba(p.line2),
+        ),
+    };
+    let mut head = wrap_row(space::S1_5U).items_center().child(outcome_pill);
+    if let Some(ind) = &tri.independence_label {
+        head = head.child(neutral_chip(p, ind.clone()));
+    }
+    let mut block = col(space::S2U)
+        .p(px(space::S2_5U))
+        .mb(px(space::S3U))
+        .rounded(px(radius::MD))
+        .bg(rgb(p.s2))
+        .border_1()
+        .border_color(border_color)
+        .child(head);
+    if !tri.votes.is_empty() {
+        let is_split = tri.outcome == TriangulationOutcome::Split;
+        let votes_col = col(space::S1_5U).children(tri.votes.iter().map(|v| {
+            let mut row_head = wrap_row(space::S1_5U)
+                .items_center()
+                .child(neutral_chip(p, v.source_label.clone()));
+            if !v.option_label.is_empty() {
+                row_head = row_head
+                    .child(flex_ui(v.option_label.clone(), p.fg).font_weight(FontWeight::SEMIBOLD));
+            }
+            let mut body = col(space::S1U).child(row_head);
+            if !v.reason.is_empty() {
+                body = body.child(tbox(v.reason.clone(), Tone::Ui, p.fg2).w_full());
+            }
+            if !v.evidence_refs.is_empty() {
+                let refs = col(space::S1U).children(
+                    v.evidence_refs
+                        .iter()
+                        .map(|r| render_triangulation_ref_row(r, p)),
+                );
+                body = body.child(refs);
+            }
+            let well = well_sm(p).child(body);
+            if is_split {
+                well.border_color(p.tint_border(p.needs))
+            } else {
+                well
+            }
+        }));
+        block = block.child(votes_col);
+    }
+    if let Some(summary) = &tri.evidence_check_summary {
+        let mut chk_col = col(space::S1U).child(
+            tbox(summary.clone(), Tone::Xs2, p.fg3)
+                .w_full()
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        for r in &tri.verified_refs {
+            chk_col = chk_col.child(
+                wrap_row(space::S1_5U)
+                    .items_center()
+                    .child(neutral_chip(p, TRIANGULATION_CHECK_VERIFIED_CHIP_KO))
+                    .child(flex_mono(r.clone(), p.fg2)),
+            );
+        }
+        for r in &tri.failed_refs {
+            chk_col = chk_col.child(
+                wrap_row(space::S1_5U)
+                    .items_center()
+                    .child(status_pill(
+                        p,
+                        "!",
+                        TRIANGULATION_CHECK_FAILED_CHIP_KO,
+                        StatusTone::Failed,
+                    ))
+                    .child(flex_mono(r.clone(), p.fg2)),
+            );
+        }
+        block = block.child(chk_col);
+    }
+    block
+}
+
+pub fn render_triangulation_section(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+) -> Option<Div> {
+    build_triangulation_view(evidence, labels).map(|v| render_triangulation_block(&v, p))
+}
+
+pub fn render_triangulation_action_button(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    p: &ThemePalette,
+) -> Stateful<Div> {
+    let mut btn = div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .border_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(space::S1U))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(TRIANGULATION_BUTTON_LABEL);
+    if enabled {
+        btn = btn
+            .bg(rgb(p.s2))
+            .hover(|s| s.bg(rgb(p.s3)))
+            .border_color(rgba(p.line2))
+            .text_color(rgb(p.fg2))
+            .cursor_pointer();
+    } else {
+        btn = btn
+            .bg(rgb(p.sunk))
+            .border_color(rgba(p.line))
+            .text_color(rgb(p.fg4));
+    }
+    btn
+}
+
+pub fn render_triangulation_action_row(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    triangulating: bool,
+    p: &ThemePalette,
+    on_trigger: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Div {
+    let control = if triangulating {
+        status_pill(p, "●", TRIANGULATION_IN_FLIGHT_KO, StatusTone::Running).into_any_element()
+    } else {
+        let can_fire = enabled && on_trigger.is_some();
+        let mut btn = render_triangulation_action_button(id, can_fire, p);
+        if can_fire && let Some(cb) = on_trigger {
+            btn = btn.on_click(move |_, _, _| cb());
+        }
+        btn.into_any_element()
+    };
+    wrap_row(space::S1_5U)
+        .mt(px(space::S2U))
+        .items_center()
+        .child(control)
 }
 
 fn render_evidence_chip(chip: &EvidenceChipView, p: &ThemePalette, indented: bool) -> Div {
@@ -540,6 +965,9 @@ pub fn render_genui_evidence_header(
         .and_then(|r| build_recommendation_view(r, labels))
     {
         header = header.child(render_recommendation_block(&rec, p));
+    }
+    if let Some(tri_el) = render_triangulation_section(evidence, labels, p) {
+        header = header.child(tri_el);
     }
     Some(header)
 }

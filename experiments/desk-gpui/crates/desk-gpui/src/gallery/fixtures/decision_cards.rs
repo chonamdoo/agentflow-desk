@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use desk_protocol::decision_evidence::{
     EVIDENCE_OUTPUT_DISPLAY_LINES, EVIDENCE_REJECTED_TEXT, MAX_CLAIM_TEXT_CHARS,
     MAX_EVIDENCE_PATH_CHARS, MAX_EVIDENCE_URL_CHARS, MAX_RECOMMENDATION_REASON_CHARS,
-    MAX_UNVERIFIED_ITEMS,
+    MAX_UNVERIFIED_ITEMS, TRIANGULATION_BUTTON_LABEL,
 };
 use desk_protocol::{GenUiBlock, RoomOwnerCard};
 use gpui::{
@@ -11,7 +13,9 @@ use gpui::{
 
 use crate::evidence_decision_card::{
     EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, ROOM_MISSING_EVIDENCE_NOTICE_KO,
-    SECTION_CONS_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO,
+    SECTION_CONS_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, TRIANGULATION_CHECK_FAILED_CHIP_KO,
+    TRIANGULATION_DIFF_CHIP_KO, TRIANGULATION_SOURCE_PARAPHRASE_KO,
+    TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_SPLIT_BADGE_KO, UNVERIFIED_HEADING_KO,
 };
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
@@ -19,6 +23,7 @@ use crate::gallery::registry::{
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
     render_genui_block, render_room_action_proposal_card,
+    render_room_action_proposal_card_with_triangulate,
 };
 use crate::theme::{ThemePalette, space};
 
@@ -31,6 +36,11 @@ const CHOICE_LEGACY: &str = r#"{"blockId":"blk-cl","kind":"choice_list","title":
 const CHOICE_TYPICAL: &str = r#"{"blockId":"blk-ct","kind":"choice_list","title":"렌더링 모듈 배치 선택","content":{"options":[{"id":"mod-clean","title":"전용 클린 모듈 분리","subtitle":"evidence_decision_card.rs 신규 작성","selected":true,"impact":[{"text":"신규 모듈과 최소 호출부만 수정합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]}],"pros":[{"text":"토큰 기준선 증가 없이 통과합니다.","evidence":[{"kind":"command_output","command":"sh tools/lint-diff.sh --staged","output":"0 violations"},{"kind":"measured_value","metric":"direct_design_values","value":"0"}]}],"cons":[{"text":"문서 규격과 토큰 표를 맞춰야 합니다.","evidence":[{"kind":"link","url":"https://example.com/docs/tokens","title":"토큰 표"}]}]},{"id":"inline","title":"기존 파일 내부 작성"}],"recommendation":{"optionId":"mod-clean","reason":"신규 파일이 토큰 0 위반을 보장합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/design-token-baseline.json","line":26}]},"unverified":[{"text":"스크롤 성능은 추후 실측 예정입니다.","optionId":"mod-clean","field":"impact","origin":"agent"}]}}"#;
 const FORM_EVIDENCE: &str = r#"{"blockId":"blk-fe","kind":"form","title":"새 작업 브랜치 정보 입력","submitLabel":"브랜치 설정 보내기","content":{"fields":[{"id":"branch","label":"브랜치 이름","placeholder":"feat/dc","required":true},{"id":"limit","label":"최대 라운드","type":"integer","value":"3"}],"impact":[{"text":"지정한 이름의 새 작업 브랜치를 준비합니다.","evidence":[{"kind":"file_line","path":"design/SPEC/CONTRACTS.md","line":1427,"lineEnd":1465}]}],"pros":[{"text":"기존 작업 트리를 건드리지 않습니다.","evidence":[{"kind":"measured_value","metric":"dirty_files","value":"0"}]}],"unverified":[{"text":"원격 브랜치 중복 여부는 실행 시 점검합니다.","field":"impact","origin":"agent"}]}}"#;
 const CHOICE_BLOCKED: &str = r#"{"kind":"choice_list","title":"호스트 전용 키가 섞인 인라인 선택 블록","options":[{"id":"a","title":"안 A","pros":[{"text":"제외 대상","evidence":[{"kind":"measured_value","metric":"ms","value":"5"}]}]},{"id":"b","title":"안 B"}],"unverified":[{"text":"호스트 판정 모방","origin":"host"}]}"#;
+const TRI_AGREE_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"신규 모듈 분리로 호환성을 지키며 안전하게 진행할 수 있습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"triangulation":{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1","reason":"근거 파일과 린트 기준이 일치합니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"]},{"source":"provider:codex","optionId":"opt-1","reason":"변경 범위가 좁고 기존 호출부를 깨지 않습니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"]}],"evidenceCheck":{"verified":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1","file:design/SPEC/notes/evidence-decision-cards.md:617-700"],"failed":[]}}}"#;
+const TRI_SPLIT_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"구현을 바로 시작하는 편이 빠릅니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"triangulation":{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1","reason":"신규 모듈 분리가 기준선을 유지합니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1","file:experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs:2452"]},{"source":"paraphrase","optionId":"opt-2","reason":"문서 저장 후 추가 검토가 안전합니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1","file:design/SPEC/notes/evidence-decision-cards.md:617-700"]}],"evidenceCheck":{"verified":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"],"failed":["file:experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs:2452 (line_out_of_range)"]}}}"#;
+const TRI_ABSTAIN_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"근거 파일이 확보되어 구현을 시작할 수 있습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"triangulation":{"mode":"auto","independence":"same_provider","outcome":"abstain","votes":[{"source":"proposer","optionId":"opt-1","reason":"1차 제안 근거가 갖춰졌습니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"]}],"evidenceCheck":{"verified":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"],"failed":[]}}}"#;
+const TRI_OFF_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"삼각검증이 꺼진 상태에서도 추천 블록은 정상 표시됩니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"triangulation":{"mode":"off","independence":"cross_provider","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1","reason":"숨겨져야 하는 투표"},{"source":"provider:codex","optionId":"opt-2","reason":"숨겨져야 하는 투표"}]}}"#;
+const CHOICE_TRI_SPLIT: &str = r#"{"blockId":"blk-ct-split","kind":"choice_list","title":"모듈 배치 의견이 갈린 선택 블록","content":{"options":[{"id":"mod-clean","title":"전용 클린 모듈 분리","subtitle":"evidence_decision_card.rs 신규 작성","selected":true,"impact":[{"text":"신규 모듈과 최소 호출부만 수정합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]}]},{"id":"inline","title":"기존 파일 내부 작성","subtitle":"단일 파일 유지"}],"recommendation":{"optionId":"mod-clean","reason":"신규 파일이 토큰 0 위반을 보장합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/design-token-baseline.json","line":26}]},"triangulation":{"mode":"auto","independence":"cross_provider","outcome":"split","votes":[{"source":"proposer","optionId":"mod-clean","reason":"토큰 기준선 증가를 막을 수 있습니다.","evidenceRefs":["file:experiments/desk-gpui/design-token-baseline.json:26"]},{"source":"provider:claude","optionId":"inline","reason":"파일 수를 늘리지 않고 호출부와 함께 볼 수 있습니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs:1240"]}],"evidenceCheck":{"verified":["file:experiments/desk-gpui/design-token-baseline.json:26"],"failed":[]}}}}"#;
 const KO_PAT: &str = "좁은 화면과 넓은 화면 모두에서 긴 한국어 문장이 찌그러지거나 가로로 넘치지 않고 줄바꿈되는지 점검하는 문장입니다. ";
 
 macro_rules! entries {
@@ -51,6 +61,11 @@ pub const ROOM_ENTRIES: &[GalleryEntry] = entries!(DecisionCardRoom;
     "long-text", LongText, room_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
     "blocked", Blocked, |fx| room_v(fx, "g-r-blk", card("c-blk", "유효한 근거가 없어 모든 주장이 [미확인]으로 분리된 카드입니다.", BLOCKED_OPTS, Some(BLOCKED_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, UNVERIFIED_HEADING_KO, "경로 형식이 잘못된 주장 (근거 형식 오류)", "존재하지 않는 옵션 추천 사유 (추천 대상 옵션 없음)"]);
     "busy", Busy, |fx| room_v(fx, "g-r-busy", card("c-busy", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), true), || sv(&["실행 요청 중…", EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO]);
+    "tri-agree-cross", Typical, |fx| room_v(fx, "g-r-tri-ag", card("c-tri-ag", "다른 프로바이더 교차 확인에서 합의된 제안 카드입니다.", TYPICAL_OPTS, Some(TRI_AGREE_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "합의", "다른 프로바이더 교차 확인", TRIANGULATION_SOURCE_PROPOSER_KO, "codex 확인", "파일 확인 2건"]);
+    "tri-split-same", Dense, |fx| room_v(fx, "g-r-tri-sp", card("c-tri-sp", "같은 프로바이더 재질의에서 의견이 갈린 제안 카드입니다.", TYPICAL_OPTS, Some(TRI_SPLIT_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "갈림", "같은 프로바이더 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_SOURCE_PARAPHRASE_KO, TRIANGULATION_DIFF_CHIP_KO, "파일 확인 1건 · 파일 불일치 1건", TRIANGULATION_CHECK_FAILED_CHIP_KO]);
+    "tri-abstain", Blocked, |fx| room_tri_v(fx, "g-r-tri-ab", card("c-tri-ab", "교차 확인이 실패해 수동 재시도 버튼이 열린 카드입니다.", TYPICAL_OPTS, Some(TRI_ABSTAIN_EV))), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "교차 확인 실패", "같은 프로바이더 확인", TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_BUTTON_LABEL]);
+    "tri-off-hidden", Empty, |fx| room_v(fx, "g-r-tri-off", card("c-tri-off", "삼각검증이 꺼져 있어 결과 섹션이 숨겨진 카드입니다.", TYPICAL_OPTS, Some(TRI_OFF_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO]);
+    "tri-long-cjk", LongText, room_tri_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_DIFF_CHIP_KO, TRIANGULATION_CHECK_FAILED_CHIP_KO]);
 );
 
 pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
@@ -59,6 +74,8 @@ pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
     "form-evidence", Dense, |fx| genui_v(fx, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
     "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
     "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
+    "tri-split-choice", Typical, |fx| genui_v(fx, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
+    "tri-manual-btn", Busy, |fx| genui_tri_v(fx, "g-c-tri-btn", serde_json::from_str(CHOICE_TYPICAL).expect("ctb")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, TRIANGULATION_BUTTON_LABEL]);
 );
 
 fn sv(items: &[&str]) -> Vec<String> {
@@ -112,6 +129,63 @@ fn genui_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> GalleryVi
         let ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
         wrap(id, render_genui_block(&block, &ctx))
     })
+}
+
+fn room_tri_v(fx: &mut FixtureCx, id: &'static str, c: RoomOwnerCard) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    Box::new(move || {
+        let ctx = RoomActionProposalRenderCtx {
+            card_ix: 1,
+            bot_name: "기획 봇",
+            now_ms: 1_750_000_000_000,
+            in_flight: false,
+            enabled: true,
+            palette,
+            on_select: None,
+        };
+        let on_tri = Arc::new(|_: String, _: String| {});
+        wrap(
+            id,
+            render_room_action_proposal_card_with_triangulate(&c, &ctx, Some(on_tri), false),
+        )
+    })
+}
+
+fn genui_tri_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    Box::new(move || {
+        let cb = GenUiCallbacks::default();
+        let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        ctx.on_triangulate = Some(Arc::new(|_: String| {}));
+        wrap(id, render_genui_block(&block, &ctx))
+    })
+}
+
+fn room_tri_long(fx: &mut FixtureCx) -> GalleryView {
+    let p = long_path();
+    let p2 = fill(
+        "experiments/desk-gpui/crates/desk-gpui/src/",
+        "alt_very_long_seg_",
+        ".rs",
+        MAX_EVIDENCE_PATH_CHARS,
+    );
+    let (r1, r2, rr, v1, v2) = (
+        jstr(&format!("file:{p}:120-240")),
+        jstr(&format!("file:{p2}:99 (line_out_of_range)")),
+        jstr(&long_ko(MAX_RECOMMENDATION_REASON_CHARS)),
+        jstr(&long_ko(MAX_CLAIM_TEXT_CHARS)),
+        jstr(&long_ko(MAX_CLAIM_TEXT_CHARS)),
+    );
+    let ev = format!(
+        r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{},"line":120}}]}},"triangulation":{{"mode":"auto","independence":"cross_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{v1},"evidenceRefs":[{r1}]}},{{"source":"provider:아주긴공백없는한국어프로바이더이름테스트","optionId":"opt-2","reason":{v2},"evidenceRefs":[{r2}]}}],"evidenceCheck":{{"verified":[{r1}],"failed":[{r2}]}}}}}}"#,
+        jstr(&p),
+    );
+    room_v(
+        fx,
+        "g-r-tri-long",
+        card("c-tri-long", &long_ko(120), TYPICAL_OPTS, Some(&ev)),
+        false,
+    )
 }
 
 fn fill(pre: &str, pat: &str, suf: &str, limit: usize) -> String {
