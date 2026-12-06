@@ -910,7 +910,12 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         token,
         Method::POST,
         "/api/channels/pairings/request",
-        Some(json!({ "code": "1234" })),
+        Some(json!({
+            "provider": "telegram",
+            "senderId": "tg_gap_test",
+            "displayName": "Gap Test",
+            "requestedScopes": ["board:read"]
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);

@@ -214,6 +214,8 @@ pub struct RequestChannelPairingResponse {
     #[serde(default)]
     pub payload: Option<Value>,
     #[serde(default)]
+    pub confirmation_code: Option<String>,
+    #[serde(default)]
     pub pending: Option<ChannelPairingRecord>,
 }
 
@@ -660,10 +662,7 @@ fn mcp_item_from_spec(name: &str, spec: &Value) -> AgentMcpServerItem {
                 .collect()
         })
         .unwrap_or_default();
-    let enabled = spec
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let enabled = spec.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     AgentMcpServerItem {
         name: name.to_string(),
         provider: spec
@@ -926,12 +925,19 @@ impl DeskClient {
         &self,
         req: &InboundEmailPreviewRequest,
     ) -> Result<InboundEmailPreviewResponse, DeskError> {
-        self.send_agent_config_path(Method::POST, "api/channels/inbound/email/preview", Some(req))
-            .await
+        self.send_agent_config_path(
+            Method::POST,
+            "api/channels/inbound/email/preview",
+            Some(req),
+        )
+        .await
     }
 
     /// Calls `POST /api/bots/tickets/issue`.
-    pub async fn issue_bot_ticket(&self, req: &Value) -> Result<BotTicketActionResponse, DeskError> {
+    pub async fn issue_bot_ticket(
+        &self,
+        req: &Value,
+    ) -> Result<BotTicketActionResponse, DeskError> {
         self.send_agent_config_path(Method::POST, "api/bots/tickets/issue", Some(req))
             .await
     }
@@ -1167,10 +1173,8 @@ impl DeskClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let url = self.url_with_optional_project(
-            "api/agent-config/sync-cli",
-            clean_project.as_deref(),
-        )?;
+        let url =
+            self.url_with_optional_project("api/agent-config/sync-cli", clean_project.as_deref())?;
         let body = AgentConfigSyncCliRequest {
             project_id: clean_project,
             targets: targets.map(|items| items.to_vec()),
@@ -1363,7 +1367,10 @@ mod tests {
             sync_resp.outcomes[0].backup_path.as_deref(),
             Some("/Users/test/.claude/CLAUDE.md.bak-123")
         );
-        assert_eq!(sync_resp.outcomes[1].reason.as_deref(), Some("not installed"));
+        assert_eq!(
+            sync_resp.outcomes[1].reason.as_deref(),
+            Some("not installed")
+        );
         assert_eq!(sync_resp.outcomes[2].status, "error");
 
         let sync_null: AgentConfigSyncCliResponse =

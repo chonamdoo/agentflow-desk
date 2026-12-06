@@ -263,6 +263,11 @@ pub mod genui {
     pub const PROPOSAL_TITLE_MIN_WIDTH_PX: f32 = 160.0;
 }
 
+pub mod channels_ops {
+    pub const MAX_WIDTH_PX: f32 = 860.0;
+    pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;

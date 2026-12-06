@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     BiometricChallengeResponse, ChannelActionTicket, ChannelIngressResponse, ChannelPairingRecord,
-    ConfirmChannelPairingBody, CreateChannelTicketRequest, DeskClient,
-    InboundEmailPreviewRequest, InboundEmailPreviewResponse, InboundTestRequest,
-    InboundTestResponse, RequestChannelPairingBody,
+    ConfirmChannelPairingBody, CreateChannelTicketRequest, DeskClient, InboundEmailPreviewRequest,
+    InboundEmailPreviewResponse, InboundTestRequest, InboundTestResponse,
+    RequestChannelPairingBody,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -19,30 +19,20 @@ use tokio::runtime::Runtime;
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, danger_pill_colors,
-    is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius, status_pill,
-    well_surface,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, channels_ops,
+    danger_pill_colors, is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius,
+    space, status_pill, type_scale, well_surface,
 };
 
 actions!(desk_channels_ops, [ChannelsOpsPaste, ChannelsOpsCopy]);
 
 const PAIRING_PROVIDERS: [&str; 6] = [
-    "telegram",
-    "slack",
-    "discord",
-    "whatsapp",
-    "matrix",
-    "webhook",
+    "telegram", "slack", "discord", "whatsapp", "matrix", "webhook",
 ];
 
 const INBOUND_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
 
-const CHANNEL_SCOPES: [&str; 4] = [
-    "board:read",
-    "request:start",
-    "action:approve",
-    "run:abort",
-];
+const CHANNEL_SCOPES: [&str; 4] = ["board:read", "request:start", "action:approve", "run:abort"];
 
 /// Sub-tab selector shared with `ConnectionsPane`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -131,7 +121,9 @@ pub fn build_pairing_request(
     let sender = sender_id.trim();
     let name = display_name.trim();
     if sender.is_empty() || name.is_empty() || scopes.is_empty() {
-        return Err("프로바이더, 발신자 ID, 표시 이름, 권한 스코프 1개 이상이 필요합니다.".to_string());
+        return Err(
+            "프로바이더, 발신자 ID, 표시 이름, 권한 스코프 1개 이상이 필요합니다.".to_string(),
+        );
     }
     let allowed_projects = projects_csv
         .split(',')
@@ -145,6 +137,26 @@ pub fn build_pairing_request(
         display_name: name.to_string(),
         requested_scopes: scopes.to_vec(),
         allowed_projects,
+    })
+}
+
+pub fn build_pairing_confirm_body(
+    pairing_id: &str,
+    confirmation_code: &str,
+) -> Result<ConfirmChannelPairingBody, String> {
+    let pid = pairing_id.trim();
+    if pid.is_empty() {
+        return Err("페어링 ID가 비어 있습니다.".to_string());
+    }
+    let code = confirmation_code.trim();
+    if code.is_empty() {
+        return Err("8자리 확인 코드를 입력해 주세요.".to_string());
+    }
+    Ok(ConfirmChannelPairingBody {
+        id: pid.to_string(),
+        pairing_id: pid.to_string(),
+        confirmation_code: code.to_string(),
+        confirmed_human: true,
     })
 }
 
@@ -356,19 +368,17 @@ impl ChannelsOpsView {
             .client_slot
             .as_ref()
             .ok_or_else(|| "서버 연결이 아직 초기화되지 않았습니다.".to_string())?;
-        let guard = slot.lock().map_err(|_| "클라이언트 잠금 오류".to_string())?;
+        let guard = slot
+            .lock()
+            .map_err(|_| "클라이언트 잠금 오류".to_string())?;
         guard
             .as_ref()
             .cloned()
             .ok_or_else(|| "실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string())
     }
 
-    fn spawn_backend_task<T, F, A>(
-        &mut self,
-        cx: &mut Context<Self>,
-        work: F,
-        apply: A,
-    ) where
+    fn spawn_backend_task<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)
+    where
         T: Send + 'static,
         F: std::future::Future<Output = Result<T, String>> + Send + 'static,
         A: FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
@@ -502,12 +512,7 @@ impl ChannelsOpsView {
         }
     }
 
-    fn focus_field(
-        &mut self,
-        key: ChannelsFieldKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn focus_field(&mut self, key: ChannelsFieldKey, window: &mut Window, cx: &mut Context<Self>) {
         if let ChannelsFieldKey::ConfirmCode(ref id) = key {
             self.confirm_codes.entry(id.clone()).or_default();
         }
@@ -517,12 +522,7 @@ impl ChannelsOpsView {
         cx.notify();
     }
 
-    fn on_paste(
-        &mut self,
-        _: &ChannelsOpsPaste,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_paste(&mut self, _: &ChannelsOpsPaste, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -537,12 +537,7 @@ impl ChannelsOpsView {
         }
     }
 
-    fn on_copy(
-        &mut self,
-        _: &ChannelsOpsCopy,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_copy(&mut self, _: &ChannelsOpsCopy, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(buf) = self.active_composer() else {
             return;
         };
@@ -557,12 +552,7 @@ impl ChannelsOpsView {
         }
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_field.is_none() {
             return;
         }
@@ -710,8 +700,13 @@ impl ChannelsOpsView {
                             .id
                             .or_else(|| resp.pending.map(|p| p.effective_id().to_string()))
                             .unwrap_or_else(|| "신규 요청".to_string());
-                        view.status_banner =
-                            Some(format!("페어링 요청을 생성했습니다 ({created_id})."));
+                        view.status_banner = Some(match resp.confirmation_code {
+                            Some(code) if !code.trim().is_empty() => format!(
+                                "페어링 요청을 생성했습니다 ({created_id}). 확인 코드: {}",
+                                code.trim()
+                            ),
+                            _ => format!("페어링 요청을 생성했습니다 ({created_id})."),
+                        });
                         view.reload_all(cx);
                     }
                     Err(err) => {
@@ -732,10 +727,13 @@ impl ChannelsOpsView {
             .get(&pairing_id)
             .map(|b| b.text().trim().to_string())
             .unwrap_or_default();
-        let effective_code = if code.is_empty() {
-            "LOCAL-OK".to_string()
-        } else {
-            code
+        let body = match build_pairing_confirm_body(&pairing_id, &code) {
+            Ok(b) => b,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
         };
         let client = match self.current_client() {
             Ok(c) => c,
@@ -750,12 +748,6 @@ impl ChannelsOpsView {
         self.status_banner = None;
         cx.notify();
 
-        let body = ConfirmChannelPairingBody {
-            id: pairing_id.clone(),
-            pairing_id: pairing_id.clone(),
-            confirmation_code: effective_code,
-            confirmed_human: true,
-        };
         self.spawn_backend_task(
             cx,
             async move {
@@ -776,8 +768,9 @@ impl ChannelsOpsView {
                                 .unwrap_or_else(|| pairing_id.clone());
                             view.issued_pairing_token = Some((label, token));
                         }
-                        view.status_banner =
-                            Some(format!("채널 페어링을 로컬에서 승인했습니다 ({pairing_id})."));
+                        view.status_banner = Some(format!(
+                            "채널 페어링을 로컬에서 승인했습니다 ({pairing_id})."
+                        ));
                         view.reload_all(cx);
                     }
                     Err(err) => {
@@ -1064,7 +1057,8 @@ impl ChannelsOpsView {
             body_text: self.email_body.text().to_string(),
         };
         if req.from.is_empty() || req.subject.is_empty() {
-            self.error_message = Some("보낸 사람(From)과 제목(Subject)을 입력해 주세요.".to_string());
+            self.error_message =
+                Some("보낸 사람(From)과 제목(Subject)을 입력해 주세요.".to_string());
             cx.notify();
             return;
         }
@@ -1180,10 +1174,9 @@ impl ChannelsOpsView {
             ChannelsFieldKey::PairSender => &self.pair_sender,
             ChannelsFieldKey::PairDisplayName => &self.pair_display_name,
             ChannelsFieldKey::PairProjects => &self.pair_projects_csv,
-            ChannelsFieldKey::ConfirmCode(pid) => self
-                .confirm_codes
-                .get(pid)
-                .unwrap_or(&self.pair_sender),
+            ChannelsFieldKey::ConfirmCode(pid) => {
+                self.confirm_codes.get(pid).unwrap_or(&self.pair_sender)
+            }
             ChannelsFieldKey::TicketRecordId => &self.ticket_record_id,
             ChannelsFieldKey::TicketChannelId => &self.ticket_channel_id,
             ChannelsFieldKey::TicketProject => &self.ticket_project,
@@ -1260,7 +1253,12 @@ impl ChannelsOpsView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(860.0)).flex().flex_col().gap(px(14.0));
+        let mut root = div()
+            .w_full()
+            .max_w(px(channels_ops::MAX_WIDTH_PX))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3_5U));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let provider_label = PAIRING_PROVIDERS[self.pair_provider_idx % PAIRING_PROVIDERS.len()];
 
@@ -1313,12 +1311,18 @@ impl ChannelsOpsView {
             );
         }
 
-        let mut scope_chips = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(palette.fg3))
-                .child("허용 스코프:"),
-        );
+        let mut scope_chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .text_color(rgb(palette.fg3))
+                    .child("허용 스코프:"),
+            );
         for (ix, scope) in CHANNEL_SCOPES.iter().enumerate() {
             let active = self.pair_scopes.iter().any(|s| s == scope);
             let scope_owned = (*scope).to_string();
@@ -1441,30 +1445,26 @@ impl ChannelsOpsView {
             )
             .child(scope_chips)
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("pair-submit-btn")
-                            .px(px(13.0))
-                            .py(px(7.0))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .shadow(palette.lift_1())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .when(!self.busy, |d| {
-                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit_pairing_request(cx);
-                                }))
-                            })
-                            .child("페어링 요청 생성"),
-                    ),
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("pair-submit-btn")
+                        .px(px(space::legacy::PX13))
+                        .py(px(space::legacy::PX7))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .when(!self.busy, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_pairing_request(cx);
+                            }))
+                        })
+                        .child("페어링 요청 생성"),
+                ),
             );
         root = root.child(request_card);
 
@@ -1529,8 +1529,8 @@ impl ChannelsOpsView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(
-                                    div().w(px(170.0)).child(self.render_input_field(
+                                .child(div().w(px(channels_ops::CONFIRM_CODE_INPUT_W_PX)).child(
+                                    self.render_input_field(
                                         ChannelFieldSpec {
                                             id: ("pair-confirm-code", ix).into(),
                                             key: ChannelsFieldKey::ConfirmCode(pid.clone()),
@@ -1540,8 +1540,8 @@ impl ChannelsOpsView {
                                         palette,
                                         window,
                                         cx,
-                                    )),
-                                )
+                                    ),
+                                ))
                                 .child(
                                     div()
                                         .id(("pair-confirm-btn", ix))
@@ -1696,7 +1696,12 @@ impl ChannelsOpsView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(860.0)).flex().flex_col().gap(px(14.0));
+        let mut root = div()
+            .w_full()
+            .max_w(px(channels_ops::MAX_WIDTH_PX))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3_5U));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let selected_ticket = self
@@ -1898,7 +1903,10 @@ impl ChannelsOpsView {
                             .text_color(rgb(palette.fg2))
                             .child(format!(
                                 "채널: {}:{} · 액션 키: {} · 명령: /approve {}",
-                                ticket.provider, ticket.channel_id, ticket.action_key, ticket.action_id
+                                ticket.provider,
+                                ticket.channel_id,
+                                ticket.action_key,
+                                ticket.action_id
                             )),
                     ),
             );
@@ -2096,7 +2104,12 @@ impl ChannelsOpsView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(860.0)).flex().flex_col().gap(px(14.0));
+        let mut root = div()
+            .w_full()
+            .max_w(px(channels_ops::MAX_WIDTH_PX))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3_5U));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (ingress_ok, channel_count, email_approval_enabled) =
             summarize_ingress_status(self.ingress.as_ref(), self.status_summary.as_ref());
@@ -2244,30 +2257,26 @@ impl ChannelsOpsView {
                 cx,
             ))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("email-preview-submit")
-                            .px(px(13.0))
-                            .py(px(7.0))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .shadow(palette.lift_1())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .when(!self.busy, |d| {
-                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit_email_preview(cx);
-                                }))
-                            })
-                            .child("이메일 미리보기 실행"),
-                    ),
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("email-preview-submit")
+                        .px(px(space::legacy::PX13))
+                        .py(px(space::legacy::PX7))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .when(!self.busy, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_email_preview(cx);
+                            }))
+                        })
+                        .child("이메일 미리보기 실행"),
+                ),
             );
         if let Some(preview) = &self.email_preview_result {
             let formatted = serde_json::to_string_pretty(
@@ -2281,19 +2290,23 @@ impl ChannelsOpsView {
             email_card = email_card.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
-                                if preview.approval_allowed { "⚠" } else { "🔒" },
+                                if preview.approval_allowed {
+                                    "⚠"
+                                } else {
+                                    "🔒"
+                                },
                                 if preview.approval_allowed {
                                     "승인 허용"
                                 } else {
@@ -2309,7 +2322,7 @@ impl ChannelsOpsView {
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
                             .child(formatted),
                     ),
@@ -2392,30 +2405,26 @@ impl ChannelsOpsView {
                     )),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("inbound-test-submit")
-                            .px(px(13.0))
-                            .py(px(7.0))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .shadow(palette.lift_1())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .when(!self.busy, |d| {
-                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit_inbound_test(cx);
-                                }))
-                            })
-                            .child("허용 여부 확인"),
-                    ),
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("inbound-test-submit")
+                        .px(px(space::legacy::PX13))
+                        .py(px(space::legacy::PX7))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .when(!self.busy, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_inbound_test(cx);
+                            }))
+                        })
+                        .child("허용 여부 확인"),
+                ),
             );
 
         if let Some(test_res) = &self.inbound_test_result {
@@ -2488,7 +2497,7 @@ impl ChannelsOpsView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(px(space::S3_5U));
 
         if let Some(err) = self.error_message.as_deref() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -2938,5 +2947,18 @@ mod tests {
         }
         assert!(!prod_source.contains(concat!("rgb", "(0x")));
         assert!(!prod_source.contains(concat!("rgba", "(0x")));
+        assert!(!prod_source.contains(concat!("local", "-ok")));
+    }
+
+    #[test]
+    fn build_pairing_confirm_body_rejects_empty_code_without_bypass() {
+        assert!(build_pairing_confirm_body("pair-1", "").is_err());
+        assert!(build_pairing_confirm_body("pair-1", "   ").is_err());
+        assert!(build_pairing_confirm_body("", "ABCD2345").is_err());
+        let ok = build_pairing_confirm_body(" pair-1 ", " ABCD2345 ").unwrap();
+        assert_eq!(ok.id, "pair-1");
+        assert_eq!(ok.pairing_id, "pair-1");
+        assert_eq!(ok.confirmation_code, "ABCD2345");
+        assert!(ok.confirmed_human);
     }
 }

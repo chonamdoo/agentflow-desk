@@ -1,0 +1,257 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::rusqlite::Connection;
+use af_desk_db::write::sha256_lower_hex;
+use af_desk_db::{
+    ConfirmChannelPairingInput, CreateChannelPairingRequestInput, DbError, DeskDb, ct_eq_hex_64,
+};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-db-pairings-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn confirm_input(
+    pairing_id: &str,
+    code_hash: &str,
+    token_hash: &str,
+) -> ConfirmChannelPairingInput {
+    ConfirmChannelPairingInput {
+        pairing_id: pairing_id.to_string(),
+        candidate_code_hash: code_hash.to_string(),
+        granted_scopes: None,
+        granted_projects: None,
+        is_owner: false,
+        token_hash: token_hash.to_string(),
+        ttl_ms: None,
+    }
+}
+
+#[test]
+fn channel_pairings_persist_across_reopen_and_enforce_hashed_code_and_token() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let dir = unique_temp_dir("reopen");
+    let db_path = dir.join("agentflow.db");
+    let code_hash = sha256_lower_hex(b"ABCD2345");
+    let token_hash = sha256_lower_hex(b"cdc_0123456789abcdef");
+
+    let (pairing_id, record_id) = {
+        let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("open db");
+        let pending = db
+            .create_channel_pairing_request(&CreateChannelPairingRequestInput {
+                provider: "telegram".to_string(),
+                sender_id: "tg_db_1".to_string(),
+                display_name: "Ops DB".to_string(),
+                requested_scopes: vec!["board:read".to_string(), "action:approve".to_string()],
+                allowed_projects: Some(vec!["proj-core".to_string()]),
+                confirmation_code_hash: code_hash.clone(),
+                ttl_ms: None,
+            })
+            .expect("create pending");
+        let bad = db
+            .confirm_channel_pairing(&confirm_input(
+                &pending.pairing_id,
+                &sha256_lower_hex(b"WRONG999"),
+                &token_hash,
+            ))
+            .expect_err("wrong code");
+        assert!(matches!(
+            bad,
+            DbError::InvalidInput {
+                code: "invalid_confirmation_code",
+                ..
+            }
+        ));
+        let mut ok_in = confirm_input(&pending.pairing_id, &code_hash, &token_hash);
+        ok_in.granted_scopes = Some(vec!["board:read".to_string()]);
+        ok_in.granted_projects = Some(vec!["proj-core".to_string()]);
+        ok_in.is_owner = true;
+        let confirmed = db.confirm_channel_pairing(&ok_in).expect("confirm");
+        assert!(confirmed.is_owner);
+        assert_eq!(confirmed.scopes, vec!["board:read"]);
+        db.close().expect("close db");
+        (pending.pairing_id, confirmed.id)
+    };
+
+    let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("reopen db");
+    let listed = db.list_channel_pairings().expect("list after reopen");
+    assert!(listed.pending.is_empty());
+    assert_eq!(listed.pairings.len(), 1);
+    assert_eq!(listed.pairings[0].id, record_id);
+    assert_eq!(
+        db.verify_channel_pairing_token_hash(&token_hash)
+            .expect("verify")
+            .expect("active")
+            .id,
+        record_id
+    );
+    let replay = db
+        .confirm_channel_pairing(&confirm_input(
+            &pairing_id,
+            &code_hash,
+            &sha256_lower_hex(b"other"),
+        ))
+        .expect_err("replay");
+    assert!(matches!(
+        replay,
+        DbError::Conflict {
+            code: "pairing_already_confirmed",
+            ..
+        }
+    ));
+    assert!(db.revoke_channel_pairing(&record_id).expect("revoke"));
+    assert!(!db.revoke_channel_pairing(&record_id).expect("revoke2"));
+    assert!(
+        db.verify_channel_pairing_token_hash(&token_hash)
+            .expect("verify revoked")
+            .is_none()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_attempts_persist_across_reopen_and_lock_after_five_failures() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let dir = unique_temp_dir("lockout");
+    let db_path = dir.join("agentflow.db");
+    let code_hash = sha256_lower_hex(b"REALCODE");
+    let wrong_hash = sha256_lower_hex(b"WRONGCOD");
+    let token_hash = sha256_lower_hex(b"token-1");
+
+    let pairing_id = {
+        let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("open db");
+        let pending = db
+            .create_channel_pairing_request(&CreateChannelPairingRequestInput {
+                provider: "slack".to_string(),
+                sender_id: "U_LOCK_DB".to_string(),
+                display_name: "Lock DB".to_string(),
+                requested_scopes: vec!["board:read".to_string()],
+                allowed_projects: None,
+                confirmation_code_hash: code_hash.clone(),
+                ttl_ms: None,
+            })
+            .expect("create pending");
+        for _ in 0..3 {
+            let err = db
+                .confirm_channel_pairing(&confirm_input(
+                    &pending.pairing_id,
+                    &wrong_hash,
+                    &token_hash,
+                ))
+                .expect_err("wrong");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_confirmation_code",
+                    ..
+                }
+            ));
+        }
+        db.close().expect("close db");
+        pending.pairing_id
+    };
+
+    let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("reopen db");
+    assert!(matches!(
+        db.confirm_channel_pairing(&confirm_input(&pairing_id, &wrong_hash, &token_hash))
+            .expect_err("4th"),
+        DbError::InvalidInput {
+            code: "invalid_confirmation_code",
+            ..
+        }
+    ));
+    assert!(matches!(
+        db.confirm_channel_pairing(&confirm_input(&pairing_id, &wrong_hash, &token_hash))
+            .expect_err("5th"),
+        DbError::Conflict {
+            code: "pairing_locked",
+            ..
+        }
+    ));
+    assert!(matches!(
+        db.confirm_channel_pairing(&confirm_input(&pairing_id, &code_hash, &token_hash))
+            .expect_err("locked"),
+        DbError::Conflict {
+            code: "pairing_locked",
+            ..
+        }
+    ));
+    assert!(ct_eq_hex_64(&code_hash, &code_hash));
+    assert!(!ct_eq_hex_64(&code_hash, &wrong_hash));
+    assert!(!ct_eq_hex_64("short", "short"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_escalation_is_forbidden_and_expired_token_hash_fails_verification() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let dir = unique_temp_dir("proj-exp");
+    let db_path = dir.join("agentflow.db");
+    let code_hash = sha256_lower_hex(b"PROJ1234");
+    let token_hash = sha256_lower_hex(b"cdc_expired_test_token_0123456789abcdef");
+
+    let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("open db");
+    let pending = db
+        .create_channel_pairing_request(&CreateChannelPairingRequestInput {
+            provider: "telegram".to_string(),
+            sender_id: "tg_proj_1".to_string(),
+            display_name: "Proj Guard".to_string(),
+            requested_scopes: vec!["board:read".to_string()],
+            allowed_projects: Some(vec!["proj-core".to_string()]),
+            confirmation_code_hash: code_hash.clone(),
+            ttl_ms: None,
+        })
+        .expect("create pending");
+
+    let mut esc_in = confirm_input(&pending.pairing_id, &code_hash, &token_hash);
+    esc_in.granted_projects = Some(vec!["proj-core".to_string(), "proj-secret".to_string()]);
+    let esc_err = db
+        .confirm_channel_pairing(&esc_in)
+        .expect_err("project escalation must fail");
+    assert!(matches!(
+        esc_err,
+        DbError::Forbidden {
+            code: "channel_project_escalation",
+            ..
+        }
+    ));
+
+    let ok_in = confirm_input(&pending.pairing_id, &code_hash, &token_hash);
+    let confirmed = db.confirm_channel_pairing(&ok_in).expect("confirm");
+    assert_eq!(
+        db.verify_channel_pairing_token_hash(&token_hash)
+            .expect("verify active")
+            .expect("some")
+            .id,
+        confirmed.id
+    );
+
+    let conn = Connection::open(&db_path).expect("raw sqlite");
+    conn.execute(
+        "UPDATE channel_pairings SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+        [&confirmed.id],
+    )
+    .expect("backdate expires_at");
+    assert!(
+        db.verify_channel_pairing_token_hash(&token_hash)
+            .expect("verify expired")
+            .is_none()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -937,6 +937,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if !is_read && matches_path_prefix(path, "/api/qa-evidence") {
         return true;
     }
+    if !is_read && matches_path_prefix(path, "/api/channels/pairings") {
+        return true;
+    }
     if scope == "mobile:readonly"
         && !is_read
         && !matches!(
@@ -1561,6 +1564,32 @@ mod cds_denied_path_tests {
             assert!(!is_cds_denied_path(
                 &Method::GET,
                 "/api/qa-evidence/qa-1/image",
+                scope
+            ));
+        }
+    }
+
+    #[test]
+    fn channel_pairings_mutations_are_denied_for_mobile_sessions() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/channels/pairings/request",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/channels/pairings/confirm",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::DELETE,
+                "/api/channels/pairings/rec-1",
+                scope
+            ));
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/channels/pairings",
                 scope
             ));
         }
