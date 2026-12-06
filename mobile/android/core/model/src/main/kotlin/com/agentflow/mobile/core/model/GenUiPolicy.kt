@@ -2,6 +2,9 @@ package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -69,9 +72,9 @@ data class GenUiSelectOption(
     val id: String,
     val title: String,
     val subtitle: String = "",
-    val impact: List<DecisionEvidenceClaim> = emptyList(),
-    val pros: List<DecisionEvidenceClaim> = emptyList(),
-    val cons: List<DecisionEvidenceClaim> = emptyList(),
+    val impact: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val pros: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val cons: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
 ) {
     val claims: DecisionOptionClaims
         get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
@@ -96,7 +99,7 @@ data class GenUiToggleItem(
 @Serializable
 data class GenUiPayload(
     val fields: List<GenUiFormField> = emptyList(),
-    val options: List<GenUiSelectOption> = emptyList(),
+    val options: ImmutableList<GenUiSelectOption> = persistentListOf(),
     val progressItems: List<GenUiProgressItem> = emptyList(),
     val tableHeaders: List<String> = emptyList(),
     val tableRows: List<List<String>> = emptyList(),
@@ -106,11 +109,11 @@ data class GenUiPayload(
     val previewLive: Boolean = false,
     val toggles: List<GenUiToggleItem> = emptyList(),
     val fallbackText: String = "",
-    val impact: List<DecisionEvidenceClaim> = emptyList(),
-    val pros: List<DecisionEvidenceClaim> = emptyList(),
-    val cons: List<DecisionEvidenceClaim> = emptyList(),
+    val impact: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val pros: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val cons: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
     val recommendation: DecisionRecommendation? = null,
-    val unverified: List<DecisionUnverifiedItem> = emptyList(),
+    val unverified: ImmutableList<DecisionUnverifiedItem> = persistentListOf(),
     val unverifiedOverflow: Int = 0,
     val triangulation: DecisionTriangulation? = null,
 ) {
@@ -588,7 +591,7 @@ object A2UiSurfaceValidator {
             kind = GenUiAllowedKind.SELECT_LIST,
             title = title.ifBlank { "선택 목록" },
             submitLabel = null,
-            payload = GenUiPayload(options = options, fallbackText = fallbackText),
+            payload = GenUiPayload(options = options.toImmutableList(), fallbackText = fallbackText),
         )
     }
 

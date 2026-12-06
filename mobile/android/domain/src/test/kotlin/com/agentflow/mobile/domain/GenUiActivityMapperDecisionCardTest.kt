@@ -104,6 +104,11 @@ class GenUiActivityMapperDecisionCardTest {
         assertNull(formAllowed.payload.recommendation)
         assertEquals("option_mismatch", formAllowed.payload.unverified.single().code)
 
+        val formOuterOptionsHijack = """{"componentType":"form","title":"폼","options":[{"id":"smuggled","title":"외부 밀수"}],"payload":{"fields":[{"id":"f1","label":"항목"}],"impact":[{"text":"폼 실제 영향","evidence":[{"kind":"file_line","path":"src/form.kt","line":9}]}]}}"""
+        val formHijackAllowed = evalJson(formOuterOptionsHijack, "genui:form-hijack") as GenUiGateResult.Allowed
+        assertTrue(formHijackAllowed.payload.options.isEmpty())
+        assertEquals("폼 실제 영향", formHijackAllowed.payload.impact.single().text)
+
         val a2uiDup = """{"a2ui":{"surfaceId":"s1","root":"root","components":[{"id":"root","component":"Card","child":"list"},{"id":"list","component":"List","children":["dup"]},{"id":"dup","component":"Row","children":["t1","p1"]},{"id":"t1","component":"Text","text":"A"},{"id":"p1","component":"ChoicePicker"}]},""" +
             """"payload":{"options":[{"id":"dup","impact":[{"text":"영향1","evidence":[{"kind":"file_line","path":"a.rs","line":1}]}]},{"id":"dup","pros":[{"text":"장점2","evidence":[{"kind":"file_line","path":"b.rs","line":2}]}]}]}}"""
         val dupAllowed = evalJson(a2uiDup, "genui:a2ui-dup") as GenUiGateResult.Allowed

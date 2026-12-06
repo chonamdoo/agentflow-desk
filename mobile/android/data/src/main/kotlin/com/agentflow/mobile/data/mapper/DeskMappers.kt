@@ -143,6 +143,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -690,7 +691,7 @@ object DeskMappers {
         )
         val parsedOptions = rawOptions.zip(normalized.optionClaims) { option, (_, claims) ->
             option.copy(claims = claims)
-        }
+        }.toImmutableList()
         val expiresAtRaw = obj.jsonLong("expiresAt") ?: obj.jsonLong("expires_at")
         val createdAtRaw = obj.jsonLong("createdAt") ?: obj.jsonLong("created_at") ?: 0L
         return RoomOwnerCard(
@@ -757,7 +758,7 @@ object DeskMappers {
                 label = label,
                 description = DecisionEvidenceSanitizer.cleanText(item.jsonString("description")).ifEmpty { null },
                 botId = (item.jsonString("botId") ?: item.jsonString("bot_id"))?.takeIf { it.isNotBlank() },
-                params = paramsMap,
+                params = paramsMap.toImmutableMap(),
                 claims = DecisionEvidenceJsonParser.parseOptionClaims(item),
             )
         }

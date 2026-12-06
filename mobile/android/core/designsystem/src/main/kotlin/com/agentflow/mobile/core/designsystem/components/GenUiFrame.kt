@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiFormField
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiLayout
+import kotlinx.collections.immutable.toImmutableMap
 
 /** Values of a form block, hoisted so the keyboard-anchored 보내기 bar and a bottom sheet can share them. */
 @Composable
@@ -203,11 +204,11 @@ private fun AllowedBody(
             val payload = result.payload
             if (payload.hasDecisionEvidence) {
                 val optionLabels = remember(payload.options) {
-                    payload.options.associate { DecisionEvidenceSanitizer.cleanText(it.id) to DecisionEvidenceSanitizer.cleanText(it.title) }
+                    payload.options.associate { DecisionEvidenceSanitizer.cleanText(it.id) to DecisionEvidenceSanitizer.cleanText(it.title) }.toImmutableMap()
                 }
                 val rec = payload.recommendation
                 val recOptId = rec?.optionId?.let(DecisionEvidenceSanitizer::cleanText)
-                val splitOptionIds = remember(payload.triangulation) { payload.triangulation?.splitOptionIds.orEmpty() }
+                val splitOptionIds = remember(payload.triangulation) { payload.triangulation?.splitOptionIds ?: kotlinx.collections.immutable.persistentSetOf() }
                 DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
                 if (rec != null) DecisionRecommendationBanner(rec, optionLabels[recOptId], Modifier.fillMaxWidth(), onOpenUrl)
                 DecisionTriangulationSection(payload.triangulation, Modifier.fillMaxWidth(), optionLabels)
@@ -217,12 +218,13 @@ private fun AllowedBody(
                     val cleanSub = DecisionEvidenceSanitizer.cleanText(option.subtitle)
                     val isRec = recOptId == cleanOptId
                     val isSplit = cleanOptId in splitOptionIds
+                    val onSelectOption = remember(result.id, option.id, onOptionSelected) { { onOptionSelected(result.id, option.id) } }
                     DecisionOptionCard(
                         titleContent = { Text(cleanTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
                         claims = option.claims,
                         modifier = Modifier.fillMaxWidth(),
                         emphasized = isRec || isSplit,
-                        onClick = { onOptionSelected(result.id, option.id) },
+                        onClick = onSelectOption,
                         supportingContent = cleanSub.takeIf(String::isNotEmpty)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
                         trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
                         onOpenUrl = onOpenUrl,

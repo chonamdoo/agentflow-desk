@@ -14,6 +14,9 @@ import com.agentflow.mobile.core.model.GenUiPolicyGate
 import com.agentflow.mobile.core.model.GenUiRequest
 import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.GenUiStatus
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -127,21 +130,21 @@ object GenUiActivityMapper {
         ((obj?.get("options") as? JsonArray)?.isNotEmpty() == true) ||
             ((obj?.get("items") as? JsonArray)?.isNotEmpty() == true)
 
-    private fun resolveDecisionContainer(content: JsonObject, payloadObj: JsonObject?): JsonObject? {
+    private fun resolveDecisionContainer(content: JsonObject, payloadObj: JsonObject?, allowOptions: Boolean): JsonObject? {
         val nestedContent = content["content"] as? JsonObject
         if (nestedContent != null) {
             val nestedPayload = nestedContent["payload"] as? JsonObject
             return when {
-                hasNonEmptyOptions(nestedPayload) -> nestedPayload
-                hasNonEmptyOptions(nestedContent) -> nestedContent
+                allowOptions && hasNonEmptyOptions(nestedPayload) -> nestedPayload
+                allowOptions && hasNonEmptyOptions(nestedContent) -> nestedContent
                 nestedPayload != null && DecisionEvidenceJsonParser.hasAnyEvidenceKey(nestedPayload) -> nestedPayload
                 DecisionEvidenceJsonParser.hasAnyEvidenceKey(nestedContent) -> nestedContent
                 else -> nestedPayload ?: nestedContent
             }
         }
         return when {
-            hasNonEmptyOptions(payloadObj) -> payloadObj
-            hasNonEmptyOptions(content) -> content
+            allowOptions && hasNonEmptyOptions(payloadObj) -> payloadObj
+            allowOptions && hasNonEmptyOptions(content) -> content
             DecisionEvidenceJsonParser.hasAnyEvidenceKey(payloadObj) -> payloadObj
             DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) -> content
             else -> payloadObj ?: content
@@ -154,10 +157,10 @@ object GenUiActivityMapper {
         DecisionEvidenceSanitizer.cleanText(prim.contentOrNull).takeIf(String::isNotEmpty)
     }
 
-    private fun parseSelectOptionsLossy(container: JsonObject?): List<GenUiSelectOption> {
+    private fun parseSelectOptionsLossy(container: JsonObject?): ImmutableList<GenUiSelectOption> {
         val optionsArr = (container?.get("options") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
         val itemsArr = (container?.get("items") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
-        val array = optionsArr ?: itemsArr ?: return emptyList()
+        val array = optionsArr ?: itemsArr ?: return persistentListOf()
         return array.mapIndexedNotNull { idx, elem ->
             val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
             val id = obj.firstCleanString("id", "optionId") ?: "opt-${idx + 1}"
@@ -165,7 +168,7 @@ object GenUiActivityMapper {
             val subtitle = obj.firstCleanString("subtitle", "detail", "description").orEmpty()
             val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
             GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons)
-        }
+        }.toImmutableList()
     }
 
     private fun attachDecisionEvidence(
@@ -174,9 +177,9 @@ object GenUiActivityMapper {
         payloadObj: JsonObject?,
         allowOptions: Boolean,
     ): GenUiPayload {
-        val container = resolveDecisionContainer(content, payloadObj)
-        val mergedOptions = if (!allowOptions) {
-            emptyList()
+        val container = resolveDecisionContainer(content, payloadObj, allowOptions)
+        val mergedOptions: ImmutableList<GenUiSelectOption> = if (!allowOptions) {
+            persistentListOf()
         } else {
             val parsedOptions = parseSelectOptionsLossy(container)
             when {
@@ -192,15 +195,15 @@ object GenUiActivityMapper {
                         } else if ((baseIdCounts[cleanId] ?: 0) == 1 && q.size > 1) {
                             val all = q.toList().also { q.clear() }
                             o.copy(
-                                impact = all.flatMap { it.impact },
-                                pros = all.flatMap { it.pros },
-                                cons = all.flatMap { it.cons },
+                                impact = all.flatMap { it.impact }.toImmutableList(),
+                                pros = all.flatMap { it.pros }.toImmutableList(),
+                                cons = all.flatMap { it.cons }.toImmutableList(),
                             )
                         } else {
                             val matched = q.removeFirst()
                             o.copy(impact = matched.impact, pros = matched.pros, cons = matched.cons)
                         }
-                    }
+                    }.toImmutableList()
                 }
                 parsedOptions.isNotEmpty() -> parsedOptions
                 else -> basePayload.options

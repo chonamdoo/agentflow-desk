@@ -3,11 +3,20 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
@@ -18,7 +27,8 @@ import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.*
 import com.agentflow.mobile.ui.screens.RoomOwnerCardView
-import com.agentflow.mobile.ui.screens.RoomParticipantInfo
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -48,25 +58,25 @@ class DecisionCardRenderTest {
         val result = GenUiGateResult.Allowed(
             id = "gen-dc-1", botDisplayName = "설계 봇", kind = GenUiAllowedKind.SELECT_LIST, title = "배포 경로 선택",
             payload = GenUiPayload(
-                options = listOf(
+                options = persistentListOf(
                     GenUiSelectOption(
                         id = "opt-a", title = "안 A", subtitle = "점진 전환",
-                        impact = listOf(DecisionEvidenceClaim("핵심 모듈 1곳 변경", listOf(DecisionEvidenceItem(kind = "file_line", path = "src/core.rs", line = 42, lineEnd = 50)))),
-                        pros = listOf(DecisionEvidenceClaim("테스트 전부 통과", listOf(DecisionEvidenceItem(kind = "command_output", command = "cargo test", output = "ok 12 passed")))),
-                        cons = listOf(DecisionEvidenceClaim("초기 지연 발생", listOf(DecisionEvidenceItem(kind = "measured_value", metric = "cold_start", value = "18ms")))),
+                        impact = persistentListOf(DecisionEvidenceClaim("핵심 모듈 1곳 변경", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "src/core.rs", line = 42, lineEnd = 50)))),
+                        pros = persistentListOf(DecisionEvidenceClaim("테스트 전부 통과", persistentListOf(DecisionEvidenceItem(kind = "command_output", command = "cargo test", output = "ok 12 passed")))),
+                        cons = persistentListOf(DecisionEvidenceClaim("초기 지연 발생", persistentListOf(DecisionEvidenceItem(kind = "measured_value", metric = "cold_start", value = "18ms")))),
                     ),
                     GenUiSelectOption(
                         id = "opt-b", title = "안 B",
-                        pros = listOf(DecisionEvidenceClaim("공식 문서 참고", listOf(DecisionEvidenceItem(kind = "link", url = "https://example.com/docs", title = "운영 가이드")))),
+                        pros = persistentListOf(DecisionEvidenceClaim("공식 문서 참고", persistentListOf(DecisionEvidenceItem(kind = "link", url = "https://example.com/docs", title = "운영 가이드")))),
                     ),
                 ),
-                recommendation = DecisionRecommendation("opt-a", "회귀 위험이 낮습니다", listOf(DecisionEvidenceItem(kind = "file_line", path = "src/core.rs", line = 42))),
-                unverified = listOf(DecisionUnverifiedItem("야간 부하 실측 필요", optionId = "opt-a", field = "cons", origin = "host", code = "no_evidence")),
+                recommendation = DecisionRecommendation("opt-a", "회귀 위험이 낮습니다", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "src/core.rs", line = 42))),
+                unverified = persistentListOf(DecisionUnverifiedItem("야간 부하 실측 필요", optionId = "opt-a", field = "cons", origin = "host", code = "no_evidence")),
                 unverifiedOverflow = 2,
                 triangulation = DecisionTriangulation(
                     mode = "auto", independence = "cross_provider", outcome = "agree",
-                    votes = listOf(TriangulationVote("proposer", "opt-a", "최소 변경", listOf("file:src/core.rs:42"))),
-                    evidenceCheck = TriangulationEvidenceCheck(verified = listOf("file:src/core.rs:42")),
+                    votes = persistentListOf(TriangulationVote("proposer", "opt-a", "최소 변경", persistentListOf("file:src/core.rs:42"))),
+                    evidenceCheck = TriangulationEvidenceCheck(verified = persistentListOf("file:src/core.rs:42")),
                 ),
             ),
         )
@@ -98,51 +108,58 @@ class DecisionCardRenderTest {
 
     @Test
     fun roomCardRendersMissingEnvelopeLegacyNullSplitAndAbstainWithoutInventingAgreement() {
+        var darkTheme by mutableStateOf(true)
         val baseOption = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
         val altOption = RoomOwnerCardOption("opt-2", RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "문서 저장")
         var currentCard by mutableStateOf(
-            RoomOwnerCard("c-missing", RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING, options = listOf(baseOption), evidenceJson = "{}", hasEmptyEvidenceEnvelope = true),
+            RoomOwnerCard("c-missing", RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING, options = persistentListOf(baseOption), evidenceJson = "{}", hasEmptyEvidenceEnvelope = true),
         )
         var committedId: String? = null
-        val participants = listOf(RoomParticipantInfo("bot-1", "설계 봇", "design", "bot-1", BotCharacterState.IDLE, null))
 
         composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
+            AgentFlowTheme(darkTheme = darkTheme) {
                 Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
-                    RoomOwnerCardView(currentCard, participants, 1_000L, true, true, false, false, false, {}, { committedId = it.optionId }, {})
+                    RoomOwnerCardView(currentCard, "설계 봇", currentCard.effectiveStatus(1_000L), true, true, false, false, false, {}, { committedId = it.optionId }, {})
                 }
             }
         }
 
-        composeRule.onNodeWithText("근거 미제시").performScrollTo().assertIsDisplayed()
-        assertNoForbiddenWording()
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("근거 미제시").performScrollTo().assertIsDisplayed()
+            assertNoForbiddenWording()
+        }
 
-        currentCard = RoomOwnerCard("c-legacy", RoomOwnerCardKind.ACTION_PROPOSAL, options = listOf(baseOption), evidenceJson = null)
+        currentCard = RoomOwnerCard("c-legacy", RoomOwnerCardKind.ACTION_PROPOSAL, options = persistentListOf(baseOption), evidenceJson = null)
         composeRule.waitForIdle()
         composeRule.onAllNodesWithText("근거 미제시").assertCountEquals(0)
         composeRule.onAllNodesWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).assertCountEquals(0)
 
         currentCard = RoomOwnerCard(
             cardId = "c-split", kind = RoomOwnerCardKind.ACTION_PROPOSAL,
-            options = listOf(
-                baseOption.copy(claims = DecisionOptionClaims(impact = listOf(DecisionEvidenceClaim("브랜치 생성", listOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 1)))))),
+            options = persistentListOf(
+                baseOption.copy(claims = DecisionOptionClaims(impact = persistentListOf(DecisionEvidenceClaim("브랜치 생성", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 1)))))),
                 altOption,
             ),
             evidence = DecisionCardEvidence(
                 triangulation = DecisionTriangulation(
                     mode = "manual", independence = "same_provider", outcome = "split",
-                    votes = listOf(
-                        TriangulationVote("proposer", "opt-1", "구현 우선", listOf("file:a.rs:1")),
-                        TriangulationVote("paraphrase", "opt-2", "문서 먼저", listOf("file:b.rs:2")),
+                    votes = persistentListOf(
+                        TriangulationVote("proposer", "opt-1", "구현 우선", persistentListOf("file:a.rs:1")),
+                        TriangulationVote("paraphrase", "opt-2", "문서 먼저", persistentListOf("file:b.rs:2")),
                     ),
                 ),
             ),
         )
-        composeRule.waitForIdle()
-        listOf("갈림", "같은 프로바이더 확인", "file:b.rs:2").forEach { composeRule.onNodeWithText(it).performScrollTo().assertIsDisplayed() }
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            listOf("갈림", "같은 프로바이더 확인", "file:b.rs:2").forEach { composeRule.onNodeWithText(it).performScrollTo().assertIsDisplayed() }
+            assertNoForbiddenWording()
+        }
         composeRule.onNode(hasText("새 브랜치로 코딩 시작") and hasClickAction()).performScrollTo().performClick()
         assertEquals("opt-1", committedId)
-        assertNoForbiddenWording()
 
         currentCard = currentCard.copy(
             cardId = "c-abstain",
@@ -161,7 +178,7 @@ class DecisionCardRenderTest {
         val unknownResult = GenUiGateResult.Allowed(
             id = "gen-unk", botDisplayName = "봇", kind = GenUiAllowedKind.SELECT_LIST, title = "기본 선택",
             payload = GenUiPayload(
-                options = listOf(GenUiSelectOption("a", "기본 안", "일반 카드")),
+                options = persistentListOf(GenUiSelectOption("a", "기본 안", "일반 카드")),
                 triangulation = DecisionTriangulation(mode = "off", outcome = "agree", independence = "same_provider"),
             ),
         )
@@ -189,4 +206,166 @@ class DecisionCardRenderTest {
         composeRule.onAllNodesWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).assertCountEquals(0)
         assertNoForbiddenWording()
     }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w360dp-h2400dp-xhdpi")
+    fun donutHoleScopingRecomposesOnlyChangedDecisionCardAndSkipsSiblingAndHeader() {
+        val option = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
+        val cardA = RoomOwnerCard(
+            cardId = "c-a", kind = RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING,
+            options = persistentListOf(option),
+            evidence = DecisionCardEvidence(
+                recommendation = DecisionRecommendation("opt-1", "초기 사유", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 1))),
+            ),
+        )
+        val cardB = RoomOwnerCard(
+            cardId = "c-b", kind = RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING,
+            options = persistentListOf(option),
+            evidence = DecisionCardEvidence(
+                recommendation = DecisionRecommendation("opt-1", "형제 사유", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "b.rs", line = 2))),
+            ),
+        )
+        val gen1 = GenUiGateResult.Allowed(
+            id = "g-1", botDisplayName = "봇1", kind = GenUiAllowedKind.SELECT_LIST, title = "카드 1",
+            payload = GenUiPayload(
+                options = persistentListOf(GenUiSelectOption("a", "선택 1")),
+                recommendation = DecisionRecommendation("a", "근거 1", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "g1.rs", line = 1))),
+            ),
+        )
+        val gen2 = GenUiGateResult.Allowed(
+            id = "g-2", botDisplayName = "봇2", kind = GenUiAllowedKind.SELECT_LIST, title = "카드 2",
+            payload = GenUiPayload(
+                options = persistentListOf(GenUiSelectOption("a", "선택 2")),
+                recommendation = DecisionRecommendation("a", "근거 2", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "g2.rs", line = 2))),
+            ),
+        )
+
+        val roomCardsState = mutableStateOf<ImmutableList<RoomOwnerCard>>(persistentListOf(cardA, cardB))
+        val genBlocksState = mutableStateOf<ImmutableList<GenUiGateResult.Allowed>>(persistentListOf(gen1, gen2))
+        val nowMsState = mutableLongStateOf(1_000L)
+        var headerCount = 0
+        val roomCounts = mutableMapOf<String, Int>()
+        val genCounts = mutableMapOf<String, Int>()
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                DonutHoleDecisionFeed(
+                    headerTitle = "결정 카드 피드",
+                    roomCardsState = roomCardsState,
+                    genBlocksState = genBlocksState,
+                    nowMsState = nowMsState,
+                    onHeaderComposed = { headerCount++ },
+                    onRoomCardComposed = { id -> roomCounts[id] = (roomCounts[id] ?: 0) + 1 },
+                    onGenUiComposed = { id -> genCounts[id] = (genCounts[id] ?: 0) + 1 },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        assertEquals(1, headerCount)
+        assertEquals(1, roomCounts["c-a"])
+        assertEquals(1, roomCounts["c-b"])
+        assertEquals(1, genCounts["g-1"])
+        assertEquals(1, genCounts["g-2"])
+
+        roomCardsState.value = persistentListOf(
+            cardA.copy(
+                evidence = cardA.evidence.copy(
+                    recommendation = DecisionRecommendation("opt-1", "변경된 사유", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 9))),
+                ),
+            ),
+            cardB.copy(evidence = cardB.evidence.copy()),
+        )
+        composeRule.waitForIdle()
+        assertEquals(2, roomCounts["c-a"])
+        assertEquals(1, roomCounts["c-b"])
+        assertEquals(1, headerCount)
+        assertEquals(1, genCounts["g-1"])
+        assertEquals(1, genCounts["g-2"])
+
+        nowMsState.longValue = 2_000L
+        composeRule.waitForIdle()
+        assertEquals(2, roomCounts["c-a"])
+        assertEquals(1, roomCounts["c-b"])
+        assertEquals(1, headerCount)
+
+        genBlocksState.value = persistentListOf(
+            gen1.copy(
+                payload = gen1.payload.copy(
+                    recommendation = DecisionRecommendation("a", "수정된 근거 1", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "g1.rs", line = 7))),
+                ),
+            ),
+            gen2.copy(payload = gen2.payload.copy()),
+        )
+        composeRule.waitForIdle()
+        assertEquals(2, genCounts["g-1"])
+        assertEquals(1, genCounts["g-2"])
+        assertEquals(1, headerCount)
+        assertEquals(1, roomCounts["c-b"])
+    }
+}
+
+@Composable
+private fun DonutHoleDecisionFeed(
+    headerTitle: String,
+    roomCardsState: State<ImmutableList<RoomOwnerCard>>,
+    genBlocksState: State<ImmutableList<GenUiGateResult.Allowed>>,
+    nowMsState: State<Long>,
+    onHeaderComposed: () -> Unit,
+    onRoomCardComposed: (String) -> Unit,
+    onGenUiComposed: (String) -> Unit,
+) {
+    Column(Modifier.width(360.dp).height(1600.dp)) {
+        CountedFeedHeader(headerTitle, onHeaderComposed)
+        DonutHoleDecisionList(roomCardsState, genBlocksState, nowMsState, onRoomCardComposed, onGenUiComposed)
+    }
+}
+
+@Composable
+private fun CountedFeedHeader(title: String, onComposed: () -> Unit) {
+    SideEffect { onComposed() }
+    Text(title)
+}
+
+@Composable
+private fun DonutHoleDecisionList(
+    roomCardsState: State<ImmutableList<RoomOwnerCard>>,
+    genBlocksState: State<ImmutableList<GenUiGateResult.Allowed>>,
+    nowMsState: State<Long>,
+    onRoomCardComposed: (String) -> Unit,
+    onGenUiComposed: (String) -> Unit,
+) {
+    val roomCards = roomCardsState.value
+    val genBlocks = genBlocksState.value
+    val nowMs = nowMsState.value
+    LazyColumn(Modifier.fillMaxWidth().height(1500.dp)) {
+        items(items = roomCards, key = { "rcard-" + it.cardId }, contentType = { "rcard-" + it.kind.wire }) { card ->
+            val onComposed = remember(card.cardId, onRoomCardComposed) { { onRoomCardComposed(card.cardId) } }
+            CountedRoomOwnerCardItem(card, card.effectiveStatus(nowMs), onComposed)
+        }
+        items(items = genBlocks, key = { "gen-" + it.id }, contentType = { "genui-allowed" }) { block ->
+            val onComposed = remember(block.id, onGenUiComposed) { { onGenUiComposed(block.id) } }
+            CountedGenUiCardItem(block, onComposed)
+        }
+    }
+}
+
+@Composable
+private fun CountedRoomOwnerCardItem(
+    card: RoomOwnerCard,
+    effectiveStatus: RoomOwnerCardStatus,
+    onComposed: () -> Unit,
+) {
+    SideEffect { onComposed() }
+    val noop = remember { {} }
+    val noopCommit = remember { { _: RoomOwnerCardOption -> } }
+    RoomOwnerCardView(card, "설계 봇", effectiveStatus, true, true, false, false, false, noop, noopCommit, noop)
+}
+
+@Composable
+private fun CountedGenUiCardItem(
+    result: GenUiGateResult.Allowed,
+    onComposed: () -> Unit,
+) {
+    SideEffect { onComposed() }
+    GenUiFrame(result)
 }

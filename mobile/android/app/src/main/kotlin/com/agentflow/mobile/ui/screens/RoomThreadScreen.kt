@@ -131,6 +131,10 @@ import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.delay
 
 internal val CANONICAL_ROOM_MODE_OPTIONS: List<Pair<String, String>> = listOf(
@@ -217,7 +221,7 @@ fun RoomThreadScreen(
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
-    val memberBots = remember(room, installedBots) {
+    val memberBots = remember(room?.members, room?.memberDetails, installedBots) {
         val memberIds = room?.members.orEmpty().ifEmpty {
             room?.memberDetails.orEmpty().map { it.botId }
         }
@@ -238,7 +242,7 @@ fun RoomThreadScreen(
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
                 isActiveMember = active,
             )
-        }
+        }.toImmutableList()
     }
     val activeMemberBots = remember(memberBots) { memberBots.filter { it.isActiveMember } }
     val activeMemberBotIds = remember(activeMemberBots) { activeMemberBots.mapTo(mutableSetOf()) { it.botId } }
@@ -395,27 +399,36 @@ fun RoomThreadScreen(
                     key = { "rcard-" + it.cardId },
                     contentType = { "rcard-" + it.kind.wire },
                 ) { card ->
-                    RoomOwnerCardView(
-                        card = card,
-                        participants = memberBots,
-                        nowMs = liveNowMs,
-                        canMutate = canMutate,
-                        canResumeRoom = room.canResume,
-                        isRoomEstopped = room.isEstopped,
-                        isCommitting = card.cardId in state.committingCardIds,
-                        isResuming = state.isSending,
-                        onResume = { onResumeRoom(null) },
-                        onCommitOption = { option ->
+                    val effectiveStatus = card.effectiveStatus(liveNowMs)
+                    val botDisplayName = remember(card.botId, memberBots) {
+                        card.botId?.let { id -> memberBots.firstOrNull { it.botId == id }?.displayName ?: id }
+                    }
+                    val onResume = remember(onResumeRoom) { { onResumeRoom(null) } }
+                    val onCommitOption = remember(card, onCommitOwnerCard) {
+                        { option: RoomOwnerCardOption ->
                             onCommitOwnerCard(
                                 card,
                                 option.actionKind,
                                 option.optionId,
                                 option.params.takeIf { it.isNotEmpty() },
                             )
-                        },
-                        onDismissCard = {
-                            onCommitOwnerCard(card, RoomCardActionKind.DISMISS, null, null)
-                        },
+                        }
+                    }
+                    val onDismissCard = remember(card, onCommitOwnerCard) {
+                        { onCommitOwnerCard(card, RoomCardActionKind.DISMISS, null, null) }
+                    }
+                    RoomOwnerCardView(
+                        card = card,
+                        botDisplayName = botDisplayName,
+                        effectiveStatus = effectiveStatus,
+                        canMutate = canMutate,
+                        canResumeRoom = room.canResume,
+                        isRoomEstopped = room.isEstopped,
+                        isCommitting = card.cardId in state.committingCardIds,
+                        isResuming = state.isSending,
+                        onResume = onResume,
+                        onCommitOption = onCommitOption,
+                        onDismissCard = onDismissCard,
                     )
                 }
             }
@@ -837,8 +850,8 @@ private fun RoomCommitHandoffCard(
 @Composable
 internal fun RoomOwnerCardView(
     card: RoomOwnerCard,
-    participants: List<RoomParticipantInfo>,
-    nowMs: Long,
+    botDisplayName: String?,
+    effectiveStatus: RoomOwnerCardStatus,
     canMutate: Boolean,
     canResumeRoom: Boolean,
     isRoomEstopped: Boolean,
@@ -851,16 +864,12 @@ internal fun RoomOwnerCardView(
     onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val effectiveStatus = card.effectiveStatus(nowMs)
     val isSettled = effectiveStatus.isSettled
     val statusTone = when (effectiveStatus) {
         RoomOwnerCardStatus.PENDING -> StatusTone.NEEDS
         RoomOwnerCardStatus.COMMITTED -> StatusTone.DONE
         RoomOwnerCardStatus.DISMISSED -> StatusTone.IDLE
         RoomOwnerCardStatus.EXPIRED -> StatusTone.FAILED
-    }
-    val botDisplayName = card.botId?.let { id ->
-        participants.firstOrNull { it.botId == id }?.displayName ?: id
     }
     val borderOverride = when {
         isSettled -> tokens.line
@@ -870,13 +879,13 @@ internal fun RoomOwnerCardView(
     }
     val evidenceState = card.evidenceState
     val optionLabels = remember(card.options) {
-        card.options.associate { DecisionEvidenceSanitizer.cleanText(it.optionId) to it.actionKind.labelKo }
+        card.options.associate { DecisionEvidenceSanitizer.cleanText(it.optionId) to it.actionKind.labelKo }.toImmutableMap()
     }
     val recommendation = card.evidence.recommendation
     val recOptionId = recommendation?.optionId?.let(DecisionEvidenceSanitizer::cleanText)
     val triangulation = card.evidence.triangulation
-    val splitOptionIds = remember(triangulation) { triangulation?.splitOptionIds.orEmpty() }
-    val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS } }
+    val splitOptionIds = remember(triangulation) { triangulation?.splitOptionIds ?: persistentSetOf() }
+    val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }.toImmutableList() }
 
     DsCard(modifier = modifier, borderColorOverride = borderOverride) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -995,12 +1004,12 @@ internal fun RoomOwnerCardView(
 
 @Composable
 private fun RoomActionProposalOptionsBlock(
-    actionOptions: List<RoomOwnerCardOption>,
+    actionOptions: ImmutableList<RoomOwnerCardOption>,
     evidencePresent: Boolean,
     actionable: Boolean,
     isCommitting: Boolean,
     recommendedOptionId: String?,
-    splitOptionIds: Set<String>,
+    splitOptionIds: ImmutableSet<String>,
     onCommitOption: (RoomOwnerCardOption) -> Unit,
     modifier: Modifier = Modifier,
     onOpenUrl: ((String) -> Unit)? = null,
@@ -1014,6 +1023,7 @@ private fun RoomActionProposalOptionsBlock(
             val cleanLabel = DecisionEvidenceSanitizer.cleanText(option.label)
             val cleanDesc = DecisionEvidenceSanitizer.cleanText(option.description)
             val secondary = listOfNotNull(cleanLabel.takeIf { it.isNotEmpty() && it != canonical }, cleanDesc.takeIf(String::isNotEmpty)).joinToString(" · ")
+            val onOptionClick = remember(option, onCommitOption) { { onCommitOption(option) } }
             if (evidencePresent) {
                 val cleanOptId = DecisionEvidenceSanitizer.cleanText(option.optionId)
                 val isRec = recommendedOptionId == cleanOptId
@@ -1022,8 +1032,8 @@ private fun RoomActionProposalOptionsBlock(
                     titleContent = {
                         when {
                             !actionable -> Text(canonical, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            idx == 0 -> PrimaryActionButton(btnLabel, { onCommitOption(option) }, enabled = !isCommitting)
-                            else -> SecondaryActionButton(btnLabel, { onCommitOption(option) }, enabled = !isCommitting)
+                            idx == 0 -> PrimaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
+                            else -> SecondaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
                         }
                     },
                     claims = option.claims,
@@ -1034,8 +1044,8 @@ private fun RoomActionProposalOptionsBlock(
                     onOpenUrl = onOpenUrl,
                 )
             } else if (actionable) {
-                if (idx == 0) PrimaryActionButton(btnLabel, { onCommitOption(option) }, enabled = !isCommitting)
-                else SecondaryActionButton(btnLabel, { onCommitOption(option) }, enabled = !isCommitting)
+                if (idx == 0) PrimaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
+                else SecondaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
                 if (secondary.isNotEmpty()) Text(secondary, style = MaterialTheme.typography.labelSmall, color = tokens.fg3)
             }
         }

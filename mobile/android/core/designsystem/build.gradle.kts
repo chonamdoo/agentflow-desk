@@ -26,6 +26,13 @@ android {
     }
 }
 
+if (providers.gradleProperty("composeReports").orNull == "true") {
+    composeCompiler {
+        reportsDestination = layout.buildDirectory.dir("compose_compiler")
+        metricsDestination = layout.buildDirectory.dir("compose_compiler")
+    }
+}
+
 dependencies {
     implementation(project(":core:model"))
     implementation(libs.androidx.compose.ui)

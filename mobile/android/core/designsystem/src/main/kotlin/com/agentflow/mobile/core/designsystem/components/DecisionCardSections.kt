@@ -28,6 +28,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.*
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
 
 object DecisionCardDefaults {
     const val TINT_BG_ALPHA = 0.12f
@@ -164,7 +168,7 @@ fun DecisionRecommendationBanner(
 fun DecisionTriangulationSection(
     triangulation: DecisionTriangulation?,
     modifier: Modifier = Modifier,
-    optionLabels: Map<String, String> = emptyMap(),
+    optionLabels: ImmutableMap<String, String> = persistentMapOf(),
 ) {
     val active = triangulation?.takeIf { it.isRenderable } ?: return
     val outcome = active.parsedOutcome ?: return
@@ -175,6 +179,12 @@ fun DecisionTriangulationSection(
         TriangulationOutcome.ABSTAIN -> tokens.line2
     }
     val differingRefs = remember(active) { active.splitDifferingEvidenceRefs }
+    val verifiedRefs = remember(active.evidenceCheck) {
+        active.evidenceCheck.verified.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }.toImmutableList()
+    }
+    val failedRefs = remember(active.evidenceCheck) {
+        active.evidenceCheck.failed.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }.toImmutableList()
+    }
 
     BorderedSurfaceColumn(tokens.s2, borderColor, AgentFlowRadius.md, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier) {
         TagFlowRow {
@@ -211,8 +221,6 @@ fun DecisionTriangulationSection(
                 }
             }
         }
-        val verifiedRefs = active.evidenceCheck.verified.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }
-        val failedRefs = active.evidenceCheck.failed.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }
         if (verifiedRefs.isNotEmpty() || failedRefs.isNotEmpty()) {
             val summary = DecisionCardCopy.evidenceCheckSummary(verifiedRefs.size, failedRefs.size)
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
@@ -259,7 +267,7 @@ fun DecisionOptionClaimsBlock(claims: DecisionOptionClaims, modifier: Modifier =
 
 @Composable
 private fun ClaimGroupSection(
-    label: String, glyph: String, glyphColor: Color, claims: List<DecisionEvidenceClaim>,
+    label: String, glyph: String, glyphColor: Color, claims: ImmutableList<DecisionEvidenceClaim>,
     modifier: Modifier = Modifier, onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -294,8 +302,10 @@ fun DecisionEvidenceChip(item: DecisionEvidenceItem, modifier: Modifier = Modifi
     val secondaryLinkUrl = remember(item.kind, item.title, safeUrl) {
         if (item.parsedKind == DecisionEvidenceKind.LINK && DecisionEvidenceSanitizer.cleanText(item.title).isNotEmpty()) safeUrl else null
     }
-    val clickAction: (() -> Unit)? = safeUrl?.let { target ->
-        { DecisionEvidenceSanitizer.safeExternalUrl(target)?.let { v -> if (onOpenUrl != null) onOpenUrl(v) else runCatching { uriHandler.openUri(v) } } }
+    val clickAction = remember(safeUrl, onOpenUrl, uriHandler) {
+        safeUrl?.let { target ->
+            { DecisionEvidenceSanitizer.safeExternalUrl(target)?.let { v -> if (onOpenUrl != null) onOpenUrl(v) else runCatching { uriHandler.openUri(v) } }; Unit }
+        }
     }
     BorderedSurfaceColumn(tokens.sunk, tokens.line, AgentFlowRadius.sm, AgentFlowSpacing.s2u, AgentFlowSpacing.s1u, AgentFlowSpacing.s1u, modifier, clickAction) {
         TagFlowRow {
@@ -321,10 +331,10 @@ fun DecisionEvidenceChip(item: DecisionEvidenceItem, modifier: Modifier = Modifi
 
 @Composable
 fun DecisionUnverifiedSection(
-    unverified: List<DecisionUnverifiedItem>,
+    unverified: ImmutableList<DecisionUnverifiedItem>,
     modifier: Modifier = Modifier,
     unverifiedOverflow: Int = 0,
-    optionLabels: Map<String, String> = emptyMap(),
+    optionLabels: ImmutableMap<String, String> = persistentMapOf(),
 ) {
     if (unverified.isEmpty() && unverifiedOverflow <= 0) return
     val tokens = AgentFlowTokens.colors

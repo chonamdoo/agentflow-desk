@@ -6,6 +6,12 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
 import java.util.Locale
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -61,21 +67,21 @@ data class DecisionEvidenceItem(
 
 @Immutable
 @Serializable
-data class DecisionEvidenceClaim(val text: String = "", val evidence: List<DecisionEvidenceItem> = emptyList())
+data class DecisionEvidenceClaim(val text: String = "", val evidence: ImmutableList<DecisionEvidenceItem> = persistentListOf())
 
 @Immutable
 @Serializable
 data class DecisionOptionClaims(
-    val impact: List<DecisionEvidenceClaim> = emptyList(),
-    val pros: List<DecisionEvidenceClaim> = emptyList(),
-    val cons: List<DecisionEvidenceClaim> = emptyList(),
+    val impact: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val pros: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
+    val cons: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
 ) {
     val isEmpty: Boolean get() = impact.isEmpty() && pros.isEmpty() && cons.isEmpty()
 }
 
 @Immutable
 @Serializable
-data class DecisionRecommendation(val optionId: String = "", val reason: String = "", val evidence: List<DecisionEvidenceItem> = emptyList())
+data class DecisionRecommendation(val optionId: String = "", val reason: String = "", val evidence: ImmutableList<DecisionEvidenceItem> = persistentListOf())
 
 @Immutable
 @Serializable
@@ -122,7 +128,7 @@ enum class TriangulationIndependence(val wire: String, val labelKo: String) {
 @Immutable
 @Serializable
 data class TriangulationVote(
-    val source: String = "", val optionId: String = "", val reason: String = "", val evidenceRefs: List<String> = emptyList(),
+    val source: String = "", val optionId: String = "", val reason: String = "", val evidenceRefs: ImmutableList<String> = persistentListOf(),
 ) {
     val sourceLabelKo: String
         get() = when {
@@ -135,38 +141,38 @@ data class TriangulationVote(
 
 @Immutable
 @Serializable
-data class TriangulationEvidenceCheck(val verified: List<String> = emptyList(), val failed: List<String> = emptyList()) {
+data class TriangulationEvidenceCheck(val verified: ImmutableList<String> = persistentListOf(), val failed: ImmutableList<String> = persistentListOf()) {
     val isEmpty: Boolean get() = verified.isEmpty() && failed.isEmpty()
 }
 
 @Immutable
 @Serializable
 data class DecisionTriangulation(
-    val mode: String = "", val independence: String = "", val votes: List<TriangulationVote> = emptyList(),
+    val mode: String = "", val independence: String = "", val votes: ImmutableList<TriangulationVote> = persistentListOf(),
     val outcome: String = "", val evidenceCheck: TriangulationEvidenceCheck = TriangulationEvidenceCheck(),
 ) {
     val parsedOutcome: TriangulationOutcome? get() = TriangulationOutcome.fromWire(outcome)
     val parsedIndependence: TriangulationIndependence? get() = TriangulationIndependence.fromWire(independence)
     val isActiveMode: Boolean get() = mode.isEmpty() || mode == "auto" || mode == "manual"
     val isRenderable: Boolean get() = isActiveMode && parsedOutcome != null
-    val splitOptionIds: Set<String>
+    val splitOptionIds: ImmutableSet<String>
         get() = if (isRenderable && parsedOutcome == TriangulationOutcome.SPLIT) {
-            votes.mapNotNull { DecisionEvidenceSanitizer.cleanText(it.optionId).takeIf(String::isNotEmpty) }.toSet()
+            votes.mapNotNull { DecisionEvidenceSanitizer.cleanText(it.optionId).takeIf(String::isNotEmpty) }.toImmutableSet()
         } else {
-            emptySet()
+            persistentSetOf()
         }
-    val splitDifferingEvidenceRefs: Set<String>
+    val splitDifferingEvidenceRefs: ImmutableSet<String>
         get() {
-            if (!isRenderable || parsedOutcome != TriangulationOutcome.SPLIT || votes.size < 2) return emptySet()
+            if (!isRenderable || parsedOutcome != TriangulationOutcome.SPLIT || votes.size < 2) return persistentSetOf()
             val refSets = votes.map { v -> v.evidenceRefs.map(DecisionEvidenceSanitizer::cleanText).filter(String::isNotEmpty).toSet() }
-            return refSets.flatten().filterTo(mutableSetOf()) { ref -> refSets.any { ref !in it } }
+            return refSets.flatten().filter { ref -> refSets.any { ref !in it } }.toImmutableSet()
         }
 }
 
 @Immutable
 @Serializable
 data class DecisionCardEvidence(
-    val recommendation: DecisionRecommendation? = null, val unverified: List<DecisionUnverifiedItem> = emptyList(),
+    val recommendation: DecisionRecommendation? = null, val unverified: ImmutableList<DecisionUnverifiedItem> = persistentListOf(),
     val unverifiedOverflow: Int = 0, val triangulation: DecisionTriangulation? = null,
 ) {
     val hasRenderableTriangulation: Boolean get() = triangulation?.isRenderable == true
@@ -176,7 +182,7 @@ data class DecisionCardEvidence(
 enum class RoomCardEvidenceState { LEGACY, MISSING_EVIDENCE, PRESENT }
 
 data class NormalizedStoredDecision(
-    val optionClaims: List<Pair<String, DecisionOptionClaims>>,
+    val optionClaims: ImmutableList<Pair<String, DecisionOptionClaims>>,
     val blockClaims: DecisionOptionClaims,
     val evidence: DecisionCardEvidence,
 )
@@ -230,7 +236,7 @@ object DecisionEvidenceSanitizer {
 
     fun isValidStoredEvidenceItem(item: DecisionEvidenceItem): Boolean {
         val rawKind = item.kind
-        if (cleanText(rawKind).isEmpty()) return false
+        if (rawKind.isEmpty() || rawKind != cleanText(rawKind)) return false
         return when (DecisionEvidenceKind.fromWire(rawKind)) {
             DecisionEvidenceKind.FILE_LINE -> {
                 val line = item.line ?: return false
@@ -275,11 +281,11 @@ object DecisionEvidenceSanitizer {
             val cleanId = cleanText(optId)
             val id = cleanId.takeIf(String::isNotEmpty)
             cleanId to DecisionOptionClaims(filterStoredClaims(c.impact, id, "impact", moved), filterStoredClaims(c.pros, id, "pros", moved), filterStoredClaims(c.cons, id, "cons", moved))
-        }
+        }.toImmutableList()
         val outBlock = DecisionOptionClaims(filterStoredClaims(blockClaims.impact, null, "impact", moved), filterStoredClaims(blockClaims.pros, null, "pros", moved), filterStoredClaims(blockClaims.cons, null, "cons", moved))
         val cleanedRec = rawEvidence.recommendation?.let { rec ->
             val reason = cleanText(rec.reason); val optId = cleanText(rec.optionId)
-            val validEv = rec.evidence.filter(::isValidStoredEvidenceItem).map(::sanitizeEvidenceItem)
+            val validEv = rec.evidence.filter(::isValidStoredEvidenceItem).map(::sanitizeEvidenceItem).toImmutableList()
             when {
                 reason.isEmpty() || containsForbiddenTitlePhrase(reason) -> null
                 optId.isEmpty() || optId !in validIds -> { moved += DecisionUnverifiedItem(reason, null, "recommendation", "host", "option_mismatch"); null }
@@ -301,20 +307,20 @@ object DecisionEvidenceSanitizer {
         val extra = (allUnverified.size - MAX_UNVERIFIED_ITEMS).coerceAtLeast(0)
         return NormalizedStoredDecision(
             outOptions, outBlock,
-            DecisionCardEvidence(cleanedRec, allUnverified.take(MAX_UNVERIFIED_ITEMS), rawEvidence.unverifiedOverflow.coerceAtLeast(0) + extra, rawEvidence.triangulation?.let(::sanitizeTriangulation)),
+            DecisionCardEvidence(cleanedRec, allUnverified.take(MAX_UNVERIFIED_ITEMS).toImmutableList(), rawEvidence.unverifiedOverflow.coerceAtLeast(0) + extra, rawEvidence.triangulation?.let(::sanitizeTriangulation)),
         )
     }
 
     fun normalizeStoredPayload(payload: GenUiPayload, allowOptions: Boolean = true): GenUiPayload {
-        if (!payload.hasDecisionEvidence && payload.triangulation == null && payload.recommendation == null) return payload
+        if (!payload.hasDecisionEvidence && payload.triangulation == null && payload.recommendation == null && (allowOptions || payload.options.isEmpty())) return payload
         val entries = if (allowOptions) payload.options.map { it.id to it.claims } else emptyList()
         val n = normalizeStoredDecision(entries, payload.blockClaims, payload.decisionEvidence)
         val normalizedOptions = if (allowOptions) {
             payload.options.zip(n.optionClaims) { o, (cleanId, c) ->
                 o.copy(id = cleanId.ifEmpty { cleanText(o.id) }, title = cleanText(o.title), subtitle = cleanText(o.subtitle), impact = c.impact, pros = c.pros, cons = c.cons)
-            }
+            }.toImmutableList()
         } else {
-            emptyList()
+            persistentListOf()
         }
         return payload.copy(
             options = normalizedOptions,
@@ -324,16 +330,16 @@ object DecisionEvidenceSanitizer {
         )
     }
 
-    private fun filterStoredClaims(claims: List<DecisionEvidenceClaim>, optionId: String?, fieldName: String, moved: MutableList<DecisionUnverifiedItem>): List<DecisionEvidenceClaim> =
+    private fun filterStoredClaims(claims: List<DecisionEvidenceClaim>, optionId: String?, fieldName: String, moved: MutableList<DecisionUnverifiedItem>): ImmutableList<DecisionEvidenceClaim> =
         claims.mapNotNull { claim ->
             val text = cleanText(claim.text)
             if (text.isEmpty() || containsForbiddenTitlePhrase(text)) return@mapNotNull null
-            val validEv = claim.evidence.filter(::isValidStoredEvidenceItem).map(::sanitizeEvidenceItem)
+            val validEv = claim.evidence.filter(::isValidStoredEvidenceItem).map(::sanitizeEvidenceItem).toImmutableList()
             if (validEv.isEmpty()) {
                 moved += DecisionUnverifiedItem(text, optionId, fieldName, "host", if (claim.evidence.isNotEmpty()) "invalid_evidence" else "no_evidence")
                 null
             } else DecisionEvidenceClaim(text, validEv)
-        }
+        }.toImmutableList()
 
     private fun sanitizeEvidenceItem(item: DecisionEvidenceItem): DecisionEvidenceItem = item.copy(
         kind = cleanText(item.kind), path = item.path?.let { cleanText(it) },
@@ -347,16 +353,21 @@ object DecisionEvidenceSanitizer {
         if (!raw.isActiveMode) return null
         val outcome = TriangulationOutcome.fromWire(raw.outcome) ?: return null
         val votes = raw.votes.mapNotNull { v ->
-            val src = if (v.source == "proposer" || v.source == "paraphrase") v.source
-            else if (v.source.startsWith("provider:")) "provider:${cleanText(v.source.removePrefix("provider:"))}"
-            else cleanText(v.source)
+            val src = when {
+                v.source == "proposer" || v.source == "paraphrase" -> v.source
+                v.source.startsWith("provider:") -> cleanText(v.source.removePrefix("provider:")).takeIf(String::isNotEmpty)?.let { "provider:$it" }.orEmpty()
+                else -> cleanText(v.source).takeUnless { it == "proposer" || it == "paraphrase" || it.startsWith("provider:") }.orEmpty()
+            }
             val opt = cleanText(v.optionId); val rsn = cleanText(v.reason)
-            val refs = v.evidenceRefs.mapNotNull { cleanText(it).ifEmpty { null } }
+            val refs = v.evidenceRefs.mapNotNull { cleanText(it).ifEmpty { null } }.toImmutableList()
             if (src.isEmpty() && opt.isEmpty() && rsn.isEmpty() && refs.isEmpty()) null else TriangulationVote(src, opt, rsn, refs)
-        }
+        }.toImmutableList()
         return DecisionTriangulation(
             raw.mode, TriangulationIndependence.fromWire(raw.independence)?.wire.orEmpty(), votes, outcome.wire,
-            TriangulationEvidenceCheck(raw.evidenceCheck.verified.mapNotNull { cleanText(it).ifEmpty { null } }, raw.evidenceCheck.failed.mapNotNull { cleanText(it).ifEmpty { null } }),
+            TriangulationEvidenceCheck(
+                raw.evidenceCheck.verified.mapNotNull { cleanText(it).ifEmpty { null } }.toImmutableList(),
+                raw.evidenceCheck.failed.mapNotNull { cleanText(it).ifEmpty { null } }.toImmutableList(),
+            ),
         )
     }
 
@@ -412,12 +423,12 @@ object DecisionEvidenceJsonParser {
     fun parseOptionClaims(obj: JsonObject?): DecisionOptionClaims =
         if (obj == null) DecisionOptionClaims() else DecisionOptionClaims(parseClaims(obj["impact"]), parseClaims(obj["pros"]), parseClaims(obj["cons"]))
 
-    fun parseClaims(element: JsonElement?): List<DecisionEvidenceClaim> = (element as? JsonArray).orEmpty().mapNotNull { item ->
+    fun parseClaims(element: JsonElement?): ImmutableList<DecisionEvidenceClaim> = (element as? JsonArray).orEmpty().mapNotNull { item ->
         val obj = item as? JsonObject ?: return@mapNotNull null
         DecisionEvidenceClaim(obj.str("text") ?: return@mapNotNull null, parseEvidenceItems(obj["evidence"]))
-    }
+    }.toImmutableList()
 
-    fun parseEvidenceItems(element: JsonElement?): List<DecisionEvidenceItem> = (element as? JsonArray).orEmpty().mapNotNull { item ->
+    fun parseEvidenceItems(element: JsonElement?): ImmutableList<DecisionEvidenceItem> = (element as? JsonArray).orEmpty().mapNotNull { item ->
         val obj = item as? JsonObject ?: return@mapNotNull null
         val kind = obj.str("kind") ?: return@mapNotNull null
         val isFileLine = DecisionEvidenceKind.fromWire(kind) == DecisionEvidenceKind.FILE_LINE
@@ -435,7 +446,7 @@ object DecisionEvidenceJsonParser {
             kind, obj.str("path"), parsedLine, parsedLineEnd,
             obj.str("command"), obj.str("output"), obj.str("metric"), obj.str("value"), obj.str("url"), obj.str("title"), obj.str("note"),
         )
-    }
+    }.toImmutableList()
 
     fun parseCardEvidence(container: JsonObject?): DecisionCardEvidence = if (container == null) DecisionCardEvidence() else DecisionCardEvidence(
         parseRecommendation(container["recommendation"]), parseUnverified(container["unverified"]),
@@ -462,10 +473,10 @@ object DecisionEvidenceJsonParser {
         return DecisionRecommendation(obj.str("optionId").orEmpty(), obj.str("reason") ?: return null, parseEvidenceItems(obj["evidence"]))
     }
 
-    private fun parseUnverified(element: JsonElement?): List<DecisionUnverifiedItem> = (element as? JsonArray).orEmpty().mapNotNull { item ->
+    private fun parseUnverified(element: JsonElement?): ImmutableList<DecisionUnverifiedItem> = (element as? JsonArray).orEmpty().mapNotNull { item ->
         val obj = item as? JsonObject ?: return@mapNotNull null
         DecisionUnverifiedItem(obj.str("text") ?: return@mapNotNull null, obj.str("optionId"), obj.str("field"), obj.str("origin").orEmpty().ifBlank { "agent" }, obj.str("code"))
-    }
+    }.toImmutableList()
 
     private fun parseTriangulation(element: JsonElement?): DecisionTriangulation? {
         val obj = element as? JsonObject ?: return null
@@ -476,7 +487,7 @@ object DecisionEvidenceJsonParser {
         val votes = (obj["votes"] as? JsonArray).orEmpty().mapNotNull { elem ->
             val v = elem as? JsonObject ?: return@mapNotNull null
             TriangulationVote(v.str("source").orEmpty(), v.str("optionId").orEmpty(), v.str("reason").orEmpty(), parseStringList(v["evidenceRefs"]))
-        }
+        }.toImmutableList()
         val checkObj = obj["evidenceCheck"] as? JsonObject
         return DecisionTriangulation(
             mode, TriangulationIndependence.fromWire(obj.str("independence"))?.wire.orEmpty(), votes, outcome.wire,
@@ -484,10 +495,10 @@ object DecisionEvidenceJsonParser {
         )
     }
 
-    private fun parseStringList(element: JsonElement?): List<String> =
+    private fun parseStringList(element: JsonElement?): ImmutableList<String> =
         (element as? JsonArray).orEmpty().mapNotNull {
             (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.let { s -> DecisionEvidenceSanitizer.cleanText(s).takeIf(String::isNotEmpty) }
-        }
+        }.toImmutableList()
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull
 
