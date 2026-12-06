@@ -126,16 +126,6 @@ if [ "$BIN_SIZE" -ge 524288 ]; then
   exit 1
 fi
 
-if [ -z "${AF_PROVIDERS_DIST:-}" ] && [ ! -f "$REPO_ROOT/app/packages/providers/dist/index.js" ]; then
-  COMMON_GIT_DIR="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
-  if [ -n "$COMMON_GIT_DIR" ]; then
-    COMMON_ROOT="$(cd "$REPO_ROOT" && cd "$COMMON_GIT_DIR/.." && pwd)"
-    if [ -f "$COMMON_ROOT/app/packages/providers/dist/index.js" ]; then
-      export AF_PROVIDERS_DIST="$COMMON_ROOT/app/packages/providers/dist/index.js"
-    fi
-  fi
-fi
-
 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec
 
 echo "[stage 7/10] Node af boundary & single-core lints"
