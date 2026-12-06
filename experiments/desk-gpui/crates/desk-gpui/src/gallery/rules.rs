@@ -317,12 +317,13 @@ fn is_divider_bar(node: &LayoutNode) -> bool {
         || (b.top > 0.0 && b.bottom == 0.0 && b.left == 0.0 && b.right == 0.0)
 }
 
-fn first_text_bg(
+fn scan_direct_text_bgs(
     nodes: &[LayoutNode],
     children: &[Vec<usize>],
     root: usize,
-    skip_padded: bool,
-) -> Option<u32> {
+    skip_root_padded: bool,
+    mut on_bg: impl FnMut(u32) -> bool,
+) {
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         let node = &nodes[cur];
@@ -332,22 +333,51 @@ fn first_text_bg(
         if node.bounds.w <= TOLERANCE || node.bounds.h <= TOLERANCE {
             continue;
         }
-        if (cur != root && (node.border.left > 0.0 || node.interactive))
-            || (skip_padded && node.padding.left > 0.0)
+        if (cur != root && (node.border.left > 0.0 || node.interactive || node.padding.left > 0.0))
+            || (skip_root_padded && node.padding.left > 0.0)
         {
             continue;
         }
         if node.kind == NodeKind::Text {
-            if let Some((_, bg)) = node.colors {
-                return Some(bg);
+            if let Some((_, bg)) = node.colors
+                && on_bg(bg)
+            {
+                return;
             }
             continue;
         }
-        for &kid in &children[cur] {
+        for &kid in children[cur].iter().rev() {
             stack.push(kid);
         }
     }
-    None
+}
+
+fn first_text_bg(nodes: &[LayoutNode], children: &[Vec<usize>], root: usize) -> Option<u32> {
+    let mut found = None;
+    scan_direct_text_bgs(nodes, children, root, true, |bg| {
+        found = Some(bg);
+        true
+    });
+    found
+}
+
+fn is_filled_card(
+    nodes: &[LayoutNode],
+    children: &[Vec<usize>],
+    root: usize,
+    container_bg: u32,
+) -> bool {
+    let mut has_diff_bg = false;
+    let mut saw_container_bg = false;
+    scan_direct_text_bgs(nodes, children, root, false, |bg| {
+        if bg == container_bg {
+            saw_container_bg = true;
+            return true;
+        }
+        has_diff_bg = true;
+        false
+    });
+    has_diff_bg && !saw_container_bg
 }
 
 fn first_content_node(
@@ -376,9 +406,7 @@ fn first_content_node(
         let only_out_of_flow_kids =
             !kids.is_empty() && kids.iter().all(|&k| nodes[k].flow != Flow::InFlow);
         let is_filled_card = node.padding.left > 0.0
-            && container_bg.is_some_and(|c_bg| {
-                first_text_bg(nodes, children, cur, false).is_some_and(|bg| bg != c_bg)
-            });
+            && container_bg.is_some_and(|c_bg| is_filled_card(nodes, children, cur, c_bg));
         if is_media
             || node.interactive
             || is_leaf_other
@@ -399,7 +427,7 @@ fn first_content_node(
             }
             continue;
         }
-        for &kid in kids {
+        for &kid in kids.iter().rev() {
             stack.push(kid);
         }
     }
@@ -501,7 +529,7 @@ fn shared_inset(scene: &Scene) -> Vec<Violation> {
         let container_bg = inflow
             .iter()
             .filter(|&&c| !is_divider_bar(&nodes[c]))
-            .find_map(|&c| first_text_bg(nodes, &children, c, true));
+            .find_map(|&c| first_text_bg(nodes, &children, c));
         let mut measured: Vec<(usize, f32, bool, bool)> = Vec::new();
         for &child_idx in &inflow {
             let child = &nodes[child_idx];
@@ -1098,5 +1126,108 @@ mod tests {
             text(10, rect(72.0, 174.0, 120.0, 20.0), "그룹 아바타", false),
         ];
         assert!(found(&nodes, None).is_empty());
+    }
+
+    #[test]
+    fn shared_inset_flags_transparent_padded_wrappers_with_badges_or_nested_filled_cards() {
+        const CONTAINER_BG: u32 = 0x0e11_17ff;
+        const CARD_BG: u32 = 0x1519_20ff;
+
+        let mut container = div(Some(0), rect(0.0, 0.0, 600.0, 300.0));
+        container.padding = Edges {
+            top: 16.0,
+            right: 16.0,
+            bottom: 16.0,
+            left: 16.0,
+        };
+        let row0 = div(Some(1), rect(16.0, 16.0, 568.0, 24.0));
+        let mut row0_txt = text(2, rect(16.0, 16.0, 120.0, 20.0), "제목", false);
+        row0_txt.colors = Some((0xf1f2_f5ff, CONTAINER_BG));
+        let row1 = div(Some(1), rect(16.0, 44.0, 568.0, 24.0));
+        let mut row1_txt = text(4, rect(16.0, 44.0, 120.0, 20.0), "부제목", false);
+        row1_txt.colors = Some((0xf1f2_f5ff, CONTAINER_BG));
+
+        let mut bad_with_badge = div(Some(1), rect(16.0, 72.0, 568.0, 32.0));
+        bad_with_badge.padding = Edges {
+            left: space::S1U,
+            right: space::S1U,
+            ..Edges::default()
+        };
+        let mut label_txt = text(6, rect(20.0, 76.0, 80.0, 20.0), "라벨", false);
+        label_txt.colors = Some((0xf1f2_f5ff, CONTAINER_BG));
+        let mut badge = div(Some(6), rect(108.0, 74.0, 60.0, 24.0));
+        badge.padding = Edges {
+            left: space::S2U,
+            right: space::S2U,
+            ..Edges::default()
+        };
+        let mut badge_txt = text(8, rect(116.0, 76.0, 44.0, 20.0), "배지", false);
+        badge_txt.colors = Some((0xf1f2_f5ff, CARD_BG));
+
+        let mut bad_prefix_then_bg = div(Some(1), rect(16.0, 112.0, 568.0, 32.0));
+        bad_prefix_then_bg.padding = Edges {
+            left: space::S1U,
+            right: space::S1U,
+            ..Edges::default()
+        };
+        let mut prefix_txt = text(10, rect(20.0, 116.0, 40.0, 20.0), "태그", false);
+        prefix_txt.colors = Some((0xf1f2_f5ff, CARD_BG));
+        let mut body_txt = text(10, rect(68.0, 116.0, 80.0, 20.0), "본문", false);
+        body_txt.colors = Some((0xf1f2_f5ff, CONTAINER_BG));
+
+        let mut bad_outer_wrap = div(Some(1), rect(16.0, 152.0, 568.0, 56.0));
+        bad_outer_wrap.padding = Edges {
+            left: space::S1U,
+            right: space::S1U,
+            ..Edges::default()
+        };
+        let mut nested_card = div(Some(13), rect(20.0, 156.0, 560.0, 48.0));
+        nested_card.padding = Edges {
+            top: 12.0,
+            right: 12.0,
+            bottom: 12.0,
+            left: 12.0,
+        };
+        let mut nested_txt = text(14, rect(32.0, 168.0, 160.0, 20.0), "중첩 카드", false);
+        nested_txt.colors = Some((0x8d91_9aff, CARD_BG));
+
+        let mut genuine_card = div(Some(1), rect(16.0, 216.0, 568.0, 48.0));
+        genuine_card.padding = Edges {
+            top: 12.0,
+            right: 12.0,
+            bottom: 12.0,
+            left: 12.0,
+        };
+        let mut genuine_txt = text(16, rect(28.0, 228.0, 160.0, 20.0), "직접 카드", false);
+        genuine_txt.colors = Some((0x8d91_9aff, CARD_BG));
+
+        let nodes = [
+            div(None, FRAME),
+            container,
+            row0,
+            row0_txt,
+            row1,
+            row1_txt,
+            bad_with_badge,
+            label_txt,
+            badge,
+            badge_txt,
+            bad_prefix_then_bg,
+            prefix_txt,
+            body_txt,
+            bad_outer_wrap,
+            nested_card,
+            nested_txt,
+            genuine_card,
+            genuine_txt,
+        ];
+        assert_eq!(
+            found(&nodes, None),
+            vec![
+                (Rule::SharedInset, 6),
+                (Rule::SharedInset, 10),
+                (Rule::SharedInset, 13),
+            ]
+        );
     }
 }
