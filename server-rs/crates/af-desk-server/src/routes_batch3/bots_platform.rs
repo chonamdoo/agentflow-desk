@@ -849,7 +849,10 @@ fn is_owner_room_message(body: &Value) -> bool {
     let origin_is_owner = body
         .get("originClass")
         .and_then(Value::as_str)
-        .is_none_or(|s| s == "owner");
+        .is_none_or(|s| {
+            let trimmed = s.trim();
+            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("owner")
+        });
     let handoff = body.get("handoff").and_then(Value::as_bool) == Some(true);
     let auto_run = body.get("autoRun").and_then(Value::as_bool).unwrap_or(true);
     !has_bot_sender && origin_is_owner && !handoff && auto_run

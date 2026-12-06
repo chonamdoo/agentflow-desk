@@ -142,6 +142,7 @@ pub struct RoomExecutionSnapshot {
     pub standup_next_index: i64,
     pub pending_pipeline_index: i64,
     pub active_chain_id: Option<String>,
+    pub taint: i64,
     pub active_chain_tokens_used: i64,
     pub active_chain_token_budget: i64,
     pub members: Vec<String>,
@@ -402,6 +403,13 @@ fn canonical_sender_role(origin_class: &str) -> &str {
         "owner" => "user",
         "bot" => "assistant",
         other => other,
+    }
+}
+
+fn origin_class_taint(origin_class: &str) -> i64 {
+    match origin_class {
+        "owner" | "bot" | "system" => 0,
+        _ => 1,
     }
 }
 
@@ -914,16 +922,26 @@ fn open_fresh_chain_tx(
             [prev_cid],
         )?;
     }
+    let prior_tainted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM p4_room_chains WHERE room_id = ?1 AND taint != 0)
+             OR EXISTS(SELECT 1 FROM p4_room_messages WHERE room_id = ?1 AND taint != 0)",
+        [&room.room_id],
+        |r| r.get(0),
+    )?;
+    let initial_taint = i64::from(prior_tainted);
+    let authority_ceiling = if prior_tainted { 1 } else { 3 };
     let chain_id = format!("chain_{}", new_uuid());
     tx.execute(
         "INSERT INTO p4_room_chains (
             chain_id, room_id, root_principal, taint, authority_ceiling, hop, tokens_used,
             status, created_at, max_hops, token_budget,
             bot_visit_counts_json, seen_edges_json, seen_briefs_json
-         ) VALUES (?1, ?2, 'owner', 0, 3, 0, 0, 'open', ?3, ?4, ?5, '{}', '[]', '[]')",
+         ) VALUES (?1, ?2, 'owner', ?3, ?4, 0, 0, 'open', ?5, ?6, ?7, '{}', '[]', '[]')",
         params![
             chain_id,
             room.room_id,
+            initial_taint,
+            authority_ceiling,
             now_ms,
             room.max_hops,
             room.chain_token_budget
@@ -1014,17 +1032,42 @@ fn insert_room_message_tx(
     )?;
     let body_sha = sha256_lower_hex(body_text.as_bytes());
     let meta_json = serde_json::to_string(&effective_meta)?;
+    let origin_taint = origin_class_taint(origin_class);
+    let effective_taint = if let Some(cid) = chain_id {
+        let existing_chain_taint: i64 = tx
+            .query_row(
+                "SELECT taint FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
+                [cid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let combined = origin_taint.max(existing_chain_taint);
+        if combined != 0 && existing_chain_taint == 0 {
+            tx.execute(
+                "UPDATE p4_room_chains
+                 SET taint = 1,
+                     authority_ceiling = MIN(authority_ceiling, 1)
+                 WHERE chain_id = ?1",
+                [cid],
+            )?;
+        }
+        combined
+    } else {
+        origin_taint
+    };
     tx.execute(
         "INSERT INTO p4_room_messages (
             msg_id, room_id, chain_id, origin_class, author_ref, taint,
             body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             msg_id,
             room_id,
             chain_id,
             origin_class,
             author_ref,
+            effective_taint,
             format!("msg:{msg_id}"),
             body_text,
             body_sha,
@@ -1039,7 +1082,7 @@ fn insert_room_message_tx(
         chain_id,
         origin_class,
         author_ref,
-        taint: 0,
+        taint: effective_taint,
         body_text,
         body_sha256: &body_sha,
         created_at: now_ms,
@@ -2009,6 +2052,7 @@ impl DeskDb {
                 standup_next_index: row.standup_next_index,
                 pending_pipeline_index: row.pending_pipeline_index,
                 active_chain_id: row.active_chain_id,
+                taint: chain_state.taint,
                 active_chain_tokens_used: chain_state.tokens_used,
                 active_chain_token_budget: chain_state.token_budget,
                 members,
@@ -2840,18 +2884,41 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let origin_class = body
-            .get("originClass")
-            .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "owner" | "bot" | "guest" | "external" | "system"))
-            .unwrap_or_else(|| {
+        let origin_class = match body.get("originClass") {
+            None | Some(Value::Null) => {
                 if author_bot_id.is_some() {
-                    "bot"
+                    "bot".to_string()
                 } else {
-                    "owner"
+                    "owner".to_string()
                 }
-            })
-            .to_string();
+            }
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    if author_bot_id.is_some() {
+                        "bot".to_string()
+                    } else {
+                        "owner".to_string()
+                    }
+                } else if matches!(
+                    trimmed.as_str(),
+                    "owner" | "bot" | "guest" | "external" | "system"
+                ) {
+                    trimmed
+                } else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_origin_class",
+                        message: format!("Invalid originClass '{trimmed}'"),
+                    });
+                }
+            }
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_origin_class",
+                    message: "originClass must be a string".to_string(),
+                });
+            }
+        };
         let author_ref = body
             .get("authorRef")
             .and_then(Value::as_str)
@@ -2859,7 +2926,7 @@ impl DeskDb {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| author_bot_id.clone())
-            .unwrap_or_else(|| "owner".to_string());
+            .unwrap_or_else(|| origin_class.clone());
         let to_bot_req = body
             .get("handoffToBotId")
             .or_else(|| body.get("toBotId"))
@@ -4769,5 +4836,195 @@ mod tests {
                 .is_none()
         );
         assert_eq!(cnt(), 1);
+    }
+
+    #[test]
+    fn guest_and_external_messages_force_taint_and_propagate_monotonically_across_chain() {
+        let db = test_db();
+        let created = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-taint-1",
+                "name": "Taint Propagation Room",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-coord",
+                "memberBotIds": ["bot-coord", "bot-worker"]
+            }))
+            .expect("create room");
+        assert_eq!(created["taint"], 0);
+
+        let bad_origin = db.send_p4_room_message(
+            "room-taint-1",
+            &json!({ "originClass": "webhook_spoof", "content": "bad" }),
+        );
+        assert!(matches!(
+            bad_origin,
+            Err(DbError::InvalidInput {
+                code: "invalid_origin_class",
+                ..
+            })
+        ));
+
+        let guest_msg = db
+            .send_p4_room_message(
+                "room-taint-1",
+                &json!({
+                    "originClass": "guest",
+                    "authorRef": "guest-alice",
+                    "content": "Guest message"
+                }),
+            )
+            .expect("guest message");
+        assert_eq!(guest_msg["taint"], 1);
+        assert_eq!(guest_msg["message"]["taint"], 1);
+        assert_eq!(guest_msg["message"]["senderRole"], "guest");
+        assert_eq!(guest_msg["message"]["authorRef"], "guest-alice");
+        let chain_one = guest_msg["activeChainId"]
+            .as_str()
+            .expect("chain_one")
+            .to_string();
+
+        let ext_msg = db
+            .send_p4_room_message(
+                "room-taint-1",
+                &json!({
+                    "originClass": "external",
+                    "content": "External message without explicit authorRef"
+                }),
+            )
+            .expect("external message");
+        assert_eq!(ext_msg["taint"], 1);
+        assert_eq!(ext_msg["message"]["taint"], 1);
+        assert_eq!(ext_msg["message"]["senderRole"], "external");
+        assert_eq!(ext_msg["message"]["authorRef"], "external");
+
+        let owner_msg = db
+            .send_p4_room_message(
+                "room-taint-1",
+                &json!({
+                    "originClass": "owner",
+                    "authorRef": "owner-bob",
+                    "content": "Owner prompt on tainted chain"
+                }),
+            )
+            .expect("owner message");
+        assert_eq!(owner_msg["taint"], 1);
+        assert_eq!(owner_msg["message"]["taint"], 1);
+        assert_eq!(owner_msg["activeChainId"], chain_one);
+
+        let bot_turn = db
+            .commit_p4_room_bot_turn(&RoomBotTurnCommit {
+                room_id: "room-taint-1".to_string(),
+                expected_chain_id: Some(chain_one.clone()),
+                expected_turn_seq: None,
+                expected_turn_progress: None,
+                bot_id: "bot-coord".to_string(),
+                content: "Reviewed tainted input".to_string(),
+                provider: Some("codex".to_string()),
+                model: None,
+                handoff_summary: None,
+                status: "done".to_string(),
+                tool_events: Vec::new(),
+                tokens_used: 50,
+                duration_ms: Some(15),
+                action_proposal: None,
+                next: RoomTurnNext::Completed,
+            })
+            .expect("commit bot turn");
+        assert_eq!(bot_turn.room["taint"], 1);
+        assert_eq!(bot_turn.message["taint"], 1);
+
+        let followup = db
+            .send_p4_room_message(
+                "room-taint-1",
+                &json!({
+                    "originClass": "owner",
+                    "authorRef": "owner-bob",
+                    "content": "Followup round after completion"
+                }),
+            )
+            .expect("followup round");
+        let chain_two = followup["activeChainId"]
+            .as_str()
+            .expect("chain_two")
+            .to_string();
+        assert_ne!(chain_two, chain_one);
+        assert_eq!(followup["taint"], 1);
+        assert_eq!(followup["message"]["taint"], 1);
+
+        let restarted = db
+            .send_p4_room_message(
+                "room-taint-1",
+                &json!({
+                    "originClass": "owner",
+                    "content": "Stop and send on tainted room",
+                    "sendMode": "stop_and_send"
+                }),
+            )
+            .expect("stop_and_send");
+        assert_eq!(restarted["taint"], 1);
+        assert_eq!(restarted["message"]["taint"], 1);
+
+        let (chains, msgs, page_taints) = db
+            .with_conn(|conn| {
+                let mut c_stmt = conn.prepare(
+                    "SELECT taint, authority_ceiling FROM p4_room_chains WHERE room_id = 'room-taint-1'",
+                )?;
+                let chains: Vec<(i64, i64)> = c_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut m_stmt = conn.prepare(
+                    "SELECT taint FROM p4_room_messages WHERE room_id = 'room-taint-1' ORDER BY seq_order",
+                )?;
+                let msgs: Vec<i64> = m_stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((chains, msgs))
+            })
+            .map(|(chains, msgs)| {
+                let page = db
+                    .list_p4_room_messages_page("room-taint-1", None, 50)
+                    .expect("page");
+                let page_taints: Vec<i64> = page["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .map(|m| m["taint"].as_i64().expect("taint"))
+                    .collect();
+                (chains, msgs, page_taints)
+            })
+            .expect("inspect sqlite");
+        assert_eq!(chains.len(), 3);
+        assert!(chains.iter().all(|(t, c)| *t == 1 && *c <= 1));
+        assert_eq!(msgs, vec![1, 1, 1, 1, 1, 1]);
+        assert_eq!(page_taints, vec![1, 1, 1, 1, 1, 1]);
+        assert_eq!(
+            db.load_p4_room_execution_snapshot("room-taint-1")
+                .expect("snap")
+                .taint,
+            1
+        );
+
+        let clean = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-clean-1",
+                "name": "Clean Room",
+                "mode": "coordinator",
+                "memberBotIds": ["bot-coord"],
+                "starterPrompt": "Owner only start"
+            }))
+            .expect("clean room");
+        assert_eq!(clean["taint"], 0);
+        assert_eq!(clean["messages"][0]["taint"], 0);
+        let (clean_taint, clean_ceiling): (i64, i64) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT taint, authority_ceiling FROM p4_room_chains WHERE room_id = 'room-clean-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("clean chain");
+        assert_eq!((clean_taint, clean_ceiling), (0, 3));
     }
 }
