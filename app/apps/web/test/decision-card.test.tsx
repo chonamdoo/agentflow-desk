@@ -1,10 +1,16 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { DiffScope, Session, Snapshot } from "@codeden/contracts";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import type { ReactNode } from "react";
+import type { DiffScope, Session, Snapshot, UiServerMessage } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { memo, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BotWorkspace } from "@/components/bots/bot-workspace";
+import { BotWorkspace, type RoomOwnerCard } from "@/components/bots/bot-workspace";
+import {
+  type CommitRoomCardPayload,
+  type CommitRoomCardResult,
+  normalizeRoomSummary,
+} from "@/components/bots/bots-api";
 import {
   type CardTriangulation,
   CommentPolicyCard,
@@ -18,9 +24,27 @@ import {
 } from "@/components/ui/design-system";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { DiffPanel } from "@/components/workbench/diff-panel";
+import { ClientProvider } from "@/lib/api";
 import type { SessionDiffResult } from "@/lib/api/client";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
+import {
+  CommentPolicyReportSchema,
+  DECISION_ROOM_CARDS_CACHE,
+  DecisionEvidenceEnvelopeSchema,
+  decisionKeys,
+  parseCommentPolicyBoundary,
+  parseRoomOwnerCardsBoundary,
+  RoomCardRealtimeEventSchema,
+  type RoomCardsCacheEntry,
+  RoomOwnerCardWireSchema,
+  seedRoomCardsCache,
+  useRoomDecisionCard,
+  useRoomDecisionCards,
+} from "@/lib/decision-queries";
+import { startRealtime } from "@/lib/realtime";
+import { snapshotKey } from "@/lib/snapshot-inbox";
+import { liveClient } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 vi.mock("@pierre/diffs/react", () => ({
@@ -742,5 +766,484 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
       "docs/out.md:1",
     ]);
     expect(settledCard.queryByTestId("room-owner-card-actions-card-settled")).toBeNull();
+  });
+});
+
+const CardSubscriber = memo(function CardSubscriber({
+  roomId,
+  cardId,
+  onRender,
+}: {
+  readonly roomId: string;
+  readonly cardId: string;
+  readonly onRender: () => void;
+}) {
+  onRender();
+  const card = useRoomDecisionCard(roomId, cardId);
+  return <div data-testid={`sub-${cardId}`}>{card?.status ?? "missing"}</div>;
+});
+
+function RoomCardsProbe({
+  roomId,
+  fetcher,
+}: {
+  readonly roomId: string;
+  readonly fetcher: () => Promise<readonly RoomOwnerCard[]>;
+}) {
+  const q = useRoomDecisionCards(roomId, fetcher);
+  return <div data-testid="probe-reason">{q.data?.cards[0]?.reason ?? "loading"}</div>;
+}
+
+describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
+  it("DL-1: Zod 4 schemas accept server fixtures and reject hostile/malformed inputs with error state + log", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const validCp = {
+      checked: true as const,
+      violations: [
+        {
+          file: "src/lib.rs",
+          line: 10,
+          kind: "explanatory_comment",
+          rule: "ADR-0001-NO-COMMENTS",
+          message: "comment",
+        },
+      ],
+      totalCount: 1,
+      truncated: false,
+      partialContext: false,
+    };
+    expect(CommentPolicyReportSchema.safeParse(validCp).success).toBe(true);
+    expect(parseCommentPolicyBoundary(validCp).status).toBe("ok");
+    expect(parseCommentPolicyBoundary(undefined).status).toBe("absent");
+
+    for (const hostile of [
+      { checked: "yes", violations: [], totalCount: 0 },
+      { checked: true, violations: [{ file: "a.rs", line: 0, kind: "x" }], totalCount: 1 },
+      { ...validCp, unexpectedExtraKey: true },
+      "not-an-object",
+    ]) {
+      const res = parseCommentPolicyBoundary(hostile);
+      expect(res.status).toBe("error");
+    }
+    expect(errSpy).toHaveBeenCalled();
+
+    const validCardFixture = {
+      cardId: "card-z1",
+      kind: "action_proposal",
+      roomId: "room-z1",
+      chainId: "chain-1",
+      reason: "결정 선택",
+      status: "pending",
+      optionsJson: "[]",
+      evidenceJson: "{}",
+      createdAt: 1_700_000_000_000,
+      seqOrder: 1,
+      futureAdditiveField: "forward-compat-ok",
+    };
+    expect(RoomOwnerCardWireSchema.safeParse(validCardFixture).success).toBe(true);
+    expect(
+      DecisionEvidenceEnvelopeSchema.safeParse({
+        unverified: [{ text: "미확인 항목" }],
+        futureEnvelopeField: 123,
+      }).success,
+    ).toBe(true);
+    expect(
+      RoomCardRealtimeEventSchema.safeParse({
+        type: "room.card_updated",
+        seq: 4,
+        roomId: "room-z1",
+        card: validCardFixture,
+      }).success,
+    ).toBe(true);
+
+    const badCardsRes = parseRoomOwnerCardsBoundary("corrupt-not-array");
+    expect(badCardsRes.cards).toBeUndefined();
+    expect(badCardsRes.error).not.toBeNull();
+    const badItemRes = parseRoomOwnerCardsBoundary([{ cardId: "", createdAt: "nan" }]);
+    expect(badItemRes.error).not.toBeNull();
+
+    const normalizedBadRoom = normalizeRoomSummary({
+      roomId: "room-bad",
+      name: "오류 룸",
+      ownerCards: "corrupt-owner-cards",
+    });
+    expect(normalizedBadRoom.ownerCardsParseError).toBeTruthy();
+
+    const roomErrView = renderWithClient(
+      <BotWorkspace
+        bots={[]}
+        rooms={[normalizedBadRoom]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        selectedRoomId="room-bad"
+        onDispatchTicket={vi.fn()}
+      />,
+      createMockClient(),
+    );
+    expect(roomErrView.getByTestId("room-owner-cards-parse-error").getAttribute("role")).toBe(
+      "alert",
+    );
+    roomErrView.unmount();
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          scope: { kind: "session" },
+          files: [],
+          turns: [],
+          commentPolicy: { checked: "invalid", violations: "bad" },
+        }),
+      ),
+    );
+    const wire = await createHttpClient("http://127.0.0.1:4317").getDiff("s-bad-cp", {
+      kind: "session",
+    });
+    expect(wire.commentPolicy).toBeUndefined();
+    expect(wire.commentPolicyError).toBeTruthy();
+
+    const session = {
+      id: "s-bad-cp",
+      role: "agent",
+      status: "idle",
+      provider: "claude",
+      projectId: "p1",
+      createdAt: "2026-12-06T00:00:00.000Z",
+    } as Session;
+    renderWithClient(
+      <DiffPanel sessionId="s-bad-cp" />,
+      {
+        ...createMockClient(),
+        getSnapshot: async () => ({ sessions: [session], projects: [] }) as unknown as Snapshot,
+        gitStatus: async () => ({
+          branch: "main",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [],
+        }),
+        getDiff: async () => wire,
+      },
+      { withRouter: true },
+    );
+    const errBanner = await screen.findByTestId("comment-policy-error");
+    expect(errBanner.getAttribute("role")).toBe("alert");
+    expect(errBanner.textContent).toContain("해석하지 못했습니다");
+    const emptyTitle = await screen.findByText("No changes yet");
+    expect(emptyTitle.parentElement?.className).not.toContain("h-full");
+  });
+
+  it("DL-2: realtime room.card_updated updates only target card, preserves sibling referential identity & 0 sibling re-renders, and dedupes echo", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const stop = startRealtime(client, queryClient);
+    try {
+      await waitFor(() => {
+        expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(snapshot.seq);
+      });
+
+      const cardA: RoomOwnerCard = {
+        cardId: "card-a",
+        kind: "action_proposal",
+        roomId: "room-rt",
+        chainId: "c1",
+        reason: "카드 A",
+        status: "pending",
+        optionsJson: "[]",
+        evidenceJson: "{}",
+        createdAt: 1_700_000_000_000,
+        seqOrder: 1,
+      };
+      const cardB: RoomOwnerCard = {
+        cardId: "card-b",
+        kind: "action_proposal",
+        roomId: "room-rt",
+        chainId: "c1",
+        reason: "카드 B",
+        status: "pending",
+        optionsJson: "[]",
+        evidenceJson: "{}",
+        createdAt: 1_700_000_000_001,
+        seqOrder: 2,
+      };
+      seedRoomCardsCache(queryClient, "room-rt", [cardA, cardB]);
+      const beforeEntry = queryClient.getQueryData<RoomCardsCacheEntry>(
+        decisionKeys.roomCards("room-rt"),
+      );
+      const beforeB = beforeEntry?.cards[1];
+      expect(beforeB).toBe(cardB);
+
+      let rendersA = 0;
+      let rendersB = 0;
+      const countA = () => {
+        rendersA += 1;
+      };
+      const countB = () => {
+        rendersB += 1;
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <CardSubscriber roomId="room-rt" cardId="card-a" onRender={countA} />
+          <CardSubscriber roomId="room-rt" cardId="card-b" onRender={countB} />
+        </QueryClientProvider>,
+      );
+
+      expect(screen.getByTestId("sub-card-a").textContent).toBe("pending");
+      expect(screen.getByTestId("sub-card-b").textContent).toBe("pending");
+      const baselineRendersA = rendersA;
+      const baselineRendersB = rendersB;
+
+      const updatedCardA: RoomOwnerCard = {
+        ...cardA,
+        status: "committed",
+        committedAction: "save_research_artifact",
+      };
+      const nextSeq = snapshot.seq + 1;
+      act(() => {
+        push({
+          type: "events",
+          events: [
+            {
+              type: "room.card_updated",
+              seq: nextSeq,
+              roomId: "room-rt",
+              card: updatedCardA,
+            },
+          ],
+        } as unknown as UiServerMessage);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("sub-card-a").textContent).toBe("committed");
+      });
+      const afterEntry = queryClient.getQueryData<RoomCardsCacheEntry>(
+        decisionKeys.roomCards("room-rt"),
+      );
+      expect(afterEntry?.cards[0]?.status).toBe("committed");
+      expect(afterEntry?.cards[1]).toBe(beforeB);
+      expect(rendersA).toBeGreaterThan(baselineRendersA);
+      expect(rendersB).toBe(baselineRendersB);
+
+      const rendersAfterUpdateA = rendersA;
+      act(() => {
+        push({
+          type: "events",
+          events: [
+            {
+              type: "room.card_updated",
+              seq: nextSeq,
+              roomId: "room-rt",
+              card: updatedCardA,
+            },
+          ],
+        } as unknown as UiServerMessage);
+      });
+      expect(queryClient.getQueryData<RoomCardsCacheEntry>(decisionKeys.roomCards("room-rt"))).toBe(
+        afterEntry,
+      );
+      expect(rendersA).toBe(rendersAfterUpdateA);
+
+      const invSpy = vi.spyOn(queryClient, "invalidateQueries");
+      act(() => {
+        push({
+          type: "events",
+          events: [
+            {
+              type: "room.card_invalidated",
+              seq: nextSeq + 1,
+              roomId: "room-rt",
+              cardId: "card-a",
+            },
+          ],
+        } as unknown as UiServerMessage);
+      });
+      expect(invSpy).toHaveBeenCalledWith({
+        queryKey: decisionKeys.roomCard("room-rt", "card-a"),
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("DL-3: seq gap resync and socket reconnect trigger full refetch for realtime-backed decision queries", async () => {
+    const { snapshot, client, push } = await liveClient();
+    let emitConn: (state: "connecting" | "open" | "closed") => void = () => {};
+    let getSnapshotCount = 0;
+    const origGetSnapshot = client.getSnapshot.bind(client);
+    client.getSnapshot = async () => {
+      getSnapshotCount += 1;
+      return origGetSnapshot();
+    };
+    client.onConnectionChange = (fn) => {
+      emitConn = fn;
+      return () => {};
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    expect(DECISION_ROOM_CARDS_CACHE.staleTime).toBe(Number.POSITIVE_INFINITY);
+
+    let roomFetchCount = 0;
+    const roomFetcher = async (): Promise<readonly RoomOwnerCard[]> => {
+      roomFetchCount += 1;
+      return [
+        {
+          cardId: "card-gap",
+          kind: "action_proposal",
+          roomId: "room-gap",
+          chainId: "c1",
+          reason: `fetch-${roomFetchCount}`,
+          status: "pending",
+          optionsJson: "[]",
+          evidenceJson: "{}",
+          createdAt: 1_700_000_000_000,
+          seqOrder: 1,
+        },
+      ];
+    };
+
+    const stop = startRealtime(client, queryClient);
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RoomCardsProbe roomId="room-gap" fetcher={roomFetcher} />
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(getSnapshotCount).toBe(1);
+        expect(roomFetchCount).toBe(1);
+        expect(screen.getByTestId("probe-reason").textContent).toBe("fetch-1");
+      });
+
+      act(() => {
+        push({ type: "resync", reason: "gap", seq: snapshot.seq });
+      });
+      await waitFor(() => {
+        expect(getSnapshotCount).toBeGreaterThanOrEqual(2);
+        expect(roomFetchCount).toBeGreaterThanOrEqual(2);
+      });
+
+      act(() => {
+        emitConn("open");
+      });
+      const fetchesBeforeReconnect = roomFetchCount;
+      act(() => {
+        emitConn("closed");
+        emitConn("open");
+      });
+      await waitFor(() => {
+        expect(roomFetchCount).toBeGreaterThan(fetchesBeforeReconnect);
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("DL-4: optimistic room card commit updates immediately, prevents double-submit, and rolls back cache & UI on error", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const cardTarget: RoomOwnerCard = {
+      cardId: "card-opt",
+      kind: "action_proposal",
+      roomId: "room-opt",
+      chainId: "c1",
+      reason: "낙관적 커밋 테스트",
+      status: "pending",
+      optionsJson: JSON.stringify([
+        { optionId: "opt-1", actionKind: "save_research_artifact", label: "문서 저장" },
+      ]),
+      evidenceJson: "{}",
+      createdAt: 1_700_000_000_000,
+      seqOrder: 1,
+    };
+    const cardSibling: RoomOwnerCard = {
+      cardId: "card-sib",
+      kind: "action_proposal",
+      roomId: "room-opt",
+      chainId: "c1",
+      reason: "형제 카드",
+      status: "pending",
+      optionsJson: "[]",
+      evidenceJson: "{}",
+      createdAt: 1_700_000_000_001,
+      seqOrder: 2,
+    };
+    seedRoomCardsCache(queryClient, "room-opt", [cardTarget, cardSibling]);
+
+    let resolveCommit: (res: CommitRoomCardResult) => void = () => {};
+    const onCommitRoomCard = vi.fn(
+      (_roomId: string, _cardId: string, _payload?: CommitRoomCardPayload) =>
+        new Promise<CommitRoomCardResult>((resolve) => {
+          resolveCommit = resolve;
+        }),
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={createMockClient()}>
+          <BotWorkspace
+            bots={[]}
+            rooms={[
+              {
+                roomId: "room-opt",
+                name: "낙관적 룸",
+                memberCount: 1,
+                members: ["bot-1"],
+                activeChainStatus: "idle",
+                ownerCards: [cardTarget, cardSibling],
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="room-opt"
+            onDispatchTicket={vi.fn()}
+            onCommitRoomCard={onCommitRoomCard}
+          />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const commitBtn = screen.getByTestId("room-owner-card-commit-card-opt-opt-1");
+    fireEvent.click(commitBtn);
+    fireEvent.click(commitBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("room-owner-card-card-opt").getAttribute("data-card-settled")).toBe(
+        "true",
+      );
+    });
+    expect(onCommitRoomCard).toHaveBeenCalledTimes(1);
+    const optimisticCache = queryClient.getQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards("room-opt"),
+    );
+    expect(optimisticCache?.cards[0]?.status).toBe("committed");
+    expect(optimisticCache?.cards[1]).toBe(cardSibling);
+
+    act(() => {
+      resolveCommit({ ok: false, error: "서버 저장 실패", statusCode: 500 });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("room-owner-card-card-opt").getAttribute("data-card-settled")).toBe(
+        "false",
+      );
+      expect(screen.getByTestId("room-owner-card-commit-card-opt-opt-1")).toBeTruthy();
+      expect(screen.getByTestId("room-owner-card-feedback-card-opt").textContent).toContain(
+        "서버 저장 실패",
+      );
+    });
+    const rolledBackCache = queryClient.getQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards("room-opt"),
+    );
+    expect(rolledBackCache?.cards[0]?.status).toBe("pending");
+    expect(rolledBackCache?.cards[1]).toBe(cardSibling);
   });
 });

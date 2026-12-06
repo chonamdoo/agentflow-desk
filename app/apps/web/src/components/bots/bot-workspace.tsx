@@ -50,6 +50,7 @@ import {
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { type CodeDenClient, serverOrigin } from "@/lib/api";
+import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -286,6 +287,7 @@ export interface BotRoomSummary {
   activeChainTokenBudget?: number;
   chainTokenBudget?: number;
   ownerCards?: readonly RoomOwnerCard[];
+  ownerCardsParseError?: string | null;
   messages?: readonly BotRoomMessageRow[];
   workspacePath?: string | null;
   workspaceLabel?: string | null;
@@ -1705,37 +1707,39 @@ export function BotWorkspace({
     }
   };
 
-  const handleCommitRoomCard = async (
-    room: BotRoomSummary,
-    card: RoomOwnerCard,
-    payload: CommitRoomCardPayload,
-  ) => {
-    if (committingCardById[card.cardId]) return;
-    const activeKey = payload.optionId ?? payload.actionKind ?? "commit";
-    setCommittingCardById((prev) => ({ ...prev, [card.cardId]: activeKey }));
-    setCardFeedbackById((prev) => {
-      if (!(card.cardId in prev)) return prev;
-      const next = { ...prev };
-      delete next[card.cardId];
-      return next;
-    });
-    try {
-      const result = onCommitRoomCard
-        ? await onCommitRoomCard(room.roomId, card.cardId, payload)
-        : await commitRoomCard(room.roomId, card.cardId, payload);
-      if (!result.ok) {
-        setCardFeedbackById((prev) => ({
-          ...prev,
-          [card.cardId]: { tone: "failed", text: result.error },
-        }));
-        toast.error(result.error);
-        if (result.statusCode === 410 || result.code === "card_expired") {
-          onRefreshRoom?.(room.roomId);
-          onRefreshWorkspace?.();
-        }
-        return;
+  const commitRoomCardMutation = useCommitRoomCardMutation({
+    commitFn: (roomId, cardId, payload) =>
+      onCommitRoomCard
+        ? onCommitRoomCard(roomId, cardId, payload)
+        : commitRoomCard(roomId, cardId, payload),
+    onOptimistic: (roomId, cardId, optimisticCard) => {
+      setOptimisticCardsByRoomId((prev) => ({
+        ...prev,
+        [roomId]: { ...(prev[roomId] ?? {}), [cardId]: optimisticCard },
+      }));
+    },
+    onRollback: (roomId, cardId) => {
+      setOptimisticCardsByRoomId((prev) => {
+        const roomMap = prev[roomId];
+        if (!roomMap || !(cardId in roomMap)) return prev;
+        const nextRoom = { ...roomMap };
+        delete nextRoom[cardId];
+        return { ...prev, [roomId]: nextRoom };
+      });
+    },
+    onFailed: (vars, result) => {
+      setCardFeedbackById((prev) => ({
+        ...prev,
+        [vars.card.cardId]: { tone: "failed", text: result.error },
+      }));
+      toast.error(result.error);
+      if (result.statusCode === 410 || result.code === "card_expired") {
+        onRefreshRoom?.(vars.roomId);
+        onRefreshWorkspace?.();
       }
-
+    },
+    onReconciled: (vars, result, settledCard) => {
+      const { roomId, card, payload } = vars;
       if (result.alreadySettled) {
         const settledNotice = "이미 처리된 제안 카드입니다.";
         setCardFeedbackById((prev) => ({
@@ -1743,24 +1747,15 @@ export function BotWorkspace({
           [card.cardId]: { tone: "idle", text: settledNotice },
         }));
         toast(settledNotice);
-        onRefreshRoom?.(room.roomId);
+        onRefreshRoom?.(roomId);
         onRefreshWorkspace?.();
         return;
       }
 
       const resolvedAction = result.committedAction || payload.actionKind || "";
-      const settledCard: RoomOwnerCard = result.card ?? {
-        ...card,
-        status: resolvedAction === "dismiss" ? "dismissed" : "committed",
-        committedAction: resolvedAction || card.committedAction,
-        committedRef: result.committedRef ?? card.committedRef,
-      };
       setOptimisticCardsByRoomId((prev) => ({
         ...prev,
-        [room.roomId]: {
-          ...(prev[room.roomId] ?? {}),
-          [card.cardId]: settledCard,
-        },
+        [roomId]: { ...(prev[roomId] ?? {}), [card.cardId]: settledCard },
       }));
 
       if (resolvedAction === "continue_with_bot") {
@@ -1921,9 +1916,33 @@ export function BotWorkspace({
         toast.success(result.message ?? "제안 카드를 실행했습니다.");
       }
 
-      onRefreshRoom?.(room.roomId);
+      onRefreshRoom?.(roomId);
       onRefreshWorkspace?.();
-    } finally {
+    },
+    onReleased: (cardId) => {
+      setCommittingCardById((prev) => {
+        const next = { ...prev };
+        delete next[cardId];
+        return next;
+      });
+    },
+  });
+
+  const handleCommitRoomCard = (
+    room: BotRoomSummary,
+    card: RoomOwnerCard,
+    payload: CommitRoomCardPayload,
+  ) => {
+    if (committingCardById[card.cardId]) return;
+    const activeKey = payload.optionId ?? payload.actionKind ?? "commit";
+    setCommittingCardById((prev) => ({ ...prev, [card.cardId]: activeKey }));
+    setCardFeedbackById((prev) => {
+      if (!(card.cardId in prev)) return prev;
+      const next = { ...prev };
+      delete next[card.cardId];
+      return next;
+    });
+    if (!commitRoomCardMutation.commit({ roomId: room.roomId, card, payload })) {
       setCommittingCardById((prev) => {
         const next = { ...prev };
         delete next[card.cardId];
@@ -3679,6 +3698,16 @@ export function BotWorkspace({
                           ? "체인 토큰 예산 한도에 도달해 그룹 대화가 멈췄습니다. 데스크톱 또는 모바일에서 확인 후 이어갈 수 있습니다."
                           : "외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과 프로젝트 작업 맡기기는 실행 전 반드시 확인합니다."}
                       </p>
+                    </div>
+                  ) : null}
+
+                  {activeRoom.ownerCardsParseError ? (
+                    <div
+                      role="alert"
+                      data-testid="room-owner-cards-parse-error"
+                      className="rounded-[var(--r-md)] border border-line bg-s1 p-2.5 t-2xs text-fg2"
+                    >
+                      {activeRoom.ownerCardsParseError}
                     </div>
                   ) : null}
 

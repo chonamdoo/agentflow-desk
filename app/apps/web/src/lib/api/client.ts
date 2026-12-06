@@ -114,6 +114,7 @@ export type { AfCompositionsApi, SaveAfCompositionBody };
 
 export type SessionDiffResult = DiffResult & {
   readonly commentPolicy?: CommentPolicyReport;
+  readonly commentPolicyError?: string;
 };
 
 /** How a message is delivered while a turn is running. */
