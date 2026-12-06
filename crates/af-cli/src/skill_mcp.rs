@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use af_core::ledger::sha256_hex;
 use af_core::record::Payload;
-use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
+use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -14,6 +13,7 @@ use crate::store::RunDir;
 use crate::{VERSION, lifecycle, principal, runsel};
 
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
+const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const SKILL_TOTAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SKILL_MAX_FILES: usize = 512;
 const URI_MAX_BYTES: usize = 2048;
@@ -79,22 +79,15 @@ struct PinManifestFile {
 
 #[derive(Clone, Debug)]
 enum EntrySource {
-    RunBundle {
-        subdir: String,
-        filename: String,
-    },
-    ManifestPath {
-        skill_root: Option<PathBuf>,
-        rel_from_root: Option<PathBuf>,
-        abs_path: PathBuf,
-    },
+    RunBundle { subdir: String, filename: String },
+    ManifestPath { abs_path: PathBuf },
 }
 
 #[derive(Clone, Debug)]
 struct PinnedEntry {
     rel: String,
     sha256: String,
-    expected_bytes: Option<u64>,
+    bytes: u64,
     source: EntrySource,
 }
 
@@ -104,7 +97,7 @@ struct PinnedSkill {
     description: String,
     mandatory: bool,
     sha256: String,
-    bytes: Option<u64>,
+    bytes: u64,
     frontmatter: Map<String, Value>,
     files: BTreeMap<String, PinnedEntry>,
 }
@@ -116,19 +109,44 @@ struct Catalog {
 
 struct SessionState {
     protocol_version: String,
+    initialized: bool,
 }
 
 impl Default for SessionState {
     fn default() -> Self {
         Self {
             protocol_version: PROTOCOL_FALLBACK.to_owned(),
+            initialized: false,
         }
     }
 }
 
+fn is_valid_protocol_date(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (1..=12).contains(&v[5..7].parse::<u8>().unwrap_or(0))
+        && (1..=31).contains(&v[8..10].parse::<u8>().unwrap_or(0))
+}
+
+fn is_sep_2026_version(v: &str) -> bool {
+    is_valid_protocol_date(v) && v >= PROTOCOL_2026
+}
+
+fn meta_protocol_version(params: &Value) -> Option<&str> {
+    params
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+}
+
 impl SessionState {
     fn is_sep_2026(&self) -> bool {
-        self.protocol_version.as_str() >= PROTOCOL_2026
+        is_sep_2026_version(&self.protocol_version)
     }
 }
 
@@ -140,26 +158,24 @@ struct RpcErr {
 
 impl RpcErr {
     fn new(code: i64, msg: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: sanitize_error_text(&msg.into()),
-        }
+        let message = msg
+            .into()
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .collect();
+        Self { code, message }
     }
-
-    fn invalid_request(msg: impl Into<String>) -> Self {
-        Self::new(-32600, msg)
+    fn invalid_request(m: impl Into<String>) -> Self {
+        Self::new(-32600, m)
     }
-
-    fn method_not_found(method: &str) -> Self {
-        Self::new(-32601, format!("method not found: {method}"))
+    fn method_not_found(m: &str) -> Self {
+        Self::new(-32601, format!("method not found: {m}"))
     }
-
-    fn invalid_params(msg: impl Into<String>) -> Self {
-        Self::new(-32602, msg)
+    fn invalid_params(m: impl Into<String>) -> Self {
+        Self::new(-32602, m)
     }
-
-    fn resource_error(msg: impl Into<String>) -> Self {
-        Self::new(-32002, msg)
+    fn resource_error(m: impl Into<String>) -> Self {
+        Self::new(-32002, m)
     }
 }
 
@@ -173,42 +189,23 @@ fn sha_err(skill_name: &str, rel: &str) -> RpcErr {
     ))
 }
 
-fn sanitize_error_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() || *c == ' ')
-        .collect()
-}
-
 pub fn parse(args: &[String]) -> Result<Opts, String> {
     let mut source: Option<SourceMode> = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if val.is_empty() {
+            return Err(format!("{flag} cannot be empty"));
+        }
         let next = match flag.as_str() {
             "--run" => {
-                let id = it.next().ok_or_else(|| "--run needs a UUIDv7".to_owned())?;
-                if !runsel::is_uuidv7(id) {
-                    return Err(format!("--run takes a full UUIDv7, got {id:?}"));
+                if !runsel::is_uuidv7(val) {
+                    return Err(format!("--run takes a full UUIDv7, got {val:?}"));
                 }
-                SourceMode::Run(id.clone())
+                SourceMode::Run(val.clone())
             }
-            "--worktree" => {
-                let ws = it
-                    .next()
-                    .ok_or_else(|| "--worktree needs a worktree name or path".to_owned())?;
-                if ws.is_empty() {
-                    return Err("--worktree cannot be empty".to_owned());
-                }
-                SourceMode::Worktree(ws.clone())
-            }
-            "--pin-manifest" => {
-                let path = it
-                    .next()
-                    .ok_or_else(|| "--pin-manifest needs a file path".to_owned())?;
-                if path.is_empty() {
-                    return Err("--pin-manifest cannot be empty".to_owned());
-                }
-                SourceMode::PinManifest(path.clone())
-            }
+            "--worktree" => SourceMode::Worktree(val.clone()),
+            "--pin-manifest" => SourceMode::PinManifest(val.clone()),
             other => return Err(format!("unexpected argument {other:?}")),
         };
         if source.replace(next).is_some() {
@@ -252,29 +249,43 @@ fn validate_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_abs_file_path(raw: &str) -> Result<PathBuf, String> {
+fn resolve_safe_abs_path(raw: &str, allow_relative: bool) -> Result<PathBuf, String> {
     if raw.is_empty()
-        || !raw.starts_with('/')
         || raw.contains('\\')
         || raw.contains('\0')
+        || (!allow_relative && !raw.starts_with('/'))
         || raw
             .split('/')
-            .skip(1)
+            .skip(usize::from(raw.starts_with('/')))
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
-        return Err(format!("manifest path must be safe absolute file: {raw:?}"));
+        return Err(format!("unsafe file path {raw:?}"));
     }
-    let path = PathBuf::from(raw);
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path.parent().is_none()
-        || path
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let mut cwd =
+            std::env::current_dir().map_err(|e| format!("cannot determine current dir: {e}"))?;
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(p) => cwd.push(p),
+                _ => return Err(format!("unsafe relative path {raw:?}")),
+            }
+        }
+        cwd
+    };
+    if !resolved.is_absolute()
+        || resolved.file_name().is_none()
+        || resolved.parent().is_none()
+        || resolved
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Err(format!("manifest path is invalid: {raw:?}"));
     }
-    Ok(path)
+    Ok(resolved)
 }
 
 fn scope_refusal(
@@ -283,35 +294,36 @@ fn scope_refusal(
     verb: &str,
     run: Option<&str>,
 ) -> (String, u8) {
-    let msg = match cls {
-        principal::ScopeClass::RoleScope => {
-            format!("forbidden_role: `{verb}` is forbidden inside a role scope (CONTRACTS.md §5.3)")
-        }
-        principal::ScopeClass::StartScope => {
-            format!(
-                "forbidden_in_leaf: `{verb}` is forbidden inside a start scope (CONTRACTS.md §5.3)"
-            )
-        }
+    let (tag, body) = match cls {
+        principal::ScopeClass::RoleScope => (
+            "forbidden_role",
+            format!("`{verb}` is forbidden inside a role scope"),
+        ),
+        principal::ScopeClass::StartScope => (
+            "forbidden_in_leaf",
+            format!("`{verb}` is forbidden inside a start scope"),
+        ),
         principal::ScopeClass::Error => {
             let reason =
                 detail.unwrap_or("missing/corrupt scope.json or unreadable /proc/self/cgroup");
-            format!(
-                "forbidden_in_leaf: scope classification failed ({reason}) — failing closed for `{verb}` (CONTRACTS.md §5.3)"
+            (
+                "forbidden_in_leaf",
+                format!("scope classification failed ({reason}) — failing closed for `{verb}`"),
             )
         }
         principal::ScopeClass::WorkerLeaf | principal::ScopeClass::ControlOrTaskLeaf => match run {
-            Some(r) => format!(
-                "forbidden_in_leaf: `{verb}` cannot target foreign or unowned run {r} (CONTRACTS.md §5.3)"
+            Some(r) => (
+                "forbidden_in_leaf",
+                format!("`{verb}` cannot target foreign or unowned run {r}"),
             ),
-            None => format!(
-                "forbidden_in_leaf: `{verb}` is allowed only outside af scopes (CONTRACTS.md §5.3)"
+            None => (
+                "forbidden_in_leaf",
+                format!("`{verb}` is allowed only outside af scopes"),
             ),
         },
-        principal::ScopeClass::Outside => {
-            format!("forbidden_in_leaf: `{verb}` unowned scope (CONTRACTS.md §5.3)")
-        }
+        principal::ScopeClass::Outside => ("forbidden_in_leaf", format!("`{verb}` unowned scope")),
     };
-    err2(msg)
+    err2(format!("{tag}: {body} (CONTRACTS.md §5.3)"))
 }
 
 fn check_run_scope(common: &Path, run: &str) -> Result<(), (String, u8)> {
@@ -368,6 +380,31 @@ fn extract_yaml_fence(text: &str) -> Option<String> {
     None
 }
 
+fn validate_frontmatter_map(
+    map: &mut Map<String, Value>,
+    expected_name: &str,
+    fallback_desc: &str,
+) -> Result<String, String> {
+    match map.get("name") {
+        None => {
+            map.insert("name".to_owned(), Value::String(expected_name.to_owned()));
+        }
+        Some(Value::String(s)) if s == expected_name => {}
+        Some(other) => {
+            return Err(format!(
+                "frontmatter name {other} does not match pinned skill name {expected_name:?}"
+            ));
+        }
+    }
+    match map.get("description") {
+        None | Some(Value::Null) => Ok(normalize_one_line(fallback_desc)),
+        Some(Value::String(s)) => Ok(normalize_one_line(s)),
+        Some(other) => Err(format!(
+            "frontmatter description must be a string, got {other}"
+        )),
+    }
+}
+
 fn parse_verbatim_frontmatter(
     text: &str,
     expected_name: &str,
@@ -396,20 +433,7 @@ fn parse_verbatim_frontmatter(
         Map::new()
     };
 
-    if let Some(fm_name) = map.get("name").and_then(Value::as_str)
-        && fm_name != expected_name
-    {
-        return Err(format!(
-            "frontmatter name {fm_name:?} does not match pinned skill name {expected_name:?}"
-        ));
-    }
-    map.entry("name".to_owned())
-        .or_insert_with(|| Value::String(expected_name.to_owned()));
-    let desc = map
-        .get("description")
-        .and_then(Value::as_str)
-        .map(normalize_one_line)
-        .unwrap_or_else(|| normalize_one_line(fallback_desc));
+    let desc = validate_frontmatter_map(&mut map, expected_name, fallback_desc)?;
     Ok((map, desc))
 }
 
@@ -431,7 +455,7 @@ fn enforce_skill_caps(
     }
     let total: u64 = files
         .values()
-        .filter_map(|e| e.expected_bytes)
+        .map(|e| e.bytes)
         .fold(0u64, u64::saturating_add);
     if total > SKILL_TOTAL_MAX_BYTES as u64 {
         return Err(err2(format!(
@@ -439,6 +463,113 @@ fn enforce_skill_caps(
         )));
     }
     Ok(())
+}
+
+fn insert_entry(
+    files: &mut BTreeMap<String, PinnedEntry>,
+    rel: impl Into<String>,
+    sha256: &str,
+    bytes: u64,
+    source: EntrySource,
+) {
+    let rel = rel.into();
+    files.insert(
+        rel.clone(),
+        PinnedEntry {
+            rel,
+            sha256: sha256.to_owned(),
+            bytes,
+            source,
+        },
+    );
+}
+
+fn build_run_skill(
+    dir: &RunDir,
+    run: &str,
+    name: &str,
+    pin: &af_core::record::SkillPin,
+) -> Result<PinnedSkill, (String, u8)> {
+    if !is_kebab_skill_name(name) || !is_hex_sha256(&pin.sha256) {
+        return Err(err2(format!("run {run}: invalid pinned skill {name:?}")));
+    }
+    let skill_filename = format!("skill-{name}.md");
+    let (frontmatter, description) =
+        match dir.read_in_bounded("bundle", &skill_filename, SKILL_TOTAL_MAX_BYTES) {
+            Ok(Some(raw)) if raw.len() as u64 == pin.bytes && sha256_hex(&raw) == pin.sha256 => {
+                match String::from_utf8(raw) {
+                    Ok(text) => parse_verbatim_frontmatter(&text, name, "")
+                        .map_err(|e| err2(format!("run {run}: skill {name}: {e}")))?,
+                    Err(_) => (fallback_frontmatter(name, ""), String::new()),
+                }
+            }
+            _ => (fallback_frontmatter(name, ""), String::new()),
+        };
+    let mut files = BTreeMap::new();
+    insert_entry(
+        &mut files,
+        "SKILL.md",
+        &pin.sha256,
+        pin.bytes,
+        EntrySource::RunBundle {
+            subdir: "bundle".to_owned(),
+            filename: skill_filename,
+        },
+    );
+    for (k, inj) in pin.inject.iter().enumerate() {
+        if validate_rel_path(&inj.path).is_err()
+            || inj.path == "SKILL.md"
+            || files.contains_key(&inj.path)
+            || !is_hex_sha256(&inj.sha256)
+        {
+            return Err(err2(format!(
+                "run {run}: invalid or duplicate pinned inject {:?} for {name:?}",
+                inj.path
+            )));
+        }
+        insert_entry(
+            &mut files,
+            &inj.path,
+            &inj.sha256,
+            inj.bytes,
+            EntrySource::RunBundle {
+                subdir: "bundle".to_owned(),
+                filename: crate::interp::inject_copy(name, k),
+            },
+        );
+    }
+    for file in &pin.files {
+        if validate_rel_path(&file.path).is_err() || !is_hex_sha256(&file.sha256) {
+            return Err(err2(format!(
+                "run {run}: invalid companion {:?} for {name:?}",
+                file.path
+            )));
+        }
+        if !files.contains_key(&file.path) {
+            let base = format!("bundle/skills/{name}");
+            let (subdir, filename) = match file.path.rsplit_once('/') {
+                Some((d, f)) => (format!("{base}/{d}"), f.to_owned()),
+                None => (base, file.path.clone()),
+            };
+            insert_entry(
+                &mut files,
+                &file.path,
+                &file.sha256,
+                file.bytes,
+                EntrySource::RunBundle { subdir, filename },
+            );
+        }
+    }
+    enforce_skill_caps(&files, name)?;
+    Ok(PinnedSkill {
+        name: name.to_owned(),
+        description,
+        mandatory: pin.required_read || pin.locked,
+        sha256: pin.sha256.clone(),
+        bytes: pin.bytes,
+        frontmatter,
+        files,
+    })
 }
 
 fn load_run_catalog(
@@ -475,90 +606,7 @@ fn load_run_catalog(
 
     let mut skills = BTreeMap::new();
     for (name, pin) in &bundle.skills {
-        if !is_kebab_skill_name(name) || !is_hex_sha256(&pin.sha256) {
-            return Err(err2(format!("run {run}: invalid pinned skill {name:?}")));
-        }
-        let skill_filename = format!("skill-{name}.md");
-        let (frontmatter, description) = match dir.read_in("bundle", &skill_filename) {
-            Ok(Some(raw)) if raw.len() as u64 == pin.bytes && sha256_hex(&raw) == pin.sha256 => {
-                match String::from_utf8(raw) {
-                    Ok(text) => parse_verbatim_frontmatter(&text, name, "")
-                        .map_err(|e| err2(format!("run {run}: skill {name}: {e}")))?,
-                    Err(_) => (fallback_frontmatter(name, ""), String::new()),
-                }
-            }
-            _ => (fallback_frontmatter(name, ""), String::new()),
-        };
-        let mut files = BTreeMap::new();
-        files.insert(
-            "SKILL.md".to_owned(),
-            PinnedEntry {
-                rel: "SKILL.md".to_owned(),
-                sha256: pin.sha256.clone(),
-                expected_bytes: Some(pin.bytes),
-                source: EntrySource::RunBundle {
-                    subdir: "bundle".to_owned(),
-                    filename: skill_filename,
-                },
-            },
-        );
-        for (k, inj) in pin.inject.iter().enumerate() {
-            if validate_rel_path(&inj.path).is_err() || !is_hex_sha256(&inj.sha256) {
-                return Err(err2(format!(
-                    "run {run}: invalid pinned inject {:?} for {name:?}",
-                    inj.path
-                )));
-            }
-            files.insert(
-                inj.path.clone(),
-                PinnedEntry {
-                    rel: inj.path.clone(),
-                    sha256: inj.sha256.clone(),
-                    expected_bytes: Some(inj.bytes),
-                    source: EntrySource::RunBundle {
-                        subdir: "bundle".to_owned(),
-                        filename: crate::interp::inject_copy(name, k),
-                    },
-                },
-            );
-        }
-        for file in &pin.files {
-            if validate_rel_path(&file.path).is_err() || !is_hex_sha256(&file.sha256) {
-                return Err(err2(format!(
-                    "run {run}: invalid companion {:?} for {name:?}",
-                    file.path
-                )));
-            }
-            if !files.contains_key(&file.path) {
-                let base = format!("bundle/skills/{name}");
-                let (subdir, filename) = match file.path.rsplit_once('/') {
-                    Some((d, f)) => (format!("{base}/{d}"), f.to_owned()),
-                    None => (base, file.path.clone()),
-                };
-                files.insert(
-                    file.path.clone(),
-                    PinnedEntry {
-                        rel: file.path.clone(),
-                        sha256: file.sha256.clone(),
-                        expected_bytes: Some(file.bytes),
-                        source: EntrySource::RunBundle { subdir, filename },
-                    },
-                );
-            }
-        }
-        enforce_skill_caps(&files, name)?;
-        skills.insert(
-            name.clone(),
-            PinnedSkill {
-                name: name.clone(),
-                description,
-                mandatory: pin.required_read || pin.locked,
-                sha256: pin.sha256.clone(),
-                bytes: Some(pin.bytes),
-                frontmatter,
-                files,
-            },
-        );
+        skills.insert(name.clone(), build_run_skill(&dir, &run, name, pin)?);
     }
     Ok(Catalog {
         run_dir: Some(dir),
@@ -566,147 +614,60 @@ fn load_run_catalog(
     })
 }
 
-fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, label: &str) -> io::Result<Vec<u8>> {
-    let st = fstat(&fd)?;
-    if !FileType::from_raw_mode(st.st_mode).is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label} is not a regular file"),
-        ));
-    }
-    if u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label} exceeds {max_bytes} bytes"),
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::from(fd)
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{label} exceeds {max_bytes} bytes"),
-        ));
-    }
-    Ok(bytes)
-}
-
-fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
-    open(path, DIR_FLAGS, Mode::empty()).map_err(|e| match e {
-        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} is a symlink or not a directory", path.display()),
-        ),
-        other => other.into(),
-    })
-}
-
-fn walk_rel_parent(root: &Path, rel: &Path) -> io::Result<(OwnedFd, String)> {
-    let mut dir = open_dir_nofollow(root)?;
-    let mut comps = rel.components().peekable();
-    while let Some(comp) = comps.next() {
-        let Component::Normal(part) = comp else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsafe path component",
-            ));
-        };
-        let part_str = part
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
-        if comps.peek().is_none() {
-            return Ok((dir, part_str.to_owned()));
+fn open_file_nofollow(abs_path: &Path) -> io::Result<OwnedFd> {
+    let mut normalized = abs_path.to_path_buf();
+    #[cfg(target_os = "macos")]
+    for (alias, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+        if let Ok(rest) = abs_path.strip_prefix(alias)
+            && let Ok(target) = std::fs::read_link(alias)
+            && (target == Path::new(&real[1..]) || target == Path::new(real))
+        {
+            normalized = Path::new(real).join(rest);
+            break;
         }
-        dir = openat(&dir, part, DIR_FLAGS, Mode::empty()).map_err(|e| match e {
+    }
+    let mut comps = Vec::new();
+    for comp in normalized.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(p) => comps.push(p),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe path component in {}", abs_path.display()),
+                ));
+            }
+        }
+    }
+    let (leaf, parents) = comps
+        .split_last()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let map_err = |label: &str, e: rustix::io::Errno| -> io::Error {
+        match e {
             rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{part_str} is a symlink or not a directory"),
+                format!("{label} is a symlink or not a directory"),
             ),
             other => other.into(),
-        })?;
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"))
-}
-
-fn check_startup_path_safety(
-    abs_path: &Path,
-    skill_root: Option<&Path>,
-    rel_from_root: Option<&Path>,
-) -> Result<(), String> {
-    let parent = abs_path
-        .parent()
-        .ok_or_else(|| format!("missing parent for {}", abs_path.display()))?;
-    match open_dir_nofollow(parent) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", abs_path.display())),
-    }
-    if let (Some(root), Some(rel)) = (skill_root, rel_from_root) {
-        match walk_rel_parent(root, rel) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", abs_path.display())),
         }
-    }
-    match std::fs::symlink_metadata(abs_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(format!("{} is a symlink", abs_path.display()))
-        }
-        Ok(meta) if !meta.is_file() => Err(format!("{} is not a regular file", abs_path.display())),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", abs_path.display())),
-    }
-}
-
-fn read_manifest_path_nofollow(
-    abs_path: &Path,
-    skill_root: Option<&Path>,
-    rel_from_root: Option<&Path>,
-) -> io::Result<Vec<u8>> {
-    let (parent_fd, leaf_name) = if let (Some(root), Some(rel)) = (skill_root, rel_from_root) {
-        walk_rel_parent(root, rel)?
-    } else {
-        let parent = abs_path
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
-        let leaf = abs_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
-        (open_dir_nofollow(parent)?, leaf.to_owned())
     };
-    let fd =
-        openat(&parent_fd, leaf_name.as_str(), FILE_FLAGS, Mode::empty()).map_err(|e| match e {
-            rustix::io::Errno::LOOP => {
-                io::Error::new(io::ErrorKind::InvalidData, "file is a symlink")
-            }
-            other => other.into(),
-        })?;
-    read_fd_bounded(fd, SKILL_TOTAL_MAX_BYTES, &leaf_name)
+    let mut dir = open("/", DIR_FLAGS, Mode::empty()).map_err(|e| map_err("/", e))?;
+    for part in parents {
+        dir = openat(&dir, *part, DIR_FLAGS, Mode::empty())
+            .map_err(|e| map_err(&part.to_string_lossy(), e))?;
+    }
+    openat(&dir, *leaf, FILE_FLAGS, Mode::empty()).map_err(|e| map_err(&leaf.to_string_lossy(), e))
+}
+
+fn read_manifest_path_nofollow(abs_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let fd = open_file_nofollow(abs_path)?;
+    RunDir::read_fd_bounded(fd, Some(max_bytes), &abs_path.display().to_string())
 }
 
 fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
     check_pin_manifest_scope()?;
-    if manifest_path_str.is_empty()
-        || manifest_path_str.contains('\0')
-        || manifest_path_str.split('/').any(|seg| seg == "..")
-        || Path::new(manifest_path_str)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(err2(format!(
-            "unsafe --pin-manifest path {manifest_path_str:?}"
-        )));
-    }
-    let fd = open(Path::new(manifest_path_str), FILE_FLAGS, Mode::empty()).map_err(|e| {
-        err2(format!(
-            "cannot open pin manifest {manifest_path_str:?}: {e}"
-        ))
-    })?;
-    let bytes = read_fd_bounded(fd, MANIFEST_MAX_BYTES, manifest_path_str)
+    let manifest_abs = resolve_safe_abs_path(manifest_path_str, true).map_err(err2)?;
+    let bytes = read_manifest_path_nofollow(&manifest_abs, MANIFEST_MAX_BYTES)
         .map_err(|e| err2(format!("pin manifest {manifest_path_str:?}: {e}")))?;
     let manifest: PinManifest = serde_json::from_slice(&bytes).map_err(|e| {
         err2(format!(
@@ -730,34 +691,18 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
         if !is_hex_sha256(&skill.sha256) {
             return Err(err2(format!("invalid sha256 for skill {:?}", skill.name)));
         }
-        let main_path = validate_abs_file_path(&skill.path).map_err(err2)?;
-        let skill_root = main_path.parent().map(Path::to_path_buf);
-        let main_rel = main_path.file_name().map(PathBuf::from);
-        check_startup_path_safety(&main_path, skill_root.as_deref(), main_rel.as_deref())
-            .map_err(err2)?;
+        let main_path = resolve_safe_abs_path(&skill.path, false).map_err(err2)?;
+        let raw_main = read_manifest_path_nofollow(&main_path, SKILL_TOTAL_MAX_BYTES)
+            .map_err(|e| err2(format!("{}: {e}", main_path.display())))?;
+        let skill_bytes = skill.bytes.unwrap_or(raw_main.len() as u64);
 
         let (frontmatter, desc) = if let Some(mut fm) = skill.frontmatter {
-            if let Some(fm_name) = fm.get("name").and_then(Value::as_str)
-                && fm_name != skill.name
-            {
-                return Err(err2(format!(
-                    "frontmatter name {fm_name:?} does not match {:?}",
-                    skill.name
-                )));
-            }
-            fm.entry("name".to_owned())
-                .or_insert_with(|| Value::String(skill.name.clone()));
-            let d = fm
-                .get("description")
-                .and_then(Value::as_str)
-                .map(normalize_one_line)
-                .unwrap_or_else(|| normalize_one_line(&skill.description));
+            let d =
+                validate_frontmatter_map(&mut fm, &skill.name, &skill.description).map_err(err2)?;
             (fm, d)
-        } else if let Ok(raw) =
-            read_manifest_path_nofollow(&main_path, skill_root.as_deref(), main_rel.as_deref())
-            && skill.bytes.is_none_or(|b| raw.len() as u64 == b)
-            && sha256_hex(&raw) == skill.sha256
-            && let Ok(text) = String::from_utf8(raw)
+        } else if raw_main.len() as u64 == skill_bytes
+            && sha256_hex(&raw_main) == skill.sha256
+            && let Ok(text) = String::from_utf8(raw_main)
         {
             parse_verbatim_frontmatter(&text, &skill.name, &skill.description).map_err(err2)?
         } else {
@@ -766,17 +711,13 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
         };
 
         let mut files = BTreeMap::new();
-        files.insert(
-            "SKILL.md".to_owned(),
-            PinnedEntry {
-                rel: "SKILL.md".to_owned(),
-                sha256: skill.sha256.clone(),
-                expected_bytes: skill.bytes,
-                source: EntrySource::ManifestPath {
-                    skill_root: skill_root.clone(),
-                    rel_from_root: main_rel,
-                    abs_path: main_path,
-                },
+        insert_entry(
+            &mut files,
+            "SKILL.md",
+            &skill.sha256,
+            skill_bytes,
+            EntrySource::ManifestPath {
+                abs_path: main_path,
             },
         );
         let mut seen_rels = BTreeSet::new();
@@ -789,30 +730,15 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
                     f.rel, skill.name
                 )));
             }
-            let file_abs = validate_abs_file_path(&f.path).map_err(err2)?;
-            let rel_from_root = skill_root
-                .as_ref()
-                .and_then(|root| file_abs.strip_prefix(root).ok())
-                .filter(|stripped| *stripped == Path::new(&f.rel))
-                .map(Path::to_path_buf);
-            check_startup_path_safety(
-                &file_abs,
-                rel_from_root.as_ref().and(skill_root.as_deref()),
-                rel_from_root.as_deref(),
-            )
-            .map_err(err2)?;
-            files.insert(
-                f.rel.clone(),
-                PinnedEntry {
-                    rel: f.rel.clone(),
-                    sha256: f.sha256,
-                    expected_bytes: f.bytes,
-                    source: EntrySource::ManifestPath {
-                        skill_root: rel_from_root.as_ref().and_then(|_| skill_root.clone()),
-                        rel_from_root,
-                        abs_path: file_abs,
-                    },
-                },
+            let file_abs = resolve_safe_abs_path(&f.path, false).map_err(err2)?;
+            let raw_f = read_manifest_path_nofollow(&file_abs, SKILL_TOTAL_MAX_BYTES)
+                .map_err(|e| err2(format!("{}: {e}", file_abs.display())))?;
+            insert_entry(
+                &mut files,
+                &f.rel,
+                &f.sha256,
+                f.bytes.unwrap_or(raw_f.len() as u64),
+                EntrySource::ManifestPath { abs_path: file_abs },
             );
         }
         enforce_skill_caps(&files, &skill.name)?;
@@ -823,7 +749,7 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
                 description: desc,
                 mandatory: skill.mandatory,
                 sha256: skill.sha256,
-                bytes: skill.bytes,
+                bytes: skill_bytes,
                 frontmatter,
                 files,
             },
@@ -854,26 +780,18 @@ impl Catalog {
                     .run_dir
                     .as_ref()
                     .ok_or_else(|| RpcErr::resource_error("run directory unavailable"))?;
-                match dir.read_in(subdir, filename) {
+                match dir.read_in_bounded(subdir, filename, SKILL_TOTAL_MAX_BYTES) {
                     Ok(Some(b)) => b,
                     _ => return Err(sha_err(skill_name, rel)),
                 }
             }
-            EntrySource::ManifestPath {
-                skill_root,
-                rel_from_root,
-                abs_path,
-            } => read_manifest_path_nofollow(
-                abs_path,
-                skill_root.as_deref(),
-                rel_from_root.as_deref(),
-            )
-            .map_err(|_| sha_err(skill_name, rel))?,
+            EntrySource::ManifestPath { abs_path } => {
+                read_manifest_path_nofollow(abs_path, SKILL_TOTAL_MAX_BYTES)
+                    .map_err(|_| sha_err(skill_name, rel))?
+            }
         };
         if bytes.len() > SKILL_TOTAL_MAX_BYTES
-            || entry
-                .expected_bytes
-                .is_some_and(|exp| bytes.len() as u64 != exp)
+            || bytes.len() as u64 != entry.bytes
             || sha256_hex(&bytes) != entry.sha256
         {
             return Err(sha_err(skill_name, rel));
@@ -923,14 +841,11 @@ fn resource_summaries(skill: &PinnedSkill) -> Vec<Value> {
         .files
         .values()
         .map(|entry| {
-            let mut obj = json!({
+            json!({
                 "uri": skill_uri(&skill.name, &entry.rel),
                 "digest": format!("sha256:{}", entry.sha256),
-            });
-            if let Some(sz) = entry.expected_bytes {
-                obj["size"] = json!(sz);
-            }
-            obj
+                "size": entry.bytes,
+            })
         })
         .collect()
 }
@@ -941,30 +856,24 @@ fn skill_index_entry(skill: &PinnedSkill) -> Value {
         .values()
         .filter(|e| e.rel != "SKILL.md")
         .map(|e| {
-            let mut obj = json!({
+            json!({
                 "rel": e.rel,
                 "sha256": e.sha256,
                 "uri": skill_uri(&skill.name, &e.rel),
-            });
-            if let Some(sz) = e.expected_bytes {
-                obj["bytes"] = json!(sz);
-            }
-            obj
+                "bytes": e.bytes,
+            })
         })
         .collect();
-    let mut obj = json!({
+    json!({
         "name": skill.name,
         "description": skill.description,
         "sha256": skill.sha256,
+        "bytes": skill.bytes,
         "mandatory": skill.mandatory,
         "uri": skill_uri(&skill.name, "SKILL.md"),
         "files": companions,
         "resources": resource_summaries(skill),
-    });
-    if let Some(bytes) = skill.bytes {
-        obj["bytes"] = json!(bytes);
-    }
-    obj
+    })
 }
 
 fn shape_sep_result(mut obj: Value, is_sep_2026: bool) -> Value {
@@ -984,22 +893,42 @@ fn server_capabilities() -> Value {
     })
 }
 
+fn opt_str_param<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, RpcErr> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(RpcErr::invalid_params(format!("{key} must be a string"))),
+    }
+}
+
+fn reject_unknown_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcErr> {
+    match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(bad) => Err(RpcErr::invalid_params(format!(
+            "unexpected parameter: {bad}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn negotiate_protocol(requested: Option<&str>) -> Option<&'static str> {
+    match requested {
+        Some(v) if is_sep_2026_version(v) => Some(PROTOCOL_2026),
+        Some("2025-11-25") => Some("2025-11-25"),
+        Some("2025-06-18") => Some("2025-06-18"),
+        Some("2025-03-26") => Some("2025-03-26"),
+        Some("2024-11-05") => Some("2024-11-05"),
+        _ => None,
+    }
+}
+
 fn handle_initialize(session: &mut SessionState, params: &Value) -> Value {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
-        .or_else(|| {
-            params
-                .get("_meta")
-                .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
-                .and_then(Value::as_str)
-        });
-    let protocol_version = match requested {
-        Some(v) if v >= PROTOCOL_2026 => PROTOCOL_2026,
-        Some(v) if matches!(v, "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05") => v,
-        _ => PROTOCOL_FALLBACK,
-    };
+        .or_else(|| meta_protocol_version(params));
+    let protocol_version = negotiate_protocol(requested).unwrap_or(PROTOCOL_FALLBACK);
     session.protocol_version = protocol_version.to_owned();
+    session.initialized = true;
     json!({
         "protocolVersion": protocol_version,
         "capabilities": server_capabilities(),
@@ -1008,11 +937,22 @@ fn handle_initialize(session: &mut SessionState, params: &Value) -> Value {
     })
 }
 
-fn handle_server_discover() -> Value {
+fn handle_server_discover(session: &mut SessionState, params: &Value) -> Value {
+    if let Some(negotiated) = negotiate_protocol(meta_protocol_version(params)) {
+        session.protocol_version = negotiated.to_owned();
+    } else if !session.initialized && meta_protocol_version(params).is_none() {
+        session.protocol_version = PROTOCOL_2026.to_owned();
+    }
     shape_sep_result(
         json!({
             "supportedVersions": [PROTOCOL_2026],
             "capabilities": server_capabilities(),
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": "af-skill-mcp",
+                    "version": VERSION
+                }
+            }
         }),
         true,
     )
@@ -1058,10 +998,21 @@ fn handle_tools_list() -> Value {
 }
 
 fn call_skills_list(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
-    if !args.is_null() && !args.is_object() {
-        return Err(RpcErr::invalid_params("arguments must be an object"));
-    }
-    let list: Vec<Value> = catalog.skills.values().map(skill_index_entry).collect();
+    let offset = if args.is_null() {
+        0
+    } else {
+        let obj = args
+            .as_object()
+            .ok_or_else(|| RpcErr::invalid_params("arguments must be an object"))?;
+        reject_unknown_keys(obj, &["cursor"])?;
+        parse_cursor(args, catalog.skills.len())?
+    };
+    let list: Vec<Value> = catalog
+        .skills
+        .values()
+        .skip(offset)
+        .map(skill_index_entry)
+        .collect();
     let payload = json!({ "skills": list });
     let text = serde_json::to_string(&payload)
         .map_err(|e| RpcErr::resource_error(format!("serialize error: {e}")))?;
@@ -1076,11 +1027,12 @@ fn call_skills_get(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
     let obj = args
         .as_object()
         .ok_or_else(|| RpcErr::invalid_params("arguments must be an object"))?;
-    let name_arg = obj.get("name").and_then(Value::as_str);
-    let id_arg = obj.get("id").and_then(Value::as_str);
-    let uri_arg = obj.get("uri").and_then(Value::as_str);
-    let file_arg = obj.get("file").and_then(Value::as_str);
-    let expected_digest = obj.get("expectedDigest").and_then(Value::as_str);
+    reject_unknown_keys(obj, &["name", "id", "uri", "file", "expectedDigest"])?;
+    let name_arg = opt_str_param(obj, "name")?;
+    let id_arg = opt_str_param(obj, "id")?;
+    let uri_arg = opt_str_param(obj, "uri")?;
+    let file_arg = opt_str_param(obj, "file")?;
+    let expected_digest = opt_str_param(obj, "expectedDigest")?;
 
     if let (Some(n), Some(i)) = (name_arg, id_arg)
         && n != i
@@ -1144,9 +1096,10 @@ fn call_skills_get(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
 }
 
 fn handle_tools_call(catalog: &Catalog, params: &Value) -> Result<Value, RpcErr> {
-    let tool = params
-        .get("name")
-        .and_then(Value::as_str)
+    let obj = params
+        .as_object()
+        .ok_or_else(|| RpcErr::invalid_params("params must be an object"))?;
+    let tool = opt_str_param(obj, "name")?
         .ok_or_else(|| RpcErr::invalid_params("tools/call requires string name"))?;
     let args = params.get("arguments").unwrap_or(&Value::Null);
     match tool {
@@ -1177,6 +1130,9 @@ fn handle_skills_list(
     params: &Value,
     is_sep_2026: bool,
 ) -> Result<Value, RpcErr> {
+    if !params.is_null() && !params.is_object() {
+        return Err(RpcErr::invalid_params("params must be an object"));
+    }
     let offset = parse_cursor(params, catalog.skills.len())?;
     let skills: Vec<Value> = catalog
         .skills
@@ -1199,9 +1155,18 @@ fn handle_skills_get(
     params: &Value,
     is_sep_2026: bool,
 ) -> Result<Value, RpcErr> {
-    let (name, rel) = if let Some(uri) = params.get("uri").and_then(Value::as_str) {
-        parse_skill_uri(uri)?
-    } else if let Some(name) = params.get("name").and_then(Value::as_str) {
+    let obj = params
+        .as_object()
+        .ok_or_else(|| RpcErr::invalid_params("params must be an object"))?;
+    let uri_arg = opt_str_param(obj, "uri")?;
+    let name_arg = opt_str_param(obj, "name")?;
+    let (name, rel) = if let Some(uri) = uri_arg {
+        let (u_name, u_rel) = parse_skill_uri(uri)?;
+        if name_arg.is_some_and(|n| n != u_name) {
+            return Err(RpcErr::invalid_params("name does not match uri"));
+        }
+        (u_name, u_rel)
+    } else if let Some(name) = name_arg {
         if !is_kebab_skill_name(name) {
             return Err(RpcErr::invalid_params(format!(
                 "invalid skill name: {name}"
@@ -1216,8 +1181,7 @@ fn handle_skills_get(
             "skills/get requires SKILL.md skill URI",
         ));
     }
-    let (skill, entry, text) = catalog.read_verified_text(&name, "SKILL.md")?;
-    let size = text.len();
+    let (skill, _, text) = catalog.read_verified_text(&name, "SKILL.md")?;
     let (frontmatter, _) = parse_verbatim_frontmatter(&text, &skill.name, &skill.description)
         .map_err(RpcErr::resource_error)?;
     Ok(shape_sep_result(
@@ -1225,10 +1189,6 @@ fn handle_skills_get(
             "skill": {
                 "uri": skill_uri(&skill.name, "SKILL.md"),
                 "frontmatter": frontmatter,
-                "mandatory": skill.mandatory,
-                "digest": format!("sha256:{}", entry.sha256),
-                "size": size,
-                "text": text,
                 "resources": resource_summaries(skill)
             }
         }),
@@ -1245,10 +1205,8 @@ fn handle_resources_list(catalog: &Catalog, is_sep_2026: bool) -> Value {
                 "name": format!("{}/{}", skill.name, entry.rel),
                 "mimeType": mime_for_rel(&entry.rel),
                 "digest": format!("sha256:{}", entry.sha256),
+                "size": entry.bytes,
             });
-            if let Some(sz) = entry.expected_bytes {
-                item["size"] = json!(sz);
-            }
             if entry.rel == "SKILL.md" && !skill.description.is_empty() {
                 item["description"] = json!(skill.description);
             }
@@ -1263,9 +1221,10 @@ fn handle_resources_read(
     params: &Value,
     is_sep_2026: bool,
 ) -> Result<Value, RpcErr> {
-    let uri_str = params
-        .get("uri")
-        .and_then(Value::as_str)
+    let obj = params
+        .as_object()
+        .ok_or_else(|| RpcErr::invalid_params("params must be an object"))?;
+    let uri_str = opt_str_param(obj, "uri")?
         .ok_or_else(|| RpcErr::invalid_params("resources/read requires string uri"))?;
     let (name, rel) = parse_skill_uri(uri_str)?;
     let (_, _, text) = catalog.read_verified_text(&name, &rel)?;
@@ -1310,19 +1269,12 @@ fn handle_line(catalog: &Catalog, session: &mut SessionState, raw_line: &str) ->
         ));
     };
     let id_opt = obj.get("id").cloned();
-    let method = match obj.get("method").and_then(Value::as_str) {
-        Some(m) => m,
-        None => {
-            return id_opt
-                .map(|id| rpc_error_response(id, RpcErr::invalid_request("missing method")));
-        }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return id_opt.map(|id| rpc_error_response(id, RpcErr::invalid_request("missing method")));
     };
-    let is_notification = match &id_opt {
-        None => true,
-        Some(Value::Null) if method.starts_with("notifications/") => true,
-        Some(_) => false,
-    };
-    if is_notification {
+    if id_opt.is_none()
+        || matches!(&id_opt, Some(Value::Null) if method.starts_with("notifications/"))
+    {
         return None;
     }
     let id = id_opt.unwrap_or(Value::Null);
@@ -1333,11 +1285,13 @@ fn handle_line(catalog: &Catalog, session: &mut SessionState, raw_line: &str) ->
         ));
     }
     let params = obj.get("params").unwrap_or(&Value::Null);
-    let is_sep_2026 = session.is_sep_2026();
+    let is_sep_2026 = meta_protocol_version(params)
+        .map(is_sep_2026_version)
+        .unwrap_or_else(|| session.is_sep_2026());
     let outcome = match method {
         "initialize" => Ok(handle_initialize(session, params)),
         "ping" => Ok(json!({})),
-        "server/discover" => Ok(handle_server_discover()),
+        "server/discover" => Ok(handle_server_discover(session, params)),
         "tools/list" => Ok(handle_tools_list()),
         "tools/call" => handle_tools_call(catalog, params),
         "skills/list" => handle_skills_list(catalog, params, is_sep_2026),
@@ -1352,11 +1306,72 @@ fn handle_line(catalog: &Catalog, session: &mut SessionState, raw_line: &str) ->
     })
 }
 
-fn serve(catalog: &Catalog, reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
+enum LineRead {
+    Eof,
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let finish = |buf: Vec<u8>, oversized: bool| match (oversized, String::from_utf8(buf)) {
+        (true, _) => LineRead::TooLong,
+        (false, Ok(s)) => LineRead::Line(s),
+        (false, Err(_)) => LineRead::InvalidUtf8,
+    };
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if !oversized && buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(finish(buf, oversized));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if !oversized && buf.len() + pos <= max_bytes {
+                buf.extend_from_slice(&avail[..pos]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+            reader.consume(pos + 1);
+            return Ok(finish(buf, oversized));
+        }
+        let n = avail.len();
+        if !oversized {
+            if buf.len() + n > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+fn serve(catalog: &Catalog, mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
     let mut session = SessionState::default();
-    for line in reader.lines() {
-        let line = line?;
-        if let Some(resp) = handle_line(catalog, &mut session, &line) {
+    loop {
+        let resp = match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLong => Some(rpc_error_response(
+                Value::Null,
+                RpcErr::invalid_request("JSON-RPC line exceeds maximum size"),
+            )),
+            LineRead::InvalidUtf8 => Some(rpc_error_response(
+                Value::Null,
+                RpcErr::new(-32700, "parse error: invalid UTF-8"),
+            )),
+            LineRead::Line(line) => handle_line(catalog, &mut session, &line),
+        };
+        if let Some(resp) = resp {
             serde_json::to_writer(&mut writer, &resp)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
@@ -1516,5 +1531,121 @@ mod tests {
         assert_eq!(desc, "Short summary");
 
         assert!(parse_verbatim_frontmatter(raw, "other-skill", "").is_err());
+        let bad_name_type = "---\nname: 123\ndescription: Bad\n---\nBody\n";
+        assert!(parse_verbatim_frontmatter(bad_name_type, "123", "").is_err());
+    }
+
+    #[test]
+    fn non_date_protocol_and_server_discover_meta_negotiation() {
+        let catalog = Catalog {
+            run_dir: None,
+            skills: BTreeMap::new(),
+        };
+        let mut session = SessionState::default();
+        let draft_init = handle_line(
+            &catalog,
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"draft"}}"#,
+        )
+        .unwrap();
+        assert_eq!(draft_init["result"]["protocolVersion"], PROTOCOL_FALLBACK);
+        assert!(!session.is_sep_2026());
+
+        let mut discover_session = SessionState::default();
+        let disc = handle_line(
+            &catalog,
+            &mut discover_session,
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(disc["result"]["resultType"], "complete");
+        assert_eq!(
+            disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "af-skill-mcp"
+        );
+        let list = handle_line(
+            &catalog,
+            &mut discover_session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"skills/list"}"#,
+        )
+        .unwrap();
+        assert_eq!(list["result"]["resultType"], "complete");
+        assert_eq!(list["result"]["ttlMs"], TTL_MS);
+        assert_eq!(list["result"]["cacheScope"], "private");
+
+        assert!(!is_valid_protocol_date("draft"));
+        assert!(!is_valid_protocol_date("2026-13-01"));
+        assert!(!is_valid_protocol_date("2026-07-00"));
+        assert!(is_valid_protocol_date("2026-07-28"));
+    }
+
+    #[test]
+    fn build_run_skill_rejects_skill_md_and_duplicate_injects() {
+        let tmp = std::env::temp_dir().join(format!("af-run-inj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("agent-flow")).unwrap();
+        let dir = RunDir::create(&tmp, "test-run").unwrap();
+        let sha = sha256_hex(b"hello");
+        let make_pin = |injects: Vec<af_core::record::InjectFile>| af_core::record::SkillPin {
+            sha256: sha.clone(),
+            tier: "core".to_owned(),
+            bytes: 5,
+            inject: injects,
+            available: Vec::new(),
+            source: BTreeMap::new(),
+            eval_status: Value::Null,
+            shadows: Vec::new(),
+            host_delivery: "mcp".to_owned(),
+            attached_to: Vec::new(),
+            locked: false,
+            shadowable: false,
+            files: Vec::new(),
+            skipped: Vec::new(),
+            required_read: false,
+        };
+        let inj_skill_md = make_pin(vec![af_core::record::InjectFile {
+            path: "SKILL.md".to_owned(),
+            sha256: sha.clone(),
+            bytes: 5,
+        }]);
+        assert!(build_run_skill(&dir, "test-run", "alpha-skill", &inj_skill_md).is_err());
+
+        let inj_dup = make_pin(vec![
+            af_core::record::InjectFile {
+                path: "references/a.md".to_owned(),
+                sha256: sha.clone(),
+                bytes: 5,
+            },
+            af_core::record::InjectFile {
+                path: "references/a.md".to_owned(),
+                sha256: sha.clone(),
+                bytes: 5,
+            },
+        ]);
+        assert!(build_run_skill(&dir, "test-run", "alpha-skill", &inj_dup).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn serve_rejects_oversized_jsonrpc_line_and_recovers() {
+        let catalog = Catalog {
+            run_dir: None,
+            skills: BTreeMap::new(),
+        };
+        let big = format!(
+            "{}\n{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}}\n",
+            "x".repeat(MAX_RPC_LINE_BYTES + 16)
+        );
+        let mut out = Vec::new();
+        serve(&catalog, big.as_bytes(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert_eq!(lines[1]["id"], 9);
+        assert_eq!(lines[1]["result"], json!({}));
     }
 }

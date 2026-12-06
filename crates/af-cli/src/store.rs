@@ -613,6 +613,59 @@ impl RunDir {
     /// The bytes of `<subdir>/<name>` (`None` when absent; never follows a
     /// symlink and never reads a non-regular file).
     pub fn read_in(&self, subdir: &str, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_in_inner(subdir, name, None)
+    }
+
+    pub fn read_in_bounded(
+        &self,
+        subdir: &str,
+        name: &str,
+        max_bytes: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.read_in_inner(subdir, name, Some(max_bytes))
+    }
+
+    pub(crate) fn read_fd_bounded(
+        fd: OwnedFd,
+        max_bytes: Option<usize>,
+        label: &str,
+    ) -> io::Result<Vec<u8>> {
+        let st = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} is not a regular file"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        let mut file = File::from(fd);
+        if let Some(limit) = max_bytes {
+            let over = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{label} exceeds {limit} bytes"),
+                )
+            };
+            if u64::try_from(st.st_size).unwrap_or(u64::MAX) > limit as u64 {
+                return Err(over());
+            }
+            file.take((limit as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                return Err(over());
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
+    fn read_in_inner(
+        &self,
+        subdir: &str,
+        name: &str,
+        max_bytes: Option<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
         let sub = match self.subdir(subdir, false) {
             Ok(fd) => fd,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -628,14 +681,7 @@ impl RunDir {
             Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(errno) => return Err(errno.into()),
         };
-        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
-            return Err(io::Error::other(format!(
-                "{subdir}/{name} is not a regular file"
-            )));
-        }
-        let mut bytes = Vec::new();
-        File::from(fd).read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+        Self::read_fd_bounded(fd, max_bytes, &format!("{subdir}/{name}")).map(Some)
     }
 
     pub(crate) fn read_sidecar(&self, name: &str) -> io::Result<Option<Vec<u8>>> {

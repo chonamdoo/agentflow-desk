@@ -250,10 +250,25 @@ fn pin_manifest_dual_protocol_and_raw_bytes_e2e() {
         })
     );
 
-    assert_eq!(responses[7]["result"]["skill"]["text"], expected_skill_text);
+    assert!(responses[7]["result"]["skill"].get("text").is_none());
+    assert!(responses[7]["result"]["skill"].get("mandatory").is_none());
+    assert!(responses[7]["result"]["skill"].get("digest").is_none());
+    assert!(responses[7]["result"]["skill"].get("size").is_none());
+    assert_eq!(
+        responses[7]["result"]["skill"]["uri"],
+        "skill://run/alpha-skill/SKILL.md"
+    );
     assert_eq!(
         responses[7]["result"]["skill"]["frontmatter"]["metadata"],
         json!({"tier": "test"})
+    );
+    assert_eq!(
+        responses[7]["result"]["skill"]["resources"][0]["size"],
+        skill_bytes.len()
+    );
+    assert_eq!(
+        responses[7]["result"]["skill"]["resources"][1]["size"],
+        ref_bytes.len()
     );
 
     let res_list = responses[8]["result"]["resources"].as_array().unwrap();
@@ -650,6 +665,13 @@ fn run_and_worktree_mode_and_scope_enforcement_e2e() {
     let s_res = parse_ndjson(&sym_out.stdout);
     assert_eq!(s_res[2]["error"]["code"], -32002, "{s_res:?}");
 
+    let _ = fs::remove_file(&bundle_skill);
+    fs::write(&bundle_skill, vec![b'z'; 16 * 1024 * 1024 + 64]).unwrap();
+    let big_run_out = ws.run_af(&repo, &["skill", "mcp", "--run", &run_id], Some(&reqs), &[]);
+    assert_eq!(big_run_out.status.code(), Some(0), "{big_run_out:?}");
+    let br_res = parse_ndjson(&big_run_out.stdout);
+    assert_eq!(br_res[2]["error"]["code"], -32002, "{br_res:?}");
+
     fs::remove_file(repo.join(".agent-flow/bin/af")).unwrap();
     let non_relayed_out = ws.run_af(
         &repo,
@@ -664,4 +686,427 @@ fn run_and_worktree_mode_and_scope_enforcement_e2e() {
     );
     let nr_res = parse_ndjson(&non_relayed_out.stdout);
     assert_eq!(nr_res[0]["result"]["serverInfo"]["name"], "af-skill-mcp");
+}
+
+#[test]
+fn r2_discover_without_init_omitted_bytes_and_strict_validation_e2e() {
+    let ws = TempWorkspace::new("af-skill-mcp-r2-proto");
+    let skill_dir = ws.root.join("skills/alpha-skill");
+    let refs_dir = skill_dir.join("references");
+    fs::create_dir_all(&refs_dir).unwrap();
+    let skill_bytes = b"---\nname: alpha-skill\ndescription: Alpha\n---\n# Alpha\n";
+    let ref_bytes = b"# Ref\nDetails\n";
+    let skill_path = skill_dir.join("SKILL.md");
+    let ref_path = refs_dir.join("guide.md");
+    fs::write(&skill_path, skill_bytes).unwrap();
+    fs::write(&ref_path, ref_bytes).unwrap();
+
+    let beta_dir = ws.root.join("skills/beta-skill");
+    fs::create_dir_all(&beta_dir).unwrap();
+    let beta_bytes = b"---\nname: beta-skill\ndescription: Beta\n---\n# Beta\n";
+    let beta_path = beta_dir.join("SKILL.md");
+    fs::write(&beta_path, beta_bytes).unwrap();
+
+    let manifest_path = ws.root.join("pin.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [
+                {
+                    "name": "alpha-skill",
+                    "sha256": sha256_hex(skill_bytes),
+                    "path": skill_path,
+                    "files": [{
+                        "rel": "references/guide.md",
+                        "path": ref_path,
+                        "sha256": sha256_hex(ref_bytes),
+                    }]
+                },
+                {
+                    "name": "beta-skill",
+                    "sha256": sha256_hex(beta_bytes),
+                    "path": beta_path,
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let oversized_line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"pad\":\"{}\"}}",
+        "a".repeat(1_048_600)
+    );
+    let requests = [
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 2, "method": "skills/list"}))
+            .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "skills/get",
+            "params": {"uri": "skill://run/alpha-skill/SKILL.md"}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}))
+            .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": {"uri": "skill://run/alpha-skill/references/guide.md"}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "skills_get", "arguments": {"name": "alpha-skill", "expectedDigest": 12345}}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "skills_get", "arguments": {"name": "alpha-skill", "unknownKey": "x"}}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": "skills_list", "arguments": {"cursor": "bogus"}}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "skills_list", "arguments": {"unknownKey": 1}}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "skills_list", "arguments": {"cursor": "1"}}
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "skills/get",
+            "params": {"uri": 123, "name": "alpha-skill"}
+        }))
+        .unwrap(),
+        oversized_line,
+        serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 12, "method": "ping"})).unwrap(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let uncanonical_manifest = manifest_path
+        .strip_prefix("/private")
+        .map(|p| Path::new("/").join(p))
+        .unwrap_or_else(|_| manifest_path.clone());
+
+    let out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            uncanonical_manifest.to_str().unwrap(),
+        ],
+        Some(&requests),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let res = parse_ndjson(&out.stdout);
+    assert_eq!(res.len(), 13, "{res:?}");
+
+    assert_eq!(res[0]["result"]["resultType"], "complete");
+    assert_eq!(
+        res[0]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "af-skill-mcp"
+    );
+    for idx in [1usize, 2, 3, 4] {
+        assert_eq!(
+            res[idx]["result"]["resultType"], "complete",
+            "{:?}",
+            res[idx]
+        );
+        assert_eq!(res[idx]["result"]["ttlMs"], 300_000, "{:?}", res[idx]);
+        assert_eq!(
+            res[idx]["result"]["cacheScope"], "private",
+            "{:?}",
+            res[idx]
+        );
+    }
+    let skill_res = res[2]["result"]["skill"]["resources"].as_array().unwrap();
+    assert_eq!(skill_res[0]["size"], skill_bytes.len());
+    assert_eq!(skill_res[1]["size"], ref_bytes.len());
+    assert!(res[2]["result"]["skill"].get("text").is_none());
+
+    for idx in [5usize, 6, 7, 8, 10] {
+        assert_eq!(res[idx]["error"]["code"], -32602, "{:?}", res[idx]);
+    }
+    let paged = &res[9]["result"]["structuredContent"]["skills"];
+    assert_eq!(paged.as_array().unwrap().len(), 1);
+    assert_eq!(paged[0]["name"], "beta-skill");
+
+    assert_eq!(res[11]["error"]["code"], -32600);
+    assert_eq!(res[12]["id"], 12);
+    assert_eq!(res[12]["result"], json!({}));
+
+    let draft_out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+        Some(
+            &(serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "draft"}
+            }))
+            .unwrap()
+                + "\n"),
+        ),
+        &[],
+    );
+    assert_eq!(draft_out.status.code(), Some(0));
+    let draft_res = parse_ndjson(&draft_out.stdout);
+    assert_eq!(draft_res[0]["result"]["protocolVersion"], "2025-03-26");
+}
+
+#[test]
+fn r2_intermediate_symlinks_size_cap_and_non_string_frontmatter_fail_closed() {
+    let ws = TempWorkspace::new("af-skill-mcp-r2-sec");
+    let real_pack = ws.root.join("real_pack");
+    let skill_dir = real_pack.join("sub/alpha-skill");
+    let outside_dir = ws.root.join("outside_dir");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::create_dir_all(outside_dir.join("nested")).unwrap();
+
+    let skill_bytes = b"---\nname: alpha-skill\ndescription: Alpha\n---\n# Alpha\n";
+    let guide_bytes = b"# Guide\nSecret\n";
+    let skill_path = skill_dir.join("SKILL.md");
+    let guide_real = outside_dir.join("nested/guide.md");
+    fs::write(&skill_path, skill_bytes).unwrap();
+    fs::write(&guide_real, guide_bytes).unwrap();
+
+    let link_pack = ws.root.join("link_pack");
+    symlink(&real_pack, &link_pack).unwrap();
+    let link_sub = skill_dir.join("link_sub");
+    symlink(&outside_dir, &link_sub).unwrap();
+
+    let m_dir_sym_skill = ws.root.join("m-dir-sym-skill.json");
+    fs::write(
+        &m_dir_sym_skill,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "alpha-skill",
+                "sha256": sha256_hex(skill_bytes),
+                "path": link_pack.join("sub/alpha-skill/SKILL.md"),
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out1 = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            m_dir_sym_skill.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(out1.status.code(), Some(2), "{out1:?}");
+    assert!(out1.stdout.is_empty());
+
+    let m_dir_sym_comp = ws.root.join("m-dir-sym-comp.json");
+    fs::write(
+        &m_dir_sym_comp,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "alpha-skill",
+                "sha256": sha256_hex(skill_bytes),
+                "path": skill_path,
+                "files": [{
+                    "rel": "guide.md",
+                    "path": link_sub.join("nested/guide.md"),
+                    "sha256": sha256_hex(guide_bytes),
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out2 = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            m_dir_sym_comp.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(out2.status.code(), Some(2), "{out2:?}");
+    assert!(out2.stdout.is_empty());
+
+    let out_manifest_sym = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            link_pack
+                .join("../link_pack/../m-dir-sym-comp.json")
+                .to_str()
+                .unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(out_manifest_sym.status.code(), Some(2));
+    let link_manifest_dir = ws.root.join("link_manifest_dir");
+    let real_manifest_dir = ws.root.join("real_manifest_dir");
+    fs::create_dir_all(&real_manifest_dir).unwrap();
+    fs::write(
+        real_manifest_dir.join("pin.json"),
+        serde_json::to_vec(&json!({"schema": 1, "skills": []})).unwrap(),
+    )
+    .unwrap();
+    symlink(&real_manifest_dir, &link_manifest_dir).unwrap();
+    let out_manifest_dir_sym = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            link_manifest_dir.join("pin.json").to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(
+        out_manifest_dir_sym.status.code(),
+        Some(2),
+        "{out_manifest_dir_sym:?}"
+    );
+    assert!(out_manifest_dir_sym.stdout.is_empty());
+
+    let big1 = vec![b'a'; 9 * 1024 * 1024];
+    let big2 = vec![b'b'; 9 * 1024 * 1024];
+    let big1_path = skill_dir.join("big1.txt");
+    let big2_path = skill_dir.join("big2.txt");
+    fs::write(&big1_path, &big1).unwrap();
+    fs::write(&big2_path, &big2).unwrap();
+    let m_oversize = ws.root.join("m-oversize.json");
+    fs::write(
+        &m_oversize,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "alpha-skill",
+                "sha256": sha256_hex(skill_bytes),
+                "path": skill_path,
+                "files": [
+                    { "rel": "big1.txt", "path": big1_path, "sha256": sha256_hex(&big1) },
+                    { "rel": "big2.txt", "path": big2_path, "sha256": sha256_hex(&big2) }
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_cap = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            m_oversize.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(out_cap.status.code(), Some(2), "{out_cap:?}");
+
+    let bad_yaml_skill = b"---\nname: 123\ndescription: BadName\n---\n# Bad\n";
+    let bad_yaml_path = skill_dir.join("BAD.md");
+    fs::write(&bad_yaml_path, bad_yaml_skill).unwrap();
+    let m_bad_yaml = ws.root.join("m-bad-yaml.json");
+    fs::write(
+        &m_bad_yaml,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "bad-yaml",
+                "sha256": sha256_hex(bad_yaml_skill),
+                "path": bad_yaml_path,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_bad_yaml = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            m_bad_yaml.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(out_bad_yaml.status.code(), Some(2), "{out_bad_yaml:?}");
+
+    let m_bad_json_fm = ws.root.join("m-bad-json-fm.json");
+    fs::write(
+        &m_bad_json_fm,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "skills": [{
+                "name": "alpha-skill",
+                "sha256": sha256_hex(skill_bytes),
+                "path": skill_path,
+                "frontmatter": { "name": 123, "description": "Bad" }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_bad_json = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            m_bad_json_fm.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert_eq!(out_bad_json.status.code(), Some(2), "{out_bad_json:?}");
 }
