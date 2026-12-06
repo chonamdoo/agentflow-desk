@@ -3424,6 +3424,7 @@ async fn safety_t4_daily_budget_pauses_new_starts_lets_inflight_finish_and_clear
     let af_home = root.join("af-home");
     fs::create_dir_all(&af_home).expect("af home");
     let cost_mode_file = root.join("cost-mode");
+    let cost_log_file = root.join("cost-calls.log");
     fs::write(&cost_mode_file, "exceeded").expect("write cost mode");
     let af_bin = root.join("fake-af-t4.sh");
     let sha = "e".repeat(40);
@@ -3441,6 +3442,7 @@ case "$1" in
     fi
     ;;
   cost)
+    printf '%s\n' "$*" >> "{cost_log}"
     MODE=$(cat "{cost_mode}")
     if [ "$MODE" = "exceeded" ]; then
       printf '{{"format":"af-cost/1","currency":"USD","by":"run","summary":{{"calls":2,"usd":12.5,"known_usd":12.5,"usd_missing":0}},"calls":[],"groups":[{{"key":"run-inflight-801","calls":2,"usd":12.5,"known_usd":12.5,"usd_missing":0}}]}}\n'
@@ -3462,6 +3464,7 @@ case "$1" in
 esac
 "#,
         cost_mode = cost_mode_file.display(),
+        cost_log = cost_log_file.display(),
         sha = sha
     );
     fs::write(&af_bin, af_script).expect("write af");
@@ -3566,6 +3569,17 @@ esac
     assert_eq!(env.item(802).state.stage(), ItemStage::Building);
     assert_eq!(env.item(803).state.stage(), ItemStage::Queued);
 
+    let cost_log = fs::read_to_string(&cost_log_file).expect("read cost log");
+    let cost_lines: Vec<&str> = cost_log.lines().collect();
+    assert!(
+        cost_lines.contains(&"cost --since 2025-12-04T15:00:00Z --by run"),
+        "expected KST 2025-12-05 midnight --since in cost calls: {cost_lines:?}"
+    );
+    assert!(
+        cost_lines.contains(&"cost --since 2025-12-05T15:00:00Z --by run"),
+        "expected KST 2025-12-06 midnight --since in cost calls: {cost_lines:?}"
+    );
+
     env.finish().await;
 }
 
@@ -3661,6 +3675,77 @@ async fn safety_item_budget_holds_without_aborting_and_raises_high_priority_inbo
     assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 0);
     assert_eq!(st["loop"]["loop"]["pausedReason"], Value::Null);
     assert_eq!(st["loop"]["loop"]["spendToday"], 6.0);
+
+    env.seed(
+        813,
+        StageData::Building {
+            request_id: "req-813".to_string(),
+            run: Some("run-813".to_string()),
+        },
+        "req-813",
+    );
+    env.seed(
+        814,
+        StageData::Building {
+            request_id: "req-814".to_string(),
+            run: Some("run-814".to_string()),
+        },
+        "req-814",
+    );
+    env.set_runs(vec![
+        board_run("run-812", 812, BoardRunDesired::Live),
+        board_run("run-813", 813, BoardRunDesired::Live),
+        board_run("run-814", 814, BoardRunDesired::Live),
+    ]);
+    let mut partial_floor = std::collections::BTreeMap::new();
+    partial_floor.insert("run-813".to_string(), 4.25);
+    env.af.set_cost(
+        &env.pid,
+        Ok(af_desk_server::factory::ports::CostSnapshot {
+            since: 1_764_892_800,
+            total: af_desk_server::factory::ports::CostAmount::Unknown {
+                reason: "usd_missing".to_string(),
+            },
+            total_known_floor_usd: Some(4.25),
+            by_run_usd: std::collections::BTreeMap::new(),
+            by_run_known_floor_usd: partial_floor,
+        }),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-814"),
+        Ok(CostSnapshot::known(
+            0,
+            4.5,
+            [("run-814".to_string(), 4.5)].into_iter().collect(),
+        )),
+    );
+    env.af.clear_calls();
+    let _p2 = env.pass().await;
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort on partial-missing or cross-midnight item budget exceeded"
+    );
+    assert!(matches!(
+        env.item(813).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(814).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    assert!(env.af.calls().iter().any(|c| matches!(
+        c,
+        AfCallRecord::CostRun { run, .. } if run.0 == "run-814"
+    )));
     env.finish().await;
 }
 

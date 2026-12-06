@@ -433,6 +433,12 @@ impl DeskDb {
                     .optional()?;
                 let mut loop_obj = parse_existing_loop_object(existing_loop);
                 if let Some(map) = loop_obj.as_object_mut() {
+                    let next_resume_seq = map
+                        .get("resumeSeq")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    map.insert("resumeSeq".to_string(), Value::from(next_resume_seq));
                     map.insert("killSwitch".to_string(), Value::Bool(false));
                     map.insert("consecutiveFailures".to_string(), Value::from(0));
                     if map
@@ -1461,9 +1467,38 @@ impl DeskDb {
         state: &str,
         loop_patch: &Value,
     ) -> Result<Value, DbError> {
+        self.merge_factory_loop_state_impl(project_id, state, loop_patch, None)
+    }
+
+    pub fn merge_factory_loop_state_checking_resume(
+        &self,
+        project_id: &str,
+        expected_resume_seq: u64,
+        state: &str,
+        loop_patch: &Value,
+        resumed_state: &str,
+        resumed_loop_patch: &Value,
+    ) -> Result<Value, DbError> {
+        self.merge_factory_loop_state_impl(
+            project_id,
+            state,
+            loop_patch,
+            Some((expected_resume_seq, resumed_state, resumed_loop_patch)),
+        )
+    }
+
+    fn merge_factory_loop_state_impl(
+        &self,
+        project_id: &str,
+        state: &str,
+        loop_patch: &Value,
+        resume_fallback: Option<(u64, &str, &Value)>,
+    ) -> Result<Value, DbError> {
         let pid = project_id.to_string();
         let st = state.to_string();
         let patch = loop_patch.clone();
+        let fallback =
+            resume_fallback.map(|(seq, rst, rpatch)| (seq, rst.to_string(), rpatch.clone()));
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1475,7 +1510,17 @@ impl DeskDb {
                     )
                     .optional()?;
                 let mut merged = parse_existing_loop_object(existing);
-                if let (Some(dst), Some(src)) = (merged.as_object_mut(), patch.as_object()) {
+                let db_resume_seq = merged
+                    .get("resumeSeq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let (chosen_state, chosen_patch) = match &fallback {
+                    Some((expected_seq, r_state, r_patch)) if db_resume_seq > *expected_seq => {
+                        (r_state.clone(), r_patch.clone())
+                    }
+                    _ => (st.clone(), patch.clone()),
+                };
+                if let (Some(dst), Some(src)) = (merged.as_object_mut(), chosen_patch.as_object()) {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
                     }
@@ -1485,15 +1530,15 @@ impl DeskDb {
                     "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, st, loop_json, now],
+                    params![pid, chosen_state, loop_json, now],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": st }),
+                    &json!({ "projectId": pid, "state": chosen_state }),
                 )?;
-                Ok(json!({ "projectId": pid, "state": st, "loop": merged, "updatedAt": now }))
+                Ok(json!({ "projectId": pid, "state": chosen_state, "loop": merged, "updatedAt": now }))
             })
         })
     }
@@ -2421,6 +2466,37 @@ mod tests {
                 .state,
             "paused"
         );
+
+        let cur_seq = after_budget["loop"]["resumeSeq"]
+            .as_u64()
+            .expect("resumeSeq");
+        assert!(cur_seq >= 2);
+        let merged_stale = db
+            .merge_factory_loop_state_checking_resume(
+                &proj.id,
+                cur_seq - 1,
+                "paused",
+                &json!({ "pausedReason": "failures", "consecutiveFailures": 3 }),
+                "paused",
+                &json!({ "pausedReason": "daily_budget", "consecutiveFailures": 0 }),
+            )
+            .expect("checking resume picks resumed fallback");
+        assert_eq!(merged_stale["loop"]["pausedReason"], "daily_budget");
+        assert_eq!(merged_stale["loop"]["consecutiveFailures"], 0);
+        assert_eq!(merged_stale["loop"]["resumeSeq"], cur_seq);
+
+        let merged_fresh = db
+            .merge_factory_loop_state_checking_resume(
+                &proj.id,
+                cur_seq,
+                "idle",
+                &json!({ "pausedReason": Value::Null, "consecutiveFailures": 0 }),
+                "paused",
+                &json!({ "pausedReason": "daily_budget", "consecutiveFailures": 0 }),
+            )
+            .expect("matching seq writes normal patch");
+        assert_eq!(merged_fresh["state"], "idle");
+        assert_eq!(merged_fresh["loop"]["pausedReason"], Value::Null);
     }
 
     #[test]

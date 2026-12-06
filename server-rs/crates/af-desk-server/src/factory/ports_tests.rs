@@ -294,6 +294,23 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
         .expect("cost");
     assert_eq!(cost.known_total_usd(), Some(0.0));
 
+    let mut floor = std::collections::BTreeMap::new();
+    floor.insert("run-1".to_string(), 4.25);
+    fake.set_run_cost(
+        &run_id,
+        Ok(CostSnapshot {
+            since: 0,
+            total: CostAmount::Unknown {
+                reason: COST_USD_MISSING_REASON.to_string(),
+            },
+            total_known_floor_usd: Some(4.25),
+            by_run_usd: std::collections::BTreeMap::new(),
+            by_run_known_floor_usd: floor,
+        }),
+    );
+    let run_cost = fake.cost_run(&project, &run_id).await.expect("cost_run");
+    assert_eq!(run_cost.run_known_spend_usd("run-1"), Some(4.25));
+
     fake.set_diff(
         "proj-1",
         "main",
@@ -306,7 +323,7 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
     );
 
     let calls = fake.calls();
-    assert_eq!(calls.len(), 9);
+    assert_eq!(calls.len(), 10);
     assert!(matches!(calls[0], AfCallRecord::Board { .. }));
     assert!(matches!(
         calls[6],
@@ -1238,6 +1255,11 @@ esac
         .expect("cost_since");
     assert_eq!(cost.total, CostAmount::Known { usd: 1.75 });
     assert_eq!(cost.known_total_usd(), Some(1.75));
+    let cost_run = port
+        .cost_run(&project, &RunId::new("run-done-pub"))
+        .await
+        .expect("cost_run");
+    assert_eq!(cost_run.known_total_usd(), Some(1.75));
 
     let argv_text = fs::read_to_string(&argv_log).expect("read argv log");
     assert!(argv_text.contains("[host][id]"));
@@ -1248,6 +1270,7 @@ esac
     assert!(argv_text.contains("[--composition][default]"));
     assert!(argv_text.contains("[abort][--run][run-already-done][--cause][hold]"));
     assert!(argv_text.contains("[cost][--since][2025-12-05T00:00:00Z][--by][run]"));
+    assert!(argv_text.contains("[cost][--run][run-done-pub][--by][run]"));
     let human_text = fs::read_to_string(&human_log).expect("read human log");
     let human_lines: Vec<&str> = human_text.lines().collect();
     assert!(human_lines.len() >= 12);
@@ -1637,18 +1660,78 @@ fn parsers_fail_closed_on_missing_or_guessed_fields() {
     assert_eq!(by_run_cost.by_run_usd.get("run-a").copied(), Some(1.5));
     assert_eq!(by_run_cost.by_run_usd.get("run-b").copied(), Some(2.75));
     let partial_run_cost = parse_cost_snapshot(
-        r#"{"format":"af-cost/1","currency":"USD","by":"run","summary":{"calls":2,"usd":null,"known_usd":1.5,"usd_missing":1},"calls":[],"groups":[{"key":"run-a","usd":1.5,"known_usd":1.5,"usd_missing":0},{"key":"run-b","usd":null,"known_usd":0.0,"usd_missing":1}]}"#,
+        r#"{"format":"af-cost/1","currency":"USD","by":"run","summary":{"calls":2,"usd":null,"known_usd":6.5,"usd_missing":1},"calls":[],"groups":[{"key":"run-a","usd":1.5,"known_usd":1.5,"usd_missing":0},{"key":"run-b","usd":null,"known_usd":5.0,"usd_missing":1}]}"#,
         100,
     )
-    .expect("partial by-run keeps known run and unknown total");
+    .expect("partial by-run keeps known run, known floor, and unknown total");
     assert_eq!(
         partial_run_cost.total,
         CostAmount::Unknown {
             reason: COST_USD_MISSING_REASON.to_string(),
         }
     );
+    assert_eq!(partial_run_cost.total_known_floor_usd, Some(6.5));
     assert_eq!(partial_run_cost.by_run_usd.get("run-a").copied(), Some(1.5));
     assert!(!partial_run_cost.by_run_usd.contains_key("run-b"));
+    assert_eq!(
+        partial_run_cost
+            .by_run_known_floor_usd
+            .get("run-b")
+            .copied(),
+        Some(5.0)
+    );
+    assert_eq!(partial_run_cost.run_known_spend_usd("run-b"), Some(5.0));
+
+    let partial_calls_cost = parse_cost_snapshot(
+        r#"{"format":"af-cost/1","currency":"USD","summary":{"calls":2,"usd":null,"known_usd":4.25,"usd_missing":1},"calls":[{"run":"run-c","usd":4.25},{"run":"run-c","usd":null}]}"#,
+        100,
+    )
+    .expect("calls fallback tracks known floor when call usd is null");
+    assert!(!partial_calls_cost.by_run_usd.contains_key("run-c"));
+    assert_eq!(partial_calls_cost.run_known_spend_usd("run-c"), Some(4.25));
+
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","by":"run","summary":{"calls":1,"usd":1.0,"usd_missing":0},"groups":[{"usd":1.0,"usd_missing":0}]}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","by":"run","summary":{"calls":2,"usd":2.0,"usd_missing":0},"groups":[{"key":"run-a","usd":1.0,"usd_missing":0},{"key":"run-a","usd":1.0,"usd_missing":0}]}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","summary":{"calls":1,"usd":1.0,"usd_missing":0},"calls":[{"usd":1.0}]}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","by":"run","summary":{"calls":2,"usd":1.5,"usd_missing":0},"groups":[{"key":"run-a","usd":1.5,"usd_missing":0},{"key":"run-b","usd":null,"usd_missing":1}]}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","summary":{"calls":2,"usd":1.5,"usd_missing":0},"calls":[{"run":"run-a","usd":1.5},{"run":"run-b","usd":null}]}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","by":"run","summary":{"calls":1,"usd":1.5,"usd_missing":0}}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
     assert!(matches!(
         parse_cost_snapshot(r#"{"format":"af-cost/1","summary":{"calls":1}}"#, 0),
         Err(PortError::ParseError(_))
@@ -1690,6 +1773,65 @@ fn parsers_fail_closed_on_missing_or_guessed_fields() {
         parse_publish_outcome(r#"{"url":"https://github.com/a/b/pull/1","sha":"abc"}"#),
         Err(PortError::ParseError(_))
     ));
+}
+
+#[test]
+fn local_day_start_handles_positive_negative_offsets_explicit_day_and_dst_gap() {
+    use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+
+    let kst = FakeClock::with_utc_offset(1_764_946_500, 9 * 3600);
+    assert_eq!(kst.local_day().as_str(), "2025-12-05");
+    assert_eq!(kst.local_day_start(), 1_764_860_400);
+
+    let est = FakeClock::with_utc_offset(1_764_946_500, -5 * 3600);
+    assert_eq!(est.local_day().as_str(), "2025-12-05");
+    assert_eq!(est.local_day_start(), 1_764_910_800);
+
+    kst.set_local_day("2025-12-06");
+    assert_eq!(kst.local_day_start(), 1_764_946_800);
+
+    #[derive(Clone, Copy)]
+    struct SpringForwardGapTz;
+
+    impl TimeZone for SpringForwardGapTz {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &Self::Offset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_date(&self, _local: &NaiveDate) -> LocalResult<Self::Offset> {
+            LocalResult::Single(FixedOffset::east_opt(0).expect("offset"))
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+            if local.time() < chrono::NaiveTime::from_hms_opt(1, 0, 0).expect("01:00") {
+                LocalResult::None
+            } else {
+                LocalResult::Single(FixedOffset::east_opt(3600).expect("offset"))
+            }
+        }
+
+        fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+            FixedOffset::east_opt(3600).expect("offset")
+        }
+
+        fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Self::Offset {
+            FixedOffset::east_opt(3600).expect("offset")
+        }
+    }
+
+    let date = NaiveDate::from_ymd_opt(2025, 3, 30).expect("date");
+    let resolved =
+        crate::factory::ports::local_date_start_timestamp(&SpringForwardGapTz, date, 9_999_999_999);
+    let expected = NaiveDate::from_ymd_opt(2025, 3, 30)
+        .expect("date")
+        .and_hms_opt(1, 0, 0)
+        .expect("01:00")
+        .and_utc()
+        .timestamp()
+        - 3600;
+    assert_eq!(resolved, expected);
 }
 
 #[test]
