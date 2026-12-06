@@ -7,13 +7,37 @@ use crate::lexer::{Language, LexedFile, lex_source};
 use crate::manifests::{TomlVal, extract_dep_ref, parse_toml};
 use crate::repo_guards::ts_tok::{
     JsTok, TokKind, decl_rhs_range, decode_quoted_escapes, eval_static_str, find_expr_end,
-    is_ident_tok, is_plain_template, matching_close, matching_open, split_top_level,
-    strip_outer_parens, tokenize_js,
+    for_each_js_import_spec, is_ident_tok, is_plain_template, is_template_closing, matching_close,
+    matching_open, split_top_level, strip_outer_parens, tok_dot, tokenize_js,
 };
 use crate::repo_guards::{
     RepoGuardRule as R, RepoGuardRules, read_source_lossy, walk_dir_skipping,
 };
 use crate::text::{is_word_end, is_word_start};
+
+pub const BANNED_WEB_WALL_PACKAGES: &[&str] = &[
+    "puppeteer-extra-plugin-stealth",
+    "playwright-extra-plugin-stealth",
+    "playwright-stealth",
+    "puppeteer-stealth",
+    "undetected-chromedriver",
+    "rebrowser-puppeteer",
+    "rebrowser-playwright",
+    "2captcha",
+    "@2captcha/captcha-solver",
+    "anticaptcha",
+    "@antiadmin/anticaptchaofficial",
+    "capsolver",
+    "capsolver-npm",
+    "node-capsolver",
+    "capmonster",
+    "nopecha",
+    "deathbycaptcha",
+    "puppeteer-extra-plugin-recaptcha",
+    "solver-captcha",
+    "fingerprint-injector",
+    "fingerprint-generator",
+];
 
 pub const BANNED_CARGO_WALL_CRATES: &[&str] = &[
     "chromiumoxide-stealth",
@@ -136,6 +160,24 @@ fn banned_cargo_in_url(url: &str) -> Option<String> {
     is_banned_cargo_crate(stem).then(|| norm_cargo(stem))
 }
 
+pub fn is_banned_web_package(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    BANNED_WEB_WALL_PACKAGES
+        .iter()
+        .any(|&p| lower == p || lower.starts_with(&format!("{p}/")))
+}
+
+fn banned_web_in_ver(val: &str) -> Option<&'static str> {
+    let l = val.trim().to_ascii_lowercase();
+    BANNED_WEB_WALL_PACKAGES.iter().copied().find(|&p| {
+        l.starts_with(&format!("npm:{p}@"))
+            || l == format!("npm:{p}")
+            || l.contains(&format!("/{p}.git"))
+            || l.contains(&format!("/{p}#"))
+            || l.ends_with(&format!("/{p}"))
+    })
+}
+
 pub fn scan_cargo_toml_for_bot_walls(content: &str, rel: &str, out: &mut Vec<Violation>) {
     let parsed = parse_toml(content);
     let mut seen = BTreeSet::new();
@@ -199,8 +241,10 @@ fn rust_needs_bot_wall_lex(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
     has_tok(
         &lower,
-        "captcha|stealth|undetected|fingerprint|chaser|spider|nodriver|patchright|camoufox|cloakbrowser|capsolver|capmonster|nopecha|turnstile|ja3|impersonate|automationcontrolled|enable-automation|navigator|webdriver|webgl|canvas|audiobuffer|analysernode|permissions|chrome|defineproperty|defineproperties|unmasked_vendor|unmasked_renderer|screen|globalthis|object|reflect|proxy|__definegetter__|window|concat|\\x|\\u{|\\\n|\\\r",
+        "captcha|stealth|undetected|fingerprint|chaser|spider|nodriver|patchright|camoufox|cloakbrowser|capsolver|capmonster|nopecha|turnstile|ja3|impersonate|automationcontrolled|enable-automation|navigator|webdriver|webgl|canvas|audiobuffer|analysernode|permissions|chrome|defineproperty|defineproperties|unmasked_vendor|unmasked_renderer|screen|globalthis|object|reflect|proxy|__definegetter__|window|concat",
     ) || lower.contains('+')
+        || lower.contains('\\')
+        || lower.contains("${")
 }
 
 pub fn scan_rust_source_for_bot_walls(source: &str, rel: &str, out: &mut Vec<Violation>) {
@@ -416,46 +460,274 @@ fn collect_rust_concats(lex: &LexedFile) -> Vec<(usize, String)> {
     out
 }
 
-fn detect_embedded_js_stealth(text: &str) -> Option<&'static str> {
-    detect_embedded_js_stealth_depth(text, 0)
+pub fn scan_package_json_for_bot_walls(json_text: &str, rel: &str, out: &mut Vec<Violation>) {
+    let parsed = match parse_json(json_text) {
+        Ok(v) => v,
+        Err(err) => {
+            push_v(
+                out,
+                R::BotWallsWebDeps,
+                rel,
+                1,
+                format!("failed to parse package.json: {err}"),
+            );
+            return;
+        }
+    };
+    for sec in
+        "dependencies|devDependencies|peerDependencies|optionalDependencies|bundledDependencies|bundleDependencies|overrides|resolutions".split('|')
+    {
+        if let Some(v) = parsed.get(sec) {
+            scan_dep_json(v, sec, rel, out);
+        }
+    }
+    if let Some(ov) = parsed.get("pnpm").and_then(|p| p.get("overrides")) {
+        scan_dep_json(ov, "pnpm.overrides", rel, out);
+    }
 }
 
-fn detect_embedded_js_stealth_depth(text: &str, depth: u8) -> Option<&'static str> {
-    if depth > 2 {
-        return None;
+fn scan_dep_json(val: &JsonVal, sec: &str, rel: &str, out: &mut Vec<Violation>) {
+    match val {
+        JsonVal::Arr(items) => {
+            for item in items {
+                if let JsonVal::Str(p) = item
+                    && is_banned_web_package(p)
+                {
+                    let msg = format!("forbidden stealth/CAPTCHA/fingerprint dep {p:?} in {sec}");
+                    push_v(out, R::BotWallsWebDeps, rel, 1, msg);
+                }
+            }
+        }
+        JsonVal::Obj(entries) => {
+            for (pkg, ver) in entries {
+                if is_banned_web_package(pkg) {
+                    let msg = format!("forbidden stealth/CAPTCHA/fingerprint dep {pkg:?} in {sec}");
+                    push_v(out, R::BotWallsWebDeps, rel, 1, msg);
+                }
+                if let JsonVal::Str(v) = ver
+                    && banned_web_in_ver(v).is_some()
+                {
+                    let msg = format!(
+                        "forbidden aliased stealth/CAPTCHA/fingerprint dep {pkg:?} -> {v:?} in {sec}"
+                    );
+                    push_v(out, R::BotWallsWebDeps, rel, 1, msg);
+                }
+                if matches!(ver, JsonVal::Obj(_) | JsonVal::Arr(_)) {
+                    scan_dep_json(ver, &format!("{sec}.{pkg}"), rel, out);
+                }
+            }
+        }
+        _ => {}
     }
-    let lower = text.to_ascii_lowercase();
-    if !has_tok(
+}
+
+pub fn scan_web_lockfile_for_bot_walls(lock_text: &str, rel: &str, out: &mut Vec<Violation>) {
+    if rel.ends_with("package-lock.json") {
+        let parsed = match parse_json(lock_text) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = format!("failed to parse package-lock.json: {err}");
+                push_v(out, R::BotWallsWebDeps, rel, 1, msg);
+                return;
+            }
+        };
+        if let Some(JsonVal::Obj(pkgs)) = parsed.get("packages") {
+            for (k, val) in pkgs {
+                if let Some((_, name)) = k.rsplit_once("node_modules/")
+                    && is_banned_web_package(name)
+                {
+                    let msg = format!(
+                        "forbidden stealth/CAPTCHA/fingerprint package {name:?} in lockfile"
+                    );
+                    push_v(out, R::BotWallsWebDeps, rel, 1, msg);
+                }
+                if let Some(JsonVal::Str(alias)) = val.get("name")
+                    && is_banned_web_package(alias)
+                {
+                    let msg = format!(
+                        "forbidden aliased stealth/CAPTCHA/fingerprint package {alias:?} in lockfile"
+                    );
+                    push_v(out, R::BotWallsWebDeps, rel, 1, msg);
+                }
+            }
+        }
+        if let Some(deps) = parsed.get("dependencies") {
+            scan_dep_json(deps, "dependencies", rel, out);
+        }
+        return;
+    }
+    let valid_tok = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'_' | b'.' | b'-'))
+    };
+    for (idx, raw) in lock_text.lines().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut matched_sel = false;
+        let header_body = t.strip_suffix(':').unwrap_or(t);
+        for part in header_body.split(',') {
+            let u = part.trim().trim_start_matches(['\'', '"', '/']);
+            if let Some((head, _)) = u.split_once('@') {
+                let pkg = if u.starts_with('@') {
+                    u.get(1..)
+                        .and_then(|r| r.split_once('@'))
+                        .map(|(s, _)| &u[..s.len() + 1])
+                        .unwrap_or("")
+                } else {
+                    head
+                };
+                if valid_tok(pkg) && is_banned_web_package(pkg) {
+                    let msg = format!(
+                        "forbidden transitive stealth/CAPTCHA/fingerprint package {:?} in lockfile",
+                        pkg.to_ascii_lowercase()
+                    );
+                    push_v(out, R::BotWallsWebDeps, rel, idx + 1, msg);
+                    matched_sel = true;
+                }
+            }
+        }
+        if matched_sel {
+            continue;
+        }
+        if let Some(rest) = t
+            .strip_prefix("version:")
+            .or_else(|| t.strip_prefix("specifier:"))
+        {
+            let v = rest.trim().trim_matches(['\'', '"']);
+            if let Some(pkg) = banned_web_in_ver(v) {
+                let msg = format!(
+                    "forbidden aliased stealth/CAPTCHA/fingerprint package {pkg:?} in lockfile"
+                );
+                push_v(out, R::BotWallsWebDeps, rel, idx + 1, msg);
+            }
+        } else if let Some(k) = t
+            .strip_suffix(':')
+            .map(|s| s.trim().trim_matches(['\'', '"']))
+            && valid_tok(k)
+            && is_banned_web_package(k)
+        {
+            let msg = format!("forbidden stealth/CAPTCHA/fingerprint package {k:?} in lockfile");
+            push_v(out, R::BotWallsWebDeps, rel, idx + 1, msg);
+        }
+    }
+}
+
+fn opt_call_open(toks: &[JsTok], pos: usize) -> Option<usize> {
+    let open = if toks.get(pos).is_some_and(|t| t.kind == TokKind::OptChain) {
+        pos + 1
+    } else {
+        pos
+    };
+    toks.get(open)
+        .is_some_and(|t| t.kind == TokKind::Punct(b'('))
+        .then_some(open)
+}
+
+fn first_arg_str(toks: &[JsTok], pos: usize, src: &str) -> Option<(usize, String)> {
+    let open = opt_call_open(toks, pos)?;
+    let close = matching_close(toks, open)?;
+    let arg0 = split_top_level(&toks[open + 1..close], b',')
+        .into_iter()
+        .next()?;
+    Some((close, eval_static_str(arg0, src)?))
+}
+
+fn scan_extra_js_requires(toks: &[JsTok], src: &str, mut cb: impl FnMut(usize, &str)) {
+    for i in 0..toks.len() {
+        if is_ident_tok(Some(&toks[i]), "require")
+            && matches!(
+                toks.get(i + 1).map(|t| &t.kind),
+                Some(TokKind::Punct(b'.') | TokKind::OptChain)
+            )
+            && is_ident_tok(toks.get(i + 2), "resolve")
+            && let Some((_, s)) = first_arg_str(toks, i + 3, src)
+        {
+            cb(toks[i].offset, &s);
+        } else if is_ident_tok(Some(&toks[i]), "createRequire")
+            && let Some(o1) = opt_call_open(toks, i + 1)
+            && let Some(c1) = matching_close(toks, o1)
+            && let Some((_, s)) = first_arg_str(toks, c1 + 1, src)
+        {
+            cb(toks[i].offset, &s);
+        }
+    }
+}
+
+fn js_needs_bot_wall_lex(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    has_tok(
         &lower,
-        "navigator|webdriver|webgl|canvas|audiobuffer|analysernode|permissions|chrome|defineproperty|defineproperties|unmasked_vendor|unmasked_renderer|screen|globalthis|object|reflect|proxy|__definegetter__|window|automationcontrolled",
-    ) && !lower.contains('+')
-    {
-        return None;
+        "stealth|undetected|rebrowser|captcha|capsolver|capmonster|nopecha|fingerprint|navigator|webdriver|automationcontrolled|enable-automation|excludeswitches|ignoredefaultargs|window|globalthis|object|reflect|proxy|defineproperty|defineproperties|__definegetter__|webgl|canvas|audiobuffer|analysernode|permissions|screen|unmasked_vendor|unmasked_renderer",
+    ) || lower.contains('+')
+        || lower.contains('\\')
+        || lower.contains("${")
+}
+
+pub fn scan_js_source_for_bot_walls(
+    source: &str,
+    rel: &str,
+    rules: &RepoGuardRules,
+    out: &mut Vec<Violation>,
+) {
+    let Some(lang @ Language::TsJs { .. }) = Language::from_path(rel) else {
+        return;
+    };
+    if !js_needs_bot_wall_lex(source) {
+        return;
     }
-    let lex = lex_source(Language::TsJs { is_jsx: false }, text);
+    let lex = lex_source(lang, source);
     let toks = tokenize_js(&lex);
-    let src = &lex.normalized_source;
-    if let Some((_, r)) = scan_js_stealth(&toks, src, true).into_iter().next() {
-        return Some(r);
+    if rules.is_enabled(R::BotWallsWebDeps) {
+        let mut check_imp = |off: usize, spec: &str| {
+            if is_banned_web_package(spec) {
+                let msg = format!("forbidden stealth/CAPTCHA/fingerprint import {spec:?}");
+                push_v(out, R::BotWallsWebDeps, rel, lex.line_of_offset(off), msg);
+            }
+        };
+        for_each_js_import_spec(&toks, &lex.normalized_source, &mut check_imp);
+        scan_extra_js_requires(&toks, &lex.normalized_source, &mut check_imp);
     }
+    if rules.is_enabled(R::BotWallsWebStealthScript) {
+        for (off, reason) in scan_js_stealth(&toks, &lex.normalized_source, false) {
+            let msg = format!("forbidden browser stealth/fingerprint override ({reason})");
+            push_v(
+                out,
+                R::BotWallsWebStealthScript,
+                rel,
+                lex.line_of_offset(off),
+                msg,
+            );
+        }
+        scan_js_exclude_switches(rel, &lex, &toks, out);
+        scan_js_string_tokens(rel, &lex, &toks, out);
+    }
+}
+
+fn extract_js_string_tokens(toks: &[JsTok], src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
     let mut consumed_tpl = vec![false; toks.len()];
     let mut i = 0usize;
     while i < toks.len() {
-        let mut inner_opt: Option<String> = None;
-        if matches!(&toks[i].kind, TokKind::Template(_))
+        let start_off = toks[i].offset;
+        let text_opt = if matches!(&toks[i].kind, TokKind::Template(_))
             && !is_plain_template(&toks[i], src)
             && !consumed_tpl[i]
         {
-            let (mut joined, mut j, mut d) = (String::new(), i, 0usize);
+            let (mut joined_ph, mut joined_raw, mut j, mut d) =
+                (String::new(), String::new(), i, 0usize);
             while j < toks.len() {
                 match &toks[j].kind {
                     TokKind::Template(s) if d == 0 => {
                         consumed_tpl[j] = true;
-                        joined.push_str(s);
-                        if src.as_bytes().get(toks[j].end.saturating_sub(1)) == Some(&b'`') {
+                        joined_ph.push_str(s);
+                        joined_raw.push_str(s);
+                        if is_template_closing(&toks[j], src) {
                             break;
                         }
-                        joined.push_str(" _ ");
+                        joined_ph.push_str(" _ ");
                     }
                     TokKind::Punct(b'{') => d += 1,
                     TokKind::Punct(b'}') => d = d.saturating_sub(1),
@@ -463,8 +735,12 @@ fn detect_embedded_js_stealth_depth(text: &str, depth: u8) -> Option<&'static st
                 }
                 j += 1;
             }
-            inner_opt = Some(joined);
             i += 1;
+            out.push((start_off, joined_ph.clone()));
+            if joined_raw != joined_ph {
+                out.push((start_off, joined_raw));
+            }
+            None
         } else if matches!(&toks[i].kind, TokKind::Str(_) | TokKind::Template(_))
             && !consumed_tpl[i]
             && toks
@@ -478,23 +754,115 @@ fn detect_embedded_js_stealth_depth(text: &str, depth: u8) -> Option<&'static st
             {
                 end += 2;
             }
-            inner_opt = eval_static_str(&toks[i..end], src);
+            let evaluated = eval_static_str(&toks[i..end], src);
             i = end;
+            evaluated
         } else {
-            if !consumed_tpl[i]
+            let single = if !consumed_tpl[i]
                 && let TokKind::Str(s) | TokKind::Template(s) = &toks[i].kind
             {
-                inner_opt = Some(s.clone());
-            }
+                Some(s.clone())
+            } else {
+                None
+            };
             i += 1;
+            single
+        };
+        if let Some(text) = text_opt {
+            out.push((start_off, text));
         }
-        if let Some(sub) = inner_opt {
-            if sub.contains("AutomationControlled") {
-                return Some("AutomationControlled");
+    }
+    out
+}
+
+fn scan_js_string_tokens(rel: &str, lex: &LexedFile, toks: &[JsTok], out: &mut Vec<Violation>) {
+    let mut seen = BTreeSet::new();
+    for (start_off, text) in extract_js_string_tokens(toks, &lex.normalized_source) {
+        let line = lex.line_of_offset(start_off);
+        if text.contains("AutomationControlled") && seen.insert((line, "automation-flag")) {
+            let msg = "forbidden Chromium AutomationControlled stealth switch";
+            push_v(out, R::BotWallsWebStealthScript, rel, line, msg);
+        }
+        if let Some(reason) = detect_embedded_js_stealth(&text)
+            && seen.insert((line, reason))
+        {
+            let msg = format!("forbidden injected stealth/fingerprint script ({reason})");
+            push_v(out, R::BotWallsWebStealthScript, rel, line, msg);
+        }
+    }
+}
+
+fn scan_js_exclude_switches(rel: &str, lex: &LexedFile, toks: &[JsTok], out: &mut Vec<Violation>) {
+    let src = &lex.normalized_source;
+    for i in 1..toks.len() {
+        if toks[i].kind != TokKind::Punct(b':') {
+            continue;
+        }
+        let is_key = matches!(
+            &toks[i - 1].kind,
+            TokKind::Ident(s) | TokKind::Str(s) if s == "excludeSwitches" || s == "ignoreDefaultArgs"
+        ) || (toks[i - 1].kind == TokKind::Punct(b']')
+            && matching_open(toks, i - 1)
+                .and_then(|bo| eval_static_str(&toks[bo + 1..i - 1], src))
+                .is_some_and(|k| k == "excludeSwitches" || k == "ignoreDefaultArgs"));
+        if !is_key {
+            continue;
+        }
+        let (mut j, mut depth) = (i + 1, 0usize);
+        while j < toks.len() {
+            match &toks[j].kind {
+                TokKind::Punct(b'[' | b'{' | b'(') => depth += 1,
+                TokKind::Punct(b']' | b'}' | b')') if depth == 0 => break,
+                TokKind::Punct(b']' | b'}' | b')') => depth -= 1,
+                TokKind::Punct(b',' | b';') if depth == 0 => break,
+                TokKind::Str(s) | TokKind::Template(s) if s.contains("enable-automation") => {
+                    let msg = "forbidden Chromium enable-automation stealth switch suppression";
+                    push_v(
+                        out,
+                        R::BotWallsWebStealthScript,
+                        rel,
+                        lex.line_of_offset(toks[i - 1].offset),
+                        msg,
+                    );
+                    break;
+                }
+                _ => {}
             }
-            if let Some(r) = detect_embedded_js_stealth_depth(&sub, depth + 1) {
-                return Some(r);
-            }
+            j += 1;
+        }
+    }
+}
+
+fn detect_embedded_js_stealth(text: &str) -> Option<&'static str> {
+    detect_embedded_js_stealth_depth(text, 0)
+}
+
+fn detect_embedded_js_stealth_depth(text: &str, depth: u8) -> Option<&'static str> {
+    if depth > 2 {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if !has_tok(
+        &lower,
+        "navigator|webdriver|webgl|canvas|audiobuffer|analysernode|permissions|chrome|defineproperty|defineproperties|unmasked_vendor|unmasked_renderer|screen|globalthis|object|reflect|proxy|__definegetter__|window|automationcontrolled",
+    ) && !lower.contains('+')
+        && !lower.contains('\\')
+        && !lower.contains("${")
+    {
+        return None;
+    }
+    let lex = lex_source(Language::TsJs { is_jsx: false }, text);
+    let toks = tokenize_js(&lex);
+    let src = &lex.normalized_source;
+    if let Some((_, r)) = scan_js_stealth(&toks, src, true).into_iter().next() {
+        return Some(r);
+    }
+    for (_, sub) in extract_js_string_tokens(&toks, src) {
+        if sub.contains("AutomationControlled") {
+            return Some("AutomationControlled");
+        }
+        if let Some(r) = detect_embedded_js_stealth_depth(&sub, depth + 1) {
+            return Some(r);
         }
     }
     None
@@ -516,31 +884,111 @@ fn delete_operand_end(toks: &[JsTok], start: usize) -> usize {
     limit
 }
 
+fn next_decl_comma(toks: &[JsTok], from: usize) -> Option<usize> {
+    let mut d = 0usize;
+    for i in from..toks.len() {
+        if d == 0
+            && i > from
+            && toks[i].nl
+            && !matches!(
+                toks[i].kind,
+                TokKind::Punct(b'=' | b'|' | b'&' | b'.' | b',') | TokKind::Arrow
+            )
+            && !matches!(
+                toks[i - 1].kind,
+                TokKind::Punct(b':' | b'|' | b'&' | b'.' | b',') | TokKind::Arrow
+            )
+        {
+            return None;
+        }
+        match &toks[i].kind {
+            TokKind::Punct(b'(' | b'{' | b'[' | b'<') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']') if d == 0 => return None,
+            TokKind::Punct(b')' | b'}' | b']' | b'>') => d = d.saturating_sub(1),
+            TokKind::Punct(b',') if d == 0 => return Some(i),
+            TokKind::Punct(b';') if d == 0 => return None,
+            TokKind::Ident(s) if d == 0 && (s == "in" || s == "of") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn assignment_lhs_end(toks: &[JsTok], eq: usize) -> Option<usize> {
+    if eq >= 4
+        && toks[eq - 3].end == toks[eq - 2].offset
+        && toks[eq - 2].end == toks[eq - 1].offset
+        && toks[eq - 1].end == toks[eq].offset
+        && matches!(
+            (&toks[eq - 3].kind, &toks[eq - 2].kind, &toks[eq - 1].kind),
+            (
+                TokKind::Punct(b'>'),
+                TokKind::Punct(b'>'),
+                TokKind::Punct(b'>')
+            )
+        )
+    {
+        return Some(eq - 4);
+    }
+    if eq >= 3
+        && toks[eq - 2].end == toks[eq - 1].offset
+        && toks[eq - 1].end == toks[eq].offset
+        && matches!(
+            (&toks[eq - 2].kind, &toks[eq - 1].kind),
+            (TokKind::Punct(b'&'), TokKind::Punct(b'&'))
+                | (TokKind::Punct(b'|'), TokKind::Punct(b'|'))
+                | (TokKind::Punct(b'?'), TokKind::Punct(b'?'))
+                | (TokKind::Punct(b'*'), TokKind::Punct(b'*'))
+                | (TokKind::Punct(b'<'), TokKind::Punct(b'<'))
+                | (TokKind::Punct(b'>'), TokKind::Punct(b'>'))
+        )
+    {
+        return Some(eq - 3);
+    }
+    if eq >= 2
+        && toks[eq - 1].end == toks[eq].offset
+        && matches!(
+            toks[eq - 1].kind,
+            TokKind::Punct(b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^')
+        )
+    {
+        return Some(eq - 2);
+    }
+    if eq > 0 && !matches!(toks[eq - 1].kind, TokKind::Punct(b'=' | b'!' | b'<' | b'>')) {
+        return Some(eq - 1);
+    }
+    None
+}
+
 fn scan_js_stealth(toks: &[JsTok], src: &str, embedded: bool) -> Vec<(usize, &'static str)> {
     let mut aliases: BTreeSet<String> = BTreeSet::from(["navigator".to_string()]);
     for i in 0..toks.len() {
-        if matches!(&toks[i].kind, TokKind::Ident(k) if matches!(k.as_str(), "const" | "let" | "var"))
+        if (i == 0 || !tok_dot(toks, i - 1))
+            && matches!(&toks[i].kind, TokKind::Ident(k) if matches!(k.as_str(), "const" | "let" | "var"))
         {
             let mut cur = i + 1;
             while cur < toks.len() {
-                let Some(TokKind::Ident(name)) = toks.get(cur).map(|t| &t.kind) else {
-                    break;
+                let (name_opt, after_pat) = match &toks[cur].kind {
+                    TokKind::Ident(name) => (Some(name.clone()), cur + 1),
+                    TokKind::Punct(b'{' | b'[') => match matching_close(toks, cur) {
+                        Some(close) => (None, close + 1),
+                        None => break,
+                    },
+                    _ => break,
                 };
-                if toks
-                    .get(cur + 1)
-                    .is_some_and(|t| t.kind == TokKind::Punct(b','))
-                {
-                    cur += 2;
-                    continue;
-                }
-                let Some((rs, re)) = decl_rhs_range(toks, cur + 1) else {
-                    break;
-                };
-                if is_nav_target(&toks[rs..re], &aliases, src) {
-                    aliases.insert(name.clone());
-                }
-                if toks.get(re).is_some_and(|t| t.kind == TokKind::Punct(b',')) {
-                    cur = re + 1;
+                if let Some((rs, re)) = decl_rhs_range(toks, after_pat) {
+                    if let Some(name) = name_opt
+                        && is_nav_target(&toks[rs..re], &aliases, src)
+                    {
+                        aliases.insert(name);
+                    }
+                    if toks.get(re).is_some_and(|t| t.kind == TokKind::Punct(b',')) {
+                        cur = re + 1;
+                    } else {
+                        break;
+                    }
+                } else if let Some(comma) = next_decl_comma(toks, after_pat) {
+                    cur = comma + 1;
                 } else {
                     break;
                 }
@@ -554,6 +1002,13 @@ fn scan_js_stealth(toks: &[JsTok], src: &str, embedded: bool) -> Vec<(usize, &'s
         {
             if let Some((rs, recv, prop)) = i
                 .checked_sub(1)
+                .and_then(|e| {
+                    if toks[e].kind == TokKind::OptChain {
+                        e.checked_sub(1)
+                    } else {
+                        Some(e)
+                    }
+                })
                 .and_then(|e| extract_member_lhs(toks, e, src))
                 && prop == "__defineGetter__"
                 && is_nav_target(recv, &aliases, src)
@@ -613,8 +1068,8 @@ fn scan_js_stealth(toks: &[JsTok], src: &str, embedded: bool) -> Vec<(usize, &'s
                 toks.get(i + 1).map(|t| &t.kind),
                 Some(TokKind::Punct(b'=') | TokKind::Arrow)
             )
-            && !matches!(toks[i - 1].kind, TokKind::Punct(b'=' | b'!' | b'<' | b'>'))
-            && let Some((ls, recv, prop)) = extract_member_lhs(toks, i - 1, src)
+            && let Some(lhs_end) = assignment_lhs_end(toks, i)
+            && let Some((ls, recv, prop)) = extract_member_lhs(toks, lhs_end, src)
         {
             if (prop == "webdriver" || prop == "__proto__") && is_nav_target(recv, &aliases, src) {
                 hits.push((toks[ls].offset, "navigator.webdriver assignment"));
@@ -625,7 +1080,8 @@ fn scan_js_stealth(toks: &[JsTok], src: &str, embedded: bool) -> Vec<(usize, &'s
         if is_ident_tok(Some(&toks[i]), "delete") {
             let end = delete_operand_end(toks, i + 1);
             if end > i + 1
-                && let Some((_, recv, prop)) = extract_member_lhs(toks, end - 1, src)
+                && let Some((start, recv, prop)) = extract_member_lhs(toks, end - 1, src)
+                && start == i + 1
                 && prop == "webdriver"
                 && is_nav_target(recv, &aliases, src)
             {
@@ -650,15 +1106,24 @@ fn is_nav_target(slice: &[JsTok], aliases: &BTreeSet<String>, src: &str) -> bool
     }
     if s.len() >= 5
         && is_ident_tok(s.first(), "Object")
-        && s[1].kind == TokKind::Punct(b'.')
+        && matches!(s[1].kind, TokKind::Punct(b'.') | TokKind::OptChain)
         && is_ident_tok(s.get(2), "getPrototypeOf")
-        && s[3].kind == TokKind::Punct(b'(')
-        && matching_close(s, 3) == Some(s.len() - 1)
+        && let Some(o) = if s[3].kind == TokKind::Punct(b'(') {
+            Some(3)
+        } else if s[3].kind == TokKind::OptChain
+            && s.get(4).is_some_and(|t| t.kind == TokKind::Punct(b'('))
+        {
+            Some(4)
+        } else {
+            None
+        }
+        && matching_close(s, o) == Some(s.len() - 1)
     {
-        return is_nav_target(&s[4..s.len() - 1], aliases, src);
+        return is_nav_target(&s[o + 1..s.len() - 1], aliases, src);
     }
     if !s.is_empty()
-        && let Some((_, recv, prop)) = extract_member_lhs(s, s.len() - 1, src)
+        && let Some((start, recv, prop)) = extract_member_lhs(s, s.len() - 1, src)
+        && start == 0
     {
         return prop == "navigator"
             || (prop == "prototype" && recv.len() == 1 && is_ident_tok(recv.first(), "Navigator"))
@@ -686,7 +1151,8 @@ fn is_fp_member(recv: &[JsTok], prop: &str, aliases: &BTreeSet<String>, src: &st
     }
     if prop == "query"
         && !r.is_empty()
-        && let Some((_, parent, pp)) = extract_member_lhs(r, r.len() - 1, src)
+        && let Some((start, parent, pp)) = extract_member_lhs(r, r.len() - 1, src)
+        && start == 0
         && pp == "permissions"
         && is_nav_target(parent, aliases, src)
     {
@@ -714,22 +1180,27 @@ fn extract_obj_prop_before(
     open: usize,
     src: &str,
 ) -> Option<(usize, String, String)> {
-    if open < 3 {
+    let end = if open > 0 && toks[open - 1].kind == TokKind::OptChain {
+        open - 1
+    } else {
+        open
+    };
+    if end < 3 {
         return None;
     }
-    let (prop, oi) = if toks[open - 1].kind == TokKind::Punct(b']') {
-        let bo = matching_open(toks, open - 1)?;
-        (
-            eval_static_str(&toks[bo + 1..open - 1], src)?,
-            bo.checked_sub(1)?,
-        )
-    } else if let TokKind::Ident(p) = &toks[open - 1].kind
-        && matches!(
-            toks[open - 2].kind,
-            TokKind::Punct(b'.') | TokKind::OptChain
-        )
+    let (prop, oi) = if toks[end - 1].kind == TokKind::Punct(b']') {
+        let bo = matching_open(toks, end - 1)?;
+        let before = bo.checked_sub(1)?;
+        let oi = if toks[before].kind == TokKind::OptChain {
+            before.checked_sub(1)?
+        } else {
+            before
+        };
+        (eval_static_str(&toks[bo + 1..end - 1], src)?, oi)
+    } else if let TokKind::Ident(p) = &toks[end - 1].kind
+        && matches!(toks[end - 2].kind, TokKind::Punct(b'.') | TokKind::OptChain)
     {
-        (p.clone(), open - 3)
+        (p.clone(), end - 3)
     } else {
         return None;
     };
@@ -744,12 +1215,33 @@ fn extract_member_lhs<'a>(
     end: usize,
     src: &str,
 ) -> Option<(usize, &'a [JsTok], String)> {
+    if toks.get(end)?.kind == TokKind::Punct(b')') {
+        let open = matching_open(toks, end)?;
+        let callable_before = open > 0
+            && match &toks[open - 1].kind {
+                TokKind::Punct(b')' | b']' | b'>') | TokKind::OptChain => true,
+                TokKind::Ident(id) => !matches!(
+                    id.as_str(),
+                    "return" | "throw" | "yield" | "await" | "typeof" | "void" | "delete" | "case"
+                ),
+                _ => false,
+            };
+        if callable_before || end <= open + 1 {
+            return None;
+        }
+        let (sub_start, recv, prop) =
+            extract_member_lhs(&toks[open + 1..end], end - open - 2, src)?;
+        return (sub_start == 0).then_some((open, recv, prop));
+    }
     let (prop, re) = if toks.get(end)?.kind == TokKind::Punct(b']') {
         let bo = matching_open(toks, end)?;
-        (
-            eval_static_str(&toks[bo + 1..end], src)?,
-            bo.checked_sub(1)?,
-        )
+        let before = bo.checked_sub(1)?;
+        let re = if toks[before].kind == TokKind::OptChain {
+            before.checked_sub(1)?
+        } else {
+            before
+        };
+        (eval_static_str(&toks[bo + 1..end], src)?, re)
     } else if let TokKind::Ident(p) = &toks.get(end)?.kind
         && end >= 2
         && matches!(toks[end - 1].kind, TokKind::Punct(b'.') | TokKind::OptChain)
@@ -766,6 +1258,9 @@ fn member_start(toks: &[JsTok], mut idx: usize) -> Option<usize> {
     loop {
         if matches!(toks[idx].kind, TokKind::Punct(b')' | b']')) {
             idx = matching_open(toks, idx)?;
+            if idx > 0 && toks[idx - 1].kind == TokKind::OptChain {
+                idx -= 1;
+            }
             if idx > 0
                 && matches!(
                     toks[idx - 1].kind,
@@ -850,6 +1345,11 @@ fn scan_file_with_rules(
     let Some(name) = Path::new(rel).file_name().and_then(|n| n.to_str()) else {
         return;
     };
+    let src_skip = if check_skip_dirs {
+        SRC_SKIP_DIRS
+    } else {
+        TEST_ONLY_DIRS
+    };
     match name {
         "Cargo.toml" if rules.is_enabled(R::BotWallsCargoDeps) => {
             if !check_skip_dirs || !has_skipped_dir(rel, MANIFEST_SKIP_DIRS) {
@@ -861,21 +1361,58 @@ fn scan_file_with_rules(
                 scan_cargo_lock_for_bot_walls(content, rel, out);
             }
         }
+        "package.json" if rules.is_enabled(R::BotWallsWebDeps) => {
+            if !has_skipped_dir(rel, src_skip) {
+                scan_package_json_for_bot_walls(content, rel, out);
+            }
+        }
+        "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock"
+            if rules.is_enabled(R::BotWallsWebDeps) =>
+        {
+            if !has_skipped_dir(rel, src_skip) {
+                scan_web_lockfile_for_bot_walls(content, rel, out);
+            }
+        }
         _ if rel.ends_with(".rs")
             && rules.is_enabled(R::BotWallsRustCdpInjection)
-            && !has_skipped_dir(
-                rel,
-                if check_skip_dirs {
-                    SRC_SKIP_DIRS
-                } else {
-                    TEST_ONLY_DIRS
-                },
-            ) =>
+            && !has_skipped_dir(rel, src_skip) =>
         {
             scan_rust_source_for_bot_walls(content, rel, out);
         }
+        _ if matches!(Language::from_path(rel), Some(Language::TsJs { .. }))
+            && (rules.is_enabled(R::BotWallsWebDeps)
+                || rules.is_enabled(R::BotWallsWebStealthScript))
+            && !has_skipped_dir(rel, src_skip) =>
+        {
+            scan_js_source_for_bot_walls(content, rel, rules, out);
+        }
         _ => {}
     }
+}
+
+fn walk_matching_sub(
+    repo_root: &Path,
+    sub: &str,
+    skip_dirs: &[&str],
+    staged_only: bool,
+    staged: &BTreeSet<String>,
+    rules: &RepoGuardRules,
+    out: &mut Vec<Violation>,
+) -> Result<(), String> {
+    let dir = repo_root.join(sub);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    walk_dir_skipping(&dir, repo_root, skip_dirs, &mut found)?;
+    for (full, rel) in found {
+        if (!staged_only || staged.contains(&rel))
+            && let Some(s) = read_source_lossy(&full)?
+        {
+            scan_file_with_rules(&rel, &s, rules, false, out);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn scan_bot_walls_in_repo(
@@ -897,21 +1434,225 @@ pub(crate) fn scan_bot_walls_in_repo(
         }
     }
     if rules.is_enabled(R::BotWallsCargoDeps) || rules.is_enabled(R::BotWallsRustCdpInjection) {
+        let rust_rules = rules
+            .clone()
+            .without(R::BotWallsWebDeps)
+            .without(R::BotWallsWebStealthScript);
         for sub in ["crates", "server-rs", "experiments", "design", "tools"] {
-            let dir = repo_root.join(sub);
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut found = Vec::new();
-            walk_dir_skipping(&dir, repo_root, MANIFEST_SKIP_DIRS, &mut found)?;
-            for (full, rel) in found {
-                if (!staged_only || staged.contains(&rel))
-                    && let Some(s) = read_source_lossy(&full)?
-                {
-                    scan_file_with_rules(&rel, &s, rules, false, out);
-                }
-            }
+            walk_matching_sub(
+                repo_root,
+                sub,
+                MANIFEST_SKIP_DIRS,
+                staged_only,
+                staged,
+                &rust_rules,
+                out,
+            )?;
+        }
+    }
+    if rules.is_enabled(R::BotWallsWebDeps) || rules.is_enabled(R::BotWallsWebStealthScript) {
+        let web_rules = rules
+            .clone()
+            .without(R::BotWallsCargoDeps)
+            .without(R::BotWallsRustCdpInjection);
+        for sub in ["app", "extensions", "tools"] {
+            walk_matching_sub(
+                repo_root,
+                sub,
+                SRC_SKIP_DIRS,
+                staged_only,
+                staged,
+                &web_rules,
+                out,
+            )?;
         }
     }
     Ok(())
+}
+
+enum JsonVal {
+    Prim,
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        match self {
+            JsonVal::Obj(es) => es.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+fn parse_json(input: &str) -> Result<JsonVal, String> {
+    let mut p = JsonParser {
+        b: input.as_bytes(),
+        i: 0,
+    };
+    let v = p.val()?;
+    p.ws();
+    (p.i == p.b.len())
+        .then_some(v)
+        .ok_or_else(|| format!("trailing bytes at {}", p.i))
+}
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn val(&mut self) -> Result<JsonVal, String> {
+        self.ws();
+        match *self.b.get(self.i).ok_or("unexpected EOF")? {
+            b'"' => self.str().map(JsonVal::Str),
+            b'{' => self
+                .seq(b'}', |p| {
+                    p.ws();
+                    let k = p.str()?;
+                    p.ws();
+                    if p.b.get(p.i) != Some(&b':') {
+                        return Err("expected ':'".into());
+                    }
+                    p.i += 1;
+                    Ok((k, p.val()?))
+                })
+                .map(JsonVal::Obj),
+            b'[' => self.seq(b']', Self::val).map(JsonVal::Arr),
+            b't' => self.lit(b"true"),
+            b'f' => self.lit(b"false"),
+            b'n' => self.lit(b"null"),
+            b'-' | b'0'..=b'9' => self.num(),
+            _ => Err(format!("unexpected byte at {}", self.i)),
+        }
+    }
+
+    fn lit(&mut self, kw: &[u8]) -> Result<JsonVal, String> {
+        self.b[self.i..]
+            .starts_with(kw)
+            .then(|| {
+                self.i += kw.len();
+                JsonVal::Prim
+            })
+            .ok_or_else(|| "invalid literal".into())
+    }
+
+    fn digits(&mut self) -> bool {
+        let s = self.i;
+        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+            self.i += 1;
+        }
+        self.i > s
+    }
+
+    fn num(&mut self) -> Result<JsonVal, String> {
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+        }
+        if !self.digits() {
+            return Err("invalid number".into());
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if !self.digits() {
+                return Err("invalid fraction".into());
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !self.digits() {
+                return Err("invalid exponent".into());
+            }
+        }
+        Ok(JsonVal::Prim)
+    }
+
+    fn str(&mut self) -> Result<String, String> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return Err("expected string".into());
+        }
+        self.i += 1;
+        let mut out = String::new();
+        while self.i < self.b.len() {
+            let byte = self.b[self.i];
+            if byte == b'"' {
+                self.i += 1;
+                return Ok(out);
+            }
+            if byte == b'\\' {
+                self.i += 1;
+                let esc = *self.b.get(self.i).ok_or("unterminated escape")?;
+                self.i += 1;
+                match esc {
+                    b'"' | b'\\' | b'/' => out.push(esc as char),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let h =
+                            std::str::from_utf8(self.b.get(self.i..self.i + 4).ok_or("short \\u")?)
+                                .map_err(|_| "bad \\u")?;
+                        self.i += 4;
+                        if let Some(c) =
+                            char::from_u32(u32::from_str_radix(h, 16).map_err(|_| "bad \\u")?)
+                        {
+                            out.push(c);
+                        }
+                    }
+                    _ => return Err("invalid escape".into()),
+                }
+                continue;
+            }
+            if byte < 0x20 {
+                return Err("unescaped control char".into());
+            }
+            let ch = std::str::from_utf8(&self.b[self.i..])
+                .map_err(|_| "invalid UTF-8")?
+                .chars()
+                .next()
+                .ok_or("EOF")?;
+            out.push(ch);
+            self.i += ch.len_utf8();
+        }
+        Err("unterminated string".into())
+    }
+
+    fn seq<T>(
+        &mut self,
+        close: u8,
+        mut item: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        self.i += 1;
+        self.ws();
+        let mut out = Vec::new();
+        if self.b.get(self.i) == Some(&close) {
+            self.i += 1;
+            return Ok(out);
+        }
+        loop {
+            out.push(item(self)?);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(&c) if c == close => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                _ => return Err("expected ',' or closing delimiter".into()),
+            }
+        }
+    }
 }

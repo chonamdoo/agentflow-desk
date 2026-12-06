@@ -731,15 +731,30 @@ fn handle_studio_subroute(
     None
 }
 
-async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+async fn run_git_with_optional_locks(
+    workdir: &Path,
+    args: &[&str],
+    disable_optional_locks: bool,
+) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    if disable_optional_locks {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     cmd.args(args)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .output()
         .await
         .map_err(|e| format!("Failed to spawn git: {e}"))
+}
+
+async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    run_git_with_optional_locks(workdir, args, false).await
+}
+
+async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    run_git_with_optional_locks(workdir, args, true).await
 }
 
 fn is_safe_git_ref(raw: &str) -> bool {
@@ -951,7 +966,7 @@ async fn append_untracked_files_to_diff(
     files: &mut Vec<Value>,
     track_policy_truncation: bool,
 ) -> bool {
-    let Ok(out) = run_git(
+    let Ok(out) = run_git_readonly(
         workdir,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
@@ -1184,7 +1199,7 @@ async fn handle_workbench(
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
-    let workdir =
+    let raw_workdir =
         match crate::session_runner::resolve_effective_session_cwd(ctx.db, ctx.data_dir, &session)
             .await
         {
@@ -1192,14 +1207,22 @@ async fn handle_workbench(
             Err((code, msg)) => return Some(ctx.err(StatusCode::NOT_FOUND, code, &msg)),
         };
 
-    if !workdir.is_dir() {
+    let canonical_workdir = if raw_workdir.is_dir() {
+        tokio::fs::canonicalize(&raw_workdir)
+            .await
+            .ok()
+            .filter(|dir| dir.is_dir())
+    } else {
+        None
+    };
+    let Some(workdir) = canonical_workdir else {
         return Some(ctx.err(
             StatusCode::NOT_FOUND,
             "workdir_not_found",
             "Session working directory does not exist",
         ));
-    }
-    match run_git(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
+    };
+    match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
         Ok(out) if out.status.success() => {}
         _ => {
             return Some(ctx.err(
@@ -1212,7 +1235,7 @@ async fn handle_workbench(
 
     match (method, sub) {
         (&Method::GET, "git/status") => {
-            let out = match run_git(&workdir, &["status", "--porcelain=v1", "-b"]).await {
+            let out = match run_git_readonly(&workdir, &["status", "--porcelain=v1", "-b"]).await {
                 Ok(o) if o.status.success() => o,
                 Ok(o) => {
                     return Some(ctx.err(
@@ -1264,14 +1287,14 @@ async fn handle_workbench(
                 ));
             }
             let has_head = matches!(
-                run_git(&workdir, &["rev-parse", "--verify", "HEAD"]).await,
+                run_git_readonly(&workdir, &["rev-parse", "--verify", "HEAD"]).await,
                 Ok(o) if o.status.success()
             );
             let include_untracked = from_ref.is_none();
             let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
             let diff_out = match target_ref.as_deref() {
-                Some(r) => run_git(&workdir, &["diff", "--patch", "--no-color", r]).await,
-                None => run_git(&workdir, &["diff", "--patch", "--no-color"]).await,
+                Some(r) => run_git_readonly(&workdir, &["diff", "--patch", "--no-color", r]).await,
+                None => run_git_readonly(&workdir, &["diff", "--patch", "--no-color"]).await,
             };
             let mut diff_text = match diff_out {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -1291,8 +1314,8 @@ async fn handle_workbench(
                 }
             };
             let stat_out = match target_ref.as_deref() {
-                Some(r) => run_git(&workdir, &["diff", "--numstat", r]).await,
-                None => run_git(&workdir, &["diff", "--numstat"]).await,
+                Some(r) => run_git_readonly(&workdir, &["diff", "--numstat", r]).await,
+                None => run_git_readonly(&workdir, &["diff", "--numstat"]).await,
             };
             let mut files = stat_out
                 .ok()
@@ -1350,42 +1373,136 @@ async fn handle_workbench(
                 ctx.skip_csp,
             ))
         }
-        (&Method::POST, "git/commit") => {
-            let body = match ctx.parse_json() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let Some(message) = body
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Commit message is required",
-                ));
-            };
-            let paths: Vec<String> = body
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for p in &paths {
-                if !is_safe_repo_rel_path(p) {
-                    return Some(ctx.err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        "Invalid repository path",
-                    ));
-                }
-            }
+        (&Method::POST, "git/commit") => Some(workbench_git_commit(ctx, &workdir).await),
+        (&Method::POST, "git/push") => Some(workbench_git_push(ctx, &workdir).await),
+        _ => None,
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn run_with_workspace_write_lease<T, F, Fut>(
+    ctx: &Batch3Context<'_>,
+    workdir: &Path,
+    err_code: &'static str,
+    action: F,
+) -> Result<T, Response<Full<Bytes>>>
+where
+    T: Send + 'static,
+    F: FnOnce(PathBuf) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let mut shutdown_rx = ctx.state.subscribe_shutdown();
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(ctx.err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "Desk server is shutting down",
+        ));
+    }
+    let (mut cancel_rx, _bridge_guard) = match shutdown_rx.take() {
+        Some(mut rx) => {
+            let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = rx.wait_for(|stopping| *stopping).await;
+                let _ = tx.send(());
+            });
+            (Some(rx_oneshot), AbortOnDrop(Some(handle)))
+        }
+        None => (None, AbortOnDrop(None)),
+    };
+    let timeout = ctx.state.workspace_write_lease_timeout();
+    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+        workdir,
+        cancel_rx.as_mut(),
+        timeout,
+        || {},
+    )
+    .await
+    {
+        crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
+        crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+            return Err(ctx.err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Desk server is shutting down",
+            ));
+        }
+        crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+            return Err(ctx.err(
+                StatusCode::CONFLICT,
+                "workspace_lease_timeout",
+                "작업 폴더 사용 대기 시간이 초과되었습니다.",
+            ));
+        }
+    };
+    drop(_bridge_guard);
+    let owned_workdir = workdir.to_path_buf();
+    let join_handle = tokio::spawn(async move {
+        let _lease = lease;
+        action(owned_workdir).await
+    });
+    join_handle.await.map_err(|err| {
+        ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code,
+            &format!("Git task failed: {err}"),
+        )
+    })
+}
+
+async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(message) = body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Commit message is required",
+        );
+    };
+    let paths: Vec<String> = body
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for p in &paths {
+        if !is_safe_repo_rel_path(p) {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Invalid repository path",
+            );
+        }
+    }
+    let stage_all = body.get("stageAll").and_then(Value::as_bool) != Some(false);
+
+    let outcome = run_with_workspace_write_lease(
+        ctx,
+        workdir,
+        "git_commit_failed",
+        move |workdir| async move {
             if !paths.is_empty() {
                 let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
                 add_args.push("add");
@@ -1396,40 +1513,32 @@ async fn handle_workbench(
                 match run_git(&workdir, &add_args).await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
-                        return Some(ctx.err(
+                        return Err((
                             StatusCode::CONFLICT,
                             "git_commit_failed",
-                            &String::from_utf8_lossy(&o.stderr),
+                            String::from_utf8_lossy(&o.stderr).into_owned(),
                         ));
                     }
                     Err(msg) => {
-                        return Some(ctx.err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "git_commit_failed",
-                            &msg,
-                        ));
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
                     }
                 }
-            } else if body.get("stageAll").and_then(Value::as_bool) != Some(false) {
+            } else if stage_all {
                 match run_git(&workdir, &["add", "-A"]).await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
-                        return Some(ctx.err(
+                        return Err((
                             StatusCode::CONFLICT,
                             "git_commit_failed",
-                            &String::from_utf8_lossy(&o.stderr),
+                            String::from_utf8_lossy(&o.stderr).into_owned(),
                         ));
                     }
                     Err(msg) => {
-                        return Some(ctx.err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "git_commit_failed",
-                            &msg,
-                        ));
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
                     }
                 }
             }
-            match run_git(&workdir, &["commit", "-m", message]).await {
+            match run_git(&workdir, &["commit", "-m", &message]).await {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => {
                     let msg = String::from_utf8_lossy(&o.stderr);
@@ -1438,14 +1547,10 @@ async fn handle_workbench(
                     } else {
                         msg.into_owned()
                     };
-                    return Some(ctx.err(StatusCode::CONFLICT, "git_commit_failed", &detail));
+                    return Err((StatusCode::CONFLICT, "git_commit_failed", detail));
                 }
                 Err(msg) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "git_commit_failed",
-                        &msg,
-                    ));
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
                 }
             }
             let sha = run_git(&workdir, &["rev-parse", "HEAD"])
@@ -1454,75 +1559,90 @@ async fn handle_workbench(
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_default();
-            Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "sha": sha, "commitSha": sha, "message": message }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ))
-        }
-        (&Method::POST, "git/push") => {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let remote = body
-                .get("remote")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("origin");
-            if !is_safe_git_ref(remote) {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_git_ref",
-                    "Invalid remote name",
-                ));
-            }
-            let branch = body
-                .get("branch")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(b) = branch
-                && !is_safe_git_ref(b)
-            {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_git_ref",
-                    "Invalid branch name",
-                ));
-            }
-            let force_with_lease = body
-                .get("forceWithLease")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut args = vec!["push"];
-            if force_with_lease {
-                args.push("--force-with-lease");
-            }
-            args.push(remote);
-            if let Some(b) = branch {
-                args.push(b);
-            }
-            match run_git(&workdir, &args).await {
-                Ok(o) if o.status.success() => Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "remote": remote, "branch": branch }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )),
-                Ok(o) => Some(ctx.err(
+            Ok(json!({ "ok": true, "sha": sha, "commitSha": sha, "message": message }))
+        },
+    )
+    .await;
+
+    match outcome {
+        Ok(Ok(payload)) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
+        Err(resp) => resp,
+    }
+}
+
+async fn workbench_git_push(ctx: &Batch3Context<'_>, workdir: &Path) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let remote = body
+        .get("remote")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("origin")
+        .to_string();
+    if !is_safe_git_ref(&remote) {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_git_ref",
+            "Invalid remote name",
+        );
+    }
+    let branch = body
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref b) = branch
+        && !is_safe_git_ref(b)
+    {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_git_ref",
+            "Invalid branch name",
+        );
+    }
+    let force_with_lease = body
+        .get("forceWithLease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut args = vec!["push".to_string()];
+    if force_with_lease {
+        args.push("--force-with-lease".to_string());
+    }
+    args.push(remote.clone());
+    if let Some(ref b) = branch {
+        args.push(b.clone());
+    }
+
+    let outcome = run_with_workspace_write_lease(
+        ctx,
+        workdir,
+        "git_push_failed",
+        move |workdir| async move {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            match run_git(&workdir, &arg_refs).await {
+                Ok(o) if o.status.success() => {
+                    Ok(json!({ "ok": true, "remote": remote, "branch": branch }))
+                }
+                Ok(o) => Err((
                     StatusCode::BAD_GATEWAY,
                     "git_push_failed",
-                    &String::from_utf8_lossy(&o.stderr),
+                    String::from_utf8_lossy(&o.stderr).into_owned(),
                 )),
-                Err(msg) => {
-                    Some(ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", &msg))
-                }
+                Err(msg) => Err((StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", msg)),
             }
-        }
-        _ => None,
+        },
+    )
+    .await;
+
+    match outcome {
+        Ok(Ok(payload)) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
+        Err(resp) => resp,
     }
 }
 
