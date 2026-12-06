@@ -24,6 +24,8 @@ use crate::theme::{
 
 actions!(desk_new_session, [NewSessionPaste]);
 
+pub const NEW_SESSION_SUBTITLE_KO: &str = "선택한 프로젝트 작업 폴더에서 새 대화를 시작합니다.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectOption {
     pub id: String,
@@ -37,7 +39,6 @@ pub struct NewSessionSubmit {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account_id: Option<String>,
-    pub create_worktree: bool,
     pub text: String,
 }
 
@@ -56,7 +57,6 @@ pub struct NewSessionState {
     pub selected_effort: Option<String>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub selected_account_id: Option<String>,
-    pub create_worktree: bool,
     pub composer: ComposerBuffer,
     pub submitting: bool,
     pub error_message: Option<String>,
@@ -87,7 +87,10 @@ impl NewSessionState {
             self.selected_effort = None;
         }
         if let Some(aid) = &self.selected_account_id
-            && !self.accounts_for_selected_provider().iter().any(|a| &a.account.id == aid)
+            && !self
+                .accounts_for_selected_provider()
+                .iter()
+                .any(|a| &a.account.id == aid)
         {
             self.selected_account_id = None;
         }
@@ -166,8 +169,7 @@ impl NewSessionState {
         let normalized = if self.picker_providers.is_empty() {
             selection
         } else {
-            normalize_selection(&self.picker_providers, &selection, true, true)
-                .unwrap_or(selection)
+            normalize_selection(&self.picker_providers, &selection, true, true).unwrap_or(selection)
         };
         let provider_changed =
             self.selected_provider_id.as_deref() != Some(normalized.provider.as_str());
@@ -241,7 +243,10 @@ impl NewSessionState {
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
         if let Some(aid) = &self.selected_account_id
-            && !self.accounts_for_selected_provider().iter().any(|a| &a.account.id == aid)
+            && !self
+                .accounts_for_selected_provider()
+                .iter()
+                .any(|a| &a.account.id == aid)
         {
             self.selected_account_id = None;
         }
@@ -313,7 +318,6 @@ impl NewSessionState {
             model: self.selected_model_id.clone(),
             effort: self.selected_effort.clone(),
             account_id: self.selected_account_id.clone(),
-            create_worktree: self.create_worktree,
             text,
         })
     }
@@ -647,9 +651,11 @@ impl EntityInputHandler for NewSessionModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state
-            .composer
-            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        self.state.composer.replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range,
+        );
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -952,7 +958,7 @@ impl Render for NewSessionModal {
                 div()
                     .text_xs()
                     .text_color(rgb(palette.fg3))
-                    .child("선택한 프로젝트 작업 폴더에서 새 대화를 시작합니다."),
+                    .child(NEW_SESSION_SUBTITLE_KO),
             )
             .child(
                 div()
@@ -992,11 +998,8 @@ impl Render for NewSessionModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.cycle_provider();
                                 if this.model_picker_open {
-                                    this.model_picker_tab_provider = this
-                                        .state
-                                        .selected_provider_id
-                                        .clone()
-                                        .or_else(|| {
+                                    this.model_picker_tab_provider =
+                                        this.state.selected_provider_id.clone().or_else(|| {
                                             this.state
                                                 .picker_providers
                                                 .first()
@@ -1150,7 +1153,11 @@ impl Render for NewSessionModal {
 
         if self.model_picker_open
             && !self.state.picker_providers.is_empty()
-            && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
+            && let Some(bounds) = self
+                .model_picker_trigger_bounds
+                .lock()
+                .ok()
+                .and_then(|g| *g)
         {
             card = card.child(render_model_picker_anchored_overlay(
                 bounds,
@@ -1185,7 +1192,6 @@ mod tests {
 
         state.cycle_project();
         state.cycle_provider();
-        state.create_worktree = true;
 
         state
             .composer
@@ -1200,7 +1206,6 @@ mod tests {
         let sub = state.build_submit().expect("submit payload");
         assert_eq!(sub.project_id.as_deref(), Some("p2"));
         assert_eq!(sub.provider.as_deref(), Some("claude"));
-        assert!(sub.create_worktree);
         assert_eq!(sub.text, "하\n테스트");
         assert_eq!(state.composer.text(), "하\n테스트");
         state.sync_options(
@@ -1402,5 +1407,14 @@ mod tests {
         assert_eq!(state.selected_provider_label(), "auto");
         assert_eq!(state.selected_model_id, None);
         assert_eq!(state.selected_effort, None);
+    }
+
+    #[test]
+    fn new_session_modal_copy_does_not_claim_worktree_creation() {
+        assert_eq!(
+            NEW_SESSION_SUBTITLE_KO,
+            "선택한 프로젝트 작업 폴더에서 새 대화를 시작합니다."
+        );
+        assert!(!NEW_SESSION_SUBTITLE_KO.contains("워크트리"));
     }
 }
