@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use af_desk_db::bot_policy::{ActionAmount, ActionClass, ActionTarget, TargetKind, ToolRoute};
+use af_desk_db::bot_policy::{
+    ActionAmount, ActionClass, ActionTarget, DecisionEffect, TargetKind, ToolRoute,
+};
 use af_desk_db::bot_skill_health::{
     DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS, MIN_HEALTH_WINDOW_DAYS,
 };
@@ -921,6 +923,7 @@ fn delegation_outcome_to_http_payload(outcome: AfDelegationOutcome) -> Value {
             project_path: _,
             branch,
             worktree,
+            tainted,
             prefill,
         } => json!({
             "ok": true,
@@ -933,23 +936,297 @@ fn delegation_outcome_to_http_payload(outcome: AfDelegationOutcome) -> Value {
             "projectName": project_name,
             "branch": branch,
             "worktree": worktree,
+            "taint": i64::from(tainted),
+            "tainted": tainted,
             "targetSurface": "af_run",
             "prefill": prefill,
         }),
         AfDelegationOutcome::FallbackPrefill {
             fallback_reason_code,
             reason,
+            tainted,
             prefill,
         } => json!({
             "ok": true,
             "delegated": false,
             "reason": reason,
             "fallbackReasonCode": fallback_reason_code,
+            "taint": i64::from(tainted),
+            "tainted": tainted,
             "requiresHumanConfirmation": true,
             "targetSurface": "session_start",
             "prefill": prefill,
         }),
     }
+}
+
+async fn handle_room_delegate_af(
+    room_id: &str,
+    body: &Value,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let rid_lookup = room_id.to_string();
+    let (room, room_tainted) = match run_db(ctx.db, move |db| {
+        let r = db.get_p4_room(&rid_lookup)?;
+        let tainted =
+            r["taint"].as_i64().unwrap_or(0) != 0 || db.is_p4_room_tainted(&rid_lookup)?;
+        Ok((r, tainted))
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if room["state"].as_str() == Some("ARCHIVED") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "room_archived",
+            "Cannot delegate af run from an archived room",
+        );
+    }
+    let task_raw = body
+        .get("task")
+        .or_else(|| body.get("prompt"))
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(task_str) = task_raw else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "task is required for af delegation",
+        );
+    };
+
+    let members: Vec<String> = room["members"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let requested_bot_id = match body.get("botId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_bot_id",
+                    "botId must be a non-empty string",
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_bot_id",
+                "botId must be a non-empty string",
+            );
+        }
+    };
+
+    let resolved_member_id = if let Some(req_bid) = requested_bot_id {
+        if !members.iter().any(|m| m == &req_bid) {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                "bot_not_room_member",
+                &format!("Bot {req_bid} is not an invited member of room {room_id}"),
+            );
+        }
+        req_bid
+    } else if let Some(first_member) = members.first() {
+        first_member.clone()
+    } else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "bot_id_required",
+            "Room has no invited member bots for af delegation",
+        );
+    };
+
+    let requested_project_id = body
+        .get("projectId")
+        .or_else(|| body.get("project"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let resolved_project = if let Some(pid) = requested_project_id {
+        match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+            Ok(project) => Some(project),
+            Err(err) => return db_error_response(err, &b1),
+        }
+    } else {
+        None
+    };
+
+    let repo_target = resolved_project
+        .as_ref()
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| format!("room:{room_id}"));
+    let bid_for_policy = resolved_member_id.clone();
+    let repo_for_policy = repo_target.clone();
+    let policy_check = run_db(ctx.db, move |db| {
+        let bot = db.get_bot(&bid_for_policy)?;
+        let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bid_for_policy).to_string();
+        let state = bot["state"].as_str().unwrap_or("active").to_string();
+        let decision = db.evaluate_af_delegation_policy(
+            &canonical_bot_id,
+            &repo_for_policy,
+            room_tainted,
+            None,
+        )?;
+        Ok((canonical_bot_id, state, decision))
+    })
+    .await;
+    let (canonical_bot_id, bot_state, decision) = match policy_check {
+        Ok(res) => res,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    if !members.iter().any(|m| m == &canonical_bot_id) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "bot_not_room_member",
+            &format!("Bot {canonical_bot_id} is not an invited member of room {room_id}"),
+        );
+    }
+    if bot_state != "active" {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "bot_not_active",
+            &format!("Bot {canonical_bot_id} is not active (state={bot_state})"),
+        );
+    }
+    if decision.effect == DecisionEffect::Deny {
+        return match decision.reason_code.as_str() {
+            "bot_paused" | "bot_archived" => ctx.err(
+                StatusCode::CONFLICT,
+                "bot_not_active",
+                &format!(
+                    "Bot {canonical_bot_id} is not active ({})",
+                    decision.reason_code
+                ),
+            ),
+            "estop_active" => ctx.err(
+                StatusCode::CONFLICT,
+                "estop_active",
+                "Emergency stop is active",
+            ),
+            _ => ctx.err(
+                StatusCode::FORBIDDEN,
+                "af_delegate_denied",
+                &format!("af delegation denied by policy ({})", decision.reason_code),
+            ),
+        };
+    }
+
+    if room_tainted && decision.effect == DecisionEffect::Ask {
+        let owner_confirmed = body.get("ownerConfirmed").and_then(Value::as_bool) == Some(true)
+            || body.get("confirmedHuman").and_then(Value::as_bool) == Some(true);
+        if !owner_confirmed {
+            return json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": "tainted_room_confirmation_required",
+                        "message": "Explicit owner confirmation (ownerConfirmed: true) is required to delegate from a tainted room",
+                        "reason": decision.reason_code,
+                    },
+                    "taint": 1,
+                    "tainted": true,
+                    "requiresOwnerConfirmation": true,
+                    "policyDecision": {
+                        "effect": "ask",
+                        "reasonCode": decision.reason_code,
+                        "effectiveClass": decision.effective_class.as_str(),
+                    }
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        if !crate::triangulation::is_triangulation_owner_actor(ctx.actor) {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                "owner_confirmation_forbidden",
+                "Only the room owner may confirm tainted room delegation",
+            );
+        }
+    }
+
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_card_artifact_text)
+        .unwrap_or_else(|| {
+            room["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("room-delegation")
+                .to_string()
+        });
+    let slug = safe_artifact_slug(&title, "room-delegation");
+    let branch_name = safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
+    let outcome = start_af_delegation(
+        ctx.db,
+        ctx.realtime,
+        ctx.data_dir,
+        AfDelegationParams {
+            origin: DelegationOrigin::Room {
+                room_id: room_id.to_string(),
+                card_id: None,
+                bot_id: canonical_bot_id,
+            },
+            project: resolved_project,
+            title,
+            task: redact_card_artifact_text(task_str),
+            branch_name,
+            provider: body
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            composition: body
+                .get("composition")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            model: body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            effort: body
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            managed: body
+                .get("managed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            taint: room_tainted,
+        },
+        ctx.state.subscribe_shutdown(),
+    )
+    .await;
+    if let AfDelegationOutcome::Delegated {
+        ref project_path, ..
+    } = outcome
+    {
+        ctx.state.notify_af_start(Some(project_path), None);
+    }
+    let payload = delegation_outcome_to_http_payload(outcome);
+    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 async fn handle_rooms_route(
@@ -1497,132 +1774,7 @@ async fn handle_rooms_route(
                 Err(err) => db_error_response(err, &b1),
             })
         }
-        "delegate-af" => {
-            let rid_lookup = room_id.clone();
-            let room = match run_db(ctx.db, move |db| db.get_p4_room(&rid_lookup)).await {
-                Ok(r) => r,
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
-            if room["state"].as_str() == Some("ARCHIVED") {
-                return Some(ctx.err(
-                    StatusCode::CONFLICT,
-                    "room_archived",
-                    "Cannot delegate af run from an archived room",
-                ));
-            }
-            let task_raw = body
-                .get("task")
-                .or_else(|| body.get("prompt"))
-                .or_else(|| body.get("message"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(task_str) = task_raw else {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "task is required for af delegation",
-                ));
-            };
-            let requested_project_id = body
-                .get("projectId")
-                .or_else(|| body.get("project"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let resolved_project = if let Some(pid) = requested_project_id {
-                match run_db(ctx.db, move |db| db.get_project(&pid)).await {
-                    Ok(project) => Some(project),
-                    Err(err) => return Some(db_error_response(err, &b1)),
-                }
-            } else {
-                None
-            };
-            let title = body
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(redact_card_artifact_text)
-                .unwrap_or_else(|| {
-                    room["name"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("room-delegation")
-                        .to_string()
-                });
-            let slug = safe_artifact_slug(&title, "room-delegation");
-            let branch_name =
-                safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
-            let bot_id = body
-                .get("botId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    room["members"]
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .unwrap_or_else(|| format!("room:{room_id}"));
-            let outcome = start_af_delegation(
-                ctx.db,
-                ctx.realtime,
-                ctx.data_dir,
-                AfDelegationParams {
-                    origin: DelegationOrigin::Room {
-                        room_id: room_id.clone(),
-                        card_id: None,
-                        bot_id,
-                    },
-                    project: resolved_project,
-                    title,
-                    task: redact_card_artifact_text(task_str),
-                    branch_name,
-                    provider: body
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    composition: body
-                        .get("composition")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    model: body
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    effort: body
-                        .get("effort")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    managed: body
-                        .get("managed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    taint: room["taint"].as_i64().unwrap_or(0) != 0,
-                },
-                ctx.state.subscribe_shutdown(),
-            )
-            .await;
-            if let AfDelegationOutcome::Delegated {
-                ref project_path, ..
-            } = outcome
-            {
-                ctx.state.notify_af_start(Some(project_path), None);
-            }
-            let payload = delegation_outcome_to_http_payload(outcome);
-            Some(json_response_opts(
-                StatusCode::OK,
-                &payload,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ))
-        }
+        "delegate-af" => Some(handle_room_delegate_af(&room_id, &body, ctx).await),
         "archive" => {
             cancel_active_room_run(ctx.state, &room_id);
             let res = run_db(ctx.db, move |db| db.archive_p4_room(&room_id, &body)).await;
@@ -2121,6 +2273,13 @@ async fn handle_room_card_commit(
                 .map(|p| p.id.as_str())
                 .unwrap_or("unscoped")
                 .to_string();
+            let room_tainted = room["taint"].as_i64().unwrap_or(0) != 0
+                || run_db(ctx.db, {
+                    let rid = room_id.to_string();
+                    move |db| db.is_p4_room_tainted(&rid)
+                })
+                .await
+                .unwrap_or(false);
             let outcome = start_af_delegation(
                 ctx.db,
                 ctx.realtime,
@@ -2143,7 +2302,7 @@ async fn handle_room_card_commit(
                         .get("managed")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
-                    taint: room["taint"].as_i64().unwrap_or(0) != 0,
+                    taint: room_tainted,
                 },
                 ctx.state.subscribe_shutdown(),
             )
@@ -2159,6 +2318,7 @@ async fn handle_room_card_commit(
                     project_path,
                     branch,
                     worktree,
+                    tainted,
                     prefill,
                 } => {
                     ctx.state.notify_af_start(Some(&project_path), None);
@@ -2177,6 +2337,8 @@ async fn handle_room_card_commit(
                         "projectName": project_name,
                         "branch": branch,
                         "worktree": worktree,
+                        "taint": i64::from(tainted),
+                        "tainted": tainted,
                         "targetSurface": "af_run",
                         "prefill": prefill,
                     });
@@ -2185,6 +2347,7 @@ async fn handle_room_card_commit(
                 AfDelegationOutcome::FallbackPrefill {
                     fallback_reason_code,
                     reason,
+                    tainted,
                     prefill,
                 } => {
                     let target_ref = format!("session_start:{project_ref}:{branch_name}");
@@ -2194,6 +2357,8 @@ async fn handle_room_card_commit(
                         "delegated": false,
                         "reason": reason,
                         "fallbackReasonCode": fallback_reason_code,
+                        "taint": i64::from(tainted),
+                        "tainted": tainted,
                         "requiresHumanConfirmation": true,
                         "targetSurface": "session_start",
                         "prefill": prefill,
@@ -6040,5 +6205,285 @@ mod tests {
         assert!(!is_owner_room_message(
             &json!({ "originClass": [], "content": "hi" })
         ));
+    }
+
+    #[tokio::test]
+    async fn room_delegate_af_rejects_non_member_paused_and_unconfirmed_tainted_rooms() {
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
+        db.create_bot(&json!({
+            "botId": "bot-del-active",
+            "slug": "bot-del-active",
+            "displayName": "Active Member",
+            "role": "coding",
+            "autonomyLevel": 3
+        }))
+        .expect("active bot");
+        db.create_bot(&json!({
+            "botId": "bot-del-paused",
+            "slug": "bot-del-paused",
+            "displayName": "Paused Member",
+            "role": "coding",
+            "autonomyLevel": 2
+        }))
+        .expect("paused bot");
+        db.update_bot("bot-del-paused", &json!({ "state": "paused" }))
+            .expect("pause member bot");
+        db.create_bot(&json!({
+            "botId": "bot-del-outsider",
+            "slug": "bot-del-outsider",
+            "displayName": "Outsider",
+            "role": "coding",
+            "autonomyLevel": 3
+        }))
+        .expect("outsider bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-del-gate",
+            "name": "Delegate Gate Room",
+            "mode": "coordinator",
+            "members": ["bot-del-active", "bot-del-paused"],
+            "starterPrompt": "Clean start"
+        }))
+        .expect("create room");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let data_dir = std::env::temp_dir();
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: &[],
+        };
+
+        let non_member = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({ "botId": "bot-del-outsider", "task": "Run outsider" }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(non_member.status(), StatusCode::FORBIDDEN);
+        let non_member_json: Value =
+            serde_json::from_slice(&non_member.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(non_member_json["error"]["code"], "bot_not_room_member");
+
+        let paused = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({ "botId": "bot-del-paused", "task": "Run paused" }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(paused.status(), StatusCode::CONFLICT);
+        let paused_json: Value =
+            serde_json::from_slice(&paused.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(paused_json["error"]["code"], "bot_not_active");
+
+        db.send_p4_room_message(
+            "room-del-gate",
+            &json!({
+                "originClass": "guest",
+                "authorRef": "guest-ext",
+                "content": "Untrusted guest input"
+            }),
+        )
+        .expect("guest message taints room");
+
+        let tainted_unconfirmed = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({ "botId": "bot-del-active", "task": "Run unconfirmed tainted" }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(tainted_unconfirmed.status(), StatusCode::CONFLICT);
+        let tainted_json: Value = serde_json::from_slice(
+            &tainted_unconfirmed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            tainted_json["error"]["code"],
+            "tainted_room_confirmation_required"
+        );
+        assert_eq!(tainted_json["taint"], 1);
+        assert_eq!(tainted_json["tainted"], true);
+        assert_eq!(tainted_json["requiresOwnerConfirmation"], true);
+        assert_eq!(tainted_json["policyDecision"]["effect"], "ask");
+        assert_eq!(
+            tainted_json["policyDecision"]["effectiveClass"],
+            "af_delegate"
+        );
+        assert!(
+            db.list_af_delegations(None, None)
+                .expect("list delegations")
+                .is_empty()
+        );
+
+        let non_owner_ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "mobile:readonly",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: &[],
+        };
+        let non_owner_confirm = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "task": "Attempt non-owner confirm",
+                "ownerConfirmed": true
+            }),
+            &non_owner_ctx,
+        )
+        .await;
+        assert_eq!(non_owner_confirm.status(), StatusCode::FORBIDDEN);
+        let non_owner_json: Value = serde_json::from_slice(
+            &non_owner_confirm
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            non_owner_json["error"]["code"],
+            "owner_confirmation_forbidden"
+        );
+
+        let tainted_confirmed = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "task": "Run confirmed tainted",
+                "ownerConfirmed": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(tainted_confirmed.status(), StatusCode::OK);
+        let confirmed_json: Value = serde_json::from_slice(
+            &tainted_confirmed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(confirmed_json["delegated"], false);
+        assert_eq!(
+            confirmed_json["fallbackReasonCode"],
+            "project_not_specified"
+        );
+        assert_eq!(confirmed_json["taint"], 1);
+        assert_eq!(confirmed_json["tainted"], true);
+
+        let empty_bot_id = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({ "botId": "   ", "task": "Empty botId" }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(empty_bot_id.status(), StatusCode::BAD_REQUEST);
+        let empty_bot_id_json: Value =
+            serde_json::from_slice(&empty_bot_id.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(empty_bot_id_json["error"]["code"], "invalid_bot_id");
+
+        let non_str_bot_id = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({ "botId": 42, "task": "Non-string botId" }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(non_str_bot_id.status(), StatusCode::BAD_REQUEST);
+        let non_str_json: Value = serde_json::from_slice(
+            &non_str_bot_id
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(non_str_json["error"]["code"], "invalid_bot_id");
+
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-del-empty",
+            "name": "Empty Room",
+            "mode": "coordinator",
+            "members": []
+        }))
+        .expect("empty room");
+        let no_member_room =
+            handle_room_delegate_af("room-del-empty", &json!({ "task": "No members" }), &ctx).await;
+        assert_eq!(no_member_room.status(), StatusCode::BAD_REQUEST);
+        let no_member_json: Value = serde_json::from_slice(
+            &no_member_room
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(no_member_json["error"]["code"], "bot_id_required");
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_guards (bot_id, guard, mode, daily_cap, per_action_cap_minor, tz)
+                 VALUES ('bot-del-active', 'af_delegate', 'deny', NULL, NULL, 'UTC')",
+                [],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("insert deny guard");
+        let guard_denied = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "task": "Denied by guard",
+                "ownerConfirmed": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(guard_denied.status(), StatusCode::FORBIDDEN);
+        let guard_denied_json: Value =
+            serde_json::from_slice(&guard_denied.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(guard_denied_json["error"]["code"], "af_delegate_denied");
     }
 }
