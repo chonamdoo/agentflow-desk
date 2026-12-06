@@ -53,6 +53,13 @@ fi
 if [ -n "${AF_GALLERY_BUILD_LOG:-}" ]; then
   printf '%s|%s|%s\n' "$MANIFEST_DIR" "$TARGET_DIR" "$MARKER" >> "$AF_GALLERY_BUILD_LOG"
 fi
+if [ -n "${AF_GALLERY_REAL_CARGO:-}" ]; then
+  META_JSON=$("$AF_GALLERY_REAL_CARGO" metadata --no-deps --offline --format-version 1 --manifest-path "$MANIFEST")
+  if [ -n "${AF_GALLERY_META_LOG:-}" ]; then
+    printf '%s\n' "$META_JSON" | tr -d '\n' >> "$AF_GALLERY_META_LOG"
+    printf '\n' >> "$AF_GALLERY_META_LOG"
+  fi
+fi
 COPY_LOCK="$MANIFEST_DIR/Cargo.lock"
 printf '[[package]]\nname = "gpui"\nversion = "0.2.2"\n' > "$COPY_LOCK"
 mkdir -p "$TARGET_DIR/debug"
@@ -245,6 +252,7 @@ struct GateSandbox {
     stub_bin: PathBuf,
     desk_gpui_stub: PathBuf,
     real_uname: PathBuf,
+    real_cargo: PathBuf,
     orig_path: String,
 }
 
@@ -253,7 +261,27 @@ impl GateSandbox {
         Self::create(name, true)
     }
 
+    fn with_protocol_workspace(name: &str, with_protocol_in_base: bool) -> Self {
+        let sandbox = Self::create_inner(name, true, Some(with_protocol_in_base));
+        run_git(&sandbox.repo, &["init", "-b", "main"]);
+        run_git(&sandbox.repo, &["add", "."]);
+        run_git(&sandbox.repo, &["commit", "-m", "baseline"]);
+        sandbox
+    }
+
     fn create(name: &str, with_patch_in_base: bool) -> Self {
+        let sandbox = Self::create_inner(name, with_patch_in_base, None);
+        run_git(&sandbox.repo, &["init", "-b", "main"]);
+        run_git(&sandbox.repo, &["add", "."]);
+        run_git(&sandbox.repo, &["commit", "-m", "baseline"]);
+        sandbox
+    }
+
+    fn create_inner(
+        name: &str,
+        with_patch_in_base: bool,
+        with_protocol_workspace: Option<bool>,
+    ) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir().join(format!(
             "af-gallery-gate-{name}-{}-{seq}",
@@ -285,20 +313,27 @@ impl GateSandbox {
             fs::write(gallery_dir.join("gpui-observe.patch"), "patch-v1\n")
                 .expect("write gpui-observe.patch");
         }
-        fs::write(
-            product_dir.join("Cargo.toml"),
-            "[workspace]\nmembers = []\n",
-        )
-        .expect("write Cargo.toml");
+        fs::write(repo.join(".gitignore"), "target/\n").expect("write .gitignore");
+        if let Some(with_protocol) = with_protocol_workspace {
+            write_workspace_fixture(&repo, &product_dir, with_protocol);
+        } else {
+            fs::write(
+                product_dir.join("Cargo.toml"),
+                "[workspace]\nmembers = []\n",
+            )
+            .expect("write Cargo.toml");
+        }
         fs::write(product_dir.join("Cargo.lock"), LOCK_WITH_GPUI).expect("write Cargo.lock");
         fs::write(product_dir.join("marker.txt"), "base").expect("write marker.txt");
 
-        run_git(&repo, &["init", "-b", "main"]);
-        run_git(&repo, &["add", "."]);
-        run_git(&repo, &["commit", "-m", "baseline"]);
-
         let orig_path = env::var("PATH").unwrap_or_default();
         let real_uname = find_in_path("uname", &orig_path).expect("locate uname in PATH");
+        let real_cargo = env::var("CARGO")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| find_in_path("cargo", &orig_path))
+            .expect("locate cargo");
         write_executable(&stub_bin.join("cargo"), CARGO_STUB);
         write_executable(&stub_bin.join("uname"), UNAME_STUB);
         write_executable(&stub_bin.join("sw_vers"), SW_VERS_STUB);
@@ -317,6 +352,7 @@ impl GateSandbox {
             stub_bin,
             desk_gpui_stub,
             real_uname,
+            real_cargo,
             orig_path,
         }
     }
@@ -348,11 +384,32 @@ impl GateSandbox {
     }
 
     fn run(&self, opts: RunOpts<'_>) -> Output {
+        self.build_command(&opts, true, None)
+            .output()
+            .expect("execute gallery-gate.sh")
+    }
+
+    fn run_with_real_cargo(
+        &self,
+        opts: RunOpts<'_>,
+        use_external_target_dir: bool,
+        meta_log: Option<&Path>,
+    ) -> Output {
+        self.build_command(&opts, use_external_target_dir, meta_log)
+            .output()
+            .expect("execute gallery-gate.sh")
+    }
+
+    fn build_command(
+        &self,
+        opts: &RunOpts<'_>,
+        use_external_target_dir: bool,
+        meta_log: Option<&Path>,
+    ) -> Command {
         let mut command = Command::new("sh");
         command
             .arg(&self.gate_script)
             .args(opts.args)
-            .env("CARGO_TARGET_DIR", &self.target_dir)
             .env(
                 "PATH",
                 format!("{}:{}", self.stub_bin.display(), self.orig_path),
@@ -367,6 +424,20 @@ impl GateSandbox {
             .env("AF_GALLERY_WRITE_MODE", opts.write_mode)
             .env("AF_GALLERY_FRESH_JSON", opts.fresh_json)
             .env("AF_GALLERY_DIFF_MODE", opts.diff_mode);
+        if use_external_target_dir {
+            command.env("CARGO_TARGET_DIR", &self.target_dir);
+        } else {
+            command.env_remove("CARGO_TARGET_DIR");
+        }
+        if let Some(meta_log) = meta_log {
+            command
+                .env("AF_GALLERY_REAL_CARGO", &self.real_cargo)
+                .env("AF_GALLERY_META_LOG", meta_log);
+        } else {
+            command
+                .env_remove("AF_GALLERY_REAL_CARGO")
+                .env_remove("AF_GALLERY_META_LOG");
+        }
         if let Some(base_json) = opts.base_json {
             command.env("AF_GALLERY_BASE_JSON", base_json);
         } else {
@@ -397,7 +468,7 @@ impl GateSandbox {
         } else {
             command.env_remove("AF_GALLERY_CHECK_LOG");
         }
-        command.output().expect("execute gallery-gate.sh")
+        command
     }
 }
 
@@ -449,6 +520,71 @@ fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
 fn write_executable(path: &Path, content: &str) {
     fs::write(path, content).expect("write script");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x script");
+}
+
+fn write_workspace_fixture(repo: &Path, product_dir: &Path, with_protocol: bool) {
+    let desk_protocol_dir = product_dir.join("crates/desk-protocol/src");
+    let desk_gpui_dir = product_dir.join("crates/desk-gpui/src");
+    fs::create_dir_all(&desk_protocol_dir).expect("create desk-protocol/src");
+    fs::create_dir_all(&desk_gpui_dir).expect("create desk-gpui/src");
+
+    fs::write(
+        product_dir.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\n    \"crates/desk-protocol\",\n    \"crates/desk-gpui\",\n]\n",
+    )
+    .expect("write workspace Cargo.toml");
+
+    let desk_protocol_manifest = if with_protocol {
+        "[package]\nname = \"desk-protocol\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naf-protocol = { path = \"../../../../server-rs/crates/af-protocol\" }\n"
+    } else {
+        "[package]\nname = \"desk-protocol\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+    };
+    fs::write(
+        product_dir.join("crates/desk-protocol/Cargo.toml"),
+        desk_protocol_manifest,
+    )
+    .expect("write desk-protocol Cargo.toml");
+    fs::write(desk_protocol_dir.join("lib.rs"), "pub fn wire() {}\n")
+        .expect("write desk-protocol lib.rs");
+
+    fs::write(
+        product_dir.join("crates/desk-gpui/Cargo.toml"),
+        "[package]\nname = \"desk-gpui\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndesk-protocol = { path = \"../desk-protocol\" }\n",
+    )
+    .expect("write desk-gpui Cargo.toml");
+    fs::write(desk_gpui_dir.join("main.rs"), "fn main() {}\n").expect("write desk-gpui main.rs");
+
+    if with_protocol {
+        write_af_protocol_crate(repo, "pub fn proto() {}\n");
+    }
+}
+
+fn write_af_protocol_crate(repo: &Path, lib_src: &str) {
+    let proto_src = repo.join("server-rs/crates/af-protocol/src");
+    fs::create_dir_all(&proto_src).expect("create af-protocol/src");
+    fs::write(
+        repo.join("server-rs/crates/af-protocol/Cargo.toml"),
+        "[package]\nname = \"af-protocol\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write af-protocol Cargo.toml");
+    fs::write(proto_src.join("lib.rs"), lib_src).expect("write af-protocol lib.rs");
+}
+
+fn resolved_af_protocol_paths(meta_log: &Path) -> Vec<PathBuf> {
+    let raw = fs::read_to_string(meta_log).expect("read metadata log");
+    raw.lines()
+        .filter_map(|line| {
+            let doc: serde_json::Value =
+                serde_json::from_str(line).expect("parse cargo metadata json");
+            let pkgs = doc["packages"].as_array().expect("packages array");
+            pkgs.iter()
+                .filter(|pkg| pkg["name"].as_str() == Some("desk-protocol"))
+                .flat_map(|pkg| pkg["dependencies"].as_array().into_iter().flatten())
+                .find(|dep| dep["name"].as_str() == Some("af-protocol"))
+                .and_then(|dep| dep["path"].as_str())
+                .map(|path| fs::canonicalize(path).expect("canonicalize af-protocol path"))
+        })
+        .collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1152,5 +1288,311 @@ fn gallery_gate_renders_full_baseline_cache_when_worktree_matches_baseline_filte
             .lines()
             .count(),
         2
+    );
+}
+
+#[test]
+fn gallery_gate_resolves_workspace_af_protocol_for_head_and_base_with_external_and_default_target_dir()
+ {
+    let sandbox = GateSandbox::with_protocol_workspace("workspace-protocol", true);
+    run_git(&sandbox.repo, &["checkout", "-b", "feature"]);
+    sandbox.commit_product_marker("head", "head change");
+
+    let stale_flat = sandbox.target_dir.join("gallery-copy");
+    fs::create_dir_all(stale_flat.join("crates")).expect("create stale flat dir");
+    fs::write(stale_flat.join("Cargo.toml"), "stale\n").expect("seed stale Cargo.toml");
+    fs::write(stale_flat.join("crates/stale.txt"), "stale\n").expect("seed stale file");
+
+    let build_log = sandbox.root.join("builds.log");
+    let meta_log = sandbox.root.join("meta.log");
+    let ext_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"head\"]}",
+            base_json: Some("{\"items\":[\"base\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let ext_stdout = String::from_utf8_lossy(&ext_out.stdout);
+    let ext_stderr = String::from_utf8_lossy(&ext_out.stderr);
+    assert_eq!(
+        ext_out.status.code(),
+        Some(0),
+        "stdout:\n{ext_stdout}\nstderr:\n{ext_stderr}"
+    );
+    assert!(
+        ext_stdout.contains("cache=miss verdict=needs-approval"),
+        "stdout:\n{ext_stdout}"
+    );
+    assert!(!stale_flat.join("Cargo.toml").exists());
+    assert!(!stale_flat.join("crates").exists());
+
+    let manifests = resolved_af_protocol_paths(&meta_log);
+    assert_eq!(manifests.len(), 2, "expected head and base cargo metadata");
+    let expected_head = fs::canonicalize(
+        sandbox
+            .target_dir
+            .join("gallery-copy/server-rs/crates/af-protocol"),
+    )
+    .expect("canonical head af-protocol");
+    let expected_base = fs::canonicalize(
+        sandbox
+            .target_dir
+            .join("gallery-base-copy/server-rs/crates/af-protocol"),
+    )
+    .expect("canonical base af-protocol");
+    assert_eq!(manifests[0], expected_head);
+    assert_eq!(manifests[1], expected_base);
+
+    fs::write(&build_log, "").expect("clear build log");
+    fs::write(&meta_log, "").expect("clear meta log");
+    let default_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"head\"]}",
+            base_json: Some("{\"items\":[\"base\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        },
+        false,
+        Some(&meta_log),
+    );
+    let def_stdout = String::from_utf8_lossy(&default_out.stdout);
+    let def_stderr = String::from_utf8_lossy(&default_out.stderr);
+    assert_eq!(
+        default_out.status.code(),
+        Some(0),
+        "stdout:\n{def_stdout}\nstderr:\n{def_stderr}"
+    );
+    assert!(
+        def_stdout.contains("cache=miss verdict=needs-approval"),
+        "stdout:\n{def_stdout}"
+    );
+
+    let default_target = sandbox.product_dir.join("target/gallery");
+    let default_manifests = resolved_af_protocol_paths(&meta_log);
+    assert_eq!(default_manifests.len(), 2);
+    assert_eq!(
+        default_manifests[0],
+        fs::canonicalize(default_target.join("gallery-copy/server-rs/crates/af-protocol"))
+            .expect("canonical default head af-protocol")
+    );
+    assert_eq!(
+        default_manifests[1],
+        fs::canonicalize(default_target.join("gallery-base-copy/server-rs/crates/af-protocol"))
+            .expect("canonical default base af-protocol")
+    );
+}
+
+#[test]
+fn gallery_gate_tracks_af_protocol_dirty_state_and_baseline_cache() {
+    let sandbox = GateSandbox::with_protocol_workspace("protocol-dirty", true);
+    let build_log = sandbox.root.join("builds.log");
+    let diff_log = sandbox.root.join("diff.log");
+    let meta_log = sandbox.root.join("meta.log");
+
+    let clean_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"base\"]}",
+            base_json: None,
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: Some(&diff_log),
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    let clean_stderr = String::from_utf8_lossy(&clean_out.stderr);
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "stdout:\n{clean_stdout}\nstderr:\n{clean_stderr}"
+    );
+    assert!(clean_stdout.contains("cache=seeded verdict=pass"));
+
+    fs::write(
+        sandbox.repo.join("server-rs/crates/af-protocol/src/lib.rs"),
+        "pub fn proto() -> u32 { 42 }\n",
+    )
+    .expect("dirty af-protocol lib.rs");
+    let _ = fs::remove_dir_all(sandbox.target_dir.join("gallery-cache"));
+    fs::write(&build_log, "").expect("clear build log");
+    fs::write(&meta_log, "").expect("clear meta log");
+
+    let dirty_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"dirty-proto\"]}",
+            base_json: Some("{\"items\":[\"base\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: Some(&diff_log),
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let dirty_stdout = String::from_utf8_lossy(&dirty_out.stdout);
+    let dirty_stderr = String::from_utf8_lossy(&dirty_out.stderr);
+    assert_eq!(
+        dirty_out.status.code(),
+        Some(0),
+        "stdout:\n{dirty_stdout}\nstderr:\n{dirty_stderr}"
+    );
+    assert!(
+        dirty_stdout.contains("cache=miss"),
+        "stdout:\n{dirty_stdout}"
+    );
+    let dirty_builds = fs::read_to_string(&build_log).expect("read dirty build log");
+    assert_eq!(dirty_builds.lines().count(), 2, "builds:\n{dirty_builds}");
+    let diff_text = fs::read_to_string(&diff_log).expect("read diff log");
+    assert!(diff_text.contains("dirty=1"), "diff:\n{diff_text}");
+    assert_eq!(
+        fs::read_to_string(
+            sandbox
+                .target_dir
+                .join("gallery-copy/server-rs/crates/af-protocol/src/lib.rs")
+        )
+        .expect("read head copy af-protocol"),
+        "pub fn proto() -> u32 { 42 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            sandbox
+                .target_dir
+                .join("gallery-base-copy/server-rs/crates/af-protocol/src/lib.rs")
+        )
+        .expect("read base copy af-protocol"),
+        "pub fn proto() {}\n"
+    );
+
+    run_git(
+        &sandbox.repo,
+        &["add", "server-rs/crates/af-protocol/src/lib.rs"],
+    );
+    run_git(&sandbox.repo, &["commit", "-m", "bump af-protocol on main"]);
+    run_git(&sandbox.repo, &["checkout", "-b", "feat-after-proto"]);
+    sandbox.commit_product_marker("head", "head change");
+
+    let post_proto_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"head-v2\"]}",
+            base_json: Some("{\"items\":[\"base-v2\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let post_stdout = String::from_utf8_lossy(&post_proto_out.stdout);
+    let post_stderr = String::from_utf8_lossy(&post_proto_out.stderr);
+    assert_eq!(
+        post_proto_out.status.code(),
+        Some(0),
+        "stdout:\n{post_stdout}\nstderr:\n{post_stderr}"
+    );
+    assert!(
+        post_stdout.contains("cache=miss verdict=needs-approval"),
+        "af-protocol tree change on base must invalidate cache:\n{post_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            sandbox
+                .target_dir
+                .join("gallery-base-copy/server-rs/crates/af-protocol/src/lib.rs")
+        )
+        .expect("read base copy af-protocol"),
+        "pub fn proto() -> u32 { 42 }\n"
+    );
+}
+
+#[test]
+fn gallery_gate_cleans_stale_af_protocol_for_pre_protocol_baseline() {
+    let sandbox = GateSandbox::with_protocol_workspace("pre-protocol-base", false);
+    run_git(&sandbox.repo, &["checkout", "-b", "add-protocol"]);
+    write_workspace_fixture(&sandbox.repo, &sandbox.product_dir, true);
+    fs::write(sandbox.product_dir.join("marker.txt"), "head").expect("update marker");
+    run_git(&sandbox.repo, &["add", "."]);
+    run_git(&sandbox.repo, &["commit", "-m", "add af-protocol dep"]);
+
+    let stale_base_proto = sandbox
+        .target_dir
+        .join("gallery-base-copy/server-rs/crates/af-protocol");
+    fs::create_dir_all(&stale_base_proto).expect("create stale base protocol dir");
+    fs::write(stale_base_proto.join("stale.txt"), "stale\n").expect("seed stale file");
+
+    let meta_log = sandbox.root.join("meta.log");
+    let output = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"head\"]}",
+            base_json: Some("{\"items\":[\"base\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: None,
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("cache=miss verdict=needs-approval"),
+        "stdout:\n{stdout}"
+    );
+    assert!(!stale_base_proto.exists());
+    assert!(
+        sandbox
+            .target_dir
+            .join("gallery-copy/server-rs/crates/af-protocol/Cargo.toml")
+            .is_file()
+    );
+    let manifests = resolved_af_protocol_paths(&meta_log);
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(
+        manifests[0],
+        fs::canonicalize(
+            sandbox
+                .target_dir
+                .join("gallery-copy/server-rs/crates/af-protocol")
+        )
+        .expect("canonical head af-protocol")
     );
 }
