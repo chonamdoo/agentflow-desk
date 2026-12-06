@@ -33,6 +33,12 @@ pub const EVIDENCE_REJECTED_TEXT: &str = "제시된 근거의 구조가 규칙�
 
 pub const TRIANGULATION_FORBIDDEN_WORDS: [&str; 2] = ["확신", "정답"];
 pub const TRIANGULATION_BUTTON_LABEL: &str = "교차 확인";
+pub const MAX_TRIANGULATION_VOTES: usize = 2;
+pub const MAX_TRIANGULATION_EVIDENCE_REFS: usize = 16;
+pub const MAX_TRIANGULATION_REF_CHARS: usize = 512;
+pub const MAX_TRIANGULATION_CHECK_REFS: usize = 128;
+pub const MAX_TRIANGULATION_PROVIDER_ID_CHARS: usize = 64;
+pub const MAX_TRIANGULATION_OPTION_ID_CHARS: usize = 128;
 
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
 const ALLOWED_EVIDENCE_KEYS: [&str; 11] = [
@@ -150,7 +156,7 @@ pub enum TriangulationMode {
 
 impl TriangulationMode {
     pub fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw {
             "off" => Some(Self::Off),
             "auto" => Some(Self::Auto),
             "manual" => Some(Self::Manual),
@@ -167,7 +173,7 @@ pub enum TriangulationIndependence {
 
 impl TriangulationIndependence {
     pub fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw {
             "cross_provider" => Some(Self::CrossProvider),
             "same_provider" => Some(Self::SameProvider),
             _ => None,
@@ -191,7 +197,7 @@ pub enum TriangulationOutcome {
 
 impl TriangulationOutcome {
     pub fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw {
             "agree" => Some(Self::Agree),
             "split" => Some(Self::Split),
             "abstain" => Some(Self::Abstain),
@@ -212,6 +218,31 @@ pub fn contains_forbidden_triangulation_wording(text: &str) -> bool {
     TRIANGULATION_FORBIDDEN_WORDS
         .iter()
         .any(|w| text.contains(w))
+}
+
+pub fn is_valid_triangulation_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_TRIANGULATION_PROVIDER_ID_CHARS
+        && !id.chars().any(char::is_whitespace)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !contains_forbidden_triangulation_wording(id)
+        && !id.contains("검증됨")
+        && !id.contains('✓')
+        && !contains_forbidden_title_phrase(id)
+}
+
+pub fn canonical_triangulation_source(raw: &str) -> Option<&str> {
+    if raw == "proposer" || raw == "paraphrase" {
+        return Some(raw);
+    }
+    if let Some(id) = raw.strip_prefix("provider:")
+        && is_valid_triangulation_provider_id(id)
+    {
+        return Some(raw);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,56 +273,95 @@ impl CardTriangulation {
         TriangulationOutcome::from_wire(&self.outcome)
     }
 
+    pub fn is_active_mode(&self) -> bool {
+        self.mode.is_empty()
+            || matches!(
+                self.parsed_mode(),
+                Some(TriangulationMode::Auto | TriangulationMode::Manual)
+            )
+    }
+
+    pub fn is_renderable(&self) -> bool {
+        self.is_active_mode() && self.parsed_outcome().is_some()
+    }
+
     pub fn is_agreement(&self) -> bool {
-        self.parsed_outcome() == Some(TriangulationOutcome::Agree)
+        self.is_renderable() && self.parsed_outcome() == Some(TriangulationOutcome::Agree)
     }
 
     pub fn outcome_label(&self) -> Option<&'static str> {
-        self.parsed_outcome()
-            .map(TriangulationOutcome::display_label)
+        self.is_renderable()
+            .then(|| {
+                self.parsed_outcome()
+                    .map(TriangulationOutcome::display_label)
+            })
+            .flatten()
     }
 
     pub fn independence_label(&self) -> Option<&'static str> {
-        self.parsed_independence()
-            .map(TriangulationIndependence::display_label)
+        self.is_renderable()
+            .then(|| {
+                self.parsed_independence()
+                    .map(TriangulationIndependence::display_label)
+            })
+            .flatten()
+    }
+
+    fn active_votes(&self) -> Vec<&TriangulationVote> {
+        self.votes
+            .iter()
+            .filter(|v| {
+                !v.source.trim().is_empty()
+                    || !v.option_id.trim().is_empty()
+                    || !v.reason.trim().is_empty()
+                    || v.evidence_refs.iter().any(|s| !s.trim().is_empty())
+            })
+            .take(MAX_TRIANGULATION_VOTES)
+            .collect()
     }
 
     pub fn split_option_ids(&self) -> Vec<&str> {
-        if self.parsed_outcome() != Some(TriangulationOutcome::Split) {
+        if !self.is_renderable() || self.parsed_outcome() != Some(TriangulationOutcome::Split) {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for id in self.votes.iter().map(|v| v.option_id.trim()) {
+        for id in self.active_votes().into_iter().map(|v| v.option_id.trim()) {
             if !id.is_empty() && !out.contains(&id) {
                 out.push(id);
             }
+        }
+        if out.len() < 2 {
+            return Vec::new();
         }
         out
     }
 
     pub fn split_diff_evidence_refs(&self) -> Vec<&str> {
-        if self.parsed_outcome() != Some(TriangulationOutcome::Split) || self.votes.len() < 2 {
+        if !self.is_renderable() || self.parsed_outcome() != Some(TriangulationOutcome::Split) {
             return Vec::new();
         }
-        let (a, b) = (&self.votes[0].evidence_refs, &self.votes[1].evidence_refs);
-        let la: HashSet<&str> = a
+        let votes = self.active_votes();
+        if votes.len() < 2 {
+            return Vec::new();
+        }
+        let ref_sets: Vec<HashSet<&str>> = votes
             .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let lb: HashSet<&str> = b
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+            .map(|v| {
+                v.evidence_refs
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .collect();
         let mut diff = Vec::new();
-        for k in a
+        for k in votes
             .iter()
-            .chain(b)
+            .flat_map(|v| v.evidence_refs.iter())
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            if (la.contains(k) ^ lb.contains(k)) && !diff.contains(&k) {
+            if ref_sets.iter().any(|set| !set.contains(k)) && !diff.contains(&k) {
                 diff.push(k);
             }
         }
@@ -313,11 +383,17 @@ pub struct CardEvidence {
 }
 
 impl CardEvidence {
+    pub fn has_renderable_triangulation(&self) -> bool {
+        self.triangulation
+            .as_ref()
+            .is_some_and(CardTriangulation::is_renderable)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.recommendation.is_none()
             && self.unverified.is_empty()
             && self.unverified_overflow == 0
-            && self.triangulation.is_none()
+            && !self.has_renderable_triangulation()
     }
 }
 
@@ -1484,6 +1560,153 @@ pub fn normalize_genui_block_agent_input(block: &mut Value) {
     }
 }
 
+fn parse_bounded_string_list_lossy(
+    value: Option<&Value>,
+    max_items: usize,
+    max_chars: usize,
+) -> Vec<String> {
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| clean_evidence_text(s, max_chars, false)))
+        .filter(|s| !s.is_empty())
+        .take(max_items)
+        .collect()
+}
+
+fn cap_triangulation_wire_token(raw: &str, invalid_marker: &str) -> String {
+    if raw.len() > 32 {
+        invalid_marker.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn sanitize_triangulation_vote(v: TriangulationVote) -> Option<TriangulationVote> {
+    let source = canonical_triangulation_source(&v.source)
+        .unwrap_or_default()
+        .to_string();
+    let option_id = clean_evidence_text(&v.option_id, MAX_TRIANGULATION_OPTION_ID_CHARS, false);
+    let stripped_reason = strip_untrusted_control_and_bidi_chars(&v.reason, false);
+    let reason = if contains_forbidden_title_phrase(&stripped_reason) {
+        String::new()
+    } else {
+        bounded_trimmed_text(&stripped_reason, MAX_RECOMMENDATION_REASON_CHARS)
+    };
+    let evidence_refs: Vec<String> = v
+        .evidence_refs
+        .into_iter()
+        .map(|s| clean_evidence_text(&s, MAX_TRIANGULATION_REF_CHARS, false))
+        .filter(|s| !s.is_empty())
+        .take(MAX_TRIANGULATION_EVIDENCE_REFS)
+        .collect();
+    if source.is_empty() && option_id.is_empty() && reason.is_empty() && evidence_refs.is_empty() {
+        None
+    } else {
+        Some(TriangulationVote {
+            source,
+            option_id,
+            reason,
+            evidence_refs,
+        })
+    }
+}
+
+fn parse_triangulation_lossy(value: Option<&Value>) -> Option<CardTriangulation> {
+    let obj = value?.as_object()?;
+    let mode = match obj.get("mode") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => cap_triangulation_wire_token(s, "invalid"),
+        Some(_) => return None,
+    };
+    let independence = match obj.get("independence") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => cap_triangulation_wire_token(s, ""),
+        Some(_) => String::new(),
+    };
+    let outcome = match obj.get("outcome") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => cap_triangulation_wire_token(s, "invalid"),
+        Some(_) => return None,
+    };
+    let votes = match obj.get("votes") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| {
+                let map = v.as_object()?;
+                let str_field = |k: &str| {
+                    map.get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                sanitize_triangulation_vote(TriangulationVote {
+                    source: str_field("source"),
+                    option_id: str_field("optionId"),
+                    reason: str_field("reason"),
+                    evidence_refs: parse_bounded_string_list_lossy(
+                        map.get("evidenceRefs"),
+                        MAX_TRIANGULATION_EVIDENCE_REFS,
+                        MAX_TRIANGULATION_REF_CHARS,
+                    ),
+                })
+            })
+            .take(MAX_TRIANGULATION_VOTES)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let evidence_check = obj
+        .get("evidenceCheck")
+        .and_then(Value::as_object)
+        .map(|chk| TriangulationEvidenceCheck {
+            verified: parse_bounded_string_list_lossy(
+                chk.get("verified"),
+                MAX_TRIANGULATION_CHECK_REFS,
+                MAX_TRIANGULATION_REF_CHARS,
+            ),
+            failed: parse_bounded_string_list_lossy(
+                chk.get("failed"),
+                MAX_TRIANGULATION_CHECK_REFS,
+                MAX_TRIANGULATION_REF_CHARS,
+            ),
+        })
+        .unwrap_or_default();
+    Some(CardTriangulation {
+        mode,
+        independence,
+        votes,
+        outcome,
+        evidence_check,
+    })
+}
+
+fn sanitize_stored_triangulation(mut tri: CardTriangulation) -> CardTriangulation {
+    let clean_check = |items: Vec<String>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|s| clean_evidence_text(&s, MAX_TRIANGULATION_REF_CHARS, false))
+            .filter(|s| !s.is_empty())
+            .take(MAX_TRIANGULATION_CHECK_REFS)
+            .collect()
+    };
+    tri.mode = cap_triangulation_wire_token(&tri.mode, "invalid");
+    tri.independence = cap_triangulation_wire_token(&tri.independence, "");
+    tri.outcome = cap_triangulation_wire_token(&tri.outcome, "invalid");
+    tri.votes = tri
+        .votes
+        .into_iter()
+        .filter_map(sanitize_triangulation_vote)
+        .take(MAX_TRIANGULATION_VOTES)
+        .collect();
+    tri.evidence_check = TriangulationEvidenceCheck {
+        verified: clean_check(tri.evidence_check.verified),
+        failed: clean_check(tri.evidence_check.failed),
+    };
+    tri
+}
+
 pub fn parse_card_evidence_from_container(container: &Map<String, Value>) -> CardEvidence {
     let recommendation = parse_recommendation_lossy(container.get("recommendation"));
     let unverified = parse_unverified_lossy(container.get("unverified"));
@@ -1492,9 +1715,7 @@ pub fn parse_card_evidence_from_container(container: &Map<String, Value>) -> Car
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
-    let triangulation = container
-        .get("triangulation")
-        .and_then(|v| serde_json::from_value::<CardTriangulation>(v.clone()).ok());
+    let triangulation = parse_triangulation_lossy(container.get("triangulation"));
     CardEvidence {
         recommendation,
         unverified,
@@ -1601,7 +1822,9 @@ pub fn normalize_stored_decision(
         recommendation,
         unverified,
         unverified_overflow: overflow,
-        triangulation: raw_evidence.triangulation,
+        triangulation: raw_evidence
+            .triangulation
+            .map(sanitize_stored_triangulation),
     };
 
     (out_options, out_block, out_evidence)
@@ -2400,5 +2623,249 @@ mod tests {
             ..Default::default()
         };
         assert!(ag.is_agreement() && ag.outcome_label() == Some("합의"));
+    }
+
+    #[test]
+    fn triangulation_canonical_wire_matching_mode_off_and_sanitization() {
+        for bad in [" auto ", "AUTO", "Off", "manual ", "force"] {
+            assert_eq!(TriangulationMode::from_wire(bad), None, "mode `{bad}`");
+        }
+        for bad in [
+            " agree ",
+            "AGREE",
+            "Split",
+            "abstain ",
+            "insufficient",
+            "error",
+        ] {
+            assert_eq!(
+                TriangulationOutcome::from_wire(bad),
+                None,
+                "outcome `{bad}`"
+            );
+        }
+        for bad in [
+            " cross_provider ",
+            "CROSS_PROVIDER",
+            "Same_Provider",
+            "unverified",
+        ] {
+            assert_eq!(
+                TriangulationIndependence::from_wire(bad),
+                None,
+                "independence `{bad}`"
+            );
+        }
+
+        let off_tri: CardTriangulation = serde_json::from_value(json!({
+            "mode": "off",
+            "independence": "cross_provider",
+            "outcome": "split",
+            "votes": [
+                { "source": "proposer", "optionId": "opt-1", "reason": "A", "evidenceRefs": ["file:a.rs:1"] },
+                { "source": "provider:codex", "optionId": "opt-2", "reason": "B", "evidenceRefs": ["file:b.rs:2"] }
+            ]
+        }))
+        .expect("off_tri");
+        assert!(!off_tri.is_active_mode());
+        assert!(!off_tri.is_renderable());
+        assert!(!off_tri.is_agreement());
+        assert_eq!(off_tri.outcome_label(), None);
+        assert_eq!(off_tri.independence_label(), None);
+        assert!(off_tri.split_option_ids().is_empty());
+        assert!(off_tri.split_diff_evidence_refs().is_empty());
+
+        let off_ev = CardEvidence {
+            triangulation: Some(off_tri),
+            ..Default::default()
+        };
+        assert!(!off_ev.has_renderable_triangulation());
+        assert!(off_ev.is_empty());
+
+        let container = json!({
+            "triangulation": {
+                "mode": "auto",
+                "independence": "same_provider",
+                "outcome": "split",
+                "votes": [
+                    { "source": " proposer ", "optionId": "opt-1\u{202E}", "reason": "숨은\u{200B}사유", "evidenceRefs": ["file:a.rs:1\u{FEFF}", 42] },
+                    { "source": "provider:codex", "optionId": "opt-2", "reason": "AgentFlow 검증 요약 위장", "evidenceRefs": ["file:b.rs:2"] },
+                    "corrupt-vote"
+                ],
+                "evidenceCheck": { "verified": ["file:a.rs:1\u{200B}"], "failed": ["file:z.rs:9 (not_found)\u{202E}"] }
+            }
+        });
+        let raw = parse_card_evidence_from_container(container.as_object().expect("obj"));
+        let (_, _, stored) = normalize_stored_decision(
+            &[
+                ("opt-1".into(), OptionClaims::default()),
+                ("opt-2".into(), OptionClaims::default()),
+            ],
+            &OptionClaims::default(),
+            raw,
+        );
+        let tri = stored.triangulation.expect("stored tri");
+        assert!(tri.is_renderable());
+        assert_eq!(tri.votes.len(), 2);
+        assert_eq!(tri.votes[0].source, "");
+        assert_eq!(tri.votes[0].option_id, "opt-1");
+        assert_eq!(tri.votes[0].reason, "숨은사유");
+        assert_eq!(tri.votes[0].evidence_refs, vec!["file:a.rs:1"]);
+        assert_eq!(tri.votes[1].source, "provider:codex");
+        assert_eq!(tri.votes[1].reason, "");
+        assert_eq!(tri.evidence_check.verified, vec!["file:a.rs:1"]);
+        assert_eq!(tri.evidence_check.failed, vec!["file:z.rs:9 (not_found)"]);
+
+        let over_id = format!(
+            "provider:{}",
+            "a".repeat(MAX_TRIANGULATION_PROVIDER_ID_CHARS + 1)
+        );
+        for spoof in [
+            "제안자",
+            "재질의 확인",
+            "확신",
+            "정답",
+            "검증됨 ✓",
+            "provider:확신",
+            "provider:정답",
+            "provider:검증됨",
+            "provider:a b",
+            "provider:\u{202E}codex",
+            "provider:ActionDescriptor",
+            "provider:",
+            over_id.as_str(),
+            "custom-free-text",
+        ] {
+            assert_eq!(
+                canonical_triangulation_source(spoof),
+                None,
+                "spoof `{spoof}`"
+            );
+            let s_tri = sanitize_stored_triangulation(CardTriangulation {
+                mode: "auto".into(),
+                outcome: "split".into(),
+                votes: vec![TriangulationVote {
+                    source: spoof.into(),
+                    option_id: "opt-1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert_eq!(s_tri.votes[0].source, "", "stored spoof `{spoof}`");
+        }
+        assert_eq!(
+            canonical_triangulation_source("provider:codex_5.4-mini"),
+            Some("provider:codex_5.4-mini")
+        );
+
+        let long_reason = "가".repeat(MAX_RECOMMENDATION_REASON_CHARS + 40);
+        let long_ref = format!("file:{}", "x".repeat(MAX_TRIANGULATION_REF_CHARS + 50));
+        let many_refs: Vec<String> = (0..26).map(|i| format!("file:r{i}.rs:1")).collect();
+        let many_checks: Vec<String> = (0..148).map(|i| format!("file:c{i}.rs:1")).collect();
+        let bounded_container = json!({
+            "triangulation": {
+                "mode": "auto", "independence": "cross_provider", "outcome": "split",
+                "votes": [
+                    { "source": "proposer", "optionId": "opt-1", "reason": long_reason, "evidenceRefs": many_refs },
+                    { "source": "provider:claude", "optionId": "opt-2", "reason": "ok", "evidenceRefs": [long_ref] },
+                    { "source": "provider:agy", "optionId": "opt-3", "reason": "3rd", "evidenceRefs": ["file:third.rs:1"] }
+                ],
+                "evidenceCheck": { "verified": many_checks, "failed": many_checks }
+            }
+        });
+        let assert_caps = |t: &CardTriangulation| {
+            assert_eq!(t.votes.len(), MAX_TRIANGULATION_VOTES);
+            assert_eq!(
+                t.votes[0].reason.chars().count(),
+                MAX_RECOMMENDATION_REASON_CHARS
+            );
+            assert_eq!(
+                t.votes[0].evidence_refs.len(),
+                MAX_TRIANGULATION_EVIDENCE_REFS
+            );
+            assert_eq!(
+                t.votes[1].evidence_refs[0].chars().count(),
+                MAX_TRIANGULATION_REF_CHARS
+            );
+            assert_eq!(
+                t.evidence_check.verified.len(),
+                MAX_TRIANGULATION_CHECK_REFS
+            );
+            assert_eq!(t.evidence_check.failed.len(), MAX_TRIANGULATION_CHECK_REFS);
+        };
+        let parsed_b =
+            parse_card_evidence_from_container(bounded_container.as_object().expect("obj"))
+                .triangulation
+                .expect("parsed bounded");
+        assert_caps(&parsed_b);
+        let direct_b = sanitize_stored_triangulation(CardTriangulation {
+            mode: "auto".into(),
+            independence: "cross_provider".into(),
+            outcome: "split".into(),
+            votes: vec![
+                TriangulationVote {
+                    source: "proposer".into(),
+                    option_id: "opt-1".into(),
+                    reason: long_reason,
+                    evidence_refs: many_refs,
+                },
+                TriangulationVote {
+                    source: "provider:codex".into(),
+                    option_id: "opt-2".into(),
+                    reason: "ok".into(),
+                    evidence_refs: vec![long_ref],
+                },
+                TriangulationVote {
+                    source: "provider:agy".into(),
+                    option_id: "opt-3".into(),
+                    reason: "3rd".into(),
+                    evidence_refs: vec!["file:x.rs:1".into()],
+                },
+            ],
+            evidence_check: TriangulationEvidenceCheck {
+                verified: many_checks.clone(),
+                failed: many_checks,
+            },
+        });
+        assert_caps(&direct_b);
+
+        let mk_v = |s: &str, o: &str, r: &str| TriangulationVote {
+            source: s.into(),
+            option_id: o.into(),
+            evidence_refs: vec![r.into()],
+            ..Default::default()
+        };
+        let empty_third_split = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("proposer", "opt-1", "file:s.rs:1"),
+                mk_v("paraphrase", "opt-2", "file:s.rs:1"),
+                TriangulationVote::default(),
+            ],
+            ..Default::default()
+        };
+        assert!(empty_third_split.split_diff_evidence_refs().is_empty());
+        assert_eq!(empty_third_split.split_option_ids(), vec!["opt-1", "opt-2"]);
+        let solo_split = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("proposer", "opt-1", "file:a.rs:1"),
+                TriangulationVote::default(),
+            ],
+            ..Default::default()
+        };
+        assert!(solo_split.split_option_ids().is_empty());
+        assert!(solo_split.split_diff_evidence_refs().is_empty());
+
+        let bad_mode_container = json!({
+            "triangulation": { "mode": 123, "outcome": "agree" }
+        });
+        assert_eq!(
+            parse_card_evidence_from_container(bad_mode_container.as_object().expect("obj"))
+                .triangulation,
+            None
+        );
     }
 }

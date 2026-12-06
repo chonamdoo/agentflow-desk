@@ -1,6 +1,10 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use desk_protocol::decision_evidence::EVIDENCE_OUTPUT_DISPLAY_LINES;
+use desk_protocol::decision_evidence::{
+    EVIDENCE_OUTPUT_DISPLAY_LINES, TRIANGULATION_BUTTON_LABEL, TriangulationIndependence,
+    TriangulationOutcome, contains_forbidden_triangulation_wording,
+};
 use desk_protocol::{
     CardEvidence, EvidenceItem, GenUiBlock, GenUiOption, OptionClaims, RoomActionKind,
     RoomActionProposalOption, RoomCardEvidenceState as S, RoomOwnerCard, UnverifiedItem,
@@ -8,7 +12,11 @@ use desk_protocol::{
 use serde::de::DeserializeOwned;
 
 use crate::evidence_decision_card::*;
-use crate::genui_view::{GenUiCallbacks, parse_inline_a2ui_block, render_genui_block_default};
+use crate::genui_view::{
+    GenUiCallbacks, GenUiRenderContext, GenUiTriangulateHandler, RoomActionProposalRenderCtx,
+    RoomActionProposalTriangulateHandler, parse_inline_a2ui_block, render_genui_block,
+    render_genui_block_default, render_room_action_proposal_card_with_triangulate,
+};
 use crate::theme::{DARK_PALETTE, LIGHT_PALETTE, ThemeMode, ThemePalette};
 
 fn de<T: DeserializeOwned>(raw: &str) -> T {
@@ -293,4 +301,305 @@ fn r2_hardening_form_rec_guard_corrupt_evidence_sanitized_ids_and_dismiss_parity
         dismiss_ctx.recommended_option_id().as_deref(),
         Some("opt-dis")
     );
+}
+
+#[test]
+fn dc2_triangulation_canonical_wire_mode_off_proposer_rule_and_split_diff() {
+    let labels = HashMap::from([
+        ("opt-1".to_string(), "새 브랜치 코딩 시작".to_string()),
+        ("opt-2".to_string(), "시장조사 문서 저장".to_string()),
+    ]);
+    let rec_json = r#""recommendation":{"optionId":"opt-1","reason":"근거가 충분합니다","evidence":[{"kind":"file_line","path":"src/a.rs","line":10}]}"#;
+
+    let agree_ev: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[{{"source":"proposer","optionId":"opt-1","reason":"안 1 제안","evidenceRefs":["file:src/a.rs:10"]}},{{"source":"provider:codex","optionId":"opt-1","reason":"동일 판단","evidenceRefs":["file:src/a.rs:10"]}}],"evidenceCheck":{{"verified":["file:src/a.rs:10"],"failed":[]}}}}}}"#
+    ));
+    let agree_view = build_triangulation_view(&agree_ev, &labels).expect("agree view");
+    assert_eq!(agree_view.outcome, TriangulationOutcome::Agree);
+    assert_eq!(agree_view.outcome_label, "합의");
+    assert_eq!(
+        agree_view.independence_label.as_deref(),
+        Some("다른 프로바이더 교차 확인")
+    );
+    assert!(agree_view.split_option_ids.is_empty());
+    assert_eq!(agree_view.votes.len(), 2);
+    assert_eq!(agree_view.votes[0].source_label, "제안자");
+    assert_eq!(agree_view.votes[1].source_label, "codex 확인");
+    assert!(
+        agree_view
+            .votes
+            .iter()
+            .flat_map(|v| &v.evidence_refs)
+            .all(|r| !r.is_diff)
+    );
+    assert_eq!(
+        agree_view.evidence_check_summary.as_deref(),
+        Some("파일 확인 1건")
+    );
+    assert!(!can_trigger_manual_triangulation(&agree_ev, &labels));
+
+    let split_ev: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":"안 1 근거","evidenceRefs":["file:src/shared.rs:1","file:src/only_a.rs:2"]}},{{"source":"paraphrase","optionId":"opt-2","reason":"안 2 근거","evidenceRefs":["file:src/shared.rs:1\u200B","file:src/only_b.rs:9"]}},{{"source":"provider:agy","optionId":"opt-ghost","reason":"목록 외 옵션","evidenceRefs":["file:src/shared.rs:1"]}}],"evidenceCheck":{{"verified":["file:src/shared.rs:1"],"failed":["file:src/only_b.rs:9 (line_out_of_range)"]}}}}}}"#
+    ));
+    let split_view = build_triangulation_view(&split_ev, &labels).expect("split view");
+    assert_eq!(split_view.outcome, TriangulationOutcome::Split);
+    assert_eq!(split_view.outcome_label, "갈림");
+    assert_eq!(
+        split_view.independence_label.as_deref(),
+        Some("같은 프로바이더 확인")
+    );
+    assert_eq!(split_view.votes.len(), 2);
+    assert_eq!(split_view.split_option_ids, vec!["opt-1", "opt-2"]);
+    assert_eq!(split_view.votes[1].source_label, "재질의 확인");
+    assert!(!split_view.votes[0].evidence_refs[0].is_diff);
+    assert!(split_view.votes[0].evidence_refs[1].is_diff);
+    assert!(!split_view.votes[1].evidence_refs[0].is_diff);
+    assert!(split_view.votes[1].evidence_refs[1].is_diff);
+    assert_eq!(
+        split_view.evidence_check_summary.as_deref(),
+        Some("파일 확인 1건 · 파일 불일치 1건")
+    );
+    assert!(!can_trigger_manual_triangulation(&split_ev, &labels));
+
+    let abstain_ev: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"auto","independence":"same_provider","outcome":"abstain","votes":[{{"source":"proposer","optionId":"opt-1","reason":"안 1 제안","evidenceRefs":["file:src/a.rs:10"]}}]}}}}"#
+    ));
+    let abstain_view = build_triangulation_view(&abstain_ev, &labels).expect("abstain view");
+    assert_eq!(abstain_view.outcome, TriangulationOutcome::Abstain);
+    assert_eq!(abstain_view.outcome_label, "교차 확인 실패");
+    assert!(!abstain_view.outcome_label.contains("합의"));
+    assert_eq!(
+        abstain_view.independence_label.as_deref(),
+        Some("같은 프로바이더 확인")
+    );
+    assert!(abstain_view.split_option_ids.is_empty());
+    assert!(can_trigger_manual_triangulation(&abstain_ev, &labels));
+
+    let off_ev: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"off","independence":"cross_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":"A"}},{{"source":"provider:codex","optionId":"opt-2","reason":"B"}}]}}}}"#
+    ));
+    assert!(build_triangulation_view(&off_ev, &labels).is_none());
+    assert!(valid_split_option_ids(&off_ev, &labels).is_empty());
+    assert!(!can_trigger_manual_triangulation(&off_ev, &labels));
+
+    let off_only_ev: CardEvidence =
+        de(r#"{"triangulation":{"mode":"off","independence":"cross_provider","outcome":"agree"}}"#);
+    let opts_only: Vec<GenUiOption> = de(r#"[{"id":"opt-1","title":"안 1"}]"#);
+    assert!(!genui_choice_has_evidence(
+        &opts_only,
+        GenUiDecisionEvidenceRef {
+            evidence: &off_only_ev,
+            block_claims: &OptionClaims::default(),
+        },
+    ));
+
+    for bad_tri in [
+        r#"{"mode":" auto ","independence":"cross_provider","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"AUTO","independence":"cross_provider","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"force","independence":"cross_provider","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","independence":"cross_provider","outcome":" agree ","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","independence":"cross_provider","outcome":"AGREE","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","independence":"cross_provider","outcome":"insufficient","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","independence":"cross_provider","outcome":"error","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+    ] {
+        let ev: CardEvidence = de(&format!(r#"{{{rec_json},"triangulation":{bad_tri}}}"#));
+        assert!(
+            build_triangulation_view(&ev, &labels).is_none(),
+            "reject non-canonical {bad_tri}"
+        );
+    }
+
+    let bad_ind_ev: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"auto","independence":" same_provider ","outcome":"agree","votes":[{{"source":"proposer","optionId":"opt-1"}},{{"source":"provider:codex","optionId":"opt-1"}}]}}}}"#
+    ));
+    let bad_ind_view = build_triangulation_view(&bad_ind_ev, &labels).expect("bad ind view");
+    assert_eq!(bad_ind_view.independence_label, None);
+
+    for invalid_vote_tri in [
+        r#"{"mode":"auto","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"provider:codex","optionId":"opt-2"}]}"#,
+        r#"{"mode":"auto","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"provider:codex","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"provider:codex","optionId":"opt-ghost"}]}"#,
+        r#"{"mode":"auto","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"proposer","optionId":"opt-2"}]}"#,
+    ] {
+        let ev: CardEvidence = de(&format!(
+            r#"{{{rec_json},"triangulation":{invalid_vote_tri}}}"#
+        ));
+        assert!(
+            build_triangulation_view(&ev, &labels).is_none(),
+            "reject invalid votes {invalid_vote_tri}"
+        );
+    }
+
+    let ghost_proposer_only: CardEvidence = de(
+        r#"{"triangulation":{"mode":"auto","outcome":"abstain","votes":[{"source":"proposer","optionId":"opt-ghost"}]}}"#,
+    );
+    assert!(build_triangulation_view(&ghost_proposer_only, &labels).is_none());
+
+    let third_and_empty_split: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"auto","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","evidenceRefs":["file:src/shared.rs:1"]}},{{"source":"provider:codex","optionId":"opt-2","evidenceRefs":["file:src/shared.rs:1"]}},{{"source":"provider:agy","optionId":"opt-1","evidenceRefs":["file:src/extra.rs:9"]}},{{"source":"","optionId":"","reason":"","evidenceRefs":[]}}]}}}}"#
+    ));
+    let stable_split = build_triangulation_view(&third_and_empty_split, &labels).expect("stable");
+    assert_eq!(stable_split.votes.len(), 2);
+    assert!(
+        stable_split
+            .votes
+            .iter()
+            .flat_map(|v| &v.evidence_refs)
+            .all(|r| !r.is_diff)
+    );
+
+    let room_non_renderable_tri: RoomOwnerCard = de(
+        r#"{"cardId":"c-nrt","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"n","status":"pending","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidenceJson":"{\"triangulation\":{\"mode\":\"auto\",\"outcome\":\"agree\",\"votes\":[{\"source\":\"proposer\",\"optionId\":\"opt-1\"}]}}"}"#,
+    );
+    let nrt_opt: RoomActionProposalOption =
+        de(r#"{"optionId":"opt-1","actionKind":"save_research_artifact","label":"저장"}"#);
+    let nrt_ctx = RoomDecisionEvidenceContext::from_card(
+        &room_non_renderable_tri,
+        &[(RoomActionKind::SaveResearchArtifact, nrt_opt)],
+    );
+    assert_eq!(nrt_ctx.state, S::MissingEvidence);
+
+    let bad_rec_only: CardEvidence = de(
+        r#"{"recommendation":{"optionId":"opt-missing","reason":"없는 옵션","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}"#,
+    );
+    assert!(!genui_choice_has_evidence(
+        &opts_only,
+        GenUiDecisionEvidenceRef {
+            evidence: &bad_rec_only,
+            block_claims: &OptionClaims::default(),
+        },
+    ));
+
+    let no_proposer_rec = CardEvidence::default();
+    assert!(!can_trigger_manual_triangulation(&no_proposer_rec, &labels));
+
+    let single_verifier_without_proposer: CardEvidence = de(
+        r#"{"triangulation":{"mode":"manual","independence":"cross_provider","outcome":"split","votes":[{"source":"provider:codex","optionId":"opt-2","reason":"단독 투표"}]}}"#,
+    );
+    assert!(build_triangulation_view(&single_verifier_without_proposer, &labels).is_none());
+    assert!(valid_split_option_ids(&single_verifier_without_proposer, &labels).is_empty());
+    assert!(!can_trigger_manual_triangulation(
+        &single_verifier_without_proposer,
+        &labels
+    ));
+    assert!(build_triangulation_view(&agree_ev, &HashMap::new()).is_none());
+
+    assert_eq!(format_triangulation_source_label("proposer"), "제안자");
+    assert_eq!(
+        format_triangulation_source_label("paraphrase"),
+        "재질의 확인"
+    );
+    assert_eq!(
+        format_triangulation_source_label("provider:codex"),
+        "codex 확인"
+    );
+    for spoof in [
+        " proposer ",
+        "PROPOSER",
+        "\u{202E}proposer",
+        " paraphrase ",
+        "PARAPHRASE",
+        " provider:codex ",
+        "PROVIDER:codex",
+        "provider:   ",
+        "\u{200B}",
+        "제안자",
+        "재질의 확인",
+        "확신",
+        "정답",
+        "검증됨 ✓",
+        "provider:확신",
+        "provider:정답",
+        "provider:검증됨",
+        "provider:ActionDescriptor",
+        "provider:a b",
+        "provider:\u{202E}codex",
+        "arbitrary-text",
+    ] {
+        assert_eq!(
+            format_triangulation_source_label(spoof),
+            TRIANGULATION_SOURCE_FALLBACK_KO,
+            "spoof `{spoof}`"
+        );
+    }
+    assert!(
+        format_triangulation_source_label("provider:very_long_provider_slug_0123456789")
+            .ends_with("… 확인")
+    );
+
+    let mut all_copy: Vec<String> = [
+        TRIANGULATION_BUTTON_LABEL,
+        TRIANGULATION_SPLIT_BADGE_KO,
+        TRIANGULATION_SOURCE_PROPOSER_KO,
+        TRIANGULATION_SOURCE_PARAPHRASE_KO,
+        TRIANGULATION_SOURCE_FALLBACK_KO,
+        TRIANGULATION_DIFF_CHIP_KO,
+        TRIANGULATION_CHECK_VERIFIED_CHIP_KO,
+        TRIANGULATION_CHECK_FAILED_CHIP_KO,
+        TRIANGULATION_IN_FLIGHT_KO,
+        TriangulationOutcome::Agree.display_label(),
+        TriangulationOutcome::Split.display_label(),
+        TriangulationOutcome::Abstain.display_label(),
+        TriangulationIndependence::CrossProvider.display_label(),
+        TriangulationIndependence::SameProvider.display_label(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    all_copy.extend(format_evidence_check_summary(2, 1));
+    for text in &all_copy {
+        assert!(!contains_forbidden_triangulation_wording(text), "{text}");
+        assert!(
+            ["확신", "정답", "검증됨", "✓"]
+                .iter()
+                .all(|w| !text.contains(w)),
+            "forbidden `{text}`"
+        );
+    }
+
+    let room_split: RoomOwnerCard = de(
+        r#"{"cardId":"c-tri","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"t","status":"pending","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"코딩\"},{\"optionId\":\"opt-2\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidenceJson":"{\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"안 1\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":1}]},\"triangulation\":{\"mode\":\"auto\",\"independence\":\"same_provider\",\"outcome\":\"split\",\"votes\":[{\"source\":\"proposer\",\"optionId\":\"opt-1\",\"reason\":\"A\",\"evidenceRefs\":[\"file:src/a.rs:1\"]},{\"source\":\"paraphrase\",\"optionId\":\"opt-2\",\"reason\":\"B\",\"evidenceRefs\":[\"file:src/b.rs:2\"]}]}}"}"#,
+    );
+    let room_committed: RoomOwnerCard = de(
+        r#"{"cardId":"c-done","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"t","status":"committed","committedAction":"save_research_artifact","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidenceJson":"{\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"안 1\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":1}]}}"}"#,
+    );
+    let choice_split: GenUiBlock = de(
+        r#"{"blockId":"blk-tri","kind":"choice_list","title":"선택","content":{"options":[{"id":"a","title":"안 A"},{"id":"b","title":"안 B"}],"recommendation":{"optionId":"a","reason":"근거","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]},"triangulation":{"mode":"auto","independence":"cross_provider","outcome":"split","votes":[{"source":"proposer","optionId":"a","reason":"A","evidenceRefs":["file:src/a.rs:1"]},{"source":"provider:claude","optionId":"b","reason":"B","evidenceRefs":["file:src/b.rs:2"]}]}}}"#,
+    );
+    let cb = GenUiCallbacks::default();
+    let noop_room: RoomActionProposalTriangulateHandler = Arc::new(|_, _| {});
+    let noop_choice: GenUiTriangulateHandler = Arc::new(|_| {});
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let pal = ThemePalette::for_mode(mode);
+        assert!(render_triangulation_section(&agree_ev, &labels, pal).is_some());
+        assert!(render_triangulation_section(&split_ev, &labels, pal).is_some());
+        assert!(render_triangulation_section(&abstain_ev, &labels, pal).is_some());
+        assert!(render_triangulation_section(&off_ev, &labels, pal).is_none());
+        let rctx = RoomActionProposalRenderCtx {
+            card_ix: 0,
+            bot_name: "기획 봇",
+            now_ms: 1_750_000_000_000,
+            in_flight: false,
+            enabled: true,
+            palette: pal,
+            on_select: None,
+        };
+        let _ = render_room_action_proposal_card_with_triangulate(
+            &room_split,
+            &rctx,
+            Some(Arc::clone(&noop_room)),
+            false,
+        );
+        let _ = render_room_action_proposal_card_with_triangulate(
+            &room_committed,
+            &rctx,
+            Some(Arc::clone(&noop_room)),
+            false,
+        );
+        let mut gctx = GenUiRenderContext::new("설계 봇", pal, &cb);
+        gctx.on_triangulate = Some(Arc::clone(&noop_choice));
+        let _ = render_genui_block(&choice_split, &gctx);
+    }
 }

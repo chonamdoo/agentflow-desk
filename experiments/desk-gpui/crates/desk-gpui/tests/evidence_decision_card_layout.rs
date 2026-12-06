@@ -126,6 +126,8 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
         || !ctx.labels.is_empty()
         || !ctx.option_claims.is_empty()
         || ctx.recommended_option_id().is_some()
+        || !ctx.split_option_ids().is_empty()
+        || ctx.can_trigger_manual_triangulation()
         || build_genui_option_labels(&go).len() != 1
         || genui_choice_has_evidence(&go, er)
         || genui_form_has_evidence(er)
@@ -187,14 +189,78 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
             .and_then(|r| r.source_chip)
             .expect("chip");
         chk.run(
-            &format!("{theme:?}@360/unv-chip-spaceless-cjk"),
-            360.0,
+            &format!("{theme:?}@323/unv-chip-spaceless-cjk"),
+            323.0,
             div()
                 .w_full()
                 .flex()
                 .flex_wrap()
                 .child(neutral_chip(p, chip)),
         );
+        let vote_chip =
+            format_triangulation_source_label("provider:very_long_provider_slug_name_0123456789");
+        chk.run(
+            &format!("{theme:?}@283/tri-source-chip-spaceless-cjk"),
+            283.0,
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .child(neutral_chip(p, vote_chip)),
+        );
+        let long_ref_a = jstr(&format!(
+            "file:{}:10-20",
+            fill(pbase, "unbroken_seg_", ".rs", MAX_EVIDENCE_PATH_CHARS)
+        ));
+        let long_ref_b = jstr(&format!(
+            "file:{}:99 (line_out_of_range)",
+            fill(pbase, "other_long_seg_", ".rs", MAX_EVIDENCE_PATH_CHARS)
+        ));
+        let tri_labels =
+            HashMap::from([("opt-1".to_string(), ko(48)), ("opt-2".to_string(), ko(44))]);
+        let tri_agree: CardEvidence = de(&format!(
+            r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}},{{"source":"provider:codex","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}}],"evidenceCheck":{{"verified":[{long_ref_a}],"failed":[]}}}}}}"#
+        ));
+        let tri_split: CardEvidence = de(&format!(
+            r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}},{{"source":"provider:very_long_provider_slug_name_0123456789","optionId":"opt-2","reason":{t},"evidenceRefs":[{long_ref_b}]}}],"evidenceCheck":{{"verified":[{long_ref_a}],"failed":[{long_ref_b}]}}}}}}"#
+        ));
+        let tri_abstain: CardEvidence = de(&format!(
+            r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"auto","independence":"same_provider","outcome":"abstain","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}}]}}}}"#
+        ));
+        let tri_off: CardEvidence = de(&format!(
+            r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"off","independence":"cross_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t}}}]}}}}"#
+        ));
+        if render_triangulation_section(&tri_off, &tri_labels, p).is_some()
+            || !valid_split_option_ids(&tri_off, &tri_labels).is_empty()
+            || valid_split_option_ids(&tri_split, &tri_labels).len() != 2
+            || can_trigger_manual_triangulation(&tri_off, &tri_labels)
+            || !can_trigger_manual_triangulation(&tri_abstain, &tri_labels)
+        {
+            chk.out
+                .push(format!("{theme:?}: triangulation guard check failed"));
+        }
+        for w in [323.0_f32, 360.0, 600.0, 900.0] {
+            let tag = format!("{theme:?}@{w:.0}");
+            let ta = render_triangulation_section(&tri_agree, &tri_labels, p).expect("ta");
+            chk.run(&format!("{tag}/tri-agree"), w, ta);
+            let ts = render_triangulation_section(&tri_split, &tri_labels, p).expect("ts");
+            chk.run(&format!("{tag}/tri-split"), w, ts);
+            let tb = render_triangulation_section(&tri_abstain, &tri_labels, p).expect("tb");
+            chk.run(&format!("{tag}/tri-abstain"), w, tb);
+            let badges = render_option_decision_badges(true, true, p);
+            chk.run(&format!("{tag}/tri-badges"), w, badges);
+            let act_idle = render_triangulation_action_row(
+                ("tri-act-idle", w as usize),
+                true,
+                false,
+                p,
+                Some(std::sync::Arc::new(|| {})),
+            );
+            chk.run(&format!("{tag}/tri-act-idle"), w, act_idle);
+            let act_busy =
+                render_triangulation_action_row(("tri-act-busy", w as usize), true, true, p, None);
+            chk.run(&format!("{tag}/tri-act-busy"), w, act_busy);
+        }
         for w in [360.0_f32, 600.0, 900.0] {
             let tag = format!("{theme:?}@{w:.0}");
             let m = hdr(S::MissingEvidence, &ee).expect("m");
