@@ -1030,6 +1030,30 @@ pub fn parse_json_body(
     }
 }
 
+#[cfg(feature = "skills-sync")]
+async fn handle_skills_sync_route(
+    method: &Method,
+    trimmed: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    crate::skills_sync::handle(method, trimmed, ctx).await
+}
+
+#[cfg(not(feature = "skills-sync"))]
+async fn handle_skills_sync_route(
+    _method: &Method,
+    _trimmed: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    Some(json_error_opts(
+        StatusCode::NOT_FOUND,
+        "feature_disabled",
+        "skills-sync feature is disabled in this build",
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
 pub fn parse_json_body_or_empty_obj(
     body: &[u8],
     ctx: &Batch2Context<'_>,
@@ -1051,7 +1075,7 @@ pub async fn try_handle_batch2(
         return af_cli::handle(method, trimmed, ctx).await;
     }
     if trimmed.starts_with("/skills/sync/") {
-        return crate::skills_sync::handle(method, trimmed, ctx).await;
+        return handle_skills_sync_route(method, trimmed, ctx).await;
     }
     if trimmed == "/projects"
         || trimmed.starts_with("/projects/")

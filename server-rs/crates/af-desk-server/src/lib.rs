@@ -46,6 +46,7 @@ pub mod server;
 pub mod session_runner;
 pub mod setup_status;
 pub mod shadow_log;
+#[cfg(feature = "skills-sync")]
 pub mod skills_sync;
 pub mod ssh_attach;
 pub mod ssh_config;

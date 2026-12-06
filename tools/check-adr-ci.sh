@@ -133,6 +133,7 @@ else
   fi
   if ! command -v node >/dev/null 2>&1; then
     BENCH_ARGS+=(--allow-missing-node)
+    GATE_ARGS+=(--allow-missing-node)
   fi
 fi
 

@@ -92,6 +92,24 @@ const MAX_PIPELINED_READAHEAD: usize = 256 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 static SERVER_JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "skills-sync")]
+type TrustAnchorsArg = af_skills_sync::TrustAnchors;
+#[cfg(not(feature = "skills-sync"))]
+struct DisabledTrustAnchors;
+#[cfg(not(feature = "skills-sync"))]
+type TrustAnchorsArg = DisabledTrustAnchors;
+
+fn default_trust_anchors() -> TrustAnchorsArg {
+    #[cfg(feature = "skills-sync")]
+    {
+        af_skills_sync::TrustAnchors::compiled()
+    }
+    #[cfg(not(feature = "skills-sync"))]
+    {
+        DisabledTrustAnchors
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BoundListenAddr {
     ip: Option<IpAddr>,
@@ -139,6 +157,7 @@ pub struct ServerState {
     pub tailscale_serve: Arc<TailscaleServeManager>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub ssh_attach: Arc<SshAttachManager>,
+    #[cfg(feature = "skills-sync")]
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
@@ -189,13 +208,22 @@ impl ServerState {
         bound_port: u16,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_with_trust_anchors(
+        let mut state = Self::from_config_inner(
             config,
-            bound_port,
+            BoundListenAddr {
+                ip: None,
+                port: bound_port,
+            },
             resume_handler,
-            af_skills_sync::TrustAnchors::compiled(),
+            default_trust_anchors(),
+            None,
+            None,
+            None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        state.init_factory_supervisor(None);
+        Ok(state)
     }
 
     /// Initializes `ServerState` using the concrete bound `SocketAddr` for loopback/non-loopback local MCP routing.
@@ -211,7 +239,7 @@ impl ServerState {
                 port: local_addr.port(),
             },
             resume_handler,
-            af_skills_sync::TrustAnchors::compiled(),
+            default_trust_anchors(),
             None,
             None,
             None,
@@ -222,6 +250,7 @@ impl ServerState {
         Ok(state)
     }
 
+    #[cfg(feature = "skills-sync")]
     pub async fn from_config_with_trust_anchors(
         config: Config,
         bound_port: u16,
@@ -260,7 +289,7 @@ impl ServerState {
                 port: bound_port,
             },
             resume_handler,
-            af_skills_sync::TrustAnchors::compiled(),
+            default_trust_anchors(),
             None,
             publish_credential,
             None,
@@ -358,7 +387,7 @@ impl ServerState {
         config: Config,
         bound_addr: BoundListenAddr,
         resume_handler: Option<ResumeHandler>,
-        trust_anchors: af_skills_sync::TrustAnchors,
+        trust_anchors: TrustAnchorsArg,
         isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
         publish_credential_override: Option<PublishCredentialOptions>,
         test_tailscale_bin: Option<PathBuf>,
@@ -636,6 +665,7 @@ impl ServerState {
                 );
             }
         }
+        #[cfg(feature = "skills-sync")]
         let skills_sync = match (&data_dir, config.legacy_upstream.is_none()) {
             (Some(dir), true) if startup_plan.allows(StartupStep::BuildSkillsSync) => {
                 executed_startup_steps.push(StartupStep::BuildSkillsSync);
@@ -652,6 +682,8 @@ impl ServerState {
             }
             _ => None,
         };
+        #[cfg(not(feature = "skills-sync"))]
+        let _ = trust_anchors;
         Ok(Self {
             config,
             auth,
@@ -672,6 +704,7 @@ impl ServerState {
             tailscale_serve,
             publish_credential,
             ssh_attach,
+            #[cfg(feature = "skills-sync")]
             skills_sync,
             af_attach: None,
             factory_supervisor: None,
@@ -1091,14 +1124,19 @@ pub async fn spawn_server(
     config: Config,
     resume_handler: Option<ResumeHandler>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_server_with_trust_anchors(
+    spawn_server_inner(
         config,
         resume_handler,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
+        SpawnServerExtras {
+            af_attach_config: Some(AfAttachConfig::default()),
+            ..SpawnServerExtras::default()
+        },
     )
     .await
 }
 
+#[cfg(feature = "skills-sync")]
 pub async fn spawn_server_with_trust_anchors(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -1124,7 +1162,7 @@ pub async fn spawn_server_with_attach_config(
     spawn_server_inner(
         config,
         resume_handler,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
         SpawnServerExtras {
             af_attach_config,
             ..SpawnServerExtras::default()
@@ -1141,7 +1179,7 @@ pub async fn spawn_server_with_factory_ports(
     spawn_server_inner(
         config,
         None,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
         SpawnServerExtras {
             af_attach_config: None,
             factory_override: Some((ports, loop_config)),
@@ -1159,7 +1197,7 @@ pub async fn spawn_server_with_tailscale_bin(
     spawn_server_inner(
         config,
         resume_handler,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
         SpawnServerExtras {
             test_tailscale_bin,
             af_attach_config: Some(AfAttachConfig::default()),
@@ -1178,7 +1216,7 @@ pub async fn spawn_server_with_publish_credential(
     spawn_server_inner(
         config,
         resume_handler,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
         SpawnServerExtras {
             publish_credential,
             af_attach_config: Some(AfAttachConfig::default()),
@@ -1198,7 +1236,7 @@ pub async fn spawn_server_with_isolated_discovery(
     spawn_server_inner(
         config,
         None,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
         SpawnServerExtras {
             isolated_discovery: Some((home, bin_dir, disable_live_discovery)),
             af_attach_config: Some(AfAttachConfig::default()),
@@ -1220,7 +1258,7 @@ struct SpawnServerExtras {
 async fn spawn_server_inner(
     config: Config,
     resume_handler: Option<ResumeHandler>,
-    trust_anchors: af_skills_sync::TrustAnchors,
+    trust_anchors: TrustAnchorsArg,
     extras: SpawnServerExtras,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;

@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-01
-revised: 2026-12-01 (설계 검토 1라운드 반영: 차단 2건·주요 5건·경미 5건)
+revised: 2026-12-06 (Stage 1 Unship 반영: §2.6·§3 P1을 trusted_keys.txt 주입 전까지 default-off Cargo 피처 `skills-sync` 뒤로 전환)
 scope: agentflow-desk (server-rs/crates/af-skills-mcp, af-skill-bundle, af-desk-server), agentflow-core (P2, 코어 설계 정본 먼저)
 issue: chonamdoo/agentflow-desk#178
 ---
@@ -82,6 +82,7 @@ issue: chonamdoo/agentflow-desk#178
 - 적용은 `af skill user put|remove` 호출로만 한다(상태 변경은 `af` 동사뿐). 호출은 한 번에 하나, 결과는 화면에 "적용됨/거절됨(사유)/최신 아님"으로 보인다.
 - 캐시 정리 기준은 현재 채널의 활성·보존 릴리스와 봇 고정본이다. 코어 run은 번들에 바이트를 복사하므로 정리 기준에 넣지 않는다.
 - 이 기능은 삭제 가능한 Class B 확장이다(ADR-0002). 꺼져 있거나 캐시가 비어도 `start`는 거절되지 않고 kit 내장본을 쓴다. 유일한 예외는 `put`과 겹친 `start`가 사용자 계층 공유 잠금을 5초 안에 얻지 못한 경우의 rc 2(재시도 가능)다.
+- **기본 빌드 게이트 (`skills-sync` default-off):** `server-rs/crates/af-skills-sync/trusted_keys.txt`(0 B)에 개발자 서명 공개 키가 채워져 활성화되기 전까지, `af-desk-server`는 `af-skills-sync` 연동을 기본 꺼짐(default-off) Cargo 피처 `skills-sync = ["dep:af-skills-sync"]` 뒤에 둔다. 기본 빌드에서는 `/api/skills/sync/*` 라우트가 `404 feature_disabled`(fail-closed)를 반환하고 `BuildSkillsSync`·`SpawnSkillsSyncLoop` 시작 단계와 `desk-doctor` 활성 점검을 끄며, `--features skills-sync`로만 선택 활성화한다.
 
 ### 2.7 노출 범위
 
@@ -97,7 +98,7 @@ issue: chonamdoo/agentflow-desk#178
 | P0b | 파일 기반 불변 릴리스 저장소, 채널 포인터, 롤백 | desk | 리뷰 수정 중 |
 | P0c | 서명(릴리스·채널), 철회, 원자적 다중 게시, revision `_meta`, 게시 관문 교집합, `cacheScope` 규칙 | desk | 다음 |
 | P2 | 코어 사용자 계층 managed 출처, `skill user put|remove|trust-key`, 서명 검증, 가림 규칙 | core | 코어 쓰기 권한 필요, 설계 정본 PR 먼저 |
-| P1 | Desk 동기화기 + 캐시 + 적용 + 상태 표시 + 봇 업데이트 제안 | desk | P0c·P2 뒤 |
+| P1 | Desk 동기화기 + 캐시 + 적용 + 상태 표시 + 봇 업데이트 제안 | desk | 기본 비활성(Cargo 피처 `skills-sync` default-off; `trusted_keys.txt` 키 주입 뒤 재활성화) |
 | P3 | 게시 화면, 원격 호스팅(별도 ADR, 비용 승인) | desk | 보류 |
 | 후속 실험 | Desk 대화형 세션에 세션 고정 네이티브 MCP 스킬 붙이기(`--strict-mcp-config`, 번들 유래 고정 집합, 붙은 스킬과 이름 분리) | desk | 채택 범위 아님 |
 

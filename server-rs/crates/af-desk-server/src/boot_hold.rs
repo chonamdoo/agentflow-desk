@@ -26,6 +26,7 @@ pub const BOOT_HOLD_ALLOWED_STARTUP_STEPS: &[StartupStep] = &[
     StartupStep::WriteServerJson,
     StartupStep::LoadMobileSessions,
     StartupStep::ReconcileTailscaleServe,
+    #[cfg(feature = "skills-sync")]
     StartupStep::BuildSkillsSync,
 ];
 
@@ -33,6 +34,7 @@ pub const NORMAL_ONLY_STARTUP_STEPS: &[StartupStep] = &[
     StartupStep::StartQaBrowser,
     StartupStep::SpawnModelDiscovery,
     StartupStep::SpawnRoutineScheduler,
+    #[cfg(feature = "skills-sync")]
     StartupStep::SpawnSkillsSyncLoop,
     StartupStep::SpawnStorageMaintenance,
     StartupStep::SpawnAfAttachLoop,
@@ -106,11 +108,15 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
         return false;
     }
 
+    #[cfg(feature = "skills-sync")]
+    if matches!(segments.as_slice(), ["skills", "sync", "run" | "trust-key"]) {
+        return true;
+    }
+
     matches!(
         segments.as_slice(),
         ["automations", _, "run"]
             | ["af", "attach", "retry"]
-            | ["skills", "sync", "run" | "trust-key"]
             | [
                 "projects",
                 _,
@@ -197,6 +203,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "skills-sync")]
     #[test]
     fn skills_sync_mutating_routes_blocked_in_boot_hold_reads_allowed() {
         assert!(is_boot_hold_blocked_start_path(
@@ -219,6 +226,20 @@ mod tests {
             "GET",
             "/api/skills/sync/run"
         ));
+    }
+
+    #[cfg(not(feature = "skills-sync"))]
+    #[test]
+    fn skills_sync_routes_not_claimed_by_boot_hold_when_feature_disabled() {
+        for path in [
+            "/api/skills/sync/run",
+            "/api/skills/sync/trust-key",
+            "/api/skills/sync/status",
+            "/api/skills/sync/proposals",
+        ] {
+            assert!(!is_boot_hold_blocked_start_path("POST", path));
+            assert!(!is_boot_hold_blocked_start_path("GET", path));
+        }
     }
 
     #[test]
