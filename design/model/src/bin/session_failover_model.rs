@@ -52,10 +52,11 @@ const I_TARGET_EXEC_OK: usize = 19;
 const I_ALL_LIMITED_EVENT: usize = 20;
 const I_ANCHOR_FLOOR: usize = 21;
 const I_COMMIT_ACC: usize = 22;
+const I_FAILOVER_DB_ERR: usize = 23;
 
-type SessionState = [i32; 23];
+type SessionState = [i32; 24];
 
-const FIELD_NAMES: [&str; 23] = [
+const FIELD_NAMES: [&str; 24] = [
     "pol",
     "phase",
     "turn_num",
@@ -79,6 +80,7 @@ const FIELD_NAMES: [&str; 23] = [
     "all_limited_event",
     "anchor_floor",
     "commit_acc",
+    "failover_db_err",
 ];
 
 const INIT_STATE: SessionState = [
@@ -105,6 +107,7 @@ const INIT_STATE: SessionState = [
     0,
     0,
     ACC_NONE,
+    0,
 ];
 
 #[derive(Clone, Copy)]
@@ -114,7 +117,8 @@ struct SessionCfg {
     enforce_opt_in_off: bool,
     enforce_class_b_off: bool,
     block_non_limit_failover: bool,
-    manual_untargeted_requires_gates: bool,
+    manual_untargeted_requires_opt_in: bool,
+    manual_untargeted_requires_class_b_off: bool,
     enforce_auto_allowlist: bool,
     enforce_manual_allowlist: bool,
     defer_failover_notice: bool,
@@ -135,7 +139,8 @@ impl Default for SessionCfg {
             enforce_opt_in_off: true,
             enforce_class_b_off: true,
             block_non_limit_failover: true,
-            manual_untargeted_requires_gates: true,
+            manual_untargeted_requires_opt_in: true,
+            manual_untargeted_requires_class_b_off: true,
             enforce_auto_allowlist: true,
             enforce_manual_allowlist: true,
             defer_failover_notice: true,
@@ -232,9 +237,10 @@ fn recommend_backup_impl(
     active_acc: i32,
     lim_mask: i32,
     attempted: i32,
+    class_b_disabled: bool,
     cfg: &SessionCfg,
 ) -> Option<i32> {
-    if cfg.enforce_class_b_off && pol_class_b_off(pol) {
+    if class_b_disabled {
         return None;
     }
     let ok =
@@ -271,8 +277,12 @@ fn check_manual_switch_violations(
         if (true_lim_mask & bit(target)) != 0 {
             return Some("F1 쿨다운 기록 유실로 한도 도달 계정을 수동 전환 대상으로 선택했다");
         }
-    }
-    if pol_has_backups(pol) && !pol_in_allowlist(pol, target) {
+        if !(pol_has_backups(pol) && pol_in_allowlist(pol, target)) {
+            return Some(
+                "F3 무지정 switch-account가 빈 또는 backupAccountIds 허용 목록 밖 계정을 선택했다",
+            );
+        }
+    } else if pol_has_backups(pol) && !pol_in_allowlist(pol, target) {
         return Some("F3 수동 switch-account가 backupAccountIds 허용 목록 밖 계정을 선택했다");
     }
     None
@@ -316,6 +326,7 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     start_nx[I_NOTICE_EMITTED] = 0;
     start_nx[I_TARGET_EXEC_OK] = 0;
     start_nx[I_ALL_LIMITED_EVENT] = 0;
+    start_nx[I_FAILOVER_DB_ERR] = 0;
     out.push(Step {
         label: format!("env:StartTurn(t={},acc={})", s[I_TURN_NUM], s[I_ACTIVE_ACC]),
         kind: StepKind::Env,
@@ -362,6 +373,7 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
         nx[I_NOTICE_EMITTED] = 0;
         nx[I_TARGET_EXEC_OK] = 0;
         nx[I_ALL_LIMITED_EVENT] = 0;
+        nx[I_FAILOVER_DB_ERR] = 0;
         apply_account_change(&mut nx, target, cfg);
         if with_retry {
             nx[I_PHASE] = PH_PREPARE;
@@ -373,9 +385,26 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
         });
     }
 
-    let gates_ok =
-        !cfg.manual_untargeted_requires_gates || (!pol_class_b_off(pol) && pol_opt_in(pol));
-    if gates_ok && let Some(target) = recommend_backup_impl(pol, active, s[I_LIM_MASK], 0, cfg) {
+    let untargeted_opt_in_ok = !cfg.manual_untargeted_requires_opt_in || pol_opt_in(pol);
+    let untargeted_class_b_ok =
+        !cfg.manual_untargeted_requires_class_b_off || !pol_class_b_off(pol);
+    let untargeted_allowlist_ok = !cfg.enforce_manual_allowlist || pol_has_backups(pol);
+    let untargeted_class_b_disabled =
+        cfg.manual_untargeted_requires_class_b_off && pol_class_b_off(pol);
+    if untargeted_opt_in_ok
+        && untargeted_class_b_ok
+        && untargeted_allowlist_ok
+        && let Some(target) = recommend_backup_impl(
+            pol,
+            active,
+            s[I_LIM_MASK],
+            0,
+            untargeted_class_b_disabled,
+            cfg,
+        )
+        && (!cfg.enforce_manual_allowlist
+            || (pol_has_backups(pol) && pol_in_allowlist(pol, target)))
+    {
         if let Some(viol) =
             check_manual_switch_violations(pol, true, false, target, s[I_TRUE_LIM_MASK])
         {
@@ -390,6 +419,7 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
             nx[I_NOTICE_EMITTED] = 0;
             nx[I_TARGET_EXEC_OK] = 0;
             nx[I_ALL_LIMITED_EVENT] = 0;
+            nx[I_FAILOVER_DB_ERR] = 0;
             apply_account_change(&mut nx, target, cfg);
             nx[I_PHASE] = PH_PREPARE;
             out.push(Step {
@@ -421,6 +451,24 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 "F4 allBackupsLimited 종결과 provider.failover 알림이 동시에 발행됐다",
             ),
         });
+    }
+    if s[I_ALL_LIMITED_EVENT] == 1 {
+        let pol = s[I_POL];
+        let auto_enabled = pol_opt_in(pol) && !pol_class_b_off(pol) && pol_has_backups(pol);
+        let all_allowlisted_limited = pol_has_backups(pol)
+            && CAND_ORDER
+                .into_iter()
+                .filter(|&acc| pol_in_allowlist(pol, acc))
+                .all(|acc| (s[I_TRUE_LIM_MASK] & bit(acc)) != 0);
+        if !auto_enabled || s[I_FAILOVER_DB_ERR] == 1 || !all_allowlisted_limited {
+            out.push(Step {
+                label: "check:F4-all-limited".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol(
+                    "F4 자동 페일오버 비활성·DB 오류·백업 미소진 상태에서 allBackupsLimited=true가 발행됐다",
+                ),
+            });
+        }
     }
     if s[I_HOPS] > MAX_TURN_HOPS {
         out.push(Step {
@@ -650,14 +698,38 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
         PH_FAILOVER_PLAN => {
             let pol = s[I_POL];
             let active = s[I_ACTIVE_ACC];
+            let mut db_err_nx = enter_post_turn(s, true);
+            db_err_nx[I_FAILOVER_DB_ERR] = 1;
+            if cfg.failover_db_err_avoids_all_limited {
+                db_err_nx[I_ALL_LIMITED_EVENT] = 0;
+                out.push(Step {
+                    label: "env:FailoverPlanDbError->TerminalOtherError".to_string(),
+                    kind: StepKind::Env,
+                    target: Outcome::State(db_err_nx),
+                });
+            } else {
+                db_err_nx[I_ALL_LIMITED_EVENT] = 1;
+                out.push(Step {
+                    label: "mut:FailoverPlanDbError->FalseAllBackupsLimited".to_string(),
+                    kind: StepKind::Env,
+                    target: Outcome::State(db_err_nx),
+                });
+            }
+
             let opt_in_ok = !cfg.enforce_opt_in_off || pol_opt_in(pol);
             let class_b_ok = !cfg.enforce_class_b_off || !pol_class_b_off(pol);
             let can_auto = opt_in_ok && class_b_ok && pol_has_backups(pol);
 
             if !can_auto {
-                if let Some(rec) =
-                    recommend_backup_impl(pol, active, s[I_LIM_MASK], s[I_ATTEMPTED], cfg)
-                {
+                let rec_class_b_disabled = cfg.enforce_class_b_off && pol_class_b_off(pol);
+                if let Some(rec) = recommend_backup_impl(
+                    pol,
+                    active,
+                    s[I_LIM_MASK],
+                    s[I_ATTEMPTED],
+                    rec_class_b_disabled,
+                    cfg,
+                ) {
                     if pol_has_backups(pol) && !pol_in_allowlist(pol, rec) {
                         out.push(Step {
                             label: format!("prog:RecommendOutsideAllowlist(rec={rec})"),
@@ -681,30 +753,13 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 }
                 let mut fail_nx = enter_post_turn(s, true);
                 fail_nx[I_ALL_LIMITED_EVENT] = 0;
+                fail_nx[I_FAILOVER_DB_ERR] = 0;
                 out.push(Step {
                     label: "prog:LimitReachedNoAutoFailover".to_string(),
                     kind: StepKind::Prog,
                     target: Outcome::State(fail_nx),
                 });
                 return out;
-            }
-
-            if cfg.failover_db_err_avoids_all_limited {
-                let mut db_err_nx = enter_post_turn(s, true);
-                db_err_nx[I_ALL_LIMITED_EVENT] = 0;
-                out.push(Step {
-                    label: "env:FailoverPlanDbError->TerminalOtherError".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::State(db_err_nx),
-                });
-            } else {
-                out.push(Step {
-                    label: "mut:FailoverPlanDbError->FalseAllBackupsLimited".to_string(),
-                    kind: StepKind::Env,
-                    target: Outcome::Viol(
-                        "F4 DB 계획 오류로 백업을 확인하지 못했는데 거짓 allBackupsLimited=true가 발행됐다",
-                    ),
-                });
             }
 
             let chosen = CAND_ORDER.into_iter().find(|&cand| {
@@ -859,10 +914,18 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
         ),
         (
             SessionCfg {
-                manual_untargeted_requires_gates: false,
+                manual_untargeted_requires_opt_in: false,
                 ..SessionCfg::default()
             },
-            "mut_f2_manual_untargeted_ignores_gates 무지정 switch-account opt-in/Class B 우회",
+            "mut_f2_manual_untargeted_ignores_opt_in 무지정 switch-account opt-in 우회",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
+                manual_untargeted_requires_class_b_off: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_manual_untargeted_ignores_class_b_off 무지정 switch-account AFDESK_B_OFF=1 우회",
             &["F2"],
         ),
         (
@@ -1030,6 +1093,29 @@ mod tests {
                 .all(|s| { !(s[I_POL] == POL_ON_CLASS_B_OFF && s[I_IN_FAILOVER] == 1) })
         );
         assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_FAILOVER_DB_ERR] == 1 && s[I_ALL_LIMITED_EVENT] == 0)
+        );
+        assert!(res.state_table.iter().all(|s| {
+            if s[I_ALL_LIMITED_EVENT] != 1 {
+                return true;
+            }
+            let pol = s[I_POL];
+            pol_opt_in(pol)
+                && !pol_class_b_off(pol)
+                && pol_has_backups(pol)
+                && s[I_FAILOVER_DB_ERR] == 0
+        }));
+        assert!(res.state_table.iter().all(|s| {
+            if s[I_POL] != POL_ON_EMPTY {
+                return true;
+            }
+            trans_session_failover(s, &SessionCfg::default())
+                .into_iter()
+                .all(|step| !step.label.starts_with("env:ManualSwitchUntargeted"))
+        }));
+        assert!(
             res.state_table.iter().all(|s| {
                 !(s[I_SPAWN_RESUME] != ACC_NONE && s[I_SPAWN_RESUME] != s[I_ACTIVE_ACC])
             })
@@ -1054,21 +1140,109 @@ mod tests {
         allow_trace.push(lab_allow.clone());
         assert!(!allow_trace.is_empty());
 
-        let gate_res = run_model(
+        let mut empty_pol_idle = INIT_STATE;
+        empty_pol_idle[I_POL] = POL_ON_EMPTY;
+        empty_pol_idle[I_PHASE] = PH_IDLE;
+        let empty_untargeted_steps = trans_session_failover(
+            &empty_pol_idle,
             &SessionCfg {
-                manual_untargeted_requires_gates: false,
+                enforce_manual_allowlist: false,
+                ..SessionCfg::default()
+            },
+        );
+        assert!(empty_untargeted_steps.iter().any(|st| {
+            st.label.starts_with("env:ManualSwitchUntargeted")
+                && matches!(st.target, Outcome::Viol(msg) if msg.contains("F3"))
+        }));
+
+        let opt_in_gate_res = run_model(
+            &SessionCfg {
+                manual_untargeted_requires_opt_in: false,
                 ..SessionCfg::default()
             },
             false,
         );
-        let (msg_gate, sid_gate, lab_gate) = gate_res
+        let (msg_opt_in, sid_opt_in, lab_opt_in) = opt_in_gate_res
             .viol
             .get("F2")
-            .expect("untargeted manual switch bypass must violate F2");
-        assert!(msg_gate.contains("F2"));
-        let mut gate_trace = af_design_model::trace(&gate_res.parent, *sid_gate);
-        gate_trace.push(lab_gate.clone());
-        assert!(!gate_trace.is_empty());
+            .expect("untargeted manual switch opt-in bypass must violate F2");
+        assert!(msg_opt_in.contains("autoSwitchOnLimit=false"));
+        let mut opt_in_trace = af_design_model::trace(&opt_in_gate_res.parent, *sid_opt_in);
+        opt_in_trace.push(lab_opt_in.clone());
+        assert!(!opt_in_trace.is_empty());
+
+        let class_b_gate_res = run_model(
+            &SessionCfg {
+                manual_untargeted_requires_class_b_off: false,
+                ..SessionCfg::default()
+            },
+            false,
+        );
+        let (msg_class_b, sid_class_b, lab_class_b) = class_b_gate_res
+            .viol
+            .get("F2")
+            .expect("untargeted manual switch AFDESK_B_OFF=1 bypass must violate F2");
+        assert!(msg_class_b.contains("AFDESK_B_OFF=1"));
+        let mut class_b_trace = af_design_model::trace(&class_b_gate_res.parent, *sid_class_b);
+        class_b_trace.push(lab_class_b.clone());
+        assert!(!class_b_trace.is_empty());
+    }
+
+    #[test]
+    fn db_error_false_all_limited_mutation_trips_state_invariant_across_policies() {
+        let db_cfg = SessionCfg {
+            failover_db_err_avoids_all_limited: false,
+            ..SessionCfg::default()
+        };
+        let db_res = run_model(&db_cfg, false);
+        let (msg_db, sid_db, lab_db) = db_res
+            .viol
+            .get("F4")
+            .expect("db error emitting allBackupsLimited=true must violate F4");
+        assert!(msg_db.contains("allBackupsLimited=true"));
+        assert_eq!(lab_db, "check:F4-all-limited");
+        let bad_state = &db_res.state_table[*sid_db];
+        assert_eq!(bad_state[I_ALL_LIMITED_EVENT], 1);
+        assert_eq!(bad_state[I_FAILOVER_DB_ERR], 1);
+        let mut db_trace = af_design_model::trace(&db_res.parent, *sid_db);
+        db_trace.push(lab_db.clone());
+        assert!(
+            db_trace
+                .iter()
+                .any(|step| step == "mut:FailoverPlanDbError->FalseAllBackupsLimited")
+        );
+
+        for (pol, lim_mask) in [
+            (POL_OFF_EMPTY, bit(ACC_C1)),
+            (POL_ON_CLASS_B_OFF, bit(ACC_C1)),
+            (POL_ON_LISTED_C2, bit(ACC_C1)),
+            (POL_ON_LISTED_C2, bit(ACC_C1) | bit(ACC_C2)),
+        ] {
+            let mut plan_state = INIT_STATE;
+            plan_state[I_POL] = pol;
+            plan_state[I_PHASE] = PH_FAILOVER_PLAN;
+            plan_state[I_TRUE_LIM_MASK] = lim_mask;
+            plan_state[I_LIM_MASK] = lim_mask;
+            plan_state[I_TRUE_ATTEMPTED] = bit(ACC_C1);
+            plan_state[I_ATTEMPTED] = bit(ACC_C1);
+            let steps = trans_session_failover(&plan_state, &db_cfg);
+            let mut err_state = None;
+            for step in steps {
+                if step.label == "mut:FailoverPlanDbError->FalseAllBackupsLimited"
+                    && let Outcome::State(nx) = step.target
+                {
+                    err_state = Some(nx);
+                }
+            }
+            let err_state = err_state.expect("db error state transition must exist");
+            assert_eq!(err_state[I_ALL_LIMITED_EVENT], 1);
+            assert_eq!(err_state[I_FAILOVER_DB_ERR], 1);
+            let check_steps = trans_session_failover(&err_state, &db_cfg);
+            assert!(check_steps.iter().any(|st| {
+                st.label == "check:F4-all-limited"
+                    && matches!(st.target, Outcome::Viol(msg) if msg.contains("F4"))
+            }));
+        }
     }
 
     #[test]
