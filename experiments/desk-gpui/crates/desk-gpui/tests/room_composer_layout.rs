@@ -14,6 +14,8 @@ mod cli;
 mod composer;
 #[path = "../src/connections_pane.rs"]
 mod connections_pane;
+#[path = "../src/evidence_decision_card.rs"]
+mod evidence_decision_card;
 #[path = "../src/genui_view.rs"]
 mod genui_view;
 #[path = "../src/icons.rs"]
@@ -416,10 +418,19 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 let pane_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(pane_h)));
                 let tag = format!("room_composer/{theme:?}/{mode_name}@{width:.0}");
 
-                let card = map.get("bots-room-composer-card").copied().unwrap_or_default();
+                let card = map
+                    .get("bots-room-composer-card")
+                    .copied()
+                    .unwrap_or_default();
                 let attach = map.get("bots-room-attach-btn").copied().unwrap_or_default();
-                let reply = map.get("bots-room-reply-picker").copied().unwrap_or_default();
-                let model = map.get("bots-room-model-picker").copied().unwrap_or_default();
+                let reply = map
+                    .get("bots-room-reply-picker")
+                    .copied()
+                    .unwrap_or_default();
+                let model = map
+                    .get("bots-room-model-picker")
+                    .copied()
+                    .unwrap_or_default();
                 let send = map.get("bots-room-send-btn").copied().unwrap_or_default();
                 let hint = map.get("bots-room-hint").copied().unwrap_or_default();
                 let submit = map.get("bots-room-submit").copied().unwrap_or_default();
@@ -428,7 +439,10 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                     .copied()
                     .unwrap_or_default();
                 let msg_card = map.get("bots-room-msg-card").copied().unwrap_or_default();
-                let msg_dur = map.get("bots-room-msg-duration").copied().unwrap_or_default();
+                let msg_dur = map
+                    .get("bots-room-msg-duration")
+                    .copied()
+                    .unwrap_or_default();
                 let msg_reply = map.get("bots-room-msg-reply").copied().unwrap_or_default();
 
                 println!(
@@ -497,7 +511,8 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
 }
 
 fn verify_coretext_wrapped_drag_selection(window: &mut Window, failures: &mut Vec<String>) {
-    let sample = "한글 텍스트 드래그 복사 테스트입니다.\n두 번째 줄 AgentFlow wrapped selection check";
+    let sample =
+        "한글 텍스트 드래그 복사 테스트입니다.\n두 번째 줄 AgentFlow wrapped selection check";
     let palette = ThemePalette::for_mode(ThemeMode::Dark);
     let runs = build_composer_text_runs(sample.len(), false, None, palette, false);
     let line_height = px(20.0);
@@ -578,7 +593,10 @@ fn verify_coretext_wrapped_drag_selection(window: &mut Window, failures: &mut Ve
             cut
         ));
     }
-    println!("MEASURED|coretext_drag|lines={}|korean_drag_ok=true|double_click_cut_ok=true", lines.len());
+    println!(
+        "MEASURED|coretext_drag|lines={}|korean_drag_ok=true|double_click_cut_ok=true",
+        lines.len()
+    );
 }
 
 fn sample_stop_unify_bots() -> Vec<BotListItemView> {
@@ -644,14 +662,8 @@ fn sample_stop_unify_bots() -> Vec<BotListItemView> {
 }
 
 fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
-    let thread_pane = cx.new(|cx| {
-        ThreadPane::new(
-            cx,
-            Arc::new(|_| {}),
-            Arc::new(|| {}),
-            Arc::new(|| {}),
-        )
-    });
+    let thread_pane =
+        cx.new(|cx| ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {})));
     let thread_callbacks = ThreadPane::build_working_card_callbacks(thread_pane);
     if thread_callbacks.on_stop.is_some() {
         failures.push("stop_unify: thread WorkingCardCallbacks.on_stop must be None".to_string());
@@ -693,7 +705,8 @@ fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
         pane
     });
 
-    let bot_callbacks = BotsPane::build_bot_working_card_callbacks("bot-long-kr", bots_pane.clone());
+    let bot_callbacks =
+        BotsPane::build_bot_working_card_callbacks("bot-long-kr", bots_pane.clone());
     if bot_callbacks.on_stop.is_some() {
         failures.push("stop_unify: 1:1 bot WorkingCardCallbacks.on_stop must be None".to_string());
     }
@@ -744,9 +757,8 @@ fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
         bots_pane.clone(),
     );
     match concurrent_when_idle_selected {
-        None => failures.push(
-            "stop_unify: expected Some(WorkingRoomData) when idle bot selected".to_string(),
-        ),
+        None => failures
+            .push("stop_unify: expected Some(WorkingRoomData) when idle bot selected".to_string()),
         Some(room) => {
             if room.on_stop_all.is_none() {
                 failures.push(
@@ -1102,7 +1114,9 @@ fn measure_room_reply_picker_popover_overflow(
             failures.push(format!("{tag}: collapsed height {ph:.1}"));
         }
         if ph > 420.0 {
-            failures.push(format!("{tag}: overflowed bounded height {ph:.1}px > 420.0px"));
+            failures.push(format!(
+                "{tag}: overflowed bounded height {ph:.1}px > 420.0px"
+            ));
         }
         check_inside(&tag, "auto_opt", auto_opt, measured, failures);
         check_inside(&tag, "all_opt", all_opt, measured, failures);

@@ -92,6 +92,18 @@ screens! {
         frame: Center,
         required: [Typical, Blocked],
     },
+    DecisionCardRoom => {
+        key: "decision.room-card",
+        entries: fixtures::decision_cards::ROOM_ENTRIES,
+        frame: Center,
+        required: [Empty, Typical, Dense, LongText, Blocked, Busy],
+    },
+    DecisionCardChoice => {
+        key: "decision.choice-list",
+        entries: fixtures::decision_cards::CHOICE_ENTRIES,
+        frame: Center,
+        required: [Empty, Typical, Dense, LongText, Blocked],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +278,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     WorkspaceEmpty => [],
     Project => [ProjectHeader],
     Confirm => [],
-    Bots => [BotsChat],
+    Bots => [BotsChat, DecisionCardRoom, DecisionCardChoice],
     Connections => [],
     Schedule => [],
     HealthStudio => [],

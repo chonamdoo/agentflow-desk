@@ -7,13 +7,20 @@ use desk_protocol::genui::{
 };
 use desk_protocol::{
     GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
-    GenUiTable, GenUiToggleItem, RoomActionKind, RoomActionProposalOption, RoomOwnerCard,
-    RoomOwnerCardStatus, is_block_left_out_of_transcript, is_forbidden_genui_kind,
-    is_forbidden_submit_label, is_forbidden_title,
+    GenUiTable, GenUiToggleItem, OptionClaims, RoomActionKind, RoomActionProposalOption,
+    RoomCardEvidenceState, RoomOwnerCard, RoomOwnerCardStatus, is_block_left_out_of_transcript,
+    is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     Styled, div, prelude::*, px, relative, rgb, rgba,
+};
+
+use crate::evidence_decision_card::{
+    GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, build_genui_option_labels,
+    genui_choice_has_evidence, genui_form_has_evidence, render_genui_evidence_header,
+    render_option_claims_section, render_recommendation_badge, render_room_evidence_header,
+    render_unverified_section, valid_recommended_option_id,
 };
 
 use crate::theme::{
@@ -803,7 +810,18 @@ impl<'a> GenUiFrame<'a> {
 pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> Div {
     let resolved = resolve_genui_view(block);
     let scope_key = resolve_breakdown_scope_key(block, ctx);
-    render_resolved_genui_view(&block.block_id, scope_key, resolved, ctx)
+    let effective: Cow<'_, GenUiBlock> = if block.is_streaming() {
+        Cow::Owned(block.settled(false))
+    } else {
+        Cow::Borrowed(block)
+    };
+    let decision_evidence = effective.decision_evidence();
+    let block_claims = effective.block_claims();
+    let evidence_ref = GenUiDecisionEvidenceRef {
+        evidence: &decision_evidence,
+        block_claims: &block_claims,
+    };
+    render_resolved_genui_view(&block.block_id, scope_key, resolved, evidence_ref, ctx)
 }
 
 pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
@@ -834,6 +852,7 @@ fn render_resolved_genui_view(
     block_id: &str,
     scope_key: &str,
     resolved: GenUiResolvedView,
+    evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     if matches!(resolved, GenUiResolvedView::Suppressed { .. }) {
@@ -853,19 +872,29 @@ fn render_resolved_genui_view(
             submit_label,
             submitted,
         } => render_form_body(
-            block_id,
-            &title,
-            subtitle.as_deref(),
-            &fields,
-            &submit_label,
-            submitted,
+            FormBodySpec {
+                block_id,
+                title: &title,
+                subtitle: subtitle.as_deref(),
+                fields: &fields,
+                submit_label: &submit_label,
+                submitted,
+            },
+            evidence,
             ctx,
         ),
         GenUiResolvedView::ChoiceList {
             title,
             subtitle,
             options,
-        } => render_choice_list_body(block_id, &title, subtitle.as_deref(), &options, ctx),
+        } => render_choice_list_body(
+            block_id,
+            &title,
+            subtitle.as_deref(),
+            &options,
+            evidence,
+            ctx,
+        ),
         GenUiResolvedView::ProgressGroup {
             title,
             subtitle,
@@ -979,7 +1008,7 @@ pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBl
     if block.kind == GenUiKind::Form {
         return None;
     }
-    Some(block)
+    Some(block.with_agent_input_evidence_normalized())
 }
 
 /// Convenience wrapper rendering a [`GenUiBlock`] with default accent and no local overrides.
@@ -1016,21 +1045,47 @@ fn render_block_heading(title: &str, subtitle: Option<&str>, palette: &ThemePale
     header
 }
 
-fn render_form_body(
-    block_id: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    fields: &[GenUiField],
-    submit_label: &str,
+struct FormBodySpec<'a> {
+    block_id: &'a str,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    fields: &'a [GenUiField],
+    submit_label: &'a str,
     submitted: bool,
+}
+
+fn render_form_body(
+    form: FormBodySpec<'_>,
+    evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
+    let FormBodySpec {
+        block_id,
+        title,
+        subtitle,
+        fields,
+        submit_label,
+        submitted,
+    } = form;
     let palette = ctx.palette;
     let mut container = div()
         .flex()
         .flex_col()
         .gap_3()
         .child(render_block_heading(title, subtitle, palette));
+
+    let has_evidence = genui_form_has_evidence(evidence);
+    if has_evidence {
+        let empty_labels = HashMap::new();
+        if let Some(header) =
+            render_genui_evidence_header(evidence.evidence, true, &empty_labels, palette)
+        {
+            container = container.child(header);
+        }
+        if let Some(claims_el) = render_option_claims_section(evidence.block_claims, palette) {
+            container = container.child(claims_el);
+        }
+    }
 
     let mut effective_values = HashMap::with_capacity(fields.len());
     for field in fields {
@@ -1145,6 +1200,15 @@ fn render_form_body(
         );
     }
 
+    if has_evidence {
+        let empty_labels = HashMap::new();
+        if let Some(unverified_el) =
+            render_unverified_section(evidence.evidence, &empty_labels, palette)
+        {
+            container = container.child(unverified_el);
+        }
+    }
+
     let footer_hint = if submitted {
         SUBMITTED_NOTICE
     } else {
@@ -1174,6 +1238,7 @@ fn render_choice_list_body(
     title: &str,
     subtitle: Option<&str>,
     options: &[GenUiOption],
+    evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
@@ -1182,6 +1247,24 @@ fn render_choice_list_body(
         .flex_col()
         .gap_1p5()
         .child(render_block_heading(title, subtitle, palette));
+
+    let has_evidence = genui_choice_has_evidence(options, evidence);
+    let option_labels = if has_evidence {
+        build_genui_option_labels(options)
+    } else {
+        HashMap::new()
+    };
+    let recommended_option_id = if has_evidence {
+        valid_recommended_option_id(evidence.evidence, &option_labels)
+    } else {
+        None
+    };
+    if has_evidence
+        && let Some(header) =
+            render_genui_evidence_header(evidence.evidence, true, &option_labels, palette)
+    {
+        container = container.child(header);
+    }
 
     for option in options {
         let active = match ctx.selected_choice_id {
@@ -1236,6 +1319,10 @@ fn render_choice_list_body(
                 col
             });
 
+        if recommended_option_id == Some(option.id.as_str()) {
+            row = row.child(render_recommendation_badge(palette));
+        }
+
         if let Some(cb) = ctx.callbacks.on_select_choice.clone() {
             let block_id_owned = block_id.to_string();
             let option_id = option.id.clone();
@@ -1247,7 +1334,28 @@ fn render_choice_list_body(
             );
         }
 
-        container = container.child(row);
+        let opt_claims = OptionClaims {
+            impact: option.impact.clone(),
+            pros: option.pros.clone(),
+            cons: option.cons.clone(),
+        };
+        if let Some(claims_el) = render_option_claims_section(&opt_claims, palette) {
+            container =
+                container.child(div().w_full().flex().flex_col().child(row).child(claims_el));
+        } else {
+            container = container.child(row);
+        }
+    }
+
+    if has_evidence {
+        if let Some(claims_el) = render_option_claims_section(evidence.block_claims, palette) {
+            container = container.child(claims_el);
+        }
+        if let Some(unverified_el) =
+            render_unverified_section(evidence.evidence, &option_labels, palette)
+        {
+            container = container.child(unverified_el);
+        }
     }
 
     container
@@ -2635,6 +2743,13 @@ fn render_room_action_proposal_card_inner(
                     status_pill(palette, "●", "실행 요청 중…", StatusTone::Running),
                 ));
             }
+            let ev_ctx = RoomDecisionEvidenceContext::from_card(card, &options);
+            let recommended_option_id = ev_ctx.recommended_option_id();
+            if let Some(header_el) =
+                render_room_evidence_header(ev_ctx.state, &ev_ctx.evidence, &ev_ctx.labels, palette)
+            {
+                body = body.child(header_el);
+            }
             let can_click = ctx.enabled && state.is_actionable() && ctx.on_select.is_some();
             let mut options_col = div().w_full().flex().flex_col().gap(px(6.0));
             if let Some(probe) = options_bounds_out {
@@ -2715,6 +2830,10 @@ fn render_room_action_proposal_card_inner(
                     )
                     .child(label_col);
 
+                if !is_dismiss && recommended_option_id == Some(option.option_id.as_str()) {
+                    row = row.child(render_recommendation_badge(palette));
+                }
+
                 if can_click && let Some(handler) = ctx.on_select.clone() {
                     let click_payload = RoomActionProposalClick {
                         room_id: card.room_id.clone(),
@@ -2732,9 +2851,22 @@ fn render_room_action_proposal_card_inner(
                         });
                 }
 
-                options_col = options_col.child(row);
+                if let Some(opt_claims) = ev_ctx.option_claims.get(&option.option_id)
+                    && let Some(claims_el) = render_option_claims_section(opt_claims, palette)
+                {
+                    options_col = options_col
+                        .child(div().w_full().flex().flex_col().child(row).child(claims_el));
+                } else {
+                    options_col = options_col.child(row);
+                }
             }
             body = body.child(options_col);
+            if ev_ctx.state == RoomCardEvidenceState::Present
+                && let Some(unverified_el) =
+                    render_unverified_section(&ev_ctx.evidence, &ev_ctx.labels, palette)
+            {
+                body = body.child(unverified_el);
+            }
         }
     }
 

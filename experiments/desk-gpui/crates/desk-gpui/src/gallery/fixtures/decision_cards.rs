@@ -1,0 +1,219 @@
+use desk_protocol::decision_evidence::{
+    EVIDENCE_OUTPUT_DISPLAY_LINES, EVIDENCE_REJECTED_TEXT, MAX_CLAIM_TEXT_CHARS,
+    MAX_EVIDENCE_PATH_CHARS, MAX_EVIDENCE_URL_CHARS, MAX_RECOMMENDATION_REASON_CHARS,
+    MAX_UNVERIFIED_ITEMS,
+};
+use desk_protocol::{GenUiBlock, RoomOwnerCard};
+use gpui::{
+    AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px,
+};
+
+use crate::evidence_decision_card::{
+    EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, ROOM_MISSING_EVIDENCE_NOTICE_KO,
+    SECTION_CONS_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO,
+};
+use crate::gallery::registry::{
+    FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+};
+use crate::genui_view::{
+    GenUiCallbacks, GenUiRenderContext, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
+    render_genui_block, render_room_action_proposal_card,
+};
+use crate::theme::{ThemePalette, space};
+
+const SOURCES: &[&str] = &["genui_view.rs", "evidence_decision_card.rs"];
+const TYPICAL_OPTS: &str = r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"구현 시작","description":"전용 결정 카드 모듈을 추가합니다.","impact":[{"text":"GPUI 결정 카드 렌더링이 신규 모듈 한 곳에 모입니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1,"lineEnd":120,"note":"신규 모듈"}]}],"pros":[{"text":"린트와 토큰 검사가 0 위반을 유지합니다.","evidence":[{"kind":"command_output","command":"sh tools/lint-diff.sh --staged","output":"0 violations\nchecked files: 4"}]},{"text":"근거 저장 크기 상한 안에서 처리됩니다.","evidence":[{"kind":"measured_value","metric":"MAX_EVIDENCE_JSON_BYTES","value":"16 KiB"}]}],"cons":[{"text":"스펙 문서를 함께 대조하며 검수해야 합니다.","evidence":[{"kind":"link","url":"https://example.com/specs/dc","title":"결정 카드 규격"}]}]},{"optionId":"opt-2","actionKind":"save_research_artifact","label":"문서 저장","impact":[{"text":"조사 문서만 저장소에 기록합니다.","evidence":[{"kind":"file_line","path":"design/SPEC/notes/evidence-decision-cards.md","line":617,"lineEnd":700}]}],"pros":[{"text":"리뷰 면적이 가장 작습니다.","evidence":[{"kind":"measured_value","metric":"changed_rust_files","value":"0"}]}],"cons":[{"text":"화면에서 근거 카드를 바로 볼 수 없습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs","line":2452}]}]}]"#;
+const TYPICAL_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"신규 클린 모듈 분리로 기준선과 호환성을 지키며 기능을 열 수 있습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"unverified":[{"text":"모바일 앱 화면 반영 일정은 미정입니다.","optionId":"opt-1","field":"impact","origin":"agent"},{"text":"후속 링크 클릭 동작은 다음 단계에서 연결합니다.","optionId":"opt-2","field":"cons","origin":"host","code":"no_evidence"}]}"#;
+const BLOCKED_OPTS: &str = r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"구현"},{"optionId":"opt-2","actionKind":"save_research_artifact","label":"저장"}]"#;
+const BLOCKED_EV: &str = r#"{"unverified":[{"text":"경로 형식이 잘못된 주장","optionId":"opt-1","field":"impact","origin":"host","code":"invalid_evidence"},{"text":"존재하지 않는 옵션 추천 사유","field":"recommendation","origin":"host","code":"option_mismatch"},{"text":"근거 없이 제시된 장점","optionId":"opt-2","field":"pros","origin":"host","code":"no_evidence"}]}"#;
+const CHOICE_LEGACY: &str = r#"{"blockId":"blk-cl","kind":"choice_list","title":"배포 시점 선택","subtitle":"근거 필드가 없는 기존 선택 블록입니다.","content":{"options":[{"id":"now","title":"지금 배포","subtitle":"검증 완료 후 진행","selected":true},{"id":"later","title":"오후에 배포","subtitle":"추가 검토 후 진행"}]}}"#;
+const CHOICE_TYPICAL: &str = r#"{"blockId":"blk-ct","kind":"choice_list","title":"렌더링 모듈 배치 선택","content":{"options":[{"id":"mod-clean","title":"전용 클린 모듈 분리","subtitle":"evidence_decision_card.rs 신규 작성","selected":true,"impact":[{"text":"신규 모듈과 최소 호출부만 수정합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]}],"pros":[{"text":"토큰 기준선 증가 없이 통과합니다.","evidence":[{"kind":"command_output","command":"sh tools/lint-diff.sh --staged","output":"0 violations"},{"kind":"measured_value","metric":"direct_design_values","value":"0"}]}],"cons":[{"text":"문서 규격과 토큰 표를 맞춰야 합니다.","evidence":[{"kind":"link","url":"https://example.com/docs/tokens","title":"토큰 표"}]}]},{"id":"inline","title":"기존 파일 내부 작성"}],"recommendation":{"optionId":"mod-clean","reason":"신규 파일이 토큰 0 위반을 보장합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/design-token-baseline.json","line":26}]},"unverified":[{"text":"스크롤 성능은 추후 실측 예정입니다.","optionId":"mod-clean","field":"impact","origin":"agent"}]}}"#;
+const FORM_EVIDENCE: &str = r#"{"blockId":"blk-fe","kind":"form","title":"새 작업 브랜치 정보 입력","submitLabel":"브랜치 설정 보내기","content":{"fields":[{"id":"branch","label":"브랜치 이름","placeholder":"feat/dc","required":true},{"id":"limit","label":"최대 라운드","type":"integer","value":"3"}],"impact":[{"text":"지정한 이름의 새 작업 브랜치를 준비합니다.","evidence":[{"kind":"file_line","path":"design/SPEC/CONTRACTS.md","line":1427,"lineEnd":1465}]}],"pros":[{"text":"기존 작업 트리를 건드리지 않습니다.","evidence":[{"kind":"measured_value","metric":"dirty_files","value":"0"}]}],"unverified":[{"text":"원격 브랜치 중복 여부는 실행 시 점검합니다.","field":"impact","origin":"agent"}]}}"#;
+const CHOICE_BLOCKED: &str = r#"{"kind":"choice_list","title":"호스트 전용 키가 섞인 인라인 선택 블록","options":[{"id":"a","title":"안 A","pros":[{"text":"제외 대상","evidence":[{"kind":"measured_value","metric":"ms","value":"5"}]}]},{"id":"b","title":"안 B"}],"unverified":[{"text":"호스트 판정 모방","origin":"host"}]}"#;
+const KO_PAT: &str = "좁은 화면과 넓은 화면 모두에서 긴 한국어 문장이 찌그러지거나 가로로 넘치지 않고 줄바꿈되는지 점검하는 문장입니다. ";
+
+macro_rules! entries {
+    ($scr:ident; $($st:literal, $cls:ident, $b:expr, $e:expr;)*) => {
+        &[$(GalleryEntry {
+            screen: ScreenId::$scr, state: $st, class: StateClass::$cls, build: $b,
+            viewports: ViewportSet::DEFAULT, themes: ThemeSet::DEFAULT,
+            sources: SOURCES, expect: Some($e), min_nodes: None,
+        }),*]
+    };
+}
+
+pub const ROOM_ENTRIES: &[GalleryEntry] = entries!(DecisionCardRoom;
+    "legacy-empty", Empty, |fx| room_v(fx, "g-r-leg", card("c-leg", "다음 작업을 골라 주세요.", r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"문서 저장"},{"optionId":"opt-2","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#, None), false), || sv(&["다음 작업을 골라 주세요.", "시장조사 문서 저장"]);
+    "missing-evidence", Empty, |fx| room_v(fx, "g-r-mis", card("c-mis", "근거 없이 올라온 신규 제안 카드입니다.", r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"문서 저장"}]"#, Some("{}")), false), || sv(&["근거 없이 올라온 신규 제안 카드입니다.", ROOM_MISSING_EVIDENCE_NOTICE_KO]);
+    "typical", Typical, |fx| room_v(fx, "g-r-typ", card("c-typ", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO, "파일", "명령", "실측", "링크"]);
+    "dense", Dense, room_dense, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO, "외 5건"]);
+    "long-text", LongText, room_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
+    "blocked", Blocked, |fx| room_v(fx, "g-r-blk", card("c-blk", "유효한 근거가 없어 모든 주장이 [미확인]으로 분리된 카드입니다.", BLOCKED_OPTS, Some(BLOCKED_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, UNVERIFIED_HEADING_KO, "경로 형식이 잘못된 주장 (근거 형식 오류)", "존재하지 않는 옵션 추천 사유 (추천 대상 옵션 없음)"]);
+    "busy", Busy, |fx| room_v(fx, "g-r-busy", card("c-busy", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), true), || sv(&["실행 요청 중…", EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO]);
+);
+
+pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
+    "legacy-empty", Empty, |fx| genui_v(fx, "g-c-leg", serde_json::from_str(CHOICE_LEGACY).expect("cl")), || sv(&["배포 시점 선택", "지금 배포"]);
+    "typical", Typical, |fx| genui_v(fx, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
+    "form-evidence", Dense, |fx| genui_v(fx, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
+    "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
+    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
+);
+
+fn sv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn jstr(s: &str) -> String {
+    serde_json::to_string(s).expect("json str")
+}
+
+fn wrap(id: &'static str, child: gpui::Div) -> AnyElement {
+    div()
+        .id(id)
+        .block()
+        .size_full()
+        .overflow_y_scroll()
+        .p(px(space::S4U))
+        .child(child)
+        .into_any_element()
+}
+
+fn card(id: &str, prompt: &str, opts: &str, ev: Option<&str>) -> RoomOwnerCard {
+    let ev_lit = ev.map(jstr).unwrap_or_else(|| "null".into());
+    let (ji, jp, jo) = (jstr(id), jstr(prompt), jstr(opts));
+    let raw = format!(
+        r#"{{"cardId":{ji},"kind":"action_proposal","roomId":"room-gallery","chainId":"chain-gallery","reason":"gallery","botId":"bot-pm","prompt":{jp},"status":"pending","optionsJson":{jo},"evidenceJson":{ev_lit},"seqOrder":1}}"#
+    );
+    serde_json::from_str(&raw).expect("room card")
+}
+
+fn room_v(fx: &mut FixtureCx, id: &'static str, c: RoomOwnerCard, in_flight: bool) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    Box::new(move || {
+        let ctx = RoomActionProposalRenderCtx {
+            card_ix: 0,
+            bot_name: "기획 봇",
+            now_ms: 1_750_000_000_000,
+            in_flight,
+            enabled: true,
+            palette,
+            on_select: None,
+        };
+        wrap(id, render_room_action_proposal_card(&c, &ctx))
+    })
+}
+
+fn genui_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    Box::new(move || {
+        let cb = GenUiCallbacks::default();
+        let ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        wrap(id, render_genui_block(&block, &ctx))
+    })
+}
+
+fn fill(pre: &str, pat: &str, suf: &str, limit: usize) -> String {
+    let n = limit - pre.len() - suf.len();
+    let mid: String = pat.chars().cycle().take(n).collect();
+    format!("{pre}{mid}{suf}")
+}
+
+fn long_ko(n: usize) -> String {
+    fill("", KO_PAT, "", n)
+}
+
+fn long_path() -> String {
+    let base = "experiments/desk-gpui/crates/desk-gpui/src/";
+    fill(base, "very_long_segment_", ".rs", MAX_EVIDENCE_PATH_CHARS)
+}
+
+fn long_claims_fields(p: &str) -> String {
+    let (t, jp, n100, n90) = (
+        jstr(&long_ko(MAX_CLAIM_TEXT_CHARS)),
+        jstr(p),
+        jstr(&long_ko(100)),
+        jstr(&long_ko(90)),
+    );
+    let out: String = (1..=(EVIDENCE_OUTPUT_DISPLAY_LINES + 4))
+        .map(|i| format!("line-{i:02}: evidence_decision_card_output_excerpt"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cmd = jstr(&format!("cargo test --locked {}", "filter_".repeat(8)));
+    let jout = jstr(&out);
+    let url = jstr(&fill(
+        "https://example.com/evidence/",
+        "abcdefghij0123456789",
+        "",
+        MAX_EVIDENCE_URL_CHARS,
+    ));
+    format!(
+        r#""impact":[{{"text":{t},"evidence":[{{"kind":"file_line","path":{jp},"line":120,"lineEnd":240,"note":{n100}}}]}}],"pros":[{{"text":{t},"evidence":[{{"kind":"command_output","command":{cmd},"output":{jout}}}]}}],"cons":[{{"text":{t},"evidence":[{{"kind":"link","url":{url},"title":{n90}}}]}}]"#
+    )
+}
+
+fn room_dense(fx: &mut FixtureCx) -> GalleryView {
+    let kinds = "save_research_artifact generate_wireframe_preview start_coding_new_branch create_new_project continue_with_bot dismiss";
+    let opts: Vec<String> = kinds.split_whitespace().enumerate().map(|(i, k)| {
+        let n = i + 1;
+        if k == "dismiss" {
+            return format!(r#"{{"optionId":"opt-{n}","actionKind":"{k}","label":"닫기"}}"#);
+        }
+        let mk = |p: &str| (1..=3).map(|c| format!(r#"{{"text":"옵션 {n} {p} {c}번","evidence":[{{"kind":"file_line","path":"src/m_{n}.rs","line":{},"lineEnd":{}}},{{"kind":"measured_value","metric":"m_{n}_{c}","value":"{c} ms"}}]}}"#, c * 10, c * 10 + 5)).collect::<Vec<_>>().join(",");
+        format!(r#"{{"optionId":"opt-{n}","actionKind":"{k}","label":"옵션 {n}","impact":[{}],"pros":[{}],"cons":[{}]}}"#, mk("영향"), mk("장점"), mk("단점"))
+    }).collect();
+    let unv: Vec<String> = (1..=MAX_UNVERIFIED_ITEMS).map(|n| {
+        let (orig, code) = if n <= 4 { ("agent", "") } else { ("host", r#","code":"no_evidence""#) };
+        format!(r#"{{"text":"미확인 항목 {n}번: 추가 실측이 필요합니다.","optionId":"opt-{}","field":"{}","origin":"{orig}"{code}}}"#, ((n - 1) % 5) + 1, ["impact", "pros", "cons"][n % 3])
+    }).collect();
+    let ev = format!(
+        r#"{{"recommendation":{{"optionId":"opt-3","reason":"모든 상한 조건에서 3개 근거를 함께 보여 줍니다.","evidence":[{{"kind":"file_line","path":"src/evidence_decision_card.rs","line":10}},{{"kind":"measured_value","metric":"MAX_UNVERIFIED_ITEMS","value":"24"}},{{"kind":"link","url":"https://example.com/limits","title":"상한 표"}}]}},"unverified":[{}],"unverifiedOverflow":5}}"#,
+        unv.join(",")
+    );
+    let c = card(
+        "c-dense",
+        "최대 상한(6개 옵션, 항목별 9개 주장, 미확인 24건 + 초과 5건) 밀도 검증 카드입니다.",
+        &format!("[{}]", opts.join(",")),
+        Some(&ev),
+    );
+    room_v(fx, "g-r-dense", c, false)
+}
+
+fn room_long(fx: &mut FixtureCx) -> GalleryView {
+    let p = long_path();
+    let opts = format!(
+        r#"[{{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"긴 텍스트",{}}}]"#,
+        long_claims_fields(&p)
+    );
+    let (rr, uc) = (
+        jstr(&long_ko(MAX_RECOMMENDATION_REASON_CHARS)),
+        jstr(&long_ko(MAX_CLAIM_TEXT_CHARS)),
+    );
+    let ev = format!(
+        r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"measured_value","metric":"long_measured_metric_identifier","value":"99.95%"}}]}},"unverified":[{{"text":{uc},"optionId":"opt-1","field":"impact","origin":"agent"}}]}}"#
+    );
+    room_v(
+        fx,
+        "g-r-long",
+        card("c-long", &long_ko(120), &opts, Some(&ev)),
+        false,
+    )
+}
+
+fn choice_long(fx: &mut FixtureCx) -> GalleryView {
+    let p = long_path();
+    let (jt, jo, js, jp, rr, uc) = (
+        jstr(&long_ko(90)),
+        jstr(&long_ko(96)),
+        jstr(&long_ko(80)),
+        jstr(&p),
+        jstr(&long_ko(MAX_RECOMMENDATION_REASON_CHARS)),
+        jstr(&long_ko(MAX_CLAIM_TEXT_CHARS)),
+    );
+    let cf = long_claims_fields(&p);
+    let raw = format!(
+        r#"{{"blockId":"blk-clong","kind":"choice_list","title":{jt},"content":{{"options":[{{"id":"opt-long","title":{jo},"subtitle":{js},{cf}}}],"recommendation":{{"optionId":"opt-long","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"unverified":[{{"text":{uc},"optionId":"opt-long","field":"pros","origin":"agent"}}]}}}}"#
+    );
+    genui_v(fx, "g-c-long", serde_json::from_str(&raw).expect("clong"))
+}
