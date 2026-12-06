@@ -807,6 +807,16 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
         assert_eq!(created["account"]["profileIsolation"], "isolated_dir");
         assert_eq!(created["account"]["profileDir"], expected_rel);
         assert!(expected_abs.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&expected_abs)
+                .expect("isolated dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
 
         let (st, login_cmd) = http_req(
             port,
@@ -843,6 +853,311 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
     assert_eq!(api_created["account"]["profileIsolation"], "host_default");
     assert!(api_created["account"]["profileDir"].is_null());
     assert!(!data_dir.join("profiles").join(api_id).exists());
+
+    let (st, local_created) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "providerKind": "ollama",
+            "label": "Local Ollama",
+            "authMode": "local_none"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let local_id = local_created["account"]["id"].as_str().expect("local id");
+    assert_eq!(local_created["account"]["profileIsolation"], "host_default");
+    assert!(local_created["account"]["profileDir"].is_null());
+    assert!(!data_dir.join("profiles").join(local_id).exists());
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g17_isolated_cli_rejects_traversal_symlink_mkdir_fail_and_recovers_on_login_command() {
+    let root = unique_temp_dir("g17-isolated-security");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let outside_dir = root.join("outside-target");
+    fs::create_dir_all(data_dir.join("profiles")).expect("data profiles");
+    fs::create_dir_all(&outside_dir).expect("outside");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.14-g17-sec".to_string(),
+        instance_id: "inst-g17-sec".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let port = srv.port();
+
+    let abs_traversal = format!("{}/../../outside-target", data_dir.display());
+    let data_self = data_dir.display().to_string();
+    let outside_str = outside_dir.display().to_string();
+    for bad_dir in [
+        "",
+        "   ",
+        ".",
+        "../../outside-target",
+        &abs_traversal,
+        &data_self,
+        &outside_str,
+    ] {
+        let (st, err_body) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "providerKind": "claude",
+                "label": "Bad Traversal",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": bad_dir
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for profileDir={bad_dir:?}, got {err_body}"
+        );
+        assert_eq!(err_body["error"]["code"], "invalid_profile_dir");
+    }
+
+    let (st, bad_id_err) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "../escape-id",
+            "providerKind": "claude",
+            "label": "Bad Id",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_id_err["error"]["code"], "invalid_profile_dir");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let sym_profile = data_dir.join("profiles").join("sym-escape");
+        symlink(&outside_dir, &sym_profile).expect("symlink");
+        let (st, err_body) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "sym-escape",
+                "providerKind": "claude",
+                "label": "Symlink Escape",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "symlink err: {err_body}");
+        assert_eq!(err_body["error"]["code"], "invalid_profile_dir");
+
+        let (st, err_body) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "providerKind": "claude",
+                "label": "Symlink Nested",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/sym-escape/nested"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "nested symlink err: {err_body}"
+        );
+        assert_eq!(err_body["error"]["code"], "invalid_profile_dir");
+        fs::remove_file(&sym_profile).expect("remove symlink");
+
+        let profiles_dir = data_dir.join("profiles");
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+        let (st, rollback_err) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "mkdir-fail-acc",
+                "providerKind": "claude",
+                "label": "Mkdir Fail",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir"
+            })),
+        )
+        .await;
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700))
+            .expect("restore 0700");
+        assert_eq!(
+            st,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "mkdir fail err: {rollback_err}"
+        );
+        assert_eq!(rollback_err["error"]["code"], "profile_dir_io_error");
+
+        let (st, login_after_rollback) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts/mkdir-fail-acc/login-command",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "rollback body: {login_after_rollback}"
+        );
+    }
+
+    let (st, list_after_rejects) =
+        http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        list_after_rejects["accounts"]
+            .as_array()
+            .expect("accounts array")
+            .len(),
+        0
+    );
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "recover-acc",
+            "providerKind": "claude",
+            "label": "Recoverable Claude",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["account"]["id"], "recover-acc");
+    let iso_dir = data_dir.join("profiles").join("recover-acc");
+    assert!(iso_dir.is_dir());
+
+    fs::remove_dir_all(&iso_dir).expect("remove isolated dir");
+    assert!(!iso_dir.exists());
+
+    let (st, recovered_cmd) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/recover-acc/login-command",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(recovered_cmd["profileDir"], iso_dir.display().to_string());
+    assert_eq!(
+        recovered_cmd["env"]["CLAUDE_CONFIG_DIR"],
+        iso_dir.display().to_string()
+    );
+    assert!(iso_dir.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&iso_dir)
+            .expect("recovered meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let (st, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/provider-accounts/recover-acc",
+        Some(json!({
+            "label": "Renamed Recoverable",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched["account"]["label"], "Renamed Recoverable");
+    assert_eq!(patched["account"]["enabled"], false);
+    assert_eq!(patched["account"]["profileIsolation"], "isolated_dir");
+    assert_eq!(patched["account"]["profileDir"], "profiles/recover-acc");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::remove_dir_all(&iso_dir).expect("remove dir before symlink");
+        symlink(&outside_dir, &iso_dir).expect("replace with symlink");
+        let (st, sym_login_err) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts/recover-acc/login-command",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "login-command must fail closed on symlink: {sym_login_err}"
+        );
+        assert_eq!(sym_login_err["error"]["code"], "invalid_profile_dir");
+        fs::remove_file(&iso_dir).expect("remove symlink");
+    }
+
+    let (st, deleted) = http_req(
+        port,
+        Method::DELETE,
+        "/api/provider-accounts/recover-acc",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted["ok"], true);
+
+    let (st, list_after_delete) = http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        list_after_delete["accounts"]
+            .as_array()
+            .expect("accounts array")
+            .len(),
+        0
+    );
+
+    let (st, missing_login) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/recover-acc/login-command",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "missing login: {missing_login}");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

@@ -1280,243 +1280,64 @@ mod tests {
         }
     }
 
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
-        use tokio::io::AsyncReadExt;
-
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut chunk).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                if name.eq_ignore_ascii_case("content-length") {
-                    value.trim().parse::<usize>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        let body_start = header_end + 4;
-        while buf.len() < body_start + content_length {
-            let n = stream.read(&mut chunk).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        let body =
-            String::from_utf8_lossy(&buf[body_start..body_start + content_length]).into_owned();
-        (headers, body)
-    }
-
     async fn start_local_provider_account_server(
         root: &std::path::Path,
         data_dir: &std::path::Path,
         fake_host_home: &std::path::Path,
         token: &str,
-    ) -> (String, Option<ChildGuard>) {
-        use std::collections::HashMap;
+    ) -> (String, ChildGuard) {
         use std::io::{BufRead, BufReader};
         use std::path::PathBuf;
         use std::process::{Command, Stdio};
-        use std::sync::Mutex;
 
-        use serde_json::{Value, json};
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::TcpListener;
+        use serde_json::Value;
 
-        if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
-            let lock_dir = root.join("lock");
-            std::fs::create_dir_all(&lock_dir).unwrap();
-            let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../../server-rs/crates/af-desk-db/migrations");
-            let mut child = Command::new(bin)
-                .args([
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "0",
-                    "--lock-home",
-                    lock_dir.to_str().unwrap(),
-                    "--data-dir",
-                    data_dir.to_str().unwrap(),
-                    "--migrations-dir",
-                    migrations_dir.to_str().unwrap(),
-                ])
-                .env("AFDESK_TOKEN", token)
-                .env("AFDESK_HOME", root)
-                .env("AF_DESK_HOME", root)
-                .env("HOME", fake_host_home)
-                .env_remove("AGY_HOME")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let ready: Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(ready["ready"], true);
-            let url = ready["url"].as_str().unwrap().to_string();
-            return (url, Some(ChildGuard(Some(child))));
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let store: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
-        let data_dir_bg = data_dir.to_path_buf();
-        let host_home_bg = fake_host_home.to_path_buf();
-        tokio::spawn(async move {
-            let mut seq = 0usize;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let (headers, body) = read_http_request(&mut stream).await;
-                let request_line = headers.lines().next().unwrap_or("");
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
-                let (status_line, resp_body) = if method == "POST"
-                    && path == "/api/provider-accounts"
-                {
-                    seq += 1;
-                    let req_json: Value = serde_json::from_str(&body).unwrap();
-                    let id = format!("acct-{seq}");
-                    let kind = req_json["providerKind"].as_str().unwrap().to_string();
-                    let label = req_json["label"].as_str().unwrap().to_string();
-                    let auth_mode = req_json["authMode"].as_str().unwrap().to_string();
-                    let isolation = req_json
-                        .get("profileIsolation")
-                        .and_then(Value::as_str)
-                        .unwrap_or("host_default")
-                        .to_string();
-                    let profile_dir = if isolation == "isolated_dir" {
-                        let rel = format!("profiles/{id}");
-                        std::fs::create_dir_all(data_dir_bg.join(&rel)).unwrap();
-                        Some(rel)
-                    } else {
-                        None
-                    };
-                    let account = json!({
-                        "id": id,
-                        "providerKind": kind,
-                        "label": label,
-                        "authMode": auth_mode,
-                        "profileIsolation": isolation,
-                        "profileDir": profile_dir,
-                        "vaultSecretRef": null,
-                        "endpointUrl": req_json.get("endpointUrl").cloned().unwrap_or(Value::Null),
-                        "enabled": true,
-                        "priority": seq,
-                        "defaultModel": null,
-                        "defaultEffort": null,
-                        "createdAt": "2026-12-06T00:00:00Z",
-                        "updatedAt": "2026-12-06T00:00:00Z",
-                        "archivedAt": null
-                    });
-                    store.lock().unwrap().insert(id.clone(), account.clone());
-                    (
-                        "201 Created",
-                        json!({
-                            "id": id,
-                            "account": account,
-                            "status": {
-                                "accountId": id,
-                                "authState": "ready"
-                            }
-                        })
-                        .to_string(),
-                    )
-                } else if method == "POST"
-                    && path.starts_with("/api/provider-accounts/")
-                    && path.ends_with("/login-command")
-                {
-                    let id = path
-                        .trim_start_matches("/api/provider-accounts/")
-                        .trim_end_matches("/login-command");
-                    let acc = store.lock().unwrap().get(id).cloned().unwrap();
-                    let kind = acc["providerKind"].as_str().unwrap();
-                    let is_isolated = acc["profileIsolation"] == "isolated_dir";
-                    let pdir = acc
-                        .get("profileDir")
-                        .and_then(Value::as_str)
-                        .map(|rel| data_dir_bg.join(rel).display().to_string());
-                    let payload = match kind {
-                        "agy" => {
-                            let (dir, env) = if is_isolated {
-                                let d = pdir.unwrap();
-                                (
-                                    d.clone(),
-                                    json!({
-                                        "AGY_HOME": d,
-                                        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
-                                    }),
-                                )
-                            } else {
-                                let d = host_home_bg
-                                    .join(".gemini")
-                                    .join("antigravity-cli")
-                                    .display()
-                                    .to_string();
-                                (d.clone(), json!({ "AGY_HOME": d }))
-                            };
-                            json!({
-                                "accountId": id,
-                                "command": "agy acp --login",
-                                "argv": ["agy", "acp", "--login"],
-                                "envKeys": ["AGY_HOME"],
-                                "env": env,
-                                "cwd": dir,
-                                "profileDir": dir
-                            })
-                        }
-                        "claude" | "codex" => {
-                            let (env_key, cmd, argv) = if kind == "claude" {
-                                (
-                                    "CLAUDE_CONFIG_DIR",
-                                    "claude login",
-                                    json!(["claude", "login"]),
-                                )
-                            } else {
-                                ("CODEX_HOME", "codex login", json!(["codex", "login"]))
-                            };
-                            let mut env = serde_json::Map::new();
-                            let mut env_keys = Vec::new();
-                            if let Some(ref d) = pdir {
-                                env.insert(env_key.to_string(), Value::String(d.clone()));
-                                env_keys.push(Value::String(env_key.to_string()));
-                            }
-                            let dir = pdir.unwrap_or_else(|| host_home_bg.display().to_string());
-                            json!({
-                                "accountId": id,
-                                "command": cmd,
-                                "argv": argv,
-                                "envKeys": env_keys,
-                                "env": env,
-                                "cwd": dir,
-                                "profileDir": dir
-                            })
-                        }
-                        _ => unreachable!(),
-                    };
-                    ("200 OK", payload.to_string())
-                } else {
-                    ("404 Not Found", json!({ "error": "not_found" }).to_string())
-                };
-                let http_resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                let _ = stream.write_all(http_resp.as_bytes()).await;
-            }
-        });
-        (format!("http://{addr}"), None)
+        let bin = std::env::var_os("AF_DESK_SERVER_BIN")
+            .filter(|v| !v.is_empty())
+            .expect("AF_DESK_SERVER_BIN must be set to a real af-desk-server binary");
+        assert!(
+            std::path::Path::new(&bin).is_file(),
+            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+            bin.to_string_lossy()
+        );
+        let lock_dir = root.join("lock");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../server-rs/crates/af-desk-db/migrations");
+        let mut child = Command::new(bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--lock-home",
+                lock_dir.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--migrations-dir",
+                migrations_dir.to_str().unwrap(),
+            ])
+            .env("AFDESK_TOKEN", token)
+            .env("AFDESK_HOME", root)
+            .env("AF_DESK_HOME", root)
+            .env("HOME", fake_host_home)
+            .env_remove("AGY_HOME")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(
+            n > 0,
+            "af-desk-server exited before emitting ready JSON line"
+        );
+        let ready: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ready["ready"], true);
+        let url = ready["url"].as_str().unwrap().to_string();
+        (url, ChildGuard(Some(child)))
     }
 
     #[tokio::test]
@@ -1604,7 +1425,12 @@ mod tests {
             assert_eq!(login_cmd.profile_dir, expected_abs_str);
             assert_eq!(login_cmd.cwd, expected_abs_str);
             assert!(!login_cmd.profile_dir.starts_with(&fake_host_home_str));
-            assert!(!login_cmd.profile_dir.contains("/Users/namdoo"));
+            if let Ok(real_home) = std::env::var("HOME") {
+                let real_home = real_home.trim();
+                if !real_home.is_empty() && real_home != "/" {
+                    assert!(!std::path::Path::new(&login_cmd.profile_dir).starts_with(real_home));
+                }
+            }
             if kind == "agy" {
                 assert_eq!(
                     login_cmd
