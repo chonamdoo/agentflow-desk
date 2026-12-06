@@ -629,3 +629,371 @@ sys.exit(1)
     assert_git_clean(&h.repo_dir);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn real_server_pm_ignores_worktree_path_and_project_subdir_cwd_bypass() {
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+log_dir = "__LOG_DIR__"
+count_file = os.path.join(log_dir, "count")
+idx = 1
+if os.path.exists(count_file):
+    idx = int(open(count_file).read().strip()) + 1
+open(count_file, "w").write(str(idx))
+payload = {"pwd": os.getcwd(), "argv": sys.argv[1:]}
+with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
+    json.dump(payload, f)
+if "exec" in sys.argv[1:]:
+    print(json.dumps({"type": "thread.started", "thread_id": f"codex-bypass-{idx}"}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"codex ok {idx}"}}))
+else:
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-bypass-{idx}"}))
+    print(json.dumps({"type": "assistant", "message": {"id": f"m{idx}", "content": [{"type": "text", "text": "claude ok"}]}}))
+    print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude-bypass-{idx}", "result": "claude ok"}))
+"#;
+
+    let h = TestHarness::start("worktree-bypass", "fake-poly.py", script).await;
+    let (st, proj_resp) = h
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "BypassProj", "path": h.repo_dir.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let expected_leader_dir = resolve_leader_project_workspace_path(&h.data_dir, &project_id);
+    let subdir = h.repo_dir.join("src");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "worktreePath": h.repo_dir.display().to_string(),
+                "cwd": subdir.display().to_string(),
+                "input": { "text": "Attempt worktree and subdir cwd bypass" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(created["session"]["role"], "pm");
+    assert_eq!(created["session"]["autonomy"], "read_only");
+    assert!(
+        created["session"]["worktreePath"].is_null(),
+        "pm session must not persist worktreePath: {created}"
+    );
+    assert_eq!(
+        created["session"]["cwd"].as_str(),
+        Some(expected_leader_dir.display().to_string().as_str())
+    );
+    let sid1 = created["sessionId"].as_str().expect("sid1").to_string();
+    h.wait_idle(&sid1, 1).await;
+
+    let canon_leader = fs::canonicalize(&expected_leader_dir).expect("canon leader");
+    let canon_repo = fs::canonicalize(&h.repo_dir).expect("canon repo");
+    let call1: Value = serde_json::from_str(
+        &fs::read_to_string(h.log_dir.join("call-1.json")).expect("read call-1"),
+    )
+    .expect("json call-1");
+    assert_eq!(
+        fs::canonicalize(call1["pwd"].as_str().expect("pwd1")).expect("canon pwd1"),
+        canon_leader
+    );
+    assert_ne!(
+        fs::canonicalize(call1["pwd"].as_str().expect("pwd1")).expect("canon pwd1"),
+        canon_repo
+    );
+
+    let (st, commit1) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid1}/git/commit"),
+            Some(json!({ "message": "bypass attempt" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{commit1}");
+    assert_eq!(commit1["error"]["code"], "not_a_repo");
+
+    let (st, push1) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid1}/git/push"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{push1}");
+    assert_eq!(push1["error"]["code"], "not_a_repo");
+
+    let (st, arch1) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid1}/archive"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{arch1}");
+
+    let (st, created2) = h
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "pm",
+                "provider": "codex",
+                "cwd": subdir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created2}");
+    let sid2 = created2["sessionId"].as_str().expect("sid2").to_string();
+
+    let db = DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db");
+    let repo_str = h.repo_dir.display().to_string();
+    let subdir_str = subdir.display().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?1, cwd = ?2 WHERE id = ?3",
+            [repo_str.as_str(), subdir_str.as_str(), sid2.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("inject legacy worktree_path on pm row");
+
+    let (st, commit2) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid2}/git/commit"),
+            Some(json!({ "message": "legacy row bypass attempt" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{commit2}");
+    assert_eq!(commit2["error"]["code"], "not_a_repo");
+
+    let (st, push2) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid2}/git/push"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{push2}");
+    assert_eq!(push2["error"]["code"], "not_a_repo");
+
+    let (st, msg2) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid2}/messages"),
+            Some(json!({ "text": "Run even with legacy worktree_path column set" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    h.wait_idle(&sid2, 1).await;
+
+    let call2: Value = serde_json::from_str(
+        &fs::read_to_string(h.log_dir.join("call-2.json")).expect("read call-2"),
+    )
+    .expect("json call-2");
+    assert_eq!(
+        fs::canonicalize(call2["pwd"].as_str().expect("pwd2")).expect("canon pwd2"),
+        canon_leader
+    );
+    let argv2: Vec<String> = call2["argv"]
+        .as_array()
+        .expect("argv2")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert!(argv2.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(
+        argv2
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == h.repo_dir.display().to_string()),
+        "legacy-worktree pm must still get --add-dir project.path: {argv2:?}"
+    );
+
+    assert_git_clean(&h.repo_dir);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn real_server_pm_bot_mention_keeps_leader_cwd_with_project_read_dir_and_instructions() {
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+log_dir = "__LOG_DIR__"
+count_file = os.path.join(log_dir, "count")
+idx = 1
+if os.path.exists(count_file):
+    idx = int(open(count_file).read().strip()) + 1
+open(count_file, "w").write(str(idx))
+payload = {"pwd": os.getcwd(), "argv": sys.argv[1:]}
+with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
+    json.dump(payload, f)
+if "exec" in sys.argv[1:]:
+    print(json.dumps({"type": "thread.started", "thread_id": f"codex-bot-{idx}"}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"codex bot ok {idx}"}}))
+else:
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-bot-{idx}"}))
+    print(json.dumps({"type": "assistant", "message": {"id": f"m{idx}", "content": [{"type": "text", "text": "claude bot ok"}]}}))
+    print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude-bot-{idx}", "result": "claude bot ok"}))
+"#;
+
+    let h = TestHarness::start("pm-bot-mention", "fake-poly.py", script).await;
+    let (st, proj_resp) = h
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "BotMentionProj", "path": h.repo_dir.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let expected_leader_dir = resolve_leader_project_workspace_path(&h.data_dir, &project_id);
+
+    let (st, claude_bot) = h
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "displayName": "PMClaudeBot",
+                "role": "reviewer",
+                "agentHarness": "claude",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{claude_bot}");
+
+    let (st, codex_bot) = h
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "displayName": "PMCodexBot",
+                "role": "reviewer",
+                "agentHarness": "codex",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{codex_bot}");
+
+    let (st, pm_get) = h
+        .req(
+            Method::GET,
+            &format!("/api/orchestration/projects/{project_id}/pm"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pm_get}");
+    let sid = pm_get["session"]["id"]
+        .as_str()
+        .expect("pm sid")
+        .to_string();
+
+    let (st, msg1) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "@PMClaudeBot inspect src/main.rs" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg1}");
+    let detail1 = h.wait_idle(&sid, 1).await;
+    assert_eq!(detail1["turns"][0]["status"], "completed");
+
+    let canon_leader = fs::canonicalize(&expected_leader_dir).expect("canon leader");
+    let canon_repo = fs::canonicalize(&h.repo_dir).expect("canon repo");
+
+    let call1: Value = serde_json::from_str(
+        &fs::read_to_string(h.log_dir.join("call-1.json")).expect("read call-1"),
+    )
+    .expect("json call-1");
+    assert_eq!(
+        fs::canonicalize(call1["pwd"].as_str().expect("pwd1")).expect("canon pwd1"),
+        canon_leader
+    );
+    assert_ne!(
+        fs::canonicalize(call1["pwd"].as_str().expect("pwd1")).expect("canon pwd1"),
+        canon_repo
+    );
+    let argv1: Vec<String> = call1["argv"]
+        .as_array()
+        .expect("argv1")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert!(
+        argv1
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == h.repo_dir.display().to_string()),
+        "Claude @bot in PM session must receive --add-dir project.path: {argv1:?}"
+    );
+    let tools1 = argv1
+        .windows(2)
+        .find(|w| w[0] == "--tools")
+        .map(|w| w[1].as_str())
+        .expect("Claude @bot must emit --tools");
+    assert!(!tools1.contains("Edit") && !tools1.contains("Write"));
+    let sys1 = argv1
+        .windows(2)
+        .find(|w| w[0] == "--append-system-prompt")
+        .map(|w| w[1].as_str())
+        .expect("append-system-prompt");
+    assert!(sys1.contains("AGENTS_SENTINEL_RULE"), "{sys1}");
+    assert!(sys1.contains("CLAUDE_SENTINEL_RULE"), "{sys1}");
+    assert!(sys1.contains("AF_INSTRUCTIONS_SENTINEL"), "{sys1}");
+
+    let (st, msg2) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "@PMCodexBot inspect src/main.rs" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    let detail2 = h.wait_idle(&sid, 2).await;
+    assert_eq!(detail2["turns"][1]["status"], "completed");
+
+    let call2: Value = serde_json::from_str(
+        &fs::read_to_string(h.log_dir.join("call-2.json")).expect("read call-2"),
+    )
+    .expect("json call-2");
+    assert_eq!(
+        fs::canonicalize(call2["pwd"].as_str().expect("pwd2")).expect("canon pwd2"),
+        canon_leader
+    );
+    assert_ne!(
+        fs::canonicalize(call2["pwd"].as_str().expect("pwd2")).expect("canon pwd2"),
+        canon_repo
+    );
+    let argv2: Vec<String> = call2["argv"]
+        .as_array()
+        .expect("argv2")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert!(argv2.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(
+        argv2
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == h.repo_dir.display().to_string()),
+        "Codex @bot in PM session must receive --add-dir project.path: {argv2:?}"
+    );
+    let prompt2 = argv2.last().expect("codex bot prompt");
+    assert!(prompt2.contains("AGENTS_SENTINEL_RULE"), "{prompt2}");
+    assert!(prompt2.contains("CLAUDE_SENTINEL_RULE"), "{prompt2}");
+    assert!(prompt2.contains("AF_INSTRUCTIONS_SENTINEL"), "{prompt2}");
+
+    assert_git_clean(&h.repo_dir);
+    h.finish().await;
+}

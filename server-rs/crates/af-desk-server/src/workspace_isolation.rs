@@ -124,6 +124,21 @@ fn verify_secure_dir_metadata(meta: &fs::Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
+fn create_secure_dir_with_mode(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
 fn create_secure_dir(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -132,8 +147,11 @@ fn create_secure_dir(path: &Path) -> std::io::Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-            set_dir_mode_0700(path)?;
+            match create_secure_dir_with_mode(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
             let meta = fs::symlink_metadata(path)?;
             verify_secure_dir_metadata(&meta)?;
             Ok(())
@@ -641,6 +659,39 @@ mod tests {
 
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod 700");
         create_secure_dir(&base).expect("0700 owned dir must pass");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_secure_dir_creates_nested_dirs_atomically_with_0700_under_concurrency() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "afdesk-ws-atomic-0700-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let nested_parent = base.join("parent");
+        let nested_leaf = nested_parent.join("leaf");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let target = nested_leaf.clone();
+            handles.push(std::thread::spawn(move || create_secure_dir(&target)));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("thread join")
+                .expect("create_secure_dir");
+        }
+
+        for dir in [&base, &nested_parent, &nested_leaf] {
+            let meta = fs::symlink_metadata(dir).expect("symlink_metadata");
+            assert!(meta.file_type().is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -141,6 +141,69 @@ fn worktree_path_matches_precomputed(
     std::fs::canonicalize(&kc).is_ok_and(|cc| cc == canon_target)
 }
 
+fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() && !out.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+fn worktree_path_covers_cwd(base: &str, candidate: &str) -> bool {
+    let (Some(lex_base), Some(lex_candidate)) = (
+        normalize_lexical_path(base),
+        normalize_lexical_path(candidate),
+    ) else {
+        return false;
+    };
+    if lex_candidate == lex_base || lex_candidate.starts_with(&lex_base) {
+        return true;
+    }
+    match (
+        resolve_existing_prefix_canonical(&lex_base),
+        resolve_existing_prefix_canonical(&lex_candidate),
+    ) {
+        (Some(canon_base), Some(canon_candidate)) => {
+            canon_candidate == canon_base || canon_candidate.starts_with(&canon_base)
+        }
+        _ => false,
+    }
+}
+
 fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),
@@ -826,13 +889,17 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .and_then(Value::as_str)
         .unwrap_or("idle")
         .to_string();
-    let requested_worktree = input
-        .get("worktreePath")
-        .or_else(|| input.get("worktree_path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let requested_worktree = if is_pm_role {
+        None
+    } else {
+        input
+            .get("worktreePath")
+            .or_else(|| input.get("worktree_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
     let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
     let needs_project_path_lookup =
         requested_worktree.is_none() && (is_placeholder_session_cwd(requested_cwd) || is_pm_role);
@@ -846,11 +913,11 @@ pub(crate) fn create_session_on_conn_with_data_dir(
             .optional()?,
         _ => None,
     };
-    let cwd = if is_pm_role && requested_worktree.is_none() {
+    let cwd = if is_pm_role {
         let points_to_placeholder_or_project = is_placeholder_session_cwd(requested_cwd)
             || project_path
                 .as_deref()
-                .is_some_and(|pp| worktree_paths_match(requested_cwd, pp));
+                .is_some_and(|pp| worktree_path_covers_cwd(pp, requested_cwd));
         if points_to_placeholder_or_project {
             match (data_dir, project_id.as_deref()) {
                 (Some(dir), Some(pid)) => resolve_leader_project_workspace_path(dir, pid)
@@ -4286,6 +4353,31 @@ mod tests {
             .expect("pm with repo cwd resolves to leader dir");
         assert_eq!(pm_file_repo_cwd.autonomy, "read_only");
         assert_eq!(pm_file_repo_cwd.cwd, expected_leader.display().to_string());
+        let (pm_file_wt_and_subdir, _) = file_db
+            .create_session(&json!({
+                "projectId": f_proj.id,
+                "provider": "claude",
+                "worktreePath": "/tmp/file-proj-root",
+                "cwd": "/tmp/file-proj-root/nested/subdir"
+            }))
+            .expect("pm ignoring worktreePath and redirecting project subdir");
+        assert_eq!(pm_file_wt_and_subdir.role, "pm");
+        assert_eq!(pm_file_wt_and_subdir.autonomy, "read_only");
+        assert_eq!(pm_file_wt_and_subdir.worktree_path, None);
+        assert_eq!(
+            pm_file_wt_and_subdir.cwd,
+            expected_leader.display().to_string()
+        );
+        let (pm_file_wt_only, _) = file_db
+            .create_session(&json!({
+                "projectId": f_proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "worktreePath": "/tmp/some-worktree"
+            }))
+            .expect("pm with worktreePath resolves to leader dir");
+        assert_eq!(pm_file_wt_only.worktree_path, None);
+        assert_eq!(pm_file_wt_only.cwd, expected_leader.display().to_string());
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         assert_eq!(

@@ -2980,22 +2980,6 @@ pub(crate) async fn resolve_effective_session_cwd(
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<String, (&'static str, String)> {
-    let raw_worktree = session
-        .worktree_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(wt) = raw_worktree
-        && session.worktree_removed_at.is_none()
-    {
-        if Path::new(wt).is_dir() {
-            return Ok(wt.to_string());
-        }
-        return Err((
-            "worktree_missing",
-            format!("Session worktree directory is missing: {wt}"),
-        ));
-    }
     if session.role.trim().eq_ignore_ascii_case("pm") {
         let Some(pid) = session
             .project_id
@@ -3043,6 +3027,22 @@ pub(crate) async fn resolve_effective_session_cwd(
                     )
                 })?;
         return Ok(leader_dir.to_string_lossy().to_string());
+    }
+    let raw_worktree = session
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(wt) = raw_worktree
+        && session.worktree_removed_at.is_none()
+    {
+        if Path::new(wt).is_dir() {
+            return Ok(wt.to_string());
+        }
+        return Err((
+            "worktree_missing",
+            format!("Session worktree directory is missing: {wt}"),
+        ));
     }
     let has_project = session
         .project_id
@@ -4888,6 +4888,15 @@ async fn run_session_bot_handoff(
             .await
             .map_err(|(code, message)| CliTurnError::new(code, message))?,
     );
+    let project_read_dir = if is_bound_project {
+        Some(PathBuf::from(
+            resolve_session_read_workspace_dir(&runtime.db, &runtime.data_dir, turn.session)
+                .await
+                .map_err(|(code, message)| CliTurnError::new(code, message))?,
+        ))
+    } else {
+        None
+    };
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
@@ -4921,6 +4930,7 @@ async fn run_session_bot_handoff(
                 thread_id,
                 turn_id,
                 cwd,
+                project_read_dir,
                 is_bound_project,
                 session_permission,
                 plan_mode,

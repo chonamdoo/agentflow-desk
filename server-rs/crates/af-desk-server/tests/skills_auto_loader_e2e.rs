@@ -1507,7 +1507,7 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": provider,
-                "role": "pm",
+                "role": "worker",
                 "cwd": rust_subdir.display().to_string(),
             }))
             .expect("session");

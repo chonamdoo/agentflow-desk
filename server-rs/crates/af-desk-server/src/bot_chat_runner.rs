@@ -957,6 +957,7 @@ pub enum BotChatOrigin {
         thread_id: String,
         turn_id: String,
         cwd: PathBuf,
+        project_read_dir: Option<PathBuf>,
         is_bound_project: bool,
         session_permission: ResolvedPermission,
         plan_mode: bool,
@@ -966,6 +967,15 @@ pub enum BotChatOrigin {
 }
 
 impl BotChatOrigin {
+    pub(crate) fn project_read_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Direct | Self::Routine => None,
+            Self::Session {
+                project_read_dir, ..
+            } => project_read_dir.as_deref(),
+        }
+    }
+
     pub(crate) fn turn_context(&self) -> BotTurnContext {
         match self {
             Self::Direct => BotTurnContext::Direct,
@@ -2220,6 +2230,7 @@ pub(crate) async fn resolve_account_runtime_env(
 struct BotCliSpec<'a> {
     bot: &'a Value,
     cwd: &'a Path,
+    project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
     provider: String,
     model: Option<String>,
@@ -2295,8 +2306,12 @@ impl BotCliTurn {
         } else {
             None
         };
-        let project_dir = spec.is_bound_project.then_some(spec.cwd);
-        let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
+        let shared_instructions = resolve_bot_shared_instructions(
+            &runtime.data_dir,
+            spec.cwd,
+            spec.is_bound_project,
+            spec.project_read_dir,
+        );
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
         let write_mode = BotWriteMode::from_bot(spec.bot);
         Ok(Self {
@@ -2393,6 +2408,7 @@ impl BotCliTurn {
             BotCliSpec {
                 bot,
                 cwd,
+                project_read_dir: origin.project_read_dir(),
                 is_bound_project,
                 provider,
                 model,
@@ -4633,6 +4649,37 @@ async fn emit_bot_failover_realtime_event(
     }
 }
 
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn resolve_bot_shared_instructions(
+    data_dir: &Path,
+    cwd: &Path,
+    is_bound_project: bool,
+    project_read_dir: Option<&Path>,
+) -> EffectiveInstructions {
+    if !is_bound_project {
+        return EffectiveInstructions::load(data_dir, None);
+    }
+    let effective_project_dir = project_read_dir.unwrap_or(cwd);
+    if !paths_refer_to_same_dir(cwd, effective_project_dir) {
+        EffectiveInstructions::load_for_project_outside_checkout(
+            data_dir,
+            Some(effective_project_dir),
+            false,
+        )
+    } else {
+        EffectiveInstructions::load(data_dir, Some(effective_project_dir))
+    }
+}
+
 fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec<PathBuf> {
     let mut dirs = crate::chat_attachments::collect_attachment_parent_dirs(&turn.attachments);
     let candidate = match &turn.origin {
@@ -4654,6 +4701,18 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
         && !dirs.contains(&dir)
     {
         dirs.push(dir);
+    }
+    if let BotChatOrigin::Session {
+        cwd,
+        project_read_dir: Some(read_dir),
+        ..
+    } = &turn.origin
+        && !paths_refer_to_same_dir(cwd, read_dir)
+        && !dirs
+            .iter()
+            .any(|existing| paths_refer_to_same_dir(existing, read_dir))
+    {
+        dirs.push(read_dir.clone());
     }
     dirs
 }
@@ -4707,6 +4766,7 @@ async fn resolve_cli_for_slot(
         BotCliSpec {
             bot: &turn.bot,
             cwd: &cwd,
+            project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
             provider: slot.harness.clone(),
             model: slot.model.clone(),
@@ -5265,8 +5325,12 @@ async fn run_single_subagent_task(
         .unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role_name);
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
-    let project_dir = is_bound_project.then_some(cwd.as_path());
-    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
+    let shared_instructions = resolve_bot_shared_instructions(
+        &runtime.data_dir,
+        &cwd,
+        is_bound_project,
+        turn.origin.project_read_dir(),
+    );
     let instructions = base_instructions.as_deref().unwrap_or_default();
     let turn_instructions = TurnInstructions::with_bot_identity(
         format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}"),
@@ -9081,6 +9145,7 @@ done
                 thread_id: "t1".to_string(),
                 turn_id: "tr1".to_string(),
                 cwd: project_dir.clone(),
+                project_read_dir: Some(project_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
                 plan_mode: false,
