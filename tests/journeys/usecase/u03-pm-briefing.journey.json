@@ -1,0 +1,291 @@
+{
+  "schemaVersion": 1,
+  "id": "U03-pm-briefing",
+  "title": "PM/브리핑 봇: 루틴 run-now → afdesk_ro 읽기전용 MCP 4종 호출 → 그룹 룸 브리핑 전달",
+  "category": "usecase",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# u3 pm briefing\n",
+          "VISION.md": "# U3 Vision\n- Daily briefing delivery\n"
+        }
+      }
+    ],
+    "localSites": [],
+    "fakeAf": true,
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } }
+  },
+  "clients": ["clientA", "clientB"],
+  "steps": [
+    {
+      "id": "u3-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "브리핑 대상 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": { "name": "U3 Brief Repo", "path": "$REPO_MAIN" }
+      },
+      "save": { "proj_id": "/project/id" }
+    },
+    {
+      "id": "u3-create-qa-request",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트 QA 요청을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 201,
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-u3-1",
+          "cardKey": "card:u3",
+          "commitSha": "0123456789abcdef0123456789abcdef01234567",
+          "suiteId": "u3-smoke",
+          "suiteVersion": "1.0",
+          "requiredPlatforms": ["android"]
+        }
+      },
+      "save": { "qa_req_id": "/requestId" }
+    },
+    {
+      "id": "u3-approve-qa-request",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "QA 요청을 승인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_ID/approve",
+        "expectStatus": 200,
+        "body": { "approvedBy": "local-human" }
+      }
+    },
+    {
+      "id": "u3-start-af-run",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "가짜 af 실행으로 AF 코어 런 레코드를 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/af/start",
+        "expectStatus": 200,
+        "body": {
+          "project": "$REPO_MAIN",
+          "composition": "default",
+          "task": "U3_AF_BRIEF_TASK",
+          "provider": "claude",
+          "model": "claude-sonnet-4-6"
+        }
+      }
+    },
+    {
+      "id": "u3-create-pm-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PM 브리핑 봇(Claude)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u3-pm-bot",
+          "slug": "u3-pm-bot",
+          "displayName": "U3 PM Bot",
+          "role": "pm",
+          "agentHarness": "claude",
+          "model": "claude-sonnet-4-6",
+          "instructionsMd": "Produce daily briefings using afdesk_ro tools."
+        }
+      }
+    },
+    {
+      "id": "u3-create-eng-lead-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "그룹 룸 수신 봇(Codex)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u3-eng-lead",
+          "slug": "u3-eng-lead",
+          "displayName": "U3 Eng Lead",
+          "role": "lead",
+          "agentHarness": "codex",
+          "model": "gpt-5.4",
+          "instructionsMd": "Acknowledge daily engineering briefings."
+        }
+      }
+    },
+    {
+      "id": "u3-grant-project-read",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PM 봇에 project.read 권한을 부여한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u3-pm-bot/capabilities",
+        "expectStatus": 200,
+        "body": { "capability": "project.read", "scope": { "projectId": "$VAR_PROJ_ID" } }
+      }
+    },
+    {
+      "id": "u3-grant-qa-read",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PM 봇에 qa.read 권한을 부여한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u3-pm-bot/capabilities",
+        "expectStatus": 200,
+        "body": { "capability": "qa.read", "scope": { "projectId": "$VAR_PROJ_ID" } }
+      }
+    },
+    {
+      "id": "u3-create-briefing-routine",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "일일 브리핑 루틴을 등록한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "U3_DAILY_BRIEF_ROUTINE",
+            "action": "ok",
+            "mcpCalls": [
+              { "server": "afdesk_ro", "tool": "get_project_brief", "arguments": { "projectId": "$VAR_PROJ_ID" } },
+              { "server": "afdesk_ro", "tool": "get_qa_status", "arguments": { "projectId": "$VAR_PROJ_ID" } },
+              { "server": "afdesk_ro", "tool": "list_incomplete_items", "arguments": { "projectId": "$VAR_PROJ_ID" } },
+              { "server": "afdesk_ro", "tool": "get_af_runs", "arguments": { "projectId": "$VAR_PROJ_ID" } }
+            ],
+            "responseText": "U3_BRIEFING_READY: QA, incomplete items, and AF runs collected."
+          },
+          {
+            "provider": "claude",
+            "promptContains": "U3_ROOM_DELIVER",
+            "action": "ok",
+            "responseText": "U3_PM_ROOM_POST: Daily briefing ready.\n<handoff to=\"u3-eng-lead\" brief=\"U3_HANDOFF_BRIEF: Review daily QA and AF run status\"/>"
+          },
+          {
+            "provider": "codex",
+            "promptContains": "U3_PM_ROOM_POST",
+            "action": "ok",
+            "responseText": "U3_ENG_LEAD_ACK: Briefing received."
+          }
+        ]
+      },
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u3-pm-bot/routines",
+        "expectStatus": 201,
+        "body": {
+          "routineId": "u3-daily-brief",
+          "title": "Daily PM Briefing",
+          "scheduleMode": "daily",
+          "timeOfDay": "09:00",
+          "timezone": "Asia/Seoul",
+          "paused": false,
+          "promptMd": "U3_DAILY_BRIEF_ROUTINE collect project brief"
+        }
+      },
+      "save": { "routine_id": "/routineId" }
+    },
+    {
+      "id": "u3-run-briefing-routine-now",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "루틴 run-now 실행 시 afdesk_ro 4종 MCP 도구를 호출하고 서버 감사 로그를 남김을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u3-pm-bot/routines/$VAR_ROUTINE_ID/run",
+        "expectStatus": 201,
+        "waitTerminal": "botRun",
+        "body": {}
+      },
+      "save": { "routine_run_id": "/runId" },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "mcpCallsContains": [
+            "get_project_brief",
+            "get_qa_status",
+            "list_incomplete_items",
+            "get_af_runs"
+          ]
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$DATA_DIR/readonly-brief-audit.jsonl",
+          "exists": true,
+          "contains": [
+            "get_project_brief",
+            "get_qa_status",
+            "list_incomplete_items",
+            "get_af_runs"
+          ]
+        }
+      ],
+      "dbAssert": [
+        { "table": "bot_runs", "where": { "run_id": "$VAR_ROUTINE_RUN_ID", "state": "DONE" }, "minRows": 1, "maxRows": 1 }
+      ]
+    },
+    {
+      "id": "u3-create-briefing-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "브리핑 전달용 그룹 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "u3-brief-room",
+          "name": "U3 Briefing Room",
+          "mode": "coordinator",
+          "coordinatorBotId": "u3-pm-bot",
+          "members": ["u3-pm-bot", "u3-eng-lead"],
+          "autoRun": false
+        }
+      }
+    },
+    {
+      "id": "u3-deliver-briefing-to-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "그룹 룸으로 일일 브리핑을 전달해 수신 봇이 응답함을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u3-brief-room/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "U3_ROOM_DELIVER deliver daily briefing"
+        }
+      },
+      "wsAssert": [{ "client": "clientB", "eventType": "room.completed", "withinMs": 5000, "payloadEq": { "roomId": "u3-brief-room" } }],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 3,
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "promptContains": ["U3_PM_ROOM_POST"]
+        }
+      },
+      "dbAssert": [
+        { "table": "p4_room_messages", "where": { "room_id": "u3-brief-room" }, "minRows": 3 }
+      ]
+    }
+  ]
+}

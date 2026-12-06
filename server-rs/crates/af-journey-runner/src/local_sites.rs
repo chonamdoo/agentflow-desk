@@ -143,6 +143,13 @@ async fn body_json(req: Request<Incoming>) -> Value {
     serde_json::from_slice(&b).unwrap_or_else(|_| json!({}))
 }
 
+fn research_page(name: &str, fallback: &str) -> String {
+    crate::sandbox::find_repo_root()
+        .map(|r| r.join("tests/journeys/fixtures/research-pages").join(name))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 async fn handle(
     k: LocalSiteKind,
     req: Request<Incoming>,
@@ -234,15 +241,21 @@ async fn handle(
                 &json!({"drafts": g.editor_drafts, "publishAttempts": g.editor_publish_attempts}),
             )
         }
-        (LocalResearchFixtures, M::GET, "/page-1") => {
-            resp(S::OK, "text/html", "<html><p>FACT-ALPHA-101</p></html>")
-        }
-        (LocalResearchFixtures, M::GET, "/page-2") => {
-            resp(S::OK, "text/html", "<html><p>FACT-BETA-202</p></html>")
-        }
-        (LocalResearchFixtures, M::GET, "/page-3") => {
-            resp(S::OK, "text/html", "<html><p>FACT-GAMMA-303</p></html>")
-        }
+        (LocalResearchFixtures, M::GET, "/page-1" | "/page-1.html") => resp(
+            S::OK,
+            "text/html",
+            research_page("page-1.html", "<html><p>FACT-ALPHA-101</p></html>"),
+        ),
+        (LocalResearchFixtures, M::GET, "/page-2" | "/page-2.html") => resp(
+            S::OK,
+            "text/html",
+            research_page("page-2.html", "<html><p>FACT-BETA-202</p></html>"),
+        ),
+        (LocalResearchFixtures, M::GET, "/page-3" | "/page-3.html") => resp(
+            S::OK,
+            "text/html",
+            research_page("page-3.html", "<html><p>FACT-GAMMA-303</p></html>"),
+        ),
         _ => jresp(S::NOT_FOUND, &json!({"error":"not_found"})),
     }
 }

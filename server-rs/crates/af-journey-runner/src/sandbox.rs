@@ -24,7 +24,7 @@ use crate::fake_cli::{
     InvocationRecord, SUPPORTED_PROVIDERS, read_af_invocations_jsonl, read_gh_invocations_jsonl,
     read_invocations_jsonl, write_workspace_file_confined,
 };
-use crate::schema::GitRepoFixture;
+use crate::schema::{GitRepoFixture, StageSkillFixture};
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
@@ -33,7 +33,7 @@ pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"]
 pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
 pub const PROFILE_ENV_KEYS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME"];
-const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
+const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AFDESK_RO_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
 const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0";
 const PROXY_KEYS: &str = "HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy";
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -65,8 +65,18 @@ pub struct SandboxLaunchConfig {
     pub seed_profile_dirs: Vec<String>,
     pub host_mode: Option<String>,
     pub git_repos: Vec<GitRepoFixture>,
+    pub stage_skills: Vec<StageSkillFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedSkillInfo {
+    pub dir: PathBuf,
+    pub tree_sha256: String,
+    pub manifest: Value,
+    pub instructions_bytes: u64,
+    pub script_binding_sha256: Option<String>,
 }
 
 impl SandboxLaunchConfig {
@@ -410,6 +420,7 @@ pub struct OutOfProcessSandbox {
     pub base_url: String,
     pub port: u16,
     pub repos: BTreeMap<String, PathBuf>,
+    pub staged_skills: BTreeMap<String, StagedSkillInfo>,
     cfg: SandboxLaunchConfig,
     seq: u64,
     child: Option<Child>,
@@ -457,6 +468,19 @@ impl OutOfProcessSandbox {
             }
         }
         out
+    }
+
+    pub fn write_repo_file(
+        &self,
+        repo_name: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        let repo_dir = self
+            .repos
+            .get(repo_name)
+            .ok_or_else(|| format!("missing repo '{repo_name}'"))?;
+        write_workspace_file_confined(&self.root, repo_dir, rel_path, content).map(|_| ())
     }
 
     pub fn commit_repo_file(
@@ -602,6 +626,7 @@ impl OutOfProcessSandbox {
             let gh_sh = format!("#!/bin/sh\nexec {rq} fake-gh --state-dir {sq} -- \"$@\"\n");
             write_mode(&gh_bin, gh_sh.as_bytes(), Some(0o755))?;
         }
+        let staged_skills = stage_skill_fixtures(&root, &cfg.stage_skills)?;
         let tok_file = root.join("install-token");
         write_mode(
             &tok_file,
@@ -615,6 +640,7 @@ impl OutOfProcessSandbox {
             base_url,
             port,
             repos,
+            staged_skills,
             cfg,
             seq,
             child: Some(child),
@@ -665,6 +691,16 @@ impl OutOfProcessSandbox {
         with_auth: bool,
     ) -> Result<(StatusCode, Value), SandboxError> {
         loopback_http(method, raw_url, with_auth.then_some(SANDBOX_TOKEN), body).await
+    }
+
+    pub async fn request_url_with_cookie(
+        &self,
+        method: Method,
+        raw_url: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Option<String>, Value), SandboxError> {
+        loopback_http_with_cookie(method, raw_url, None, cookie, body).await
     }
 
     pub async fn request(
@@ -731,6 +767,34 @@ impl OutOfProcessSandbox {
             }
             if Instant::now() >= deadline {
                 return Err(format!("timeout bot {bot_id} message {msg_id}"));
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn wait_for_bot_run_terminal(
+        &self,
+        bot_id: &str,
+        run_id: &str,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let path = format!("/api/bots/{bot_id}/runs");
+        loop {
+            let (st, payload) = self.request(Method::GET, &path, None).await?;
+            if st != StatusCode::OK {
+                return Err(format!("bot runs {bot_id}: {st} {payload}"));
+            }
+            if let Some(run) = payload["runs"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["runId"].as_str() == Some(run_id)))
+            {
+                let state = run["state"].as_str().unwrap_or("");
+                if matches!(state, "DONE" | "FAILED" | "ESTOPPED" | "CANCELLED") {
+                    return Ok(run.clone());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout bot run {bot_id} {run_id}"));
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -830,6 +894,234 @@ impl Drop for OutOfProcessSandbox {
             }
         }
     }
+}
+
+fn sha256_lower_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+fn canonical_json_str(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut out = String::from("{");
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+                out.push(':');
+                out.push_str(&canonical_json_str(v));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_str(item));
+            }
+            out.push(']');
+            out
+        }
+        _ => serde_json::to_string(val).unwrap_or_else(|_| "null".into()),
+    }
+}
+
+fn is_exec_skill_file(rel: &str, bytes: &[u8], mode: u32) -> bool {
+    const EXTS: [&str; 17] = [
+        ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts",
+        ".ps1", ".bat", ".cmd", ".exe", ".bin",
+    ];
+    let lower = rel.to_ascii_lowercase();
+    rel.starts_with("scripts/")
+        || EXTS.iter().any(|e| lower.ends_with(e))
+        || bytes.starts_with(b"#!")
+        || (mode & 0o111) != 0
+}
+
+fn skill_role(rel: &str) -> &'static str {
+    if rel == "SKILL.md" {
+        "skill_md"
+    } else if rel.starts_with("references/") {
+        "reference"
+    } else if rel.starts_with("scripts/") {
+        "script"
+    } else {
+        "asset"
+    }
+}
+
+fn copy_skill_tree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    rel_prefix: &str,
+    entries: &mut Vec<(String, String, u64, String, bool)>,
+) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(s)?;
+    let mut items: Vec<_> = fs::read_dir(src_dir)
+        .map_err(s)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(s)?;
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let name_os = entry.file_name();
+        let name = name_os.to_str().ok_or("non-utf8 skill path")?;
+        let sp = entry.path();
+        let meta = fs::symlink_metadata(&sp).map_err(s)?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink in skill fixture: {name}"));
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let dp = dst_dir.join(name);
+        if meta.file_type().is_dir() {
+            copy_skill_tree(&sp, &dp, &rel, entries)?;
+        } else if meta.file_type().is_file() {
+            let bytes = fs::read(&sp).map_err(s)?;
+            let mode = meta.permissions().mode();
+            let exec = is_exec_skill_file(&rel, &bytes, mode);
+            write_mode(&dp, &bytes, exec.then_some(0o755))?;
+            entries.push((
+                rel.clone(),
+                skill_role(&rel).into(),
+                bytes.len() as u64,
+                sha256_lower_hex(&bytes),
+                exec,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stage_skill_fixtures(
+    root: &Path,
+    specs: &[StageSkillFixture],
+) -> Result<BTreeMap<String, StagedSkillInfo>, String> {
+    let mut out = BTreeMap::new();
+    if specs.is_empty() {
+        return Ok(out);
+    }
+    let repo_root = find_repo_root().ok_or("repo root not found for stageSkills")?;
+    let fixtures_root = repo_root.join("tests/journeys/fixtures");
+    for spec in specs {
+        validate_label(&spec.id)?;
+        let src = fixtures_root.join(&spec.source);
+        if !src.is_dir() {
+            return Err(format!("missing skill fixture '{}'", src.display()));
+        }
+        let dst = root.join("data/skill-sources").join(&spec.id);
+        let mut files = Vec::new();
+        copy_skill_tree(&src, &dst, "", &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let digest_arr: Vec<Value> = files
+            .iter()
+            .map(|(r, _, b, h, _)| json!([r, b, h]))
+            .collect();
+        let tree_sha = sha256_lower_hex(canonical_json_str(&Value::Array(digest_arr)).as_bytes());
+        let instr_bytes = files
+            .iter()
+            .find(|(r, _, _, _, _)| r == "SKILL.md")
+            .map(|(_, _, b, _, _)| *b)
+            .ok_or("skill fixture missing SKILL.md")?;
+        let manifest: Vec<Value> = files
+            .iter()
+            .map(|(r, role, b, h, exec)| {
+                json!({"relPath": r, "role": role, "bytes": b, "sha256": h, "executable": exec})
+            })
+            .collect();
+        let scripts: Vec<Value> = files
+            .iter()
+            .filter(|(_, _, _, _, exec)| *exec)
+            .map(|(r, _, _, h, _)| json!([r, h]))
+            .collect();
+        let script_bind = spec.bot_id.as_deref().map(|bot_id| {
+            let p = json!(["skill_script_exec", bot_id, &spec.id, &tree_sha, scripts]);
+            sha256_lower_hex(canonical_json_str(&p).as_bytes())
+        });
+        out.insert(
+            spec.id.clone(),
+            StagedSkillInfo {
+                dir: dst,
+                tree_sha256: tree_sha,
+                manifest: Value::Array(manifest),
+                instructions_bytes: instr_bytes,
+                script_binding_sha256: script_bind,
+            },
+        );
+    }
+    Ok(out)
 }
 
 pub fn find_repo_root() -> Option<PathBuf> {
@@ -978,5 +1270,34 @@ mod tests {
                 .lines()
                 .all(|l| l.starts_with("file:.git/config\t") || l.starts_with("command line:"))
         );
+    }
+
+    #[test]
+    fn sha256_and_stage_skill_fixtures_match_expected_digest_and_layout() {
+        assert_eq!(
+            sha256_lower_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_lower_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let root = std::env::temp_dir().join(format!("af-skill-stage-test-{}", std::process::id()));
+        let _guard = TempRootGuard(root.clone());
+        let specs = [StageSkillFixture {
+            id: "blog-draft".into(),
+            source: "synthetic-draft-writer-skill".into(),
+            bot_id: Some("u6-bot".into()),
+        }];
+        let staged = stage_skill_fixtures(&root, &specs).expect("stage");
+        let info = staged.get("blog-draft").expect("blog-draft");
+        assert_eq!(info.tree_sha256.len(), 64);
+        assert!(
+            info.script_binding_sha256
+                .as_ref()
+                .is_some_and(|s| s.len() == 64)
+        );
+        assert!(info.dir.join("SKILL.md").is_file());
+        assert!(info.dir.join("scripts/format-draft.sh").is_file());
     }
 }
