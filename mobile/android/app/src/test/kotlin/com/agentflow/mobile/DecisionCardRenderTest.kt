@@ -208,6 +208,37 @@ class DecisionCardRenderTest {
     }
 
     @Test
+    fun ipv6ZoneLinksAreNeverClickableWhileCleanPublicIpv6OpensInDarkAndLight() {
+        var darkTheme by mutableStateOf(true)
+        val openedUrls = mutableListOf<String>()
+        val zonePublicUrl = "http://[2606:4700:4700::1111%25lo0]/x"
+        val zoneLinkLocalUrl = "http://[fe80::1%25en0]/x"
+        val cleanPublicIpv6Url = "https://[2606:4700:4700::1111]/dns"
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Column(Modifier.width(360.dp)) {
+                    DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = zonePublicUrl), Modifier.fillMaxWidth()) { openedUrls += it }
+                    DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = zoneLinkLocalUrl), Modifier.fillMaxWidth()) { openedUrls += it }
+                    DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = cleanPublicIpv6Url, title = "공개 IPv6"), Modifier.fillMaxWidth()) { openedUrls += it }
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(zonePublicUrl).assertHasNoClickAction().performClick()
+            composeRule.onNodeWithText(zoneLinkLocalUrl).assertHasNoClickAction().performClick()
+            composeRule.onNodeWithText("공개 IPv6").assertHasClickAction()
+            assertNoForbiddenWording()
+        }
+        assertTrue(openedUrls.isEmpty())
+        composeRule.onNodeWithText("공개 IPv6").performClick()
+        assertEquals(listOf(cleanPublicIpv6Url), openedUrls)
+    }
+
+    @Test
     @Config(sdk = [34], qualifiers = "w360dp-h2400dp-xhdpi")
     fun donutHoleScopingRecomposesOnlyChangedDecisionCardAndSkipsSiblingAndHeader() {
         val option = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
