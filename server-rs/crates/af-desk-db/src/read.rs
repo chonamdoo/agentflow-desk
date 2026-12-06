@@ -3862,9 +3862,15 @@ pub(crate) fn resolve_turn_cost_usd(
     resolve_turn_cost_details(input, overrides).0
 }
 
+pub(crate) struct SessionKeyCost {
+    pub(crate) total_usd: f64,
+    pub(crate) estimated_usd: f64,
+    pub(crate) unpriced_turns: i64,
+}
+
 pub(crate) struct ProjectEffectiveCostBreakdown {
     pub(crate) total_usd: f64,
-    pub(crate) by_session_keys: BTreeMap<(Option<String>, Option<String>), f64>,
+    pub(crate) by_session_keys: BTreeMap<(Option<String>, Option<String>), SessionKeyCost>,
 }
 
 pub(crate) fn sum_project_effective_cost_since_breakdown(
@@ -3897,12 +3903,13 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
         ))
     })?;
     let mut total = 0.0f64;
-    let mut by_session_keys: BTreeMap<(Option<String>, Option<String>), f64> = BTreeMap::new();
+    let mut by_session_keys: BTreeMap<(Option<String>, Option<String>), SessionKeyCost> =
+        BTreeMap::new();
     for row in rows {
         let (provider, model, inp, outp, cr, cw, reas, reported, cw5m, cw1h, work_key, af_run) =
             row?;
         let inp = uncached_ledger_input(&provider, inp, cw);
-        let turn_cost = resolve_turn_cost_usd(
+        let (turn_cost, cost_kind) = resolve_turn_cost_details(
             &TurnCostInput {
                 provider: &provider,
                 model: &model,
@@ -3929,7 +3936,19 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         if norm_wk.is_some() || norm_run.is_some() {
-            *by_session_keys.entry((norm_wk, norm_run)).or_insert(0.0) += turn_cost;
+            let entry = by_session_keys
+                .entry((norm_wk, norm_run))
+                .or_insert(SessionKeyCost {
+                    total_usd: 0.0,
+                    estimated_usd: 0.0,
+                    unpriced_turns: 0,
+                });
+            entry.total_usd += turn_cost;
+            if cost_kind == "estimated" {
+                entry.estimated_usd += turn_cost;
+            } else if cost_kind == "unpriced" {
+                entry.unpriced_turns += 1;
+            }
         }
     }
     Ok(ProjectEffectiveCostBreakdown {

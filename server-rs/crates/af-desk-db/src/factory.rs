@@ -1847,106 +1847,40 @@ impl DeskDb {
         )
     }
 
-    pub fn factory_scorecard_earliest_merged_at(
+    pub fn factory_scorecard_merge_targets(
         &self,
         project_id: &str,
         days: i64,
-    ) -> Result<Option<i64>, DbError> {
-        let clamped_days = days.clamp(1, 365);
-        let since_dt = Utc::now() - chrono::Duration::days(clamped_days);
-        let since = since_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let since_ts = since_dt.timestamp();
+    ) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
-            let mut item_stmt = conn.prepare(
-                "SELECT id, stage, work_key, item, updated_at FROM factory_items WHERE project_id = ?1",
-            )?;
-            let rows = item_stmt
-                .query_map([project_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let mut ev_stmt = conn.prepare(
-                "SELECT item_id, seq, event, at FROM factory_item_events \
-                 WHERE project_id = ?1 ORDER BY item_id ASC, seq ASC",
-            )?;
-            let raw_events = ev_stmt
-                .query_map([project_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let mut window_item_ids: BTreeSet<String> = BTreeSet::new();
-            for (item_id, _, _, _, updated_at) in &rows {
-                if is_timestamp_at_or_after(updated_at, since_ts, &since) {
-                    window_item_ids.insert(item_id.clone());
-                }
-            }
-            let mut merged_from_events: BTreeMap<String, i64> = BTreeMap::new();
-            for (item_id, _seq, raw_ev, at_str) in raw_events {
-                if is_timestamp_at_or_after(&at_str, since_ts, &since) {
-                    window_item_ids.insert(item_id.clone());
-                }
-                if let Ok(ItemEvent::MergedObserved { at, .. }) =
-                    serde_json::from_str::<ItemEvent>(&raw_ev)
+            let win = load_scorecard_window(conn, project_id, days)?;
+            let mut event_shas: BTreeMap<String, String> = BTreeMap::new();
+            for (item_id, _, raw_ev, _) in &win.raw_events {
+                if let Ok(ItemEvent::MergedObserved { sha, .. }) =
+                    serde_json::from_str::<ItemEvent>(raw_ev)
                 {
-                    let ts = if at > 0 {
-                        at
-                    } else {
-                        parse_factory_timestamp_secs(&at_str).unwrap_or(0)
-                    };
-                    merged_from_events.insert(item_id, ts);
+                    event_shas.insert(item_id.clone(), sha);
                 }
             }
-
-            let mut earliest: Option<i64> = None;
-            for (item_id, _, _, raw, updated_at) in &rows {
-                if !window_item_ids.contains(item_id) {
+            let mut targets: BTreeSet<String> = BTreeSet::new();
+            for row in &win.rows {
+                if !win.window_item_ids.contains(&row.0) {
                     continue;
                 }
-                let merged_ts = if let Some(ts) = merged_from_events.get(item_id) {
-                    Some(*ts)
-                } else {
-                    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-                    let core_state = serde_json::from_str::<ItemState>(raw).ok();
-                    let has_sha = core_state
-                        .as_ref()
-                        .and_then(|s| match &s.data {
-                            StageData::Merged { merge_sha }
-                            | StageData::Watching { merge_sha, .. } => Some(merge_sha.as_str()),
-                            _ => None,
-                        })
-                        .or_else(|| {
-                            parsed
-                                .get("mergeSha")
-                                .or_else(|| parsed.get("merge_sha"))
-                                .and_then(Value::as_str)
-                        })
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if has_sha {
-                        Some(parse_factory_timestamp_secs(updated_at).unwrap_or(since_ts))
-                    } else {
-                        None
+                if let Some(sha) = event_shas.get(&row.0) {
+                    let trimmed = sha.trim();
+                    if !trimmed.is_empty() {
+                        targets.insert(trimmed.to_string());
                     }
-                };
-                if let Some(ts) = merged_ts
-                    && ts > 0
-                {
-                    earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+                } else {
+                    let parsed: Value = serde_json::from_str(&row.3).unwrap_or_else(|_| json!({}));
+                    let core_state = serde_json::from_str::<ItemState>(&row.3).ok();
+                    if let Some(sha) = extract_item_merge_sha(&parsed, core_state.as_ref()) {
+                        targets.insert(sha);
+                    }
                 }
             }
-            Ok(earliest)
+            Ok(targets.into_iter().collect())
         })
     }
 
@@ -1956,54 +1890,17 @@ impl DeskDb {
         days: i64,
         revert_scan: &FactoryRevertScan,
     ) -> Result<Value, DbError> {
-        let clamped_days = days.clamp(1, 365);
-        let since_dt = Utc::now() - chrono::Duration::days(clamped_days);
-        let since = since_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let since_ts = since_dt.timestamp();
         self.with_conn(|conn| {
-            let mut item_stmt = conn.prepare(
-                "SELECT id, stage, work_key, item, updated_at FROM factory_items WHERE project_id = ?1",
-            )?;
-            let rows = item_stmt
-                .query_map([project_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let mut ev_stmt = conn.prepare(
-                "SELECT item_id, seq, event, at FROM factory_item_events \
-                 WHERE project_id = ?1 ORDER BY item_id ASC, seq ASC",
-            )?;
-            let raw_events = ev_stmt
-                .query_map([project_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let mut window_item_ids: BTreeSet<String> = BTreeSet::new();
-            for (item_id, _, _, _, updated_at) in &rows {
-                if is_timestamp_at_or_after(updated_at, since_ts, &since) {
-                    window_item_ids.insert(item_id.clone());
-                }
-            }
+            let win = load_scorecard_window(conn, project_id, days)?;
+            let clamped_days = win.clamped_days;
+            let since = win.since;
+            let since_ts = win.since_ts;
+            let rows = win.rows;
+            let window_item_ids = win.window_item_ids;
 
             let mut parsed_events_by_item: BTreeMap<String, Vec<EventRecord>> = BTreeMap::new();
             let mut run_to_item: BTreeMap<String, String> = BTreeMap::new();
-            for (item_id, seq, raw_ev, at_str) in raw_events {
-                if is_timestamp_at_or_after(&at_str, since_ts, &since) {
-                    window_item_ids.insert(item_id.clone());
-                }
+            for (item_id, seq, raw_ev, at_str) in win.raw_events {
                 let Ok(seq_u64) = u64::try_from(seq) else {
                     continue;
                 };
@@ -2014,19 +1911,16 @@ impl DeskDb {
                     run_to_item.insert(run.clone(), item_id.clone());
                 }
                 let at_ts = parse_factory_timestamp_secs(&at_str).unwrap_or(0);
-                parsed_events_by_item
-                    .entry(item_id.clone())
-                    .or_default()
-                    .push(EventRecord {
-                        item_id,
-                        seq: seq_u64,
-                        event,
-                        at: at_ts,
-                    });
+                parsed_events_by_item.entry(item_id.clone()).or_default().push(EventRecord {
+                    item_id,
+                    seq: seq_u64,
+                    event,
+                    at: at_ts,
+                });
             }
 
             let mut work_key_to_item: BTreeMap<String, String> = BTreeMap::new();
-            for (item_id, _, work_key, raw, _) in &rows {
+            for (item_id, _, work_key, raw, _, _) in &rows {
                 if !work_key.trim().is_empty() {
                     work_key_to_item.insert(work_key.clone(), item_id.clone());
                 }
@@ -2039,24 +1933,33 @@ impl DeskDb {
 
             let mut events_in_window: Vec<EventRecord> = Vec::new();
             let mut retried_item_ids: BTreeSet<String> = BTreeSet::new();
+            let mut failed_gates_by_item: BTreeMap<String, i64> = BTreeMap::new();
             let mut merged_from_events: BTreeMap<String, MergedCommit> = BTreeMap::new();
+            let mut intake_at_by_item: BTreeMap<String, i64> = BTreeMap::new();
             let mut budget_cost_by_item: BTreeMap<String, f64> = BTreeMap::new();
 
             for item_id in &window_item_ids {
                 if let Some(ev_list) = parsed_events_by_item.get(item_id) {
                     for ev in ev_list {
                         match &ev.event {
+                            ItemEvent::IssueSeen { .. } | ItemEvent::Admitted { .. }
+                                if ev.at > 0 =>
+                            {
+                                intake_at_by_item.entry(item_id.clone()).or_insert(ev.at);
+                            }
                             ItemEvent::Retry { .. } => {
                                 retried_item_ids.insert(item_id.clone());
                             }
-                            ItemEvent::MergedObserved { sha, at, .. } => {
-                                let merged_at = if *at > 0 { *at } else { ev.at };
+                            ItemEvent::GatesEvaluated { report, .. } if !report.passed => {
+                                *failed_gates_by_item.entry(item_id.clone()).or_insert(0) += 1;
+                            }
+                            ItemEvent::MergedObserved { sha, .. } => {
                                 merged_from_events.insert(
                                     item_id.clone(),
                                     MergedCommit {
                                         item_id: item_id.clone(),
-                                        merge_sha: sha.clone(),
-                                        merged_at,
+                                        merge_sha: sha.trim().to_string(),
+                                        merged_at: 0,
                                     },
                                 );
                             }
@@ -2084,10 +1987,9 @@ impl DeskDb {
             )?;
 
             let mut item_cost_map: BTreeMap<String, f64> = BTreeMap::new();
-            for ((wk_opt, run_opt), usd) in &cost_breakdown.by_session_keys {
-                if *usd <= 0.0 || !usd.is_finite() {
-                    continue;
-                }
+            let mut item_est_cost_map: BTreeMap<String, f64> = BTreeMap::new();
+            let mut item_unpriced_map: BTreeMap<String, i64> = BTreeMap::new();
+            for ((wk_opt, run_opt), sc) in &cost_breakdown.by_session_keys {
                 let target_item = wk_opt
                     .as_deref()
                     .and_then(|wk| work_key_to_item.get(wk))
@@ -2095,7 +1997,16 @@ impl DeskDb {
                 if let Some(item_id) = target_item
                     && window_item_ids.contains(item_id)
                 {
-                    *item_cost_map.entry(item_id.clone()).or_insert(0.0) += *usd;
+                    if sc.total_usd.is_finite() && sc.total_usd > 0.0 {
+                        *item_cost_map.entry(item_id.clone()).or_insert(0.0) += sc.total_usd;
+                    }
+                    if sc.estimated_usd.is_finite() && sc.estimated_usd > 0.0 {
+                        *item_est_cost_map.entry(item_id.clone()).or_insert(0.0) +=
+                            sc.estimated_usd;
+                    }
+                    if sc.unpriced_turns > 0 {
+                        *item_unpriced_map.entry(item_id.clone()).or_insert(0) += sc.unpriced_turns;
+                    }
                 }
             }
 
@@ -2118,20 +2029,16 @@ impl DeskDb {
             let mut reverted_item_ids: BTreeSet<String> = BTreeSet::new();
             let mut spot_checked = 0i64;
             let mut spot_problems = 0i64;
-            let mut builders: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
-            let mut reviewers: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+            let mut finished_summaries: Vec<ScorecardFinishedItem> = Vec::new();
 
-            for (item_id, stage, _, raw, updated_at) in &rows {
+            for (item_id, stage, _, raw, _, created_at) in &rows {
                 if !window_item_ids.contains(item_id) {
                     continue;
                 }
                 let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
                 let core_state = serde_json::from_str::<ItemState>(raw).ok();
-                let attempts = if core_state.is_none() {
-                    parsed.get("attempts").and_then(Value::as_i64).unwrap_or(0)
-                } else {
-                    0
-                };
+                let attempts = parsed.get("attempts").and_then(Value::as_i64).unwrap_or(0).max(0);
+                let item_revise = attempts.max(failed_gates_by_item.get(item_id).copied().unwrap_or(0));
                 let is_retried = retried_item_ids.contains(item_id)
                     || core_state.as_ref().is_some_and(|s| s.retry_count > 0)
                     || attempts > 0;
@@ -2145,51 +2052,38 @@ impl DeskDb {
                     item_cost_map.insert(item_id.clone(), json_cost);
                     unledgered_cost_usd += json_cost;
                 }
-                if !merged_commit_items.contains(item_id) {
-                    let fallback_sha = core_state
-                        .as_ref()
-                        .and_then(|s| match &s.data {
-                            StageData::Merged { merge_sha }
-                            | StageData::Watching { merge_sha, .. } => Some(merge_sha.clone()),
-                            _ => None,
-                        })
-                        .or_else(|| {
-                            parsed
-                                .get("mergeSha")
-                                .or_else(|| parsed.get("merge_sha"))
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                        });
-                    if let Some(sha) = fallback_sha
-                        && !sha.trim().is_empty()
-                    {
-                        let merged_at = parse_factory_timestamp_secs(updated_at).unwrap_or(since_ts);
-                        merged_commits.push(MergedCommit {
-                            item_id: item_id.clone(),
-                            merge_sha: sha,
-                            merged_at,
-                        });
-                        merged_commit_items.insert(item_id.clone());
-                    }
+                if !merged_commit_items.contains(item_id)
+                    && let Some(sha) = extract_item_merge_sha(&parsed, core_state.as_ref())
+                {
+                    merged_commits.push(MergedCommit {
+                        item_id: item_id.clone(),
+                        merge_sha: sha,
+                        merged_at: 0,
+                    });
+                    merged_commit_items.insert(item_id.clone());
                 }
-                let builder = parsed
-                    .get("builderProvider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unassigned")
-                    .to_string();
-                let reviewer = parsed
-                    .get("reviewerProvider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unassigned")
-                    .to_string();
+                let builder = parse_scorecard_agent(
+                    &parsed,
+                    &["builderProvider", "builder_provider"],
+                    &["builderModel", "builder_model"],
+                    "builder",
+                );
+                let reviewer = parse_scorecard_agent(
+                    &parsed,
+                    &["reviewerProvider", "reviewer_provider"],
+                    &["reviewerModel", "reviewer_model"],
+                    "reviewer",
+                );
                 let spot_state = parsed
                     .get("spotCheck")
                     .and_then(|s| s.get("state"))
                     .and_then(Value::as_str);
-                if matches!(spot_state, Some("looks_good" | "problem")) {
+                let item_spot_checked = matches!(spot_state, Some("looks_good" | "problem"));
+                let item_spot_problem = spot_state == Some("problem");
+                if item_spot_checked {
                     spot_checked += 1;
                 }
-                if spot_state == Some("problem") {
+                if item_spot_problem {
                     spot_problems += 1;
                 }
                 if stage == "reverted" {
@@ -2198,22 +2092,43 @@ impl DeskDb {
                 let is_merged = stage == "merged" || stage == "shipped";
                 let is_failed = stage == "failed" || stage == "rejected";
                 if is_merged || is_failed {
-                    revise_rounds += attempts;
-                    let b_entry = builders.entry(builder).or_insert((0, 0, 0));
-                    let r_entry = reviewers.entry(reviewer).or_insert((0, 0, 0));
-                    b_entry.0 += 1;
-                    r_entry.0 += 1;
+                    revise_rounds += item_revise;
                     if is_merged {
                         merged_count += 1;
-                        b_entry.1 += 1;
-                        r_entry.1 += 1;
-                        if !is_retried {
-                            first_pass += 1;
-                        }
                     } else {
                         failed_count += 1;
-                        b_entry.2 += 1;
-                        r_entry.2 += 1;
+                    }
+                    let intake_at = intake_at_by_item
+                        .get(item_id)
+                        .copied()
+                        .or_else(|| parse_factory_timestamp_secs(created_at));
+                    finished_summaries.push(ScorecardFinishedItem {
+                        item_id: item_id.clone(),
+                        builder,
+                        reviewer,
+                        is_merged,
+                        is_first_pass: is_merged && !is_retried && item_revise == 0,
+                        revise_rounds: item_revise,
+                        spot_checked: i64::from(item_spot_checked),
+                        spot_problems: i64::from(item_spot_problem),
+                        cost_usd: item_cost_map.get(item_id).copied().unwrap_or(0.0),
+                        estimated_usd: item_est_cost_map.get(item_id).copied().unwrap_or(0.0),
+                        unpriced_turns: item_unpriced_map.get(item_id).copied().unwrap_or(0),
+                        intake_at,
+                    });
+                }
+            }
+
+            let mut resolved_merge_ts_by_item: BTreeMap<String, i64> = BTreeMap::new();
+            let mut merge_ts_missing = false;
+            for commit in &mut merged_commits {
+                match revert_scan.merge_commit_timestamp(&commit.merge_sha) {
+                    Some(ts) => {
+                        commit.merged_at = ts;
+                        resolved_merge_ts_by_item.insert(commit.item_id.clone(), ts);
+                    }
+                    None => {
+                        merge_ts_missing = true;
                     }
                 }
             }
@@ -2245,6 +2160,8 @@ impl DeskDb {
 
             let (effective_scan_available, effective_scan_reason) = if !revert_scan.available {
                 (false, revert_scan.reason.as_str())
+            } else if merge_ts_missing {
+                (false, "merge_timestamp_unknown")
             } else if let Some(scan_since) = revert_scan.scanned_since_ts
                 && merged_commits
                     .iter()
@@ -2285,33 +2202,30 @@ impl DeskDb {
                 }
             }
             let reverted_count = i64::try_from(reverted_item_ids.len()).unwrap_or(i64::MAX);
+            for item in &mut finished_summaries {
+                if item.is_first_pass && reverted_item_ids.contains(&item.item_id) {
+                    item.is_first_pass = false;
+                }
+                if item.is_first_pass {
+                    first_pass += 1;
+                }
+            }
             let cost_usd =
                 ((cost_breakdown.total_usd + unledgered_cost_usd) * 1e9).round() / 1e9;
 
-            let builder_rows: Vec<Value> = builders
-                .into_iter()
-                .map(|(provider, (fin, m, f))| {
-                    json!({
-                        "key": provider,
-                        "builder": { "provider": provider, "model": Value::Null },
-                        "finished": fin,
-                        "merged": m,
-                        "failed": f
-                    })
-                })
-                .collect();
-            let reviewer_rows: Vec<Value> = reviewers
-                .into_iter()
-                .map(|(provider, (fin, m, f))| {
-                    json!({
-                        "key": provider,
-                        "reviewer": { "provider": provider, "model": Value::Null },
-                        "finished": fin,
-                        "merged": m,
-                        "failed": f
-                    })
-                })
-                .collect();
+            let [builder_rows, reviewer_rows, pair_rows] = [
+                ScorecardRowGrouping::Builders,
+                ScorecardRowGrouping::Reviewers,
+                ScorecardRowGrouping::Pairs,
+            ]
+            .map(|grouping| {
+                build_scorecard_rows(
+                    &finished_summaries,
+                    &reverted_item_ids,
+                    &resolved_merge_ts_by_item,
+                    grouping,
+                )
+            });
 
             let finished = merged_count + failed_count;
             Ok(json!({
@@ -2329,7 +2243,7 @@ impl DeskDb {
                 "costUsd": cost_usd,
                 "builders": builder_rows,
                 "reviewers": reviewer_rows,
-                "pairs": [],
+                "pairs": pair_rows,
                 "metrics": serde_json::to_value(&metrics)?,
                 "revertScan": {
                     "available": effective_scan_available,
@@ -2349,7 +2263,8 @@ impl DeskDb {
                     "spotProblems": spot_problems,
                     "costUsd": cost_usd,
                     "builders": builder_rows,
-                    "reviewers": reviewer_rows
+                    "reviewers": reviewer_rows,
+                    "pairs": pair_rows
                 }
             }))
         })
@@ -2363,52 +2278,347 @@ pub struct FactoryRevertScan {
     pub reverts: Vec<RevertCommit>,
     pub scanned_commits: usize,
     pub scanned_since_ts: Option<i64>,
+    pub merge_commit_timestamps: BTreeMap<String, i64>,
 }
 
 impl FactoryRevertScan {
-    pub fn ok(reverts: Vec<RevertCommit>, scanned_commits: usize) -> Self {
+    fn make(
+        available: bool,
+        reason: impl Into<String>,
+        reverts: Vec<RevertCommit>,
+        scanned_commits: usize,
+        scanned_since_ts: Option<i64>,
+    ) -> Self {
         Self {
-            available: true,
-            reason: "ok".to_string(),
+            available,
+            reason: reason.into(),
             reverts,
             scanned_commits,
-            scanned_since_ts: None,
+            scanned_since_ts,
+            merge_commit_timestamps: BTreeMap::new(),
         }
     }
 
-    pub fn ok_since(
-        reverts: Vec<RevertCommit>,
-        scanned_commits: usize,
-        scanned_since_ts: i64,
-    ) -> Self {
-        Self {
-            available: true,
-            reason: "ok".to_string(),
-            reverts,
-            scanned_commits,
-            scanned_since_ts: Some(scanned_since_ts),
-        }
+    pub fn ok(reverts: Vec<RevertCommit>, scanned_commits: usize) -> Self {
+        Self::make(true, "ok", reverts, scanned_commits, None)
+    }
+
+    pub fn ok_since(reverts: Vec<RevertCommit>, scanned_commits: usize, since: i64) -> Self {
+        Self::make(true, "ok", reverts, scanned_commits, Some(since))
     }
 
     pub fn empty(reason: impl Into<String>) -> Self {
-        Self {
-            available: true,
-            reason: reason.into(),
-            reverts: Vec::new(),
-            scanned_commits: 0,
-            scanned_since_ts: None,
-        }
+        Self::make(true, reason, Vec::new(), 0, None)
     }
 
     pub fn unavailable(reason: impl Into<String>) -> Self {
-        Self {
-            available: false,
-            reason: reason.into(),
-            reverts: Vec::new(),
-            scanned_commits: 0,
-            scanned_since_ts: None,
+        Self::make(false, reason, Vec::new(), 0, None)
+    }
+
+    pub fn with_merge_timestamps(mut self, timestamps: BTreeMap<String, i64>) -> Self {
+        self.merge_commit_timestamps = timestamps
+            .into_iter()
+            .filter_map(|(s, ts)| {
+                (!s.trim().is_empty()).then(|| (s.trim().to_ascii_lowercase(), ts))
+            })
+            .collect();
+        self
+    }
+
+    pub fn merge_commit_timestamp(&self, merge_sha: &str) -> Option<i64> {
+        let norm = merge_sha.trim().to_ascii_lowercase();
+        if norm.len() < 7 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if let Some(&ts) = self.merge_commit_timestamps.get(&norm) {
+            return (ts > 0).then_some(ts);
+        }
+        let mut matched: Option<i64> = None;
+        for (k, &ts) in &self.merge_commit_timestamps {
+            if k.len() >= 7 && ts > 0 && (k.starts_with(&norm) || norm.starts_with(k.as_str())) {
+                if matched.is_some() && matched != Some(ts) {
+                    return None;
+                }
+                matched = Some(ts);
+            }
+        }
+        matched
+    }
+}
+
+type AgentSpec = (String, Option<String>);
+
+struct ScorecardFinishedItem {
+    item_id: String,
+    builder: Option<AgentSpec>,
+    reviewer: Option<AgentSpec>,
+    is_merged: bool,
+    is_first_pass: bool,
+    revise_rounds: i64,
+    spot_checked: i64,
+    spot_problems: i64,
+    cost_usd: f64,
+    estimated_usd: f64,
+    unpriced_turns: i64,
+    intake_at: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum ScorecardRowGrouping {
+    Builders,
+    Reviewers,
+    Pairs,
+}
+
+#[derive(Default)]
+struct ScorecardRowAccum {
+    builder: Option<AgentSpec>,
+    reviewer: Option<AgentSpec>,
+    finished: i64,
+    merged: i64,
+    failed: i64,
+    first_pass: i64,
+    revise_rounds: i64,
+    reverted: i64,
+    spot_checked: i64,
+    spot_problems: i64,
+    cost_usd: f64,
+    estimated_usd: f64,
+    unpriced_turns: i64,
+    merge_durations_ms: Vec<i64>,
+}
+
+fn extract_item_merge_sha(parsed: &Value, core_state: Option<&ItemState>) -> Option<String> {
+    core_state
+        .and_then(|s| match &s.data {
+            StageData::Merged { merge_sha } | StageData::Watching { merge_sha, .. } => {
+                Some(merge_sha.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            parsed
+                .get("mergeSha")
+                .or_else(|| parsed.get("merge_sha"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_valid_provider_id(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn parse_scorecard_agent(
+    parsed: &Value,
+    p_keys: &[&str],
+    m_keys: &[&str],
+    nested_key: &str,
+) -> Option<AgentSpec> {
+    let nested = parsed.get(nested_key);
+    let raw_p = p_keys
+        .iter()
+        .find_map(|k| parsed.get(*k).and_then(Value::as_str))
+        .or_else(|| {
+            nested
+                .and_then(|n| n.get("provider"))
+                .and_then(Value::as_str)
+        })?;
+    let p = raw_p.trim().to_ascii_lowercase();
+    if p == "unassigned" || !is_valid_provider_id(&p) {
+        return None;
+    }
+    let m = m_keys
+        .iter()
+        .find_map(|k| parsed.get(*k).and_then(Value::as_str))
+        .or_else(|| nested.and_then(|n| n.get("model")).and_then(Value::as_str))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((p, m))
+}
+
+type ScorecardRowsVec = Vec<(String, String, String, String, String, String)>;
+type ScorecardEventsVec = Vec<(String, i64, String, String)>;
+
+struct ScorecardWindow {
+    clamped_days: i64,
+    since: String,
+    since_ts: i64,
+    rows: ScorecardRowsVec,
+    raw_events: ScorecardEventsVec,
+    window_item_ids: BTreeSet<String>,
+}
+
+fn load_scorecard_window(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    days: i64,
+) -> Result<ScorecardWindow, DbError> {
+    let clamped_days = days.clamp(1, 365);
+    let since_dt = Utc::now() - chrono::Duration::days(clamped_days);
+    let since = since_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let since_ts = since_dt.timestamp();
+    let rows: ScorecardRowsVec = conn
+        .prepare("SELECT id, stage, work_key, item, updated_at, created_at FROM factory_items WHERE project_id = ?1")?
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let raw_events: ScorecardEventsVec = conn
+        .prepare("SELECT item_id, seq, event, at FROM factory_item_events WHERE project_id = ?1 ORDER BY item_id ASC, seq ASC")?
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut window_item_ids: BTreeSet<String> = rows
+        .iter()
+        .filter(|(_, _, _, _, updated_at, _)| {
+            is_timestamp_at_or_after(updated_at, since_ts, &since)
+        })
+        .map(|(id, ..)| id.clone())
+        .collect();
+    for (id, _, _, at_str) in &raw_events {
+        if is_timestamp_at_or_after(at_str, since_ts, &since) {
+            window_item_ids.insert(id.clone());
         }
     }
+    Ok(ScorecardWindow {
+        clamped_days,
+        since,
+        since_ts,
+        rows,
+        raw_events,
+        window_item_ids,
+    })
+}
+
+fn agent_key_part(agent: Option<&AgentSpec>) -> String {
+    match agent {
+        Some((p, Some(m))) => format!("{p}:{m}"),
+        Some((p, None)) => p.clone(),
+        None => "none".to_string(),
+    }
+}
+
+fn agent_to_json(agent: Option<&AgentSpec>) -> Value {
+    match agent {
+        Some((p, m)) => json!({ "provider": p, "model": m }),
+        None => Value::Null,
+    }
+}
+
+fn round_usd_nonneg(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        (v * 1e9).round() / 1e9
+    }
+}
+
+fn build_scorecard_rows(
+    items: &[ScorecardFinishedItem],
+    reverted_item_ids: &BTreeSet<String>,
+    resolved_merge_ts_by_item: &BTreeMap<String, i64>,
+    grouping: ScorecardRowGrouping,
+) -> Vec<Value> {
+    let mut groups: BTreeMap<String, ScorecardRowAccum> = BTreeMap::new();
+    for item in items {
+        let (key, builder, reviewer) = match grouping {
+            ScorecardRowGrouping::Builders => (
+                agent_key_part(item.builder.as_ref()),
+                item.builder.clone(),
+                None,
+            ),
+            ScorecardRowGrouping::Reviewers => (
+                agent_key_part(item.reviewer.as_ref()),
+                None,
+                item.reviewer.clone(),
+            ),
+            ScorecardRowGrouping::Pairs => {
+                if item.builder.is_none() && item.reviewer.is_none() {
+                    continue;
+                }
+                let k = format!(
+                    "{}->{}",
+                    agent_key_part(item.builder.as_ref()),
+                    agent_key_part(item.reviewer.as_ref())
+                );
+                (k, item.builder.clone(), item.reviewer.clone())
+            }
+        };
+        let entry = groups.entry(key).or_insert_with(|| ScorecardRowAccum {
+            builder,
+            reviewer,
+            ..ScorecardRowAccum::default()
+        });
+        entry.finished += 1;
+        if item.is_merged {
+            entry.merged += 1;
+            if let (Some(intake), Some(merged)) =
+                (item.intake_at, resolved_merge_ts_by_item.get(&item.item_id))
+            {
+                entry
+                    .merge_durations_ms
+                    .push(merged.saturating_sub(intake).max(0).saturating_mul(1000));
+            }
+        } else {
+            entry.failed += 1;
+        }
+        entry.first_pass += i64::from(item.is_first_pass);
+        entry.revise_rounds += item.revise_rounds;
+        entry.reverted += i64::from(reverted_item_ids.contains(&item.item_id));
+        entry.spot_checked += item.spot_checked;
+        entry.spot_problems += item.spot_problems;
+        entry.cost_usd += item.cost_usd;
+        entry.estimated_usd += item.estimated_usd;
+        entry.unpriced_turns += item.unpriced_turns;
+    }
+
+    let mut ordered: Vec<(String, ScorecardRowAccum)> = groups.into_iter().collect();
+    ordered.sort_by(|(ka, a), (kb, b)| {
+        b.finished
+            .cmp(&a.finished)
+            .then_with(|| b.merged.cmp(&a.merged))
+            .then_with(|| ka.cmp(kb))
+    });
+    ordered
+        .into_iter()
+        .map(|(key, mut g)| {
+            g.merge_durations_ms.sort_unstable();
+            let n = g.merge_durations_ms.len();
+            let median_merge_ms = if n == 0 {
+                None
+            } else if n % 2 == 1 {
+                Some(g.merge_durations_ms[n / 2] as f64)
+            } else {
+                Some((g.merge_durations_ms[n / 2 - 1] as f64 + g.merge_durations_ms[n / 2] as f64) / 2.0)
+            };
+            let cost_usd = round_usd_nonneg(g.cost_usd);
+            json!({
+                "key": key,
+                "builder": agent_to_json(g.builder.as_ref()),
+                "reviewer": agent_to_json(g.reviewer.as_ref()),
+                "finished": g.finished,
+                "merged": g.merged,
+                "failed": g.failed,
+                "firstPass": g.first_pass,
+                "reviseRounds": g.revise_rounds,
+                "reverted": g.reverted,
+                "medianMergeMs": median_merge_ms,
+                "costUsd": cost_usd,
+                "costPerMergeUsd": (g.merged > 0).then(|| round_usd_nonneg(cost_usd / (g.merged as f64))),
+                "estimatedUsd": round_usd_nonneg(g.estimated_usd),
+                "unpricedTurns": g.unpriced_turns,
+                "apiEquivalent": false,
+                "spotChecked": g.spot_checked,
+                "spotProblems": g.spot_problems
+            })
+        })
+        .collect()
 }
 
 fn parse_factory_timestamp_secs(raw: &str) -> Option<i64> {
@@ -3470,19 +3680,28 @@ mod tests {
 
         let _unused = GatePolicy::default();
 
+        let merge_ts_map = BTreeMap::from([
+            (merge_sha_1.to_string(), now_ts - 200),
+            (
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                now_ts - 100,
+            ),
+        ]);
         let scan_ok = FactoryRevertScan::ok(
             vec![RevertCommit {
                 reverted_sha: merge_sha_1.to_string(),
                 reverted_at: now_ts - 50,
             }],
             4,
-        );
+        )
+        .with_merge_timestamps(merge_ts_map);
         let sc = db
             .factory_scorecard_with_reverts(&proj.id, 30, &scan_ok)
             .expect("scorecard ok");
         assert_eq!(sc["merged"], 2);
         assert_eq!(sc["finished"], 2);
-        assert_eq!(sc["firstPass"], 1);
+        assert_eq!(sc["firstPass"], 0);
+        assert_eq!(sc["scorecard"]["firstPass"], 0);
         assert_eq!(sc["reviseRounds"], 0);
         assert_eq!(sc["reverted"], 1);
         assert_eq!(sc["revertScan"]["available"], true);
@@ -3499,6 +3718,24 @@ mod tests {
         assert_eq!(sc["metrics"]["total_reviewable_files"], 3);
         assert_eq!(sc["metrics"]["revise_rounds"], Value::Null);
         assert_eq!(sc["metrics"]["median_intake_to_ready_seconds"], 325);
+
+        let scan_no_ts = FactoryRevertScan::ok(
+            vec![RevertCommit {
+                reverted_sha: merge_sha_1.to_string(),
+                reverted_at: now_ts - 50,
+            }],
+            4,
+        );
+        let sc_unknown_ts = db
+            .factory_scorecard_with_reverts(&proj.id, 30, &scan_no_ts)
+            .expect("scorecard missing merge timestamp");
+        assert_eq!(sc_unknown_ts["reverted"], 0);
+        assert_eq!(sc_unknown_ts["revertScan"]["available"], false);
+        assert_eq!(
+            sc_unknown_ts["revertScan"]["reason"],
+            "merge_timestamp_unknown"
+        );
+        assert_eq!(sc_unknown_ts["metrics"]["revert_rate_14d"], Value::Null);
 
         let scan_missing = FactoryRevertScan::unavailable("repo_missing");
         let sc_missing = db
@@ -3782,7 +4019,12 @@ mod tests {
         })
         .expect("seed ledger and corrupt inbox");
 
-        let scan_ok = FactoryRevertScan::ok_since(vec![], 2, now_ts - 10_000);
+        let cmr_ts = BTreeMap::from([(
+            "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+            now_ts - 200,
+        )]);
+        let scan_ok = FactoryRevertScan::ok_since(vec![], 2, now_ts - 10_000)
+            .with_merge_timestamps(cmr_ts.clone());
         let sc = db
             .factory_scorecard_with_reverts(&proj.id, 7, &scan_ok)
             .expect("scorecard multi-run");
@@ -3802,12 +4044,134 @@ mod tests {
             "expected 12.75 project effective cost, got {project_cost}"
         );
 
-        let incomplete_scan = FactoryRevertScan::ok_since(vec![], 2, now_ts - 100);
+        let incomplete_scan =
+            FactoryRevertScan::ok_since(vec![], 2, now_ts - 100).with_merge_timestamps(cmr_ts);
         let sc_inc = db
             .factory_scorecard_with_reverts(&proj.id, 7, &incomplete_scan)
             .expect("scorecard incomplete scan");
         assert_eq!(sc_inc["revertScan"]["available"], false);
         assert_eq!(sc_inc["revertScan"]["reason"], "git_scan_window_incomplete");
         assert_eq!(sc_inc["metrics"]["revert_rate_14d"], Value::Null);
+    }
+
+    #[test]
+    fn factory_scorecard_populates_contract_rows_and_merge_targets() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Rows Parity", "path": "/tmp/rp" }))
+            .expect("create project");
+        let now_ts = Utc::now().timestamp();
+        let sha1 = "1111111111111111111111111111111111111111";
+        let sha2 = "2222222222222222222222222222222222222222";
+
+        db.upsert_factory_item(
+            &proj.id,
+            Some("rp-1"),
+            "merged",
+            "issue-1",
+            &json!({
+                "id": "rp-1",
+                "workKey": "issue-1",
+                "stage": "merged",
+                "mergeSha": sha1,
+                "builderProvider": "claude",
+                "builderModel": "claude-sonnet-4-5",
+                "reviewerProvider": "codex",
+                "reviewerModel": "gpt-5",
+                "attempts": 0,
+                "costUsd": 1.5,
+                "spotCheck": { "state": "looks_good", "note": "ok" }
+            }),
+        )
+        .expect("seed rp-1");
+        db.upsert_factory_item(
+            &proj.id,
+            Some("rp-2"),
+            "merged",
+            "issue-2",
+            &json!({
+                "id": "rp-2",
+                "workKey": "issue-2",
+                "stage": "merged",
+                "mergeSha": sha2,
+                "builderProvider": "claude",
+                "builderModel": "claude-sonnet-4-5",
+                "reviewerProvider": "codex",
+                "reviewerModel": "gpt-5",
+                "attempts": 0,
+                "costUsd": 2.5,
+                "spotCheck": { "state": "problem", "note": "reverted" }
+            }),
+        )
+        .expect("seed rp-2");
+        db.upsert_factory_item(
+            &proj.id,
+            Some("rp-3"),
+            "merged",
+            "issue-3",
+            &json!({
+                "id": "rp-3",
+                "workKey": "issue-3",
+                "stage": "merged",
+                "builderProvider": "codex",
+                "reviewerProvider": "claude",
+                "attempts": 2,
+                "costUsd": 1.0
+            }),
+        )
+        .expect("seed rp-3");
+
+        let targets = db
+            .factory_scorecard_merge_targets(&proj.id, 30)
+            .expect("merge targets");
+        assert_eq!(targets, vec![sha1.to_string(), sha2.to_string()]);
+
+        let scan = FactoryRevertScan::ok_since(
+            vec![RevertCommit {
+                reverted_sha: sha2.to_string(),
+                reverted_at: now_ts - 86_400,
+            }],
+            4,
+            now_ts - 700_000,
+        )
+        .with_merge_timestamps(BTreeMap::from([
+            (sha1.to_string(), now_ts + 200),
+            (sha2.to_string(), now_ts - 172_800),
+        ]));
+        let sc = db
+            .factory_scorecard_with_reverts(&proj.id, 30, &scan)
+            .expect("scorecard rows");
+        assert_eq!(sc["firstPass"], 1);
+        assert_eq!(sc["scorecard"]["firstPass"], 1);
+        let builders = sc["builders"].as_array().expect("builders");
+        let reviewers = sc["reviewers"].as_array().expect("reviewers");
+        let pairs = sc["pairs"].as_array().expect("pairs");
+        assert_eq!(builders.len(), 2);
+        assert_eq!(reviewers.len(), 2);
+        assert_eq!(pairs.len(), 2);
+
+        let row = &pairs[0];
+        assert_eq!(row["builder"]["provider"], "claude");
+        assert_eq!(row["builder"]["model"], "claude-sonnet-4-5");
+        assert_eq!(row["reviewer"]["provider"], "codex");
+        assert_eq!(row["reviewer"]["model"], "gpt-5");
+        assert_eq!(builders[0]["reviewer"], Value::Null);
+        assert_eq!(reviewers[0]["builder"], Value::Null);
+        assert_eq!(row["finished"], 2);
+        assert_eq!(row["merged"], 2);
+        assert_eq!(row["failed"], 0);
+        assert_eq!(row["firstPass"], 1);
+        assert_eq!(row["reviseRounds"], 0);
+        assert_eq!(row["reverted"], 1);
+        assert!(row["medianMergeMs"].as_f64().is_some_and(|v| v >= 0.0));
+        assert_eq!(row["costUsd"], 4.0);
+        assert_eq!(row["costPerMergeUsd"], 2.0);
+        assert_eq!(row["estimatedUsd"], 0.0);
+        assert_eq!(row["unpricedTurns"], 0);
+        assert_eq!(row["apiEquivalent"], false);
+        assert_eq!(row["spotChecked"], 2);
+        assert_eq!(row["spotProblems"], 1);
+        assert_eq!(pairs[1]["reviseRounds"], 2);
+        assert_eq!(pairs[1]["firstPass"], 0);
     }
 }

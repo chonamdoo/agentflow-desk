@@ -100,24 +100,26 @@ fn validate_fixture(fixture: &EvalFixture, file_name: &str) -> Result<(), String
             fixture.hidden_tests.passed, fixture.hidden_tests.total
         ));
     }
-    for ev in &fixture.events {
-        if ev.item_id.trim().is_empty() {
-            return Err(format!("{file_name}: event item_id must not be empty"));
-        }
+    if fixture.events.iter().any(|ev| ev.item_id.trim().is_empty()) {
+        return Err(format!("{file_name}: event item_id must not be empty"));
     }
-    for m in &fixture.merged {
-        if m.item_id.trim().is_empty() || m.merge_sha.trim().is_empty() {
-            return Err(format!(
-                "{file_name}: merged entry requires non-empty item_id and merge_sha"
-            ));
-        }
+    if fixture
+        .merged
+        .iter()
+        .any(|m| m.item_id.trim().is_empty() || m.merge_sha.trim().is_empty())
+    {
+        return Err(format!(
+            "{file_name}: merged entry requires non-empty item_id and merge_sha"
+        ));
     }
-    for rev in &fixture.reverts {
-        if rev.reverted_sha.trim().is_empty() {
-            return Err(format!(
-                "{file_name}: revert entry requires non-empty reverted_sha"
-            ));
-        }
+    if fixture
+        .reverts
+        .iter()
+        .any(|r| r.reverted_sha.trim().is_empty())
+    {
+        return Err(format!(
+            "{file_name}: revert entry requires non-empty reverted_sha"
+        ));
     }
     for cost in &fixture.costs {
         if cost.item_id.trim().is_empty() {
@@ -140,12 +142,12 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
         ));
     }
     let entries = fs::read_dir(dir)
-        .map_err(|err| format!("failed to read fixture directory {}: {err}", dir.display()))?;
-    let mut json_paths: Vec<PathBuf> = Vec::new();
+        .map_err(|e| format!("failed to read fixture directory {}: {e}", dir.display()))?;
+    let mut json_paths = Vec::new();
     for entry_res in entries {
-        let entry = entry_res
-            .map_err(|err| format!("failed to read directory entry in {}: {err}", dir.display()))?;
-        let path = entry.path();
+        let path = entry_res
+            .map_err(|e| format!("failed to read directory entry in {}: {e}", dir.display()))?
+            .path();
         if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
             json_paths.push(path);
         }
@@ -158,16 +160,11 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
         ));
     }
 
-    let mut all_events: Vec<EventRecord> = Vec::new();
-    let mut all_merged: Vec<MergedCommit> = Vec::new();
-    let mut all_reverts: Vec<RevertCommit> = Vec::new();
-    let mut all_costs: Vec<ItemCostRecord> = Vec::new();
-    let mut seen_items_across_scenarios: BTreeSet<String> = BTreeSet::new();
-    let mut seen_merge_shas_across_scenarios: Vec<String> = Vec::new();
-    let mut total_resolved_inbox: u64 = 0;
-    let mut total_passed: u64 = 0;
-    let mut total_tests: u64 = 0;
-    let mut scenarios: Vec<ScenarioScore> = Vec::with_capacity(json_paths.len());
+    let (mut all_events, mut all_merged, mut all_reverts, mut all_costs) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut seen_items, mut seen_shas) = (BTreeSet::new(), Vec::<String>::new());
+    let (mut total_resolved_inbox, mut total_passed, mut total_tests) = (0u64, 0u64, 0u64);
+    let mut scenarios = Vec::with_capacity(json_paths.len());
 
     for path in &json_paths {
         let file_name = path
@@ -176,64 +173,58 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
             .unwrap_or("fixture.json")
             .to_string();
         let raw = fs::read_to_string(path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let fixture: EvalFixture = serde_json::from_str(&raw)
-            .map_err(|err| format!("malformed fixture {}: {err}", path.display()))?;
+            .map_err(|e| format!("malformed fixture {}: {e}", path.display()))?;
         validate_fixture(&fixture, &file_name)?;
 
-        let mut scenario_items: BTreeSet<String> = BTreeSet::new();
-        for ev in &fixture.events {
-            scenario_items.insert(ev.item_id.clone());
-        }
-        for m in &fixture.merged {
-            scenario_items.insert(m.item_id.clone());
-        }
-        for c in &fixture.costs {
-            scenario_items.insert(c.item_id.clone());
-        }
-        for item_id in scenario_items {
-            if !seen_items_across_scenarios.insert(item_id.clone()) {
+        let item_ids: BTreeSet<&str> = fixture
+            .events
+            .iter()
+            .map(|e| e.item_id.as_str())
+            .chain(fixture.merged.iter().map(|m| m.item_id.as_str()))
+            .chain(fixture.costs.iter().map(|c| c.item_id.as_str()))
+            .collect();
+        for item_id in item_ids {
+            if !seen_items.insert(item_id.to_string()) {
                 return Err(format!(
                     "{file_name}: duplicate item_id '{item_id}' across scenarios"
                 ));
             }
         }
-        let mut scenario_merge_shas: Vec<String> = Vec::new();
         for m in &fixture.merged {
             let norm = m.merge_sha.trim().to_ascii_lowercase();
-            if seen_merge_shas_across_scenarios
+            if seen_shas
                 .iter()
-                .any(|existing| existing == &norm || shas_match(existing, &norm))
+                .any(|ex| ex == &norm || shas_match(ex, &norm))
             {
                 return Err(format!(
                     "{file_name}: duplicate or overlapping merge_sha '{}' across scenarios",
                     m.merge_sha
                 ));
             }
-            scenario_merge_shas.push(norm);
+            seen_shas.push(norm);
         }
-        seen_merge_shas_across_scenarios.extend(scenario_merge_shas);
 
+        let extras = MetricsExtras {
+            resolved_inbox_items: fixture.resolved_inbox_items,
+            revise_rounds: None,
+        };
         let scenario_metrics = compute_metrics_with_extras(
             &fixture.events,
             &fixture.merged,
             &fixture.reverts,
             &fixture.costs,
-            MetricsExtras {
-                resolved_inbox_items: fixture.resolved_inbox_items,
-                revise_rounds: None,
-            },
+            extras,
         );
         let pass_rate = (fixture.hidden_tests.passed as f64) / (fixture.hidden_tests.total as f64);
         total_passed = total_passed.saturating_add(fixture.hidden_tests.passed);
         total_tests = total_tests.saturating_add(fixture.hidden_tests.total);
         total_resolved_inbox = total_resolved_inbox.saturating_add(fixture.resolved_inbox_items);
-
         all_events.extend(fixture.events);
         all_merged.extend(fixture.merged);
         all_reverts.extend(fixture.reverts);
         all_costs.extend(fixture.costs);
-
         scenarios.push(ScenarioScore {
             name: fixture.name,
             file: file_name,
@@ -254,15 +245,13 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
             revise_rounds: None,
         },
     );
-    let pass_rate = (total_passed as f64) / (total_tests as f64);
-
     Ok(EvalScoreReport {
         fixture_dir: dir.display().to_string(),
         scenarios_count: scenarios.len(),
         hidden_tests: HiddenTestsReport {
             passed: total_passed,
             total: total_tests,
-            pass_rate,
+            pass_rate: (total_passed as f64) / (total_tests as f64),
         },
         metrics,
         scenarios,
@@ -286,12 +275,8 @@ pub fn validate_live_run_args_with_gha(
             "refused: CI=true forbids live model evaluation (0 external calls made)".to_string(),
         );
     }
-
-    let mut live = false;
-    let mut max_cases: Option<u32> = None;
-    let mut max_usd: Option<f64> = None;
-    let mut fixtures_dir: Option<PathBuf> = None;
-    let mut idx = 0usize;
+    let (mut live, mut max_cases, mut max_usd, mut fixtures_dir, mut idx) =
+        (false, None, None, None, 0usize);
     while idx < args.len() {
         match args[idx].as_str() {
             "--live" => {
@@ -299,38 +284,35 @@ pub fn validate_live_run_args_with_gha(
                 idx += 1;
             }
             "--max-cases" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("missing value for --max-cases".to_string());
-                };
-                let parsed = val
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --max-cases '{val}'"))?;
-                max_cases = Some(parsed);
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value for --max-cases".to_string())?;
+                max_cases = Some(
+                    val.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-cases '{val}'"))?,
+                );
                 idx += 2;
             }
             "--max-usd" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("missing value for --max-usd".to_string());
-                };
-                let parsed = val
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid --max-usd '{val}'"))?;
-                max_usd = Some(parsed);
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value for --max-usd".to_string())?;
+                max_usd = Some(
+                    val.parse::<f64>()
+                        .map_err(|_| format!("invalid --max-usd '{val}'"))?,
+                );
                 idx += 2;
             }
             "--dir" | "--fixtures" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err(format!("missing value for {}", args[idx]));
-                };
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| format!("missing value for {}", args[idx]))?;
                 fixtures_dir = Some(PathBuf::from(val));
                 idx += 2;
             }
-            other => {
-                return Err(format!("unknown option for run: {other}"));
-            }
+            other => return Err(format!("unknown option for run: {other}")),
         }
     }
-
     if !live {
         return Err("refused: `af-factory-eval run` requires explicit --live".to_string());
     }
@@ -349,7 +331,6 @@ pub fn validate_live_run_args_with_gha(
             "refused: --max-usd {usd} out of allowed finite bounds (0, {LIVE_EVAL_MAX_USD_CAP}]"
         ));
     }
-
     Ok(LiveRunArgs {
         live,
         max_cases: cases,
@@ -371,12 +352,13 @@ pub fn run_cli_with_envs(
     ci_env: Option<&str>,
     github_actions_env: Option<&str>,
 ) -> CliOutcome {
+    let err_out = |exit_code: i32, stderr: String| CliOutcome {
+        exit_code,
+        stdout: String::new(),
+        stderr,
+    };
     let Some(cmd) = args.first().map(String::as_str) else {
-        return CliOutcome {
-            exit_code: 2,
-            stdout: String::new(),
-            stderr: usage_text().to_string(),
-        };
+        return err_out(2, usage_text().to_string());
     };
     match cmd {
         "-h" | "--help" | "help" => CliOutcome {
@@ -386,52 +368,33 @@ pub fn run_cli_with_envs(
         },
         "score" => {
             if args.len() != 2 {
-                return CliOutcome {
-                    exit_code: 2,
-                    stdout: String::new(),
-                    stderr: "Usage: af-factory-eval score <fixtures-dir>\n".to_string(),
-                };
+                return err_out(
+                    2,
+                    "Usage: af-factory-eval score <fixtures-dir>\n".to_string(),
+                );
             }
-            match score_fixture_dir(Path::new(&args[1])) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => CliOutcome {
-                        exit_code: 0,
-                        stdout: format!("{json}\n"),
-                        stderr: String::new(),
-                    },
-                    Err(err) => CliOutcome {
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: format!("failed to serialize eval report: {err}\n"),
-                    },
+            match score_fixture_dir(Path::new(&args[1]))
+                .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()))
+            {
+                Ok(json) => CliOutcome {
+                    exit_code: 0,
+                    stdout: format!("{json}\n"),
+                    stderr: String::new(),
                 },
-                Err(err) => CliOutcome {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("af-factory-eval score failed: {err}\n"),
-                },
+                Err(err) => err_out(1, format!("af-factory-eval score failed: {err}\n")),
             }
         }
         "run" => match validate_live_run_args_with_gha(&args[1..], ci_env, github_actions_env) {
-            Ok(cfg) => CliOutcome {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: format!(
+            Ok(cfg) => err_out(
+                2,
+                format!(
                     "refused: live_eval_manual_only (validated caps max_cases={}, max_usd={:.2}; 0 paid/live model calls made)\n",
                     cfg.max_cases, cfg.max_usd
                 ),
-            },
-            Err(err) => CliOutcome {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: format!("{err}\n"),
-            },
+            ),
+            Err(err) => err_out(2, format!("{err}\n")),
         },
-        other => CliOutcome {
-            exit_code: 2,
-            stdout: String::new(),
-            stderr: format!("unknown subcommand '{other}'\n{}", usage_text()),
-        },
+        other => err_out(2, format!("unknown subcommand '{other}'\n{}", usage_text())),
     }
 }
 

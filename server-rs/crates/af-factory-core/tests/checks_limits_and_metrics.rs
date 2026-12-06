@@ -1282,6 +1282,11 @@ fn metrics_parses_multiple_reverts_and_checks_14d_window_boundaries() {
             merge_sha: "cccc8888999900001111".to_string(),
             merged_at: 10_000,
         },
+        MergedCommit {
+            item_id: "m4".to_string(),
+            merge_sha: "dddd1111222233334444".to_string(),
+            merged_at: 10_000,
+        },
     ];
     let reverts = vec![
         RevertCommit {
@@ -1296,12 +1301,16 @@ fn metrics_parses_multiple_reverts_and_checks_14d_window_boundaries() {
             reverted_sha: "cccc88889999".to_string(),
             reverted_at: 10_000 + REVERT_WINDOW_SECONDS + 1,
         },
+        RevertCommit {
+            reverted_sha: "dddd11112222".to_string(),
+            reverted_at: 10_000 + REVERT_WINDOW_SECONDS,
+        },
     ];
     let summary = compute_metrics(&[], &merged, &reverts, &[]);
-    assert_eq!(summary.merged_count, 3);
-    assert_eq!(summary.reverted_within_14d_count, 1);
+    assert_eq!(summary.merged_count, 4);
+    assert_eq!(summary.reverted_within_14d_count, 2);
     let rate = summary.revert_rate_14d.expect("revert rate");
-    assert!((rate - (1.0 / 3.0)).abs() < 1e-12);
+    assert!((rate - 0.5).abs() < 1e-12);
 }
 
 #[test]

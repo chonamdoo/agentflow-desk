@@ -1818,7 +1818,8 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
     assert_eq!(sc["finished"], 2);
     assert_eq!(sc["merged"], 2);
     assert_eq!(sc["failed"], 0);
-    assert_eq!(sc["firstPass"], 2);
+    assert_eq!(sc["firstPass"], 1);
+    assert_eq!(sc["scorecard"]["firstPass"], 1);
     assert_eq!(sc["reviseRounds"], 0);
     assert_eq!(sc["reverted"], 1);
     assert_eq!(sc["scorecard"]["reverted"], 1);
@@ -2059,6 +2060,326 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
     assert_eq!(spot_sc["revertScan"]["within14dCount"], 1);
     assert_eq!(spot_sc["metrics"]["reverted_within_14d_count"], 1);
     assert_eq!(spot_sc["metrics"]["revert_rate_14d"], 1.0);
+
+    let dt_repo = root.join("downtime-repo");
+    fs::create_dir_all(&dt_repo).expect("mkdir dt-repo");
+    run_git(&dt_repo, &["init", "-b", "main"]);
+    run_git(&dt_repo, &["config", "user.name", "Downtime Fixture"]);
+    run_git(
+        &dt_repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    let dt_merge_ts = now_ts - 5 * 86_400;
+    let dt_revert_ts = now_ts - 4 * 86_400;
+    fs::write(dt_repo.join("d.txt"), "base\n").expect("write dt base");
+    run_git_at(&dt_repo, &["add", "d.txt"], dt_merge_ts - 200);
+    run_git_at(
+        &dt_repo,
+        &["commit", "-m", "chore: dt base"],
+        dt_merge_ts - 200,
+    );
+    fs::write(dt_repo.join("d.txt"), "merged feature\n").expect("write dt feat");
+    run_git_at(&dt_repo, &["add", "d.txt"], dt_merge_ts);
+    run_git_at(
+        &dt_repo,
+        &["commit", "-m", "feat: downtime merge"],
+        dt_merge_ts,
+    );
+    let dt_sha = run_git(&dt_repo, &["rev-parse", "HEAD"]);
+    run_git_at(&dt_repo, &["revert", "--no-edit", &dt_sha], dt_revert_ts);
+
+    let (st, dt_created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Downtime Repo", "path": dt_repo, "defaultBranch": "main" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let dt_pid = dt_created["project"]["id"]
+        .as_str()
+        .expect("dt pid")
+        .to_string();
+    let dt_now_iso = ts_iso(0);
+    let dt_item = admit_issue(
+        "http-dt-1",
+        IssueRef {
+            repo: "fixture/downtime".to_string(),
+            number: 77,
+            title: "Downtime merge observed late".to_string(),
+            author: "maintainer".to_string(),
+            labels: vec![],
+            created_at: dt_merge_ts - 100,
+        },
+        true,
+        WorkType::Bug,
+        Some("req-dt-1".to_string()),
+    )
+    .expect("dt item");
+    let dr = db
+        .insert_factory_item_from_issue(
+            &dt_pid,
+            &dt_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-dt-1".to_string()),
+            },
+            &ts_iso(-300),
+        )
+        .expect("insert dt");
+    let dr = db
+        .apply_item_event(
+            &dt_pid,
+            &dr.id,
+            dr.rev,
+            &ItemEvent::StartInitiated,
+            &ts_iso(-290),
+        )
+        .expect("dt start");
+    let dr = db
+        .apply_item_event(
+            &dt_pid,
+            &dr.id,
+            dr.rev,
+            &ItemEvent::StartAccepted {
+                run: "run-dt-1".to_string(),
+            },
+            &ts_iso(-280),
+        )
+        .expect("dt acc");
+    let dr = db
+        .apply_item_event(
+            &dt_pid,
+            &dr.id,
+            dr.rev,
+            &ItemEvent::RunDone {
+                sha: dt_sha.clone(),
+            },
+            &ts_iso(-270),
+        )
+        .expect("dt done");
+    let dr = db
+        .apply_item_event(
+            &dt_pid,
+            &dr.id,
+            dr.rev,
+            &ItemEvent::Published {
+                pr: PrRef {
+                    number: 77,
+                    url: "https://example.invalid/pr/77".to_string(),
+                    head_sha: dt_sha.clone(),
+                },
+            },
+            &ts_iso(-260),
+        )
+        .expect("dt pub");
+    let dr = db
+        .apply_item_event(
+            &dt_pid,
+            &dr.id,
+            dr.rev,
+            &ItemEvent::GatesEvaluated {
+                report: GateReport {
+                    passed: true,
+                    head_sha: dt_sha.clone(),
+                    reviewable_lines: 24,
+                    reviewable_files: 2,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: vec![],
+                },
+                at: now_ts - 250,
+            },
+            &ts_iso(-250),
+        )
+        .expect("dt gates");
+    let dr = db
+        .apply_item_event(
+            &dt_pid,
+            &dr.id,
+            dr.rev,
+            &ItemEvent::CiObserved {
+                status: CiStatus::Green,
+            },
+            &ts_iso(-240),
+        )
+        .expect("dt ci");
+    db.apply_item_event(
+        &dt_pid,
+        &dr.id,
+        dr.rev,
+        &ItemEvent::MergedObserved {
+            sha: dt_sha.clone(),
+            watch_main_ci: false,
+            at: now_ts,
+        },
+        &dt_now_iso,
+    )
+    .expect("dt merge observed at now");
+
+    let (st, dt_sc) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{dt_pid}/factory/scorecard?days=30"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dt_sc["reverted"], 1);
+    assert_eq!(dt_sc["revertScan"]["available"], true);
+    assert_eq!(dt_sc["metrics"]["revert_rate_14d"], 1.0);
+
+    let (st, unk_created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Unknown Sha Repo", "path": dt_repo, "defaultBranch": "main" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let unk_pid = unk_created["project"]["id"]
+        .as_str()
+        .expect("unk pid")
+        .to_string();
+    let unk_item = admit_issue(
+        "http-unk-1",
+        IssueRef {
+            repo: "fixture/unknown".to_string(),
+            number: 78,
+            title: "Missing git merge sha".to_string(),
+            author: "maintainer".to_string(),
+            labels: vec![],
+            created_at: now_ts - 200,
+        },
+        true,
+        WorkType::Bug,
+        Some("req-unk-1".to_string()),
+    )
+    .expect("unk item");
+    let ur = db
+        .insert_factory_item_from_issue(
+            &unk_pid,
+            &unk_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-unk-1".to_string()),
+            },
+            &ts_iso(-150),
+        )
+        .expect("insert unk");
+    let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+    let ur = db
+        .apply_item_event(
+            &unk_pid,
+            &ur.id,
+            ur.rev,
+            &ItemEvent::StartInitiated,
+            &ts_iso(-140),
+        )
+        .expect("unk start");
+    let ur = db
+        .apply_item_event(
+            &unk_pid,
+            &ur.id,
+            ur.rev,
+            &ItemEvent::StartAccepted {
+                run: "run-unk-1".to_string(),
+            },
+            &ts_iso(-130),
+        )
+        .expect("unk acc");
+    let ur = db
+        .apply_item_event(
+            &unk_pid,
+            &ur.id,
+            ur.rev,
+            &ItemEvent::RunDone {
+                sha: missing_sha.clone(),
+            },
+            &ts_iso(-120),
+        )
+        .expect("unk done");
+    let ur = db
+        .apply_item_event(
+            &unk_pid,
+            &ur.id,
+            ur.rev,
+            &ItemEvent::Published {
+                pr: PrRef {
+                    number: 78,
+                    url: "https://example.invalid/pr/78".to_string(),
+                    head_sha: missing_sha.clone(),
+                },
+            },
+            &ts_iso(-110),
+        )
+        .expect("unk pub");
+    let ur = db
+        .apply_item_event(
+            &unk_pid,
+            &ur.id,
+            ur.rev,
+            &ItemEvent::GatesEvaluated {
+                report: GateReport {
+                    passed: true,
+                    head_sha: missing_sha.clone(),
+                    reviewable_lines: 10,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: vec![],
+                },
+                at: now_ts - 100,
+            },
+            &ts_iso(-100),
+        )
+        .expect("unk gates");
+    let ur = db
+        .apply_item_event(
+            &unk_pid,
+            &ur.id,
+            ur.rev,
+            &ItemEvent::CiObserved {
+                status: CiStatus::Green,
+            },
+            &ts_iso(-90),
+        )
+        .expect("unk ci");
+    db.apply_item_event(
+        &unk_pid,
+        &ur.id,
+        ur.rev,
+        &ItemEvent::MergedObserved {
+            sha: missing_sha,
+            watch_main_ci: false,
+            at: now_ts - 80,
+        },
+        &ts_iso(-80),
+    )
+    .expect("unk merged");
+
+    let (st, unk_sc) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{unk_pid}/factory/scorecard?days=30"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unk_sc["reverted"], 0);
+    assert_eq!(unk_sc["revertScan"]["available"], false);
+    assert_eq!(unk_sc["revertScan"]["reason"], "merge_timestamp_unknown");
+    assert_eq!(unk_sc["metrics"]["revert_rate_14d"], Value::Null);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
