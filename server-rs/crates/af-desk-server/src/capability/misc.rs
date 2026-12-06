@@ -72,7 +72,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AutomationsPowerGate,
         routes: &[route(Verb::Get, "/api/automations/power-gate")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AgentConfigDiff,

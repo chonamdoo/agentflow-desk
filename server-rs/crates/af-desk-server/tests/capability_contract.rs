@@ -74,6 +74,11 @@ const RUNTIME_PROBED_IDS: &[&str] = &["qa.headless_browser", "qa.mobile_tooling"
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/remote-image/cap-probe", "images.remote_fetch"),
     ("POST", "/api/remote-image", "images.remote_fetch"),
+    (
+        "GET",
+        "/api/automations/power-gate",
+        "automations.power_gate",
+    ),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -744,6 +749,9 @@ async fn t3_rejection_reason_matches_snapshot_reason() {
             continue;
         };
         let id = row.capability.id();
+        if items[id]["state"] == "available" {
+            continue;
+        }
         let path = concrete_path(route.pattern);
         let method = methods_for(route.verb)[0];
         let (_, body) = request(h.port(), Some(TOKEN), method, &path).await;
@@ -849,5 +857,74 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
         );
     }
     assert_eq!(db_row_total(&h.data_dir), rows_before);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn t7_automations_power_gate_endpoint_reports_live_and_fake_states() {
+    use af_desk_server::power_gate::{FakePowerStateProvider, PowerStateProvider};
+    use std::sync::Arc;
+
+    let h = Harness::start("t7").await;
+    let (live_status, live_body) =
+        request(h.port(), Some(TOKEN), "GET", "/api/automations/power-gate").await;
+    assert_eq!(live_status, StatusCode::OK, "{live_body}");
+    assert!(live_body["settled"].is_boolean(), "{live_body}");
+    assert!(live_body["fullWake"].is_boolean(), "{live_body}");
+    assert!(live_body["epoch"].is_u64(), "{live_body}");
+    assert!(live_body["awakeNow"].is_u64(), "{live_body}");
+    assert!(live_body["wallNow"].is_u64(), "{live_body}");
+
+    let fake = FakePowerStateProvider::new(true, true, 5);
+    h.server
+        .set_test_power_provider(Some(Arc::clone(&fake) as Arc<dyn PowerStateProvider>));
+
+    let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/automations/power-gate").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "settled": true,
+            "fullWake": false,
+            "epoch": 5,
+            "awakeNow": 10_000,
+            "wallNow": 1_700_000_000_000u64,
+        })
+    );
+
+    fake.set_dark_wake(false);
+    fake.set_settled(false);
+    fake.bump_epoch();
+    fake.advance_clock(500, 1_500);
+    let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/automations/power-gate").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "settled": false,
+            "fullWake": false,
+            "epoch": 6,
+            "awakeNow": 10_500,
+            "wallNow": 1_700_000_001_500u64,
+        })
+    );
+
+    fake.set_settled(true);
+    let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/automations/power-gate").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "settled": true,
+            "fullWake": true,
+            "epoch": 6,
+            "awakeNow": 10_500,
+            "wallNow": 1_700_000_001_500u64,
+        })
+    );
+
+    let (status, unauth) = request(h.port(), None, "GET", "/api/automations/power-gate").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
+
     h.shutdown().await;
 }

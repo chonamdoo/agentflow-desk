@@ -142,6 +142,7 @@ pub struct ServerState {
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
+    pub power_gate: Arc<crate::power_gate::PowerGate>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -485,6 +486,13 @@ impl ServerState {
         };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
+        let power_gate = Arc::new(crate::power_gate::PowerGate::new());
+        batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
+        batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
+        if config.legacy_upstream.is_none() {
+            power_gate.refresh().await;
+            power_gate.spawn_poller(shutdown_tx.subscribe());
+        }
         batch3_state.set_shutdown_rx(Some(shutdown_tx.subscribe()));
         if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
             batch3_state.set_local_mcp_endpoint(Some(resolve_local_mcp_endpoint(
@@ -618,6 +626,7 @@ impl ServerState {
                     Arc::clone(&batch3_state),
                     Arc::clone(&batch4_state),
                     dir.clone(),
+                    Arc::clone(&power_gate),
                     shutdown_tx.subscribe(),
                 );
             }
@@ -675,6 +684,7 @@ impl ServerState {
             skills_sync,
             af_attach: None,
             factory_supervisor: None,
+            power_gate,
             qa_browser,
             executed_startup_steps,
             shutdown_tx,
@@ -914,6 +924,18 @@ impl RunningServer {
 
     pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
         &self.state.computer_use
+    }
+
+    pub fn power_gate(&self) -> &Arc<crate::power_gate::PowerGate> {
+        &self.state.power_gate
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_power_provider(
+        &self,
+        provider: Option<Arc<dyn crate::power_gate::PowerStateProvider>>,
+    ) {
+        self.state.power_gate.set_test_provider(provider);
     }
 
     pub fn mobile_session_count(&self) -> u32 {

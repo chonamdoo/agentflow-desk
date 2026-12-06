@@ -28,6 +28,7 @@ pub mod lock;
 pub mod model_discovery;
 pub mod oncall_repro;
 pub mod oncall_repro_switch;
+pub mod power_gate;
 pub mod prompt_compaction;
 pub mod providers;
 pub mod proxy;

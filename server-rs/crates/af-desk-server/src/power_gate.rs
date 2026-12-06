@@ -1,0 +1,1386 @@
+use std::fmt;
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command as TokioCommand;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+const DEFAULT_SETTLE_COOLDOWN_MS: u64 = 10_000;
+const MACOS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MACOS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerGateDeferReason {
+    Unsettled,
+    DarkWake,
+    PowerEpochChanged,
+    Released,
+}
+
+impl PowerGateDeferReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsettled => "unsettled",
+            Self::DarkWake => "dark_wake",
+            Self::PowerEpochChanged => "power_epoch_changed",
+            Self::Released => "released",
+        }
+    }
+}
+
+impl fmt::Display for PowerGateDeferReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub struct AwakeHoldGuard {
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AwakeHoldGuard {
+    pub fn noop() -> Self {
+        Self { release: None }
+    }
+
+    pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            release: Some(Box::new(release)),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.release.is_some()
+    }
+
+    pub fn release(mut self) {
+        if let Some(f) = self.release.take() {
+            f();
+        }
+    }
+}
+
+impl Drop for AwakeHoldGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.release.take() {
+            f();
+        }
+    }
+}
+
+impl fmt::Debug for AwakeHoldGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwakeHoldGuard")
+            .field("active", &self.release.is_some())
+            .finish()
+    }
+}
+
+pub trait PowerStateProvider: Send + Sync {
+    fn is_dark_wake(&self) -> bool;
+    fn is_settled(&self) -> bool;
+    fn epoch(&self) -> u64;
+    fn hold_awake(&self, reason: &str) -> AwakeHoldGuard;
+    fn awake_now_ms(&self) -> u64;
+    fn wall_now_ms(&self) -> u64;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerGateSnapshot {
+    pub settled: bool,
+    pub full_wake: bool,
+    pub epoch: u64,
+    pub awake_now: u64,
+    pub wall_now: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerGateDecision {
+    Allowed {
+        epoch: u64,
+        awake_elapsed_ms: u64,
+        wall_elapsed_ms: u64,
+    },
+    Deferred {
+        reason: PowerGateDeferReason,
+        initial_epoch: u64,
+        current_epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeginRunDeferred {
+    pub reason: PowerGateDeferReason,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunGateOutcome<T> {
+    Delivered {
+        value: T,
+        epoch: u64,
+        awake_elapsed_ms: u64,
+        wall_elapsed_ms: u64,
+    },
+    Deferred {
+        reason: PowerGateDeferReason,
+        initial_epoch: u64,
+        current_epoch: u64,
+        awake_elapsed_ms: u64,
+        wall_elapsed_ms: u64,
+    },
+}
+
+pub struct BackgroundRunLease {
+    provider: Arc<dyn PowerStateProvider>,
+    initial_epoch: u64,
+    start_awake_ms: u64,
+    start_wall_ms: u64,
+    hold: Mutex<Option<AwakeHoldGuard>>,
+    released: AtomicBool,
+}
+
+impl BackgroundRunLease {
+    pub fn initial_epoch(&self) -> u64 {
+        self.initial_epoch
+    }
+
+    pub fn awake_elapsed_ms(&self) -> u64 {
+        self.provider
+            .awake_now_ms()
+            .saturating_sub(self.start_awake_ms)
+    }
+
+    pub fn wall_elapsed_ms(&self) -> u64 {
+        self.provider
+            .wall_now_ms()
+            .saturating_sub(self.start_wall_ms)
+    }
+
+    pub fn before_delivery(&self) -> PowerGateDecision {
+        let current_epoch = self.provider.epoch();
+        if self.released.load(Ordering::Acquire) {
+            return PowerGateDecision::Deferred {
+                reason: PowerGateDeferReason::Released,
+                initial_epoch: self.initial_epoch,
+                current_epoch,
+            };
+        }
+        if !self.provider.is_settled() {
+            return PowerGateDecision::Deferred {
+                reason: PowerGateDeferReason::Unsettled,
+                initial_epoch: self.initial_epoch,
+                current_epoch,
+            };
+        }
+        if self.provider.is_dark_wake() {
+            return PowerGateDecision::Deferred {
+                reason: PowerGateDeferReason::DarkWake,
+                initial_epoch: self.initial_epoch,
+                current_epoch,
+            };
+        }
+        if current_epoch != self.initial_epoch {
+            return PowerGateDecision::Deferred {
+                reason: PowerGateDeferReason::PowerEpochChanged,
+                initial_epoch: self.initial_epoch,
+                current_epoch,
+            };
+        }
+        PowerGateDecision::Allowed {
+            epoch: current_epoch,
+            awake_elapsed_ms: self.awake_elapsed_ms(),
+            wall_elapsed_ms: self.wall_elapsed_ms(),
+        }
+    }
+
+    pub fn release(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let guard = self
+            .hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(guard);
+    }
+}
+
+impl Drop for BackgroundRunLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Clone)]
+pub struct BackgroundRunPower {
+    provider: Arc<dyn PowerStateProvider>,
+}
+
+impl BackgroundRunPower {
+    pub fn new(provider: Arc<dyn PowerStateProvider>) -> Self {
+        Self { provider }
+    }
+
+    pub fn fail_closed() -> Self {
+        Self::new(create_fail_closed())
+    }
+
+    pub fn settled(&self) -> bool {
+        self.provider.is_settled()
+    }
+
+    pub fn check_full_wake(&self) -> bool {
+        self.provider.is_settled() && !self.provider.is_dark_wake()
+    }
+
+    pub fn awake_now_ms(&self) -> u64 {
+        self.provider.awake_now_ms()
+    }
+
+    pub fn wall_now_ms(&self) -> u64 {
+        self.provider.wall_now_ms()
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.provider.epoch()
+    }
+
+    pub fn snapshot(&self) -> PowerGateSnapshot {
+        PowerGateSnapshot {
+            settled: self.settled(),
+            full_wake: self.check_full_wake(),
+            epoch: self.current_epoch(),
+            awake_now: self.awake_now_ms(),
+            wall_now: self.wall_now_ms(),
+        }
+    }
+
+    pub fn hold_awake(&self, reason: &str) -> AwakeHoldGuard {
+        self.provider.hold_awake(reason)
+    }
+
+    pub fn begin_run(&self, reason: &str) -> Result<BackgroundRunLease, BeginRunDeferred> {
+        let initial_epoch = self.provider.epoch();
+        if !self.provider.is_settled() {
+            return Err(BeginRunDeferred {
+                reason: PowerGateDeferReason::Unsettled,
+                epoch: initial_epoch,
+            });
+        }
+        if self.provider.is_dark_wake() {
+            return Err(BeginRunDeferred {
+                reason: PowerGateDeferReason::DarkWake,
+                epoch: initial_epoch,
+            });
+        }
+        let start_awake_ms = self.provider.awake_now_ms();
+        let start_wall_ms = self.provider.wall_now_ms();
+        let guard = self.provider.hold_awake(reason);
+        Ok(BackgroundRunLease {
+            provider: Arc::clone(&self.provider),
+            initial_epoch,
+            start_awake_ms,
+            start_wall_ms,
+            hold: Mutex::new(Some(guard)),
+            released: AtomicBool::new(false),
+        })
+    }
+}
+
+pub async fn run_gate<TPrepared, TDelivered, E, PrepFn, PrepFut, DelivFn, DelivFut>(
+    power: &BackgroundRunPower,
+    reason: &str,
+    prepare: PrepFn,
+    deliver: DelivFn,
+) -> Result<RunGateOutcome<TDelivered>, E>
+where
+    PrepFn: FnOnce(&BackgroundRunLease) -> PrepFut,
+    PrepFut: std::future::Future<Output = Result<TPrepared, E>>,
+    DelivFn: FnOnce(TPrepared, &BackgroundRunLease) -> DelivFut,
+    DelivFut: std::future::Future<Output = Result<TDelivered, E>>,
+{
+    let lease = match power.begin_run(reason) {
+        Ok(lease) => lease,
+        Err(deferred) => {
+            return Ok(RunGateOutcome::Deferred {
+                reason: deferred.reason,
+                initial_epoch: deferred.epoch,
+                current_epoch: deferred.epoch,
+                awake_elapsed_ms: 0,
+                wall_elapsed_ms: 0,
+            });
+        }
+    };
+
+    let prepared = prepare(&lease).await?;
+    let decision = lease.before_delivery();
+    match decision {
+        PowerGateDecision::Deferred {
+            reason,
+            initial_epoch,
+            current_epoch,
+        } => {
+            let awake_elapsed_ms = lease.awake_elapsed_ms();
+            let wall_elapsed_ms = lease.wall_elapsed_ms();
+            lease.release();
+            Ok(RunGateOutcome::Deferred {
+                reason,
+                initial_epoch,
+                current_epoch,
+                awake_elapsed_ms,
+                wall_elapsed_ms,
+            })
+        }
+        PowerGateDecision::Allowed {
+            epoch,
+            awake_elapsed_ms,
+            wall_elapsed_ms,
+        } => {
+            let value = deliver(prepared, &lease).await?;
+            lease.release();
+            Ok(RunGateOutcome::Delivered {
+                value,
+                epoch,
+                awake_elapsed_ms,
+                wall_elapsed_ms,
+            })
+        }
+    }
+}
+
+fn current_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct FailClosedPowerStateProvider {
+    started_at: Instant,
+}
+
+impl FailClosedPowerStateProvider {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+        }
+    }
+}
+
+impl PowerStateProvider for FailClosedPowerStateProvider {
+    fn is_dark_wake(&self) -> bool {
+        true
+    }
+
+    fn is_settled(&self) -> bool {
+        false
+    }
+
+    fn epoch(&self) -> u64 {
+        0
+    }
+
+    fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
+        AwakeHoldGuard::noop()
+    }
+
+    fn awake_now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn wall_now_ms(&self) -> u64 {
+        current_wall_ms()
+    }
+}
+
+pub fn create_fail_closed() -> Arc<dyn PowerStateProvider> {
+    Arc::new(FailClosedPowerStateProvider::new())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PmsetSystemState {
+    power_state: u32,
+    has_graphics: bool,
+}
+
+impl PmsetSystemState {
+    fn is_dark_wake(&self) -> bool {
+        self.power_state < 4 || !self.has_graphics
+    }
+}
+
+fn parse_pmset_systemstate(raw: &str) -> Option<PmsetSystemState> {
+    let mut has_caps_line = false;
+    let mut has_graphics = false;
+    let mut power_state: Option<u32> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Current System Capabilities are:") {
+            has_caps_line = true;
+            has_graphics = rest.split_whitespace().any(|tok| tok == "Graphics");
+        } else if let Some(rest) = trimmed.strip_prefix("Current Power State:") {
+            power_state = rest.trim().parse::<u32>().ok();
+        }
+    }
+
+    match (has_caps_line, power_state) {
+        (true, Some(state)) => Some(PmsetSystemState {
+            power_state: state,
+            has_graphics,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IoregRootDomainState {
+    sleep_wake_uuid: Option<String>,
+    wake_type: Option<String>,
+    system_capabilities: Option<u64>,
+    current_power_state: Option<u32>,
+}
+
+impl IoregRootDomainState {
+    fn is_dark_wake(&self) -> bool {
+        if let Some(ref wake_type) = self.wake_type {
+            let lower = wake_type.to_ascii_lowercase();
+            if lower.contains("darkwake")
+                || lower.contains("maintenance")
+                || lower.contains("sleepservice")
+            {
+                return true;
+            }
+        }
+        if let Some(caps) = self.system_capabilities
+            && (caps & 0x02) == 0
+        {
+            return true;
+        }
+        if let Some(state) = self.current_power_state
+            && state < 4
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn extract_quoted_value(line: &str, key: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(&format!("\"{key}\""))?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_u64_value(line: &str, key: &str) -> Option<u64> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(&format!("\"{key}\""))?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn parse_ioreg_root_domain(raw: &str) -> Option<IoregRootDomainState> {
+    if !raw.contains("IOPMrootDomain") {
+        return None;
+    }
+    let mut sleep_wake_uuid = None;
+    let mut wake_type = None;
+    let mut system_capabilities = None;
+    let mut current_power_state = None;
+
+    for line in raw.lines() {
+        if sleep_wake_uuid.is_none() {
+            sleep_wake_uuid = extract_quoted_value(line, "SleepWakeUUID");
+        }
+        if wake_type.is_none() {
+            wake_type = extract_quoted_value(line, "Wake Type");
+        }
+        if system_capabilities.is_none() {
+            system_capabilities = extract_u64_value(line, "System Capabilities");
+        }
+        if current_power_state.is_none()
+            && line.contains("\"IOPowerManagement\"")
+            && let Some(pos) = line.find("\"CurrentPowerState\"=")
+        {
+            let tail = &line[pos + "\"CurrentPowerState\"=".len()..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                current_power_state = digits.parse::<u32>().ok();
+            }
+        }
+    }
+
+    if system_capabilities.is_none() && current_power_state.is_none() && sleep_wake_uuid.is_none() {
+        return None;
+    }
+
+    Some(IoregRootDomainState {
+        sleep_wake_uuid,
+        wake_type,
+        system_capabilities,
+        current_power_state,
+    })
+}
+
+fn parse_sysctl_waketime_ms(raw: &str) -> Option<u64> {
+    let sec_pos = raw.find("sec")?;
+    let after_sec = raw[sec_pos + 3..].trim_start();
+    let after_eq = after_sec.strip_prefix('=')?.trim_start();
+    let sec_digits: String = after_eq
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if sec_digits.is_empty() {
+        return None;
+    }
+    let secs = sec_digits.parse::<u64>().ok()?;
+    if secs == 0 {
+        return Some(0);
+    }
+    let usec = raw
+        .find("usec")
+        .and_then(|pos| raw[pos + 4..].trim_start().strip_prefix('='))
+        .map(str::trim_start)
+        .and_then(|s| {
+            let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    Some(secs.saturating_mul(1000).saturating_add(usec / 1000))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsProbeSample {
+    pmset: PmsetSystemState,
+    ioreg: IoregRootDomainState,
+    wake_time_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeToken {
+    sleep_wake_uuid: Option<String>,
+    wake_time_ms: u64,
+}
+
+struct MacOsCachedState {
+    dark_wake: bool,
+    settled: bool,
+    epoch: u64,
+    last_wake_token: Option<WakeToken>,
+    last_transition_awake_ms: Option<u64>,
+}
+
+impl Default for MacOsCachedState {
+    fn default() -> Self {
+        Self {
+            dark_wake: true,
+            settled: false,
+            epoch: 0,
+            last_wake_token: None,
+            last_transition_awake_ms: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CaffeinateHoldPool {
+    active_count: usize,
+    child: Option<Child>,
+}
+
+pub struct MacOsPowerStateProvider {
+    started_at: Instant,
+    settle_cooldown_ms: u64,
+    state: Mutex<MacOsCachedState>,
+    caffeinate_pool: Arc<Mutex<CaffeinateHoldPool>>,
+}
+
+impl Default for MacOsPowerStateProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacOsPowerStateProvider {
+    pub fn new() -> Self {
+        Self::with_settle_cooldown_ms(DEFAULT_SETTLE_COOLDOWN_MS)
+    }
+
+    pub fn with_settle_cooldown_ms(settle_cooldown_ms: u64) -> Self {
+        Self {
+            started_at: Instant::now(),
+            settle_cooldown_ms,
+            state: Mutex::new(MacOsCachedState::default()),
+            caffeinate_pool: Arc::new(Mutex::new(CaffeinateHoldPool::default())),
+        }
+    }
+
+    fn apply_probe_sample(
+        &self,
+        sample: Option<MacOsProbeSample>,
+        now_awake_ms: u64,
+        now_wall_ms: u64,
+    ) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(sample) = sample else {
+            guard.dark_wake = true;
+            guard.settled = false;
+            return;
+        };
+
+        let dark_wake = sample.pmset.is_dark_wake() || sample.ioreg.is_dark_wake();
+        let token = WakeToken {
+            sleep_wake_uuid: sample.ioreg.sleep_wake_uuid,
+            wake_time_ms: sample.wake_time_ms,
+        };
+
+        if guard.epoch == 0 {
+            guard.epoch = 1;
+            guard.last_wake_token = Some(token);
+        } else {
+            let token_changed = guard.last_wake_token.as_ref() != Some(&token);
+            let woke_from_dark = guard.dark_wake && !dark_wake;
+            if token_changed || woke_from_dark {
+                guard.epoch = guard.epoch.saturating_add(1);
+                guard.last_wake_token = Some(token);
+                guard.last_transition_awake_ms = Some(now_awake_ms);
+            }
+        }
+
+        let kernel_cooling = sample.wake_time_ms > 0
+            && now_wall_ms.saturating_sub(sample.wake_time_ms) < self.settle_cooldown_ms;
+        let transition_cooling = guard
+            .last_transition_awake_ms
+            .is_some_and(|t| now_awake_ms.saturating_sub(t) < self.settle_cooldown_ms);
+
+        guard.dark_wake = dark_wake;
+        guard.settled = !dark_wake && !kernel_cooling && !transition_cooling;
+    }
+
+    pub async fn refresh(&self) {
+        let sample = run_macos_power_probe().await;
+        self.apply_probe_sample(sample, self.awake_now_ms(), self.wall_now_ms());
+    }
+}
+
+impl Drop for MacOsPowerStateProvider {
+    fn drop(&mut self) {
+        let child = self
+            .caffeinate_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .child
+            .take();
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl PowerStateProvider for MacOsPowerStateProvider {
+    fn is_dark_wake(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dark_wake
+    }
+
+    fn is_settled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settled
+    }
+
+    fn epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .epoch
+    }
+
+    fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
+        let pool = Arc::clone(&self.caffeinate_pool);
+        {
+            let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_count = guard.active_count.saturating_add(1);
+            let needs_spawn = match guard.child.as_mut() {
+                None => true,
+                Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            };
+            if needs_spawn {
+                let pid = std::process::id().to_string();
+                guard.child = StdCommand::new("/usr/bin/caffeinate")
+                    .args(["-i", "-s", "-w", &pid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok();
+            }
+        }
+        let released = AtomicBool::new(false);
+        AwakeHoldGuard::new(move || {
+            if released.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let child_to_kill = {
+                let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.active_count = guard.active_count.saturating_sub(1);
+                if guard.active_count == 0 {
+                    guard.child.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut child) = child_to_kill {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })
+    }
+
+    fn awake_now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn wall_now_ms(&self) -> u64 {
+        current_wall_ms()
+    }
+}
+
+async fn run_command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = TokioCommand::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(MACOS_PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+async fn run_macos_power_probe() -> Option<MacOsProbeSample> {
+    let (pmset_out, ioreg_out, sysctl_out) = tokio::join!(
+        run_command_stdout("/usr/bin/pmset", &["-g", "systemstate"]),
+        run_command_stdout(
+            "/usr/sbin/ioreg",
+            &["-r", "-c", "IOPMrootDomain", "-d", "1"]
+        ),
+        run_command_stdout("/usr/sbin/sysctl", &["-n", "kern.waketime"]),
+    );
+    let pmset = parse_pmset_systemstate(&pmset_out?)?;
+    let ioreg = parse_ioreg_root_domain(&ioreg_out?)?;
+    let wake_time_ms = parse_sysctl_waketime_ms(&sysctl_out?)?;
+    Some(MacOsProbeSample {
+        pmset,
+        ioreg,
+        wake_time_ms,
+    })
+}
+
+pub struct PowerGate {
+    #[cfg(target_os = "macos")]
+    macos_provider: Option<Arc<MacOsPowerStateProvider>>,
+    default_provider: Arc<dyn PowerStateProvider>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_provider: Mutex<Option<Arc<dyn PowerStateProvider>>>,
+}
+
+impl Default for PowerGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PowerGate {
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let macos_provider = Arc::new(MacOsPowerStateProvider::new());
+            let default_provider = Arc::clone(&macos_provider) as Arc<dyn PowerStateProvider>;
+            Self {
+                macos_provider: Some(macos_provider),
+                default_provider,
+                #[cfg(any(test, feature = "test-support"))]
+                test_provider: Mutex::new(None),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                default_provider: create_fail_closed(),
+                #[cfg(any(test, feature = "test-support"))]
+                test_provider: Mutex::new(None),
+            }
+        }
+    }
+
+    pub fn fail_closed() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            macos_provider: None,
+            default_provider: create_fail_closed(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_provider: Mutex::new(None),
+        }
+    }
+
+    pub fn from_provider(provider: Arc<dyn PowerStateProvider>) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            macos_provider: None,
+            default_provider: provider,
+            #[cfg(any(test, feature = "test-support"))]
+            test_provider: Mutex::new(None),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_provider(&self, provider: Option<Arc<dyn PowerStateProvider>>) {
+        *self
+            .test_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = provider;
+    }
+
+    pub fn active_provider(&self) -> Arc<dyn PowerStateProvider> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(provider) = self
+            .test_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            return Arc::clone(provider);
+        }
+        Arc::clone(&self.default_provider)
+    }
+
+    pub fn power(&self) -> BackgroundRunPower {
+        BackgroundRunPower::new(self.active_provider())
+    }
+
+    pub async fn refresh(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .test_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref provider) = self.macos_provider {
+            provider.refresh().await;
+        }
+    }
+
+    pub fn spawn_poller(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        #[cfg(target_os = "macos")]
+        if self.macos_provider.is_some() {
+            let gate = Arc::clone(self);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(MACOS_POLL_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            gate.refresh().await;
+                        }
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let _ = &mut shutdown_rx;
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakePowerStats {
+    pub active_holds: usize,
+    pub total_holds_acquired: usize,
+    pub total_holds_released: usize,
+}
+
+struct FakePowerStateInner {
+    dark_wake: bool,
+    settled: bool,
+    epoch: u64,
+    awake_ms: u64,
+    wall_ms: u64,
+    active_holds: usize,
+    total_holds_acquired: usize,
+    total_holds_released: usize,
+}
+
+pub struct FakePowerStateProvider {
+    inner: Arc<Mutex<FakePowerStateInner>>,
+}
+
+impl FakePowerStateProvider {
+    pub fn new(dark_wake: bool, settled: bool, epoch: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(Mutex::new(FakePowerStateInner {
+                dark_wake,
+                settled,
+                epoch,
+                awake_ms: 10_000,
+                wall_ms: 1_700_000_000_000,
+                active_holds: 0,
+                total_holds_acquired: 0,
+                total_holds_released: 0,
+            })),
+        })
+    }
+
+    pub fn set_dark_wake(&self, dark_wake: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dark_wake = dark_wake;
+    }
+
+    pub fn set_settled(&self, settled: bool) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).settled = settled;
+    }
+
+    pub fn bump_epoch(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.epoch = guard.epoch.saturating_add(1);
+    }
+
+    pub fn advance_clock(&self, delta_awake_ms: u64, delta_wall_ms: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.awake_ms = guard.awake_ms.saturating_add(delta_awake_ms);
+        guard.wall_ms = guard.wall_ms.saturating_add(delta_wall_ms);
+    }
+
+    pub fn stats(&self) -> FakePowerStats {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        FakePowerStats {
+            active_holds: guard.active_holds,
+            total_holds_acquired: guard.total_holds_acquired,
+            total_holds_released: guard.total_holds_released,
+        }
+    }
+}
+
+impl PowerStateProvider for FakePowerStateProvider {
+    fn is_dark_wake(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dark_wake
+    }
+
+    fn is_settled(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).settled
+    }
+
+    fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).epoch
+    }
+
+    fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
+        let inner = Arc::clone(&self.inner);
+        {
+            let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active_holds += 1;
+            guard.total_holds_acquired += 1;
+        }
+        let released = AtomicBool::new(false);
+        AwakeHoldGuard::new(move || {
+            if released.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active_holds = guard.active_holds.saturating_sub(1);
+            guard.total_holds_released += 1;
+        })
+    }
+
+    fn awake_now_ms(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .awake_ms
+    }
+
+    fn wall_now_ms(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).wall_ms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn fail_closed_defers_without_delivering() {
+        let power = BackgroundRunPower::fail_closed();
+        assert!(!power.settled());
+        assert!(!power.check_full_wake());
+
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let d_flag = Arc::clone(&delivered);
+        let outcome = run_gate(
+            &power,
+            "fail-closed-check",
+            |_| async { Ok::<_, ()>("prepared") },
+            |_, _| async move {
+                d_flag.fetch_add(1, Ordering::SeqCst);
+                Ok("never")
+            },
+        )
+        .await
+        .expect("run_gate");
+
+        assert_eq!(
+            outcome,
+            RunGateOutcome::Deferred {
+                reason: PowerGateDeferReason::Unsettled,
+                initial_epoch: 0,
+                current_epoch: 0,
+                awake_elapsed_ms: 0,
+                wall_elapsed_ms: 0,
+            }
+        );
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn defers_immediately_during_dark_wake_or_unsettled_without_hold_awake() {
+        let dark_fake = FakePowerStateProvider::new(true, true, 3);
+        let dark_power =
+            BackgroundRunPower::new(Arc::clone(&dark_fake) as Arc<dyn PowerStateProvider>);
+        assert!(dark_power.settled());
+        assert!(!dark_power.check_full_wake());
+
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let p_flag = Arc::clone(&prepared);
+        let d_flag = Arc::clone(&delivered);
+        let dark_outcome = run_gate(
+            &dark_power,
+            "scheduled-check",
+            |_| async move {
+                p_flag.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>("prepared")
+            },
+            |_, _| async move {
+                d_flag.fetch_add(1, Ordering::SeqCst);
+                Ok("delivered")
+            },
+        )
+        .await
+        .expect("dark_outcome");
+
+        assert_eq!(
+            dark_outcome,
+            RunGateOutcome::Deferred {
+                reason: PowerGateDeferReason::DarkWake,
+                initial_epoch: 3,
+                current_epoch: 3,
+                awake_elapsed_ms: 0,
+                wall_elapsed_ms: 0,
+            }
+        );
+        assert_eq!(prepared.load(Ordering::SeqCst), 0);
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+        assert_eq!(dark_fake.stats().total_holds_acquired, 0);
+
+        let unsettled_fake = FakePowerStateProvider::new(false, false, 4);
+        let unsettled_power =
+            BackgroundRunPower::new(Arc::clone(&unsettled_fake) as Arc<dyn PowerStateProvider>);
+        let unsettled_outcome = run_gate(
+            &unsettled_power,
+            "scheduled-check",
+            |_| async { Ok::<_, ()>("prepared") },
+            |_, _| async { Ok("delivered") },
+        )
+        .await
+        .expect("unsettled_outcome");
+
+        assert_eq!(
+            unsettled_outcome,
+            RunGateOutcome::Deferred {
+                reason: PowerGateDeferReason::Unsettled,
+                initial_epoch: 4,
+                current_epoch: 4,
+                awake_elapsed_ms: 0,
+                wall_elapsed_ms: 0,
+            }
+        );
+        assert_eq!(unsettled_fake.stats().total_holds_acquired, 0);
+    }
+
+    #[tokio::test]
+    async fn defers_when_lease_released_or_power_epoch_flips_mid_prepare_and_releases_hold() {
+        let fake = FakePowerStateProvider::new(false, true, 7);
+        let power = BackgroundRunPower::new(Arc::clone(&fake) as Arc<dyn PowerStateProvider>);
+
+        let direct = power.begin_run("release-check").expect("begin_run");
+        assert_eq!(fake.stats().active_holds, 1);
+        direct.release();
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(
+            direct.before_delivery(),
+            PowerGateDecision::Deferred {
+                reason: PowerGateDeferReason::Released,
+                initial_epoch: 7,
+                current_epoch: 7,
+            }
+        );
+
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let d_flag = Arc::clone(&delivered);
+        let fake_ref = Arc::clone(&fake);
+        let outcome = run_gate(
+            &power,
+            "automation-precheck",
+            |_| async move {
+                assert_eq!(fake_ref.stats().active_holds, 1);
+                fake_ref.advance_clock(250, 3_600_250);
+                fake_ref.bump_epoch();
+                Ok::<_, ()>("ready-payload")
+            },
+            |_, _| async move {
+                d_flag.fetch_add(1, Ordering::SeqCst);
+                Ok("af-start-called")
+            },
+        )
+        .await
+        .expect("run_gate");
+
+        assert_eq!(
+            outcome,
+            RunGateOutcome::Deferred {
+                reason: PowerGateDeferReason::PowerEpochChanged,
+                initial_epoch: 7,
+                current_epoch: 8,
+                awake_elapsed_ms: 250,
+                wall_elapsed_ms: 3_600_250,
+            }
+        );
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_acquired, 2);
+        assert_eq!(fake.stats().total_holds_released, 2);
+    }
+
+    #[tokio::test]
+    async fn tracks_awake_separately_from_wall_and_releases_raii_guard_on_drop_or_error() {
+        let fake = FakePowerStateProvider::new(false, true, 10);
+        let power = BackgroundRunPower::new(Arc::clone(&fake) as Arc<dyn PowerStateProvider>);
+
+        let fake_ref = Arc::clone(&fake);
+        let outcome = run_gate(
+            &power,
+            "healthy-run",
+            |_| async move {
+                fake_ref.advance_clock(400, 120_400);
+                Ok::<_, &'static str>("payload-1")
+            },
+            |prepared, _| async move { Ok(format!("delivered:{prepared}")) },
+        )
+        .await
+        .expect("healthy outcome");
+
+        assert_eq!(
+            outcome,
+            RunGateOutcome::Delivered {
+                value: "delivered:payload-1".to_string(),
+                epoch: 10,
+                awake_elapsed_ms: 400,
+                wall_elapsed_ms: 120_400,
+            }
+        );
+        assert_eq!(fake.stats().active_holds, 0);
+
+        let fake_err = Arc::clone(&fake);
+        let err = run_gate(
+            &power,
+            "failing-prepare",
+            |_| async move {
+                assert_eq!(fake_err.stats().active_holds, 1);
+                Err::<&'static str, &'static str>("boom")
+            },
+            |_, _| async move { Ok("never") },
+        )
+        .await
+        .expect_err("expected error");
+
+        assert_eq!(err, "boom");
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_acquired, 2);
+        assert_eq!(fake.stats().total_holds_released, 2);
+
+        {
+            let _guard = fake.hold_awake("raii-drop-check");
+            assert_eq!(fake.stats().active_holds, 1);
+        }
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_released, 3);
+    }
+
+    #[test]
+    fn parses_pmset_systemstate_variants_fail_closed() {
+        let full = "Current System Capabilities are: CPU Graphics Audio Network \nCurrent Power State: 4\n";
+        let parsed = parse_pmset_systemstate(full).expect("full wake");
+        assert!(!parsed.is_dark_wake());
+
+        let dark_no_gfx = "Current System Capabilities are: CPU Network \nCurrent Power State: 4\n";
+        assert!(
+            parse_pmset_systemstate(dark_no_gfx)
+                .expect("dark wake no graphics")
+                .is_dark_wake()
+        );
+
+        let dark_state_3 = "Current System Capabilities are: CPU Graphics Audio Network \nCurrent Power State: 3\n";
+        assert!(
+            parse_pmset_systemstate(dark_state_3)
+                .expect("dark wake state 3")
+                .is_dark_wake()
+        );
+
+        assert!(parse_pmset_systemstate("").is_none());
+        assert!(parse_pmset_systemstate("unexpected output").is_none());
+    }
+
+    #[test]
+    fn parses_ioreg_and_sysctl_waketime_and_tracks_epochs_fail_closed() {
+        let ioreg_full = r#"
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000387, registered, matched, active>
+      "Wake Type" = "UserActivity Assertion"
+      "IOPowerManagement" = {"ChildrenPowerState"=0,"DevicePowerState"=4,"CurrentPowerState"=4,"CapabilityFlags"=2,"MaxPowerState"=4}
+      "System Capabilities" = 15
+      "SleepWakeUUID" = "FD8095BB-D671-48AD-8454-692DB1C55F24"
+"#;
+        let parsed_ioreg = parse_ioreg_root_domain(ioreg_full).expect("ioreg full");
+        assert!(!parsed_ioreg.is_dark_wake());
+        assert_eq!(
+            parsed_ioreg.sleep_wake_uuid.as_deref(),
+            Some("FD8095BB-D671-48AD-8454-692DB1C55F24")
+        );
+
+        let ioreg_dark = r#"
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000387>
+      "Wake Type" = "DarkWake from Deep Idle"
+      "IOPowerManagement" = {"CurrentPowerState"=3}
+      "System Capabilities" = 9
+      "SleepWakeUUID" = "AAAA-BBBB"
+"#;
+        assert!(
+            parse_ioreg_root_domain(ioreg_dark)
+                .expect("ioreg dark")
+                .is_dark_wake()
+        );
+        assert!(parse_ioreg_root_domain("no root domain").is_none());
+
+        assert_eq!(
+            parse_sysctl_waketime_ms("{ sec = 0, usec = 0 } Thu Jan  1 09:00:00 1970"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_sysctl_waketime_ms(
+                "{ sec = 1796374556, usec = 409088 } Fri Dec  4 17:55:56 2026"
+            ),
+            Some(1_796_374_556_409)
+        );
+        assert_eq!(parse_sysctl_waketime_ms("invalid"), None);
+
+        let provider = MacOsPowerStateProvider::with_settle_cooldown_ms(10_000);
+        assert!(provider.is_dark_wake());
+        assert!(!provider.is_settled());
+        assert_eq!(provider.epoch(), 0);
+
+        let pmset_full = parse_pmset_systemstate(
+            "Current System Capabilities are: CPU Graphics Audio Network \nCurrent Power State: 4\n",
+        )
+        .expect("pmset");
+        provider.apply_probe_sample(
+            Some(MacOsProbeSample {
+                pmset: pmset_full.clone(),
+                ioreg: parsed_ioreg.clone(),
+                wake_time_ms: 0,
+            }),
+            1_000,
+            1_700_000_000_000,
+        );
+        assert!(!provider.is_dark_wake());
+        assert!(provider.is_settled());
+        assert_eq!(provider.epoch(), 1);
+
+        let mut ioreg_new_wake = parsed_ioreg;
+        ioreg_new_wake.sleep_wake_uuid = Some("NEW-UUID-2".to_string());
+        provider.apply_probe_sample(
+            Some(MacOsProbeSample {
+                pmset: pmset_full.clone(),
+                ioreg: ioreg_new_wake.clone(),
+                wake_time_ms: 1_700_000_005_000,
+            }),
+            5_000,
+            1_700_000_008_000,
+        );
+        assert!(!provider.is_dark_wake());
+        assert!(!provider.is_settled());
+        assert_eq!(provider.epoch(), 2);
+
+        provider.apply_probe_sample(
+            Some(MacOsProbeSample {
+                pmset: pmset_full,
+                ioreg: ioreg_new_wake,
+                wake_time_ms: 1_700_000_005_000,
+            }),
+            16_000,
+            1_700_000_019_000,
+        );
+        assert!(!provider.is_dark_wake());
+        assert!(provider.is_settled());
+        assert_eq!(provider.epoch(), 2);
+
+        provider.apply_probe_sample(None, 20_000, 1_700_000_023_000);
+        assert!(provider.is_dark_wake());
+        assert!(!provider.is_settled());
+    }
+}

@@ -147,6 +147,7 @@ pub struct Batch2State {
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub setup_status_cache: crate::setup_status::SetupStatusCache,
+    pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     remote_access_lock: Mutex<()>,
@@ -282,6 +283,16 @@ impl Batch2State {
         };
         map.retain(|_, exp| *exp > now);
         map.remove(ticket).is_some()
+    }
+
+    pub fn set_power_gate(&self, power_gate: Option<Arc<crate::power_gate::PowerGate>>) {
+        if let Ok(mut guard) = self.power_gate.lock() {
+            *guard = power_gate;
+        }
+    }
+
+    pub fn power_gate(&self) -> Option<Arc<crate::power_gate::PowerGate>> {
+        self.power_gate.lock().ok().and_then(|guard| guard.clone())
     }
 
     pub fn issue_pair_code(
