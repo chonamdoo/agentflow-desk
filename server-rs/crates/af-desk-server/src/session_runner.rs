@@ -10,7 +10,7 @@ use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
     SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
     normalize_autonomy_level, normalize_provider_id, read_settings_json,
-    resolve_session_cwd_from_project,
+    resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -2957,21 +2957,6 @@ fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
         .is_some_and(|home| Path::new(trimmed) == home.as_path())
 }
 
-fn normalize_session_path_str(raw: &str) -> &str {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() && !raw.trim().is_empty() {
-        "/"
-    } else {
-        trimmed
-    }
-}
-
-fn normalized_session_path_eq(a: &str, b: &str) -> bool {
-    let na = normalize_session_path_str(a);
-    let nb = normalize_session_path_str(b);
-    !na.is_empty() && na == nb
-}
-
 pub(crate) async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2986,7 +2971,11 @@ pub(crate) async fn resolve_effective_session_cwd(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return Ok(wt.to_string());
+            return Ok(resolve_session_cwd_from_project(
+                Some(wt),
+                &session.cwd,
+                None,
+            ));
         }
         return Err((
             "worktree_missing",
@@ -3000,7 +2989,7 @@ pub(crate) async fn resolve_effective_session_cwd(
         .is_some_and(|s| !s.is_empty());
     let cwd_points_to_removed_worktree = session.worktree_removed_at.is_some()
         && raw_worktree.is_some_and(|wt| {
-            normalized_session_path_eq(&session.cwd, wt) || !Path::new(session.cwd.trim()).is_dir()
+            worktree_path_covers_cwd(wt, &session.cwd) || !Path::new(session.cwd.trim()).is_dir()
         });
     if !cwd_points_to_removed_worktree
         && ((has_project && !is_placeholder_session_cwd(&session.cwd))
@@ -12316,5 +12305,149 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(!committed2);
         assert!(!identity_matches2);
         assert!(db.has_session_account_reseed(&session.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_preserves_subdir_inside_worktree_and_falls_back() {
+        let base =
+            std::env::temp_dir().join(format!("af-runner-f5a-{}", af_desk_db::write::new_uuid()));
+        let data_dir = base.join("data");
+        let wt = base.join("wt");
+        let wt_sub = wt.join("packages/sub");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.join("link-out")).unwrap();
+
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let wt_s = wt.to_string_lossy().to_string();
+        let wt_sub_s = wt_sub.to_string_lossy().to_string();
+
+        let (sub_sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "worker",
+                "cwd": wt_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        let resolved_sub = super::resolve_effective_session_cwd(&db, &data_dir, &sub_sess)
+            .await
+            .expect("subdir inside worktree");
+        assert_eq!(resolved_sub, wt_sub_s);
+
+        let mut outside_sess = sub_sess.clone();
+        outside_sess.cwd = outside.to_string_lossy().to_string();
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &outside_sess)
+                .await
+                .unwrap(),
+            wt_s
+        );
+
+        let mut traversal_sess = sub_sess.clone();
+        traversal_sess.cwd = format!("{wt_s}/packages/../../outside");
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &traversal_sess)
+                .await
+                .unwrap(),
+            wt_s
+        );
+
+        #[cfg(unix)]
+        {
+            let mut symlink_sess = sub_sess.clone();
+            symlink_sess.cwd = format!("{wt_s}/link-out");
+            assert_eq!(
+                super::resolve_effective_session_cwd(&db, &data_dir, &symlink_sess)
+                    .await
+                    .unwrap(),
+                wt_s
+            );
+        }
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        let err = super::resolve_effective_session_cwd(&db, &data_dir, &sub_sess)
+            .await
+            .expect_err("missing worktree must fail closed");
+        assert_eq!(err.0, "worktree_missing");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_falls_back_when_removed_worktree_subdir_still_exists_on_disk()
+     {
+        let base = std::env::temp_dir().join(format!(
+            "af-runner-f5a-removed-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = base.join("data");
+        let proj_dir = base.join("proj");
+        let wt = base.join("wt");
+        let wt_sub = wt.join("packages/sub");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let proj_s = proj_dir.to_string_lossy().to_string();
+        let wt_s = wt.to_string_lossy().to_string();
+        let wt_sub_s = wt_sub.to_string_lossy().to_string();
+
+        let (proj, _) = db
+            .create_project(&json!({ "name": "f5a-removed-proj", "path": proj_s }))
+            .unwrap();
+        let (scoped_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": wt_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        db.mark_session_worktree_removed(&scoped_sess.id).unwrap();
+        let scoped_removed = db.get_session(&scoped_sess.id).unwrap();
+        assert!(scoped_removed.worktree_removed_at.is_some());
+        assert!(wt_sub.is_dir());
+
+        let resolved_scoped = super::resolve_effective_session_cwd(&db, &data_dir, &scoped_removed)
+            .await
+            .expect("removed worktree subdir with project must fall back to project path");
+        assert_eq!(resolved_scoped, proj_s);
+
+        let (unscoped_sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "worker",
+                "cwd": wt_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        db.mark_session_worktree_removed(&unscoped_sess.id).unwrap();
+        let unscoped_removed = db.get_session(&unscoped_sess.id).unwrap();
+        let resolved_unscoped =
+            super::resolve_effective_session_cwd(&db, &data_dir, &unscoped_removed)
+                .await
+                .expect("removed worktree subdir without project must fall back to scratch");
+        let expected_scratch = crate::workspace_isolation::ensure_scratch_session_workspace_dir(
+            &data_dir,
+            &unscoped_sess.id,
+        )
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+        assert_eq!(resolved_unscoped, expected_scratch);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

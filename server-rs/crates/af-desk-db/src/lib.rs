@@ -98,5 +98,6 @@ pub use work_items::{
 pub use write::CreateQaRequestOutcome;
 pub use write_sessions::{
     is_placeholder_session_cwd, is_resume_poisoning_failure_code, resolve_session_cwd_from_project,
+    worktree_path_covers_cwd,
 };
 pub use write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution};
