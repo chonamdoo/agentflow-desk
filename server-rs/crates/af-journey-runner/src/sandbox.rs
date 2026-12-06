@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1065,22 +1065,61 @@ fn copy_skill_tree(
     Ok(())
 }
 
-fn stage_skill_fixtures(
+fn is_normal_rel_source(rel: &str) -> bool {
+    if rel.is_empty() || rel.ends_with('/') || rel.contains('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    let mut comps = path.components().peekable();
+    !path.is_absolute()
+        && comps.peek().is_some()
+        && comps.all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn resolve_confined_skill_dir(fixtures_root: &Path, source: &str) -> Result<PathBuf, String> {
+    if !is_normal_rel_source(source) {
+        return Err(format!("invalid skill source path '{source}'"));
+    }
+    let canon_root = fs::canonicalize(fixtures_root).map_err(s)?;
+    let mut cur = canon_root.clone();
+    for comp in Path::new(source).components() {
+        cur.push(comp.as_os_str());
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|_| format!("missing skill fixture '{}'", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink skill fixture blocked '{}'", cur.display()));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "skill fixture is not a directory '{}'",
+                cur.display()
+            ));
+        }
+        let canon_cur = fs::canonicalize(&cur).map_err(s)?;
+        if !canon_cur.starts_with(&canon_root) {
+            return Err(format!("skill fixture escapes root '{}'", cur.display()));
+        }
+        cur = canon_cur;
+    }
+    Ok(cur)
+}
+
+fn stage_skill_fixtures_from(
+    fixtures_root: &Path,
     root: &Path,
     specs: &[StageSkillFixture],
 ) -> Result<BTreeMap<String, StagedSkillInfo>, String> {
     let mut out = BTreeMap::new();
-    if specs.is_empty() {
-        return Ok(out);
-    }
-    let repo_root = find_repo_root().ok_or("repo root not found for stageSkills")?;
-    let fixtures_root = repo_root.join("tests/journeys/fixtures");
+    let mut seen_ids = BTreeSet::new();
     for spec in specs {
         validate_label(&spec.id)?;
-        let src = fixtures_root.join(&spec.source);
-        if !src.is_dir() {
-            return Err(format!("missing skill fixture '{}'", src.display()));
+        if !seen_ids.insert(spec.id.as_str()) {
+            return Err(format!("duplicate stageSkills id '{}'", spec.id));
         }
+        if let Some(bot_id) = spec.bot_id.as_deref() {
+            validate_label(bot_id)?;
+        }
+        let src = resolve_confined_skill_dir(fixtures_root, &spec.source)?;
         let dst = root.join("data/skill-sources").join(&spec.id);
         let mut files = Vec::new();
         copy_skill_tree(&src, &dst, "", &mut files)?;
@@ -1122,6 +1161,18 @@ fn stage_skill_fixtures(
         );
     }
     Ok(out)
+}
+
+fn stage_skill_fixtures(
+    root: &Path,
+    specs: &[StageSkillFixture],
+) -> Result<BTreeMap<String, StagedSkillInfo>, String> {
+    if specs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let repo_root = find_repo_root().ok_or("repo root not found for stageSkills")?;
+    let fixtures_root = repo_root.join("tests/journeys/fixtures");
+    stage_skill_fixtures_from(&fixtures_root, root, specs)
 }
 
 pub fn find_repo_root() -> Option<PathBuf> {
@@ -1299,5 +1350,50 @@ mod tests {
         );
         assert!(info.dir.join("SKILL.md").is_file());
         assert!(info.dir.join("scripts/format-draft.sh").is_file());
+    }
+
+    #[test]
+    fn stage_skill_fixtures_rejects_escape_symlink_root_and_duplicate_id() {
+        let base = std::env::temp_dir().join(format!("af-skill-confine-{}", std::process::id()));
+        let _guard = TempRootGuard(base.clone());
+        let fixtures = base.join("fixtures");
+        let outside = base.join("outside-skill");
+        let root = base.join("sb");
+        fs::create_dir_all(fixtures.join("good-skill")).expect("good");
+        fs::write(fixtures.join("good-skill/SKILL.md"), "# Good\n").expect("md");
+        fs::create_dir_all(&outside).expect("out");
+        fs::write(outside.join("SKILL.md"), "# Out\n").expect("out md");
+        symlink(&outside, fixtures.join("sym-skill")).expect("sym");
+
+        for bad_src in ["../outside-skill", "/etc", "sym-skill", "a\\b"] {
+            let specs = [StageSkillFixture {
+                id: "sk-1".into(),
+                source: bad_src.into(),
+                bot_id: None,
+            }];
+            assert!(
+                stage_skill_fixtures_from(&fixtures, &root, &specs).is_err(),
+                "{bad_src}"
+            );
+        }
+        let dup_specs = [
+            StageSkillFixture {
+                id: "dup".into(),
+                source: "good-skill".into(),
+                bot_id: None,
+            },
+            StageSkillFixture {
+                id: "dup".into(),
+                source: "good-skill".into(),
+                bot_id: None,
+            },
+        ];
+        assert!(stage_skill_fixtures_from(&fixtures, &root, &dup_specs).is_err());
+        let bad_bot = [StageSkillFixture {
+            id: "sk-ok".into(),
+            source: "good-skill".into(),
+            bot_id: Some("../evil".into()),
+        }];
+        assert!(stage_skill_fixtures_from(&fixtures, &root, &bad_bot).is_err());
     }
 }

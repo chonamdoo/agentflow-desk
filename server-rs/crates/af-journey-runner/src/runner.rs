@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -521,6 +522,86 @@ fn check_site(step: &str, sites: &LocalSitesHarness, sa: &SiteAssert) -> Result<
     Ok(())
 }
 
+fn check_file_assert_in_root(
+    step: &str,
+    sb_root: &Path,
+    raw: &str,
+    fa: &FileAssert,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let canon_root =
+        std::fs::canonicalize(sb_root).map_err(|e| format!("{step}: canon root: {e}"))?;
+    let p = std::path::PathBuf::from(raw);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{step}: fileAssert parent traversal '{raw}'"));
+    }
+    let rel = if !p.is_absolute() {
+        p
+    } else if let Ok(r) = p.strip_prefix(sb_root) {
+        r.to_path_buf()
+    } else if let Ok(r) = p.strip_prefix(&canon_root) {
+        r.to_path_buf()
+    } else {
+        return Err(format!("{step}: fileAssert outside sandbox '{raw}'"));
+    };
+    let mut comps = rel.components().peekable();
+    if comps.peek().is_none() || !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Err(format!("{step}: invalid fileAssert path '{raw}'"));
+    }
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{step}: symlink blocked in fileAssert '{raw}'"));
+                }
+                if !std::fs::canonicalize(&cur)
+                    .map_err(|e| format!("{step}: canon '{}': {e}", cur.display()))?
+                    .starts_with(&canon_root)
+                {
+                    return Err(format!("{step}: path escapes sandbox '{raw}'"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if fa.exists {
+                    return Err(format!("{step}: fileAssert '{}' missing", cur.display()));
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(format!("{step}: stat '{}': {err}", cur.display())),
+        }
+    }
+    if !fa.exists {
+        return Err(format!(
+            "{step}: fileAssert '{}' unexpectedly exists",
+            cur.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(&cur)
+        .map_err(|e| format!("{step}: stat '{}': {e}", cur.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{step}: fileAssert '{}' is not a file", raw));
+    }
+    let body = std::fs::read_to_string(&cur)
+        .map_err(|e| format!("{step}: read '{}': {e}", cur.display()))?;
+    for n in &fa.contains {
+        let exp = subst_str(n, vars);
+        if !body.contains(&exp) {
+            return Err(format!("{step}: file '{}' missing '{exp}'", raw));
+        }
+    }
+    for n in &fa.not_contains {
+        let bad = subst_str(n, vars);
+        if body.contains(&bad) {
+            return Err(format!("{step}: file '{}' contained '{bad}'", raw));
+        }
+    }
+    Ok(())
+}
+
 fn check_file_assert(
     step: &str,
     sb: &OutOfProcessSandbox,
@@ -528,43 +609,7 @@ fn check_file_assert(
     vars: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let raw = subst_str(&fa.path, vars);
-    let p = std::path::PathBuf::from(&raw);
-    if p.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!("{step}: fileAssert parent traversal '{raw}'"));
-    }
-    let target = if p.is_absolute() { p } else { sb.root.join(p) };
-    if !target.starts_with(&sb.root) {
-        return Err(format!("{step}: fileAssert outside sandbox '{raw}'"));
-    }
-    let present = std::fs::symlink_metadata(&target)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false);
-    if present != fa.exists {
-        return Err(format!(
-            "{step}: fileAssert '{}' exists={present} != {}",
-            target.display(),
-            fa.exists
-        ));
-    }
-    if fa.exists {
-        let body = std::fs::read_to_string(&target)
-            .map_err(|e| format!("{step}: read '{}': {e}", target.display()))?;
-        for n in &fa.contains {
-            let exp = subst_str(n, vars);
-            if !body.contains(&exp) {
-                return Err(format!("{step}: file '{}' missing '{exp}'", raw));
-            }
-        }
-        for n in &fa.not_contains {
-            let bad = subst_str(n, vars);
-            if body.contains(&bad) {
-                return Err(format!("{step}: file '{}' contained '{bad}'", raw));
-            }
-        }
-    }
-    Ok(())
+    check_file_assert_in_root(step, &sb.root, &raw, fa, vars)
 }
 
 fn build_cfg(
@@ -638,6 +683,20 @@ pub async fn run_journey_t0(
         sb.path("data-workspaces").display().to_string(),
     );
     vars.insert("SANDBOX_HOME".into(), sb.path("home").display().to_string());
+    let canon_root = std::fs::canonicalize(&sb.root).unwrap_or_else(|_| sb.root.clone());
+    vars.insert(
+        "CANON_DATA_DIR".into(),
+        canon_root.join("data").display().to_string(),
+    );
+    vars.insert(
+        "CANON_SANDBOX_HOME".into(),
+        canon_root.join("home").display().to_string(),
+    );
+    if let Some(main_repo) = sb.repos.get("main") {
+        let canon_repo =
+            std::fs::canonicalize(main_repo).unwrap_or_else(|_| main_repo.to_path_buf());
+        vars.insert("CANON_REPO_MAIN".into(), canon_repo.display().to_string());
+    }
     let mut jvars = BTreeMap::new();
     for (id, info) in &sb.staged_skills {
         let key = id.to_ascii_uppercase().replace('-', "_");
@@ -1024,5 +1083,63 @@ mod tests {
             Some("proj-99")
         );
         assert_eq!(extract_project_id_from_path("/api/factory/overview"), None);
+    }
+
+    #[test]
+    fn file_assert_rejects_ancestor_and_leaf_symlinks() {
+        let base = std::env::temp_dir().join(format!("af-file-assert-{}", std::process::id()));
+        let sb_root = base.join("sandbox");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(sb_root.join("data")).expect("sb");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("secret.txt"), "HOST_SECRET\n").expect("secret");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, sb_root.join("data/link-dir")).expect("sym dir");
+            std::os::unix::fs::symlink(
+                outside.join("secret.txt"),
+                sb_root.join("data/leaf-link.txt"),
+            )
+            .expect("sym leaf");
+        }
+        let vars = BTreeMap::new();
+        let read_fa = FileAssert {
+            path: "data/link-dir/secret.txt".into(),
+            exists: true,
+            contains: vec!["HOST_SECRET".into()],
+            not_contains: vec![],
+        };
+        assert!(check_file_assert_in_root("t1", &sb_root, &read_fa.path, &read_fa, &vars).is_err());
+        let absent_dir_fa = FileAssert {
+            path: "data/link-dir/secret.txt".into(),
+            exists: false,
+            contains: vec![],
+            not_contains: vec![],
+        };
+        assert!(
+            check_file_assert_in_root("t2", &sb_root, &absent_dir_fa.path, &absent_dir_fa, &vars)
+                .is_err()
+        );
+        let absent_leaf_fa = FileAssert {
+            path: "data/leaf-link.txt".into(),
+            exists: false,
+            contains: vec![],
+            not_contains: vec![],
+        };
+        assert!(
+            check_file_assert_in_root("t3", &sb_root, &absent_leaf_fa.path, &absent_leaf_fa, &vars)
+                .is_err()
+        );
+        let ok_absent = FileAssert {
+            path: "data/missing.txt".into(),
+            exists: false,
+            contains: vec![],
+            not_contains: vec![],
+        };
+        assert!(
+            check_file_assert_in_root("t4", &sb_root, &ok_absent.path, &ok_absent, &vars).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

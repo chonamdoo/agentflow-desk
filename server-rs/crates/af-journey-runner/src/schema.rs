@@ -340,6 +340,7 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     let bad_repo = |r: &GitRepoFixture| {
         !is_valid_label(&r.name) || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
     };
+    let mut skill_ids = BTreeSet::new();
     let bad_skill = |sk: &StageSkillFixture| {
         !is_valid_label(&sk.id)
             || !is_normal_rel_path(&sk.source)
@@ -347,6 +348,10 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     };
     if s.fixtures.git_repos.iter().any(bad_repo)
         || s.fixtures.stage_skills.iter().any(bad_skill)
+        || s.fixtures
+            .stage_skills
+            .iter()
+            .any(|sk| !skill_ids.insert(sk.id.as_str()))
         || !s
             .fixtures
             .seed_profile_dirs
@@ -570,6 +575,12 @@ mod tests {
         let mut bad_skill = base_doc();
         bad_skill["fixtures"]["stageSkills"] = json!([{"id": "s1", "source": "../escape"}]);
         assert!(chk(bad_skill).is_err());
+        let mut dup_skill = base_doc();
+        dup_skill["fixtures"]["stageSkills"] = json!([
+            {"id": "s1", "source": "synthetic-draft-writer-skill"},
+            {"id": "s1", "source": "synthetic-draft-writer-skill"}
+        ]);
+        assert!(chk(dup_skill).is_err());
         let mut bad_file = base_doc();
         bad_file["steps"][0]["fileAssert"] =
             json!([{"path": "/tmp/x", "exists": false, "contains": ["nope"]}]);

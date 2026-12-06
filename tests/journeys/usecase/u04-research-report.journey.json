@@ -79,14 +79,28 @@
             "data-workspaces/bots/u4-researcher/**",
             "WebFetch"
           ],
-          "sandboxFlagsNotContains": ["/data/", "/home/", "/repos/"]
+          "sandboxFlagsNotContains": [
+            "$DATA_DIR/",
+            "$SANDBOX_HOME/",
+            "$REPO_MAIN/",
+            "$CANON_DATA_DIR/",
+            "$CANON_SANDBOX_HOME/",
+            "$CANON_REPO_MAIN/"
+          ]
         }
       },
       "fileAssert": [
         {
           "path": "$WS_ROOT/bots/u4-researcher/report.md",
           "exists": true,
-          "contains": ["FACT-ALPHA-101", "FACT-BETA-202", "FACT-GAMMA-303"]
+          "contains": [
+            "FACT-ALPHA-101",
+            "FACT-BETA-202",
+            "FACT-GAMMA-303",
+            "Runtime Isolation Notes",
+            "WorkspaceWriteLease",
+            "External attachments are staged read-only"
+          ]
         },
         { "path": "$DATA_DIR/report.md", "exists": false },
         { "path": "$SANDBOX_HOME/report.md", "exists": false },
@@ -107,16 +121,29 @@
       }
     },
     {
-      "id": "u4-block-datadir-escape",
+      "id": "u4-block-datadir-not-bots",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "bots 루트 바깥의 $DATA_DIR 경로 및 sessionDir 역참조가 403 path_escape로 차단됨을 검증한다",
+      "intent": "bots 루트 바깥의 $DATA_DIR 경로가 403 path_escape로 차단됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u4-researcher/home/materialize",
+        "expectStatus": 403,
+        "body": { "botsRoot": "$DATA_DIR/not-bots" },
+        "expectJson": { "/error/code": "path_escape" }
+      }
+    },
+    {
+      "id": "u4-block-sessiondir-escape",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "유효한 botsRoot와 함께 전달된 sessionDir 역참조가 403 path_escape로 차단됨을 검증한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/u4-researcher/home/materialize",
         "expectStatus": 403,
         "body": {
-          "botsRoot": "$DATA_DIR/not-bots",
+          "botsRoot": "$DATA_DIR/bots",
           "sessionDir": "$DATA_DIR/sessions/../../escape"
         },
         "expectJson": { "/error/code": "path_escape" }

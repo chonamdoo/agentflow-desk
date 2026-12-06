@@ -647,6 +647,44 @@ fn run_codex_app_server() -> Result<i32, String> {
     Ok(0)
 }
 
+struct CodexMcpEndpoints {
+    urls: Vec<String>,
+    endpoints: BTreeMap<String, (String, Option<String>)>,
+}
+
+fn extract_codex_mcp_endpoints(
+    cv: &[String],
+    env_get: impl Fn(&str) -> Option<String>,
+) -> CodexMcpEndpoints {
+    let mut token_vars = BTreeMap::new();
+    for v in cv {
+        if let Some((k, var_raw)) = v.split_once(".bearer_token_env_var=")
+            && let Some(name) = k.strip_prefix("mcp_servers.")
+        {
+            let var_name = var_raw.trim_matches('"').to_string();
+            if !var_name.is_empty() {
+                token_vars.insert(name.to_string(), var_name);
+            }
+        }
+    }
+    let mut urls = Vec::new();
+    let mut endpoints = BTreeMap::new();
+    for v in cv {
+        if let Some((k, u)) = v.split_once(".url=") {
+            let url = u.trim_matches('"').to_string();
+            urls.push(url.clone());
+            if let Some(name) = k.strip_prefix("mcp_servers.") {
+                let token = token_vars
+                    .get(name)
+                    .filter(|var_name| crate::sandbox::is_allowed_child_env_key(var_name))
+                    .and_then(|var_name| env_get(var_name));
+                endpoints.insert(name.to_string(), (url, token));
+            }
+        }
+    }
+    CodexMcpEndpoints { urls, endpoints }
+}
+
 fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("app-server") {
         return run_codex_app_server();
@@ -656,18 +694,10 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         .iter()
         .find_map(|v| v.strip_prefix("model_reasoning_effort="))
         .map(|e| e.trim_matches('"').into());
-    let mut mcp = Vec::new();
-    let mut mcp_endpoints = BTreeMap::new();
-    let ro_tok = std::env::var("AFDESK_RO_TOKEN").ok();
-    for v in &cv {
-        if let Some((k, u)) = v.split_once(".url=") {
-            let url = u.trim_matches('"').to_string();
-            mcp.push(url.clone());
-            if let Some(name) = k.strip_prefix("mcp_servers.") {
-                mcp_endpoints.insert(name.to_string(), (url, ro_tok.clone()));
-            }
-        }
-    }
+    let CodexMcpEndpoints {
+        urls: mcp,
+        endpoints: mcp_endpoints,
+    } = extract_codex_mcp_endpoints(&cv, |k| std::env::var(k).ok());
     let keep = |a: &&String| matches!(a.as_str(), "--search" | "--json" | "--skip-git-repo-check");
     let mut flags: Vec<String> = args.iter().filter(keep).cloned().collect();
     for f in ["-i", "--sandbox", "--enable"] {
@@ -1493,5 +1523,37 @@ mod tests {
         assert_eq!(recs[1].command, "start");
         assert_eq!(recs[1].provider.as_deref(), Some("claude"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_mcp_endpoints_scope_tokens_by_declared_bearer_token_env_var() {
+        let cv: Vec<String> = [
+            "mcp_servers.afdesk_ro.url=\"http://127.0.0.1:4100/mcp\"",
+            "mcp_servers.afdesk_ro.bearer_token_env_var=\"AFDESK_RO_TOKEN\"",
+            "mcp_servers.unconfigured.url=\"http://127.0.0.1:4101/mcp\"",
+            "mcp_servers.forbidden.url=\"http://127.0.0.1:4102/mcp\"",
+            "mcp_servers.forbidden.bearer_token_env_var=\"ANTHROPIC_API_KEY\"",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let CodexMcpEndpoints { urls, endpoints } = extract_codex_mcp_endpoints(&cv, |k| match k {
+            "AFDESK_RO_TOKEN" => Some("ro-secret".into()),
+            "ANTHROPIC_API_KEY" => Some("paid-secret".into()),
+            _ => None,
+        });
+        assert_eq!(urls.len(), 3);
+        assert_eq!(
+            endpoints.get("afdesk_ro"),
+            Some(&("http://127.0.0.1:4100/mcp".into(), Some("ro-secret".into())))
+        );
+        assert_eq!(
+            endpoints.get("unconfigured"),
+            Some(&("http://127.0.0.1:4101/mcp".into(), None))
+        );
+        assert_eq!(
+            endpoints.get("forbidden"),
+            Some(&("http://127.0.0.1:4102/mcp".into(), None))
+        );
     }
 }
