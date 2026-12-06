@@ -189,7 +189,6 @@ pub struct ProviderCli {
 }
 
 impl ProviderCli {
-    /// Resolves an official `SupportedProvider` binary, checking test overrides before `PATH` and standard dirs.
     pub(crate) fn resolve(
         state: &Batch3State,
         provider: SupportedProvider,
@@ -248,7 +247,6 @@ impl ProviderCli {
     }
 }
 
-/// Executes a `TurnTransport` (one-shot CLI or persistent ACP session) with uniform cancellation, usage tracking, and PGID cleanup.
 pub(crate) async fn run_turn<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
