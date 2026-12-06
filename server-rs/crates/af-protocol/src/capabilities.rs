@@ -71,6 +71,7 @@ define_capability_ids!(
     QaIosSimulatorInput => "qa.ios_simulator_input",
     OncallRepro => "oncall.repro",
     AfGcRun => "af.gc_run",
+    ProvidersAgyReadOnly => "providers.agy_read_only",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

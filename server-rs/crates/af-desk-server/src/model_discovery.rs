@@ -855,6 +855,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
+                    "readOnly": provider != SupportedProvider::Agy,
                     "reasoningEffort": desc.models.reasoning_effort,
                     "mcp": true,
                     "skills": true,

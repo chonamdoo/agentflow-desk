@@ -30,7 +30,6 @@ mcp_marketplace_pane.rs
 media_preview.rs
 mobile_pairing_view.rs
 model_picker.rs
-new_session_modal.rs
 provider_accounts_view.rs
 reports_pane.rs
 routine_modal.rs

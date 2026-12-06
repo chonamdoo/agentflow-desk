@@ -313,6 +313,12 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
+            return Some(crate::providers::agy_read_only_unavailable_response(
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| db.patch_settings_json(&data_dir, &body)).await;
         return Some(match res {

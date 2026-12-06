@@ -86,6 +86,12 @@ screens! {
         frame: Modal,
         required: [Typical, Dense],
     },
+    NewSessionModal => {
+        key: "modal.new-session",
+        entries: fixtures::new_session_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, LongText, Blocked],
+    },
     FactoryAutonomy => {
         key: "factory.autonomy",
         entries: fixtures::factory_autonomy::ENTRIES,
