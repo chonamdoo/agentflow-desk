@@ -31,6 +31,7 @@ fn sample_snapshot(seq: u64) -> Snapshot {
             default_effort: None,
             autonomy: None,
             autonomy_mode: "assisted".to_string(),
+            factory_limits: None,
             pinned: false,
             sort_order: 0,
             kind: "local".to_string(),
@@ -1103,4 +1104,46 @@ fn attach_retry_response_and_read_only_error_helpers() {
         desk_protocol::format_attach_blocked_reason(&unknown_blocked),
         "붙이지 못함"
     );
+}
+
+#[test]
+fn project_deserializes_factory_limits_and_handles_missing_or_null() {
+    let with_limits: Project = serde_json::from_value(json!({
+        "id": "proj-budget",
+        "name": "Budget Project",
+        "path": "/tmp/budget",
+        "autonomyMode": "manual",
+        "factoryLimits": {
+            "dailyBudgetUsd": 25.5,
+            "trustedAuthors": ["alice"],
+            "protectedPaths": ["secrets/**"],
+            "intakeBatchLimit": 5
+        }
+    }))
+    .expect("project with factoryLimits");
+    let limits = with_limits
+        .factory_limits
+        .as_ref()
+        .expect("factory_limits present");
+    assert_eq!(limits["dailyBudgetUsd"], json!(25.5));
+    assert_eq!(limits["trustedAuthors"], json!(["alice"]));
+    assert_eq!(limits["protectedPaths"], json!(["secrets/**"]));
+    assert_eq!(limits["intakeBatchLimit"], json!(5));
+
+    let without_limits: Project = serde_json::from_value(json!({
+        "id": "proj-none",
+        "name": "No Limits",
+        "path": "/tmp/none"
+    }))
+    .expect("project without factoryLimits");
+    assert_eq!(without_limits.factory_limits, None);
+
+    let null_limits: Project = serde_json::from_value(json!({
+        "id": "proj-null",
+        "name": "Null Limits",
+        "path": "/tmp/null",
+        "factoryLimits": null
+    }))
+    .expect("project with null factoryLimits");
+    assert_eq!(null_limits.factory_limits, None);
 }

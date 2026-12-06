@@ -354,7 +354,7 @@ pub struct GitHubRepo {
 }
 
 /// Project entry in `Snapshot.projects`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
@@ -376,6 +376,8 @@ pub struct Project {
     pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub autonomy_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_limits: Option<Value>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]

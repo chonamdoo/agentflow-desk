@@ -1000,6 +1000,76 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 check_vertical_crush(&tag, *child, &mut failures);
             }
 
+            pane.update(cx, |p, cx| {
+                p.set_tab(FactoryIncidentsTab::Factory, cx);
+                p.sync_snapshot_autonomy(Some("manual"), None, cx);
+            });
+            if !pane.read(cx).daily_budget_input_text().is_empty()
+                || pane.read(cx).saved_daily_budget_usd().is_some()
+            {
+                failures.push(format!(
+                    "expected empty daily budget without limits ({theme:?}@{width:.0})"
+                ));
+            }
+            let budget_missing_tab =
+                pane.update(cx, |p, cx| p.render_factory_tab(window, palette, cx));
+            let (missing_tab_outer, _) =
+                measure_direct_children(budget_missing_tab, content_w, window, cx);
+
+            let budget_sec_missing = pane.update(cx, |p, cx| {
+                p.render_daily_budget_section(window, palette, cx)
+            });
+            let (bsec_outer, bsec_children) =
+                measure_direct_children(budget_sec_missing, 420.0, window, cx);
+            if bsec_children.len() != 3 {
+                failures.push(format!(
+                    "daily budget section expected 3 children, got {}",
+                    bsec_children.len()
+                ));
+            }
+            check_horizontal_bounds(
+                &format!("daily_budget_section/{theme:?}@{width:.0}"),
+                bsec_outer,
+                420.0,
+                &mut failures,
+            );
+            for (ix, child) in bsec_children.iter().enumerate() {
+                let tag = format!("daily_budget_child[{ix}]/{theme:?}@{width:.0}");
+                check_horizontal_bounds(&tag, *child, 420.0, &mut failures);
+                check_vertical_crush(&tag, *child, &mut failures);
+            }
+
+            pane.update(cx, |p, cx| {
+                p.sync_snapshot_autonomy(
+                    Some("manual"),
+                    Some(json!({
+                        "dailyBudgetUsd": 25.0,
+                        "trustedAuthors": ["alice"],
+                        "protectedPaths": ["secrets/**"],
+                        "intakeBatchLimit": 5
+                    })),
+                    cx,
+                );
+            });
+            if pane.read(cx).daily_budget_input_text() != "25"
+                || pane.read(cx).saved_daily_budget_usd() != Some(25.0)
+            {
+                failures.push(format!(
+                    "daily budget prefill mismatch: text={:?} saved={:?}",
+                    pane.read(cx).daily_budget_input_text(),
+                    pane.read(cx).saved_daily_budget_usd()
+                ));
+            }
+            let budget_set_tab = pane.update(cx, |p, cx| p.render_factory_tab(window, palette, cx));
+            let (set_tab_outer, _) = measure_direct_children(budget_set_tab, content_w, window, cx);
+            if px_f(missing_tab_outer.size.height) <= px_f(set_tab_outer.size.height) {
+                failures.push(format!(
+                    "missing-budget mode gate hint did not add height ({theme:?}@{width:.0}): missing={:.1} set={:.1}",
+                    px_f(missing_tab_outer.size.height),
+                    px_f(set_tab_outer.size.height),
+                ));
+            }
+
             println!(
                 "MEASURED factory_incidents/{theme:?}@{width:.0}x{height:.0} | top={:.1}x{:.1} err={:.1}x{:.1} factory_empty={:.1}x{:.1} factory_pop={:.1}x{:.1} vision_empty={:.1}x{:.1}(ed={:.1}) vision_tpl={:.1}x{:.1}(ed={:.1}) wrap_narrow={:.1}>wide={:.1} inc_empty={:.1}x{:.1} inc_pop={:.1}x{:.1}",
                 px_f(top_outer.size.width),

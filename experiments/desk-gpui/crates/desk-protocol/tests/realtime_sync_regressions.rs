@@ -32,6 +32,7 @@ fn sample_project(id: &str, name: &str) -> Project {
         default_effort: None,
         autonomy: None,
         autonomy_mode: "assisted".to_string(),
+        factory_limits: None,
         pinned: false,
         sort_order: 0,
         kind: "local".to_string(),
@@ -130,7 +131,12 @@ fn sample_snapshot(seq: u64, model_id: &str, with_af: bool) -> Snapshot {
     }
 }
 
-fn raw_event(seq: u64, event_type: &str, session_id: Option<&str>, payload: Value) -> RawEventEnvelope {
+fn raw_event(
+    seq: u64,
+    event_type: &str,
+    session_id: Option<&str>,
+    payload: Value,
+) -> RawEventEnvelope {
     RawEventEnvelope {
         seq,
         session_id: session_id.map(str::to_string),
@@ -289,7 +295,10 @@ fn domain_reducer_applies_session_archived_project_removed_and_fresh_orchestrato
         None,
         json!({ "project": sample_project("proj-b", "Beta") }),
     );
-    assert_eq!(apply_domain_event(&mut snap, &created_proj), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &created_proj),
+        AppliedEvent::Applied
+    );
     assert!(snap.projects.iter().any(|p| p.id == "proj-b"));
 
     let archived_sess = raw_event(
@@ -298,7 +307,10 @@ fn domain_reducer_applies_session_archived_project_removed_and_fresh_orchestrato
         Some("sess-a-1"),
         json!({ "sessionId": "sess-a-1", "projectId": "proj-a" }),
     );
-    assert_eq!(apply_domain_event(&mut snap, &archived_sess), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &archived_sess),
+        AppliedEvent::Applied
+    );
     let sess = snap.sessions.iter().find(|s| s.id == "sess-a-1").unwrap();
     assert!(sess.archived_at.is_some());
     assert_eq!(snap.archived_session_counts.get("proj-a"), Some(&1));
@@ -309,9 +321,20 @@ fn domain_reducer_applies_session_archived_project_removed_and_fresh_orchestrato
         None,
         json!({ "projectId": "proj-a", "archivedAt": "2026-11-29T01:00:00.000Z" }),
     );
-    assert_eq!(apply_domain_event(&mut snap, &removed_proj), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &removed_proj),
+        AppliedEvent::Applied
+    );
     assert!(!snap.projects.iter().any(|p| p.id == "proj-a"));
-    assert!(!snap.af.as_ref().unwrap().projects.iter().any(|p| p.id == "proj-a"));
+    assert!(
+        !snap
+            .af
+            .as_ref()
+            .unwrap()
+            .projects
+            .iter()
+            .any(|p| p.id == "proj-a")
+    );
 
     let fresh_orch = raw_event(
         14,
@@ -319,7 +342,10 @@ fn domain_reducer_applies_session_archived_project_removed_and_fresh_orchestrato
         Some("sess-orch-2"),
         json!({ "session": sample_session("sess-orch-2", None, "orchestrator", "codex") }),
     );
-    assert_eq!(apply_domain_event(&mut snap, &fresh_orch), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &fresh_orch),
+        AppliedEvent::Applied
+    );
     assert_eq!(
         snap.role_sessions
             .as_ref()
@@ -356,7 +382,10 @@ async fn start_fresh_orchestrator_round_trips_and_returns_new_session_id() {
             request_line.starts_with("POST /api/orchestration/orchestrator/start-fresh "),
             "unexpected request line: {request_line}"
         );
-        assert_eq!(auth_header.as_deref(), Some("Bearer realtime-regression-token"));
+        assert_eq!(
+            auth_header.as_deref(),
+            Some("Bearer realtime-regression-token")
+        );
         let body = serde_json::to_string(&json!({
             "session": sample_session("sess-orch-fresh", None, "orchestrator", "claude"),
             "seq": 22
@@ -385,7 +414,8 @@ async fn realtime_handle_replace_snapshot_prevents_stale_resurrection_after_ws_e
     let send_ws_event_srv = send_ws_event.clone();
 
     let server = tokio::spawn(async move {
-        let initial_body = serde_json::to_string(&sample_snapshot(10, "gpt-5.0-old", false)).unwrap();
+        let initial_body =
+            serde_json::to_string(&sample_snapshot(10, "gpt-5.0-old", false)).unwrap();
         {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(&mut socket);
@@ -398,7 +428,10 @@ async fn realtime_handle_replace_snapshot_prevents_stale_resurrection_after_ws_e
                     break;
                 }
             }
-            assert!(req.starts_with("GET /api/snapshot "), "unexpected HTTP request: {req}");
+            assert!(
+                req.starts_with("GET /api/snapshot "),
+                "unexpected HTTP request: {req}"
+            );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 initial_body.len(),
@@ -541,7 +574,10 @@ fn settings_provider_accounts_and_mcp_marketplace_wire_contracts_decode_without_
     .unwrap();
     assert_eq!(canonical_catalog.entries.len(), 1);
     assert_eq!(canonical_catalog.entries[0].id, "github");
-    assert_eq!(canonical_catalog.current_host_kind, McpMarketplaceHostKind::LocalMac);
+    assert_eq!(
+        canonical_catalog.current_host_kind,
+        McpMarketplaceHostKind::LocalMac
+    );
 
     let legacy_catalog: McpMarketplaceCatalogResponse = serde_json::from_value(json!({
         "catalog": [],
@@ -549,7 +585,10 @@ fn settings_provider_accounts_and_mcp_marketplace_wire_contracts_decode_without_
     }))
     .unwrap();
     assert!(legacy_catalog.entries.is_empty());
-    assert_eq!(legacy_catalog.current_host_kind, McpMarketplaceHostKind::LocalMac);
+    assert_eq!(
+        legacy_catalog.current_host_kind,
+        McpMarketplaceHostKind::LocalMac
+    );
 
     let empty_catalog: McpMarketplaceCatalogResponse = serde_json::from_value(json!({})).unwrap();
     assert!(empty_catalog.entries.is_empty());
@@ -558,7 +597,6 @@ fn settings_provider_accounts_and_mcp_marketplace_wire_contracts_decode_without_
         serde_json::from_value(json!({ "installs": [] })).unwrap();
     assert!(installs.installs.is_empty());
 
-    let empty_installs: McpMarketplaceInstallsResponse =
-        serde_json::from_value(json!({})).unwrap();
+    let empty_installs: McpMarketplaceInstallsResponse = serde_json::from_value(json!({})).unwrap();
     assert!(empty_installs.installs.is_empty());
 }

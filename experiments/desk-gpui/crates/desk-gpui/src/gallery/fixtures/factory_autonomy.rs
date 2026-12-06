@@ -1,0 +1,128 @@
+use std::sync::{Arc, OnceLock};
+
+use desk_protocol::{FactoryLoopRecord, FactoryProjectState};
+use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+
+use crate::factory_incidents_pane::{
+    DAILY_BUDGET_GATE_HINT_KO, DAILY_BUDGET_HELPER_KO, DAILY_BUDGET_LABEL_KO,
+    DAILY_BUDGET_SAVE_BUTTON_KO, FactoryIncidentsPane, FactoryIncidentsTab,
+    VISION_STARTER_TEMPLATE,
+};
+use crate::gallery::registry::{
+    FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+};
+use crate::ui_components::factory_stop::FactoryStopControl;
+
+const SOURCES: &[&str] = &["factory_incidents_pane.rs"];
+
+pub const ENTRIES: &[GalleryEntry] = &[
+    GalleryEntry {
+        screen: ScreenId::FactoryAutonomy,
+        state: "budget-set",
+        class: StateClass::Typical,
+        build: budget_set,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_budget_set),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::FactoryAutonomy,
+        state: "budget-missing",
+        class: StateClass::Blocked,
+        build: budget_missing,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_budget_missing),
+        min_nodes: None,
+    },
+];
+
+fn gallery_runtime() -> Arc<Runtime> {
+    static RT: OnceLock<Arc<Runtime>> = OnceLock::new();
+    Arc::clone(RT.get_or_init(|| Arc::new(Runtime::new().expect("gallery tokio runtime"))))
+}
+
+fn expected_budget_set() -> Vec<String> {
+    vec![
+        DAILY_BUDGET_LABEL_KO.to_string(),
+        DAILY_BUDGET_SAVE_BUTTON_KO.to_string(),
+        DAILY_BUDGET_HELPER_KO.to_string(),
+    ]
+}
+
+fn expected_budget_missing() -> Vec<String> {
+    vec![
+        DAILY_BUDGET_LABEL_KO.to_string(),
+        DAILY_BUDGET_SAVE_BUTTON_KO.to_string(),
+        DAILY_BUDGET_HELPER_KO.to_string(),
+        DAILY_BUDGET_GATE_HINT_KO.to_string(),
+    ]
+}
+
+fn budget_set(fx: &mut FixtureCx) -> GalleryView {
+    pane_view(
+        fx,
+        "assisted",
+        Some(json!({
+            "dailyBudgetUsd": 25.0,
+            "trustedAuthors": ["alice"],
+            "protectedPaths": ["secrets/**"],
+            "intakeBatchLimit": 3
+        })),
+    )
+}
+
+fn budget_missing(fx: &mut FixtureCx) -> GalleryView {
+    pane_view(fx, "manual", None)
+}
+
+fn pane_view(fx: &mut FixtureCx, mode: &'static str, limits: Option<Value>) -> GalleryView {
+    let theme = fx.theme;
+    let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
+    let pane = fx.app.new(|cx| {
+        let mut pane = FactoryIncidentsPane::new(cx, gallery_runtime(), factory_stop);
+        pane.set_theme(theme, cx);
+        pane.set_context(
+            None,
+            Some("proj-demo".to_string()),
+            Some("데모 프로젝트".to_string()),
+            Some(mode),
+            cx,
+        );
+        pane.sync_snapshot_autonomy(Some(mode), limits, cx);
+        pane.seed_fixtures(
+            Some(FactoryProjectState {
+                project_id: "proj-demo".to_string(),
+                loop_state: Some(FactoryLoopRecord {
+                    project_id: "proj-demo".to_string(),
+                    state: "idle".to_string(),
+                    loop_data: json!({ "mode": mode }),
+                    updated_at: "2026-12-06T00:00:00Z".to_string(),
+                }),
+                ..FactoryProjectState::default()
+            }),
+            None,
+            VISION_STARTER_TEMPLATE,
+            None,
+        );
+        pane.set_tab(FactoryIncidentsTab::Factory, cx);
+        pane
+    });
+    Box::new(move || {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(pane.clone())
+            .into_any_element()
+    })
+}
