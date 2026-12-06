@@ -23,7 +23,7 @@ const MANIFEST_WALK_SKIP: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TomlVal {
+pub(crate) enum TomlVal {
     Str(String),
     Bool(bool),
     Array(Vec<TomlVal>),
@@ -31,23 +31,23 @@ enum TomlVal {
 }
 
 #[derive(Debug, Clone)]
-struct TomlEntry {
-    path: Vec<String>,
-    value: TomlVal,
-    start_line: usize,
-    end_line: usize,
+pub(crate) struct TomlEntry {
+    pub(crate) path: Vec<String>,
+    pub(crate) value: TomlVal,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
 }
 
 #[derive(Debug, Clone)]
-struct TomlSectionHeader {
-    path: Vec<String>,
-    line: usize,
+pub(crate) struct TomlSectionHeader {
+    pub(crate) path: Vec<String>,
+    pub(crate) line: usize,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedToml {
-    sections: Vec<TomlSectionHeader>,
-    entries: Vec<TomlEntry>,
+pub(crate) struct ParsedToml {
+    pub(crate) sections: Vec<TomlSectionHeader>,
+    pub(crate) entries: Vec<TomlEntry>,
 }
 
 pub fn check_cargo_toml_diff(
@@ -281,7 +281,7 @@ fn is_dep_section_name(name: &str) -> bool {
     )
 }
 
-fn extract_dep_ref(path: &[String]) -> Option<(&str, &[String])> {
+pub(crate) fn extract_dep_ref(path: &[String]) -> Option<(&str, &[String])> {
     let first = path.first().map(String::as_str)?;
     match first {
         s if is_dep_section_name(s) && path.len() >= 2 => Some((path[1].as_str(), &path[2..])),
@@ -765,7 +765,7 @@ fn scan_toml_segment(
     (bytes.len(), state)
 }
 
-fn parse_toml(input: &str) -> ParsedToml {
+pub(crate) fn parse_toml(input: &str) -> ParsedToml {
     let normalized = input.replace("\r\n", "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
     let mut sections = Vec::new();

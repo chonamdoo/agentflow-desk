@@ -1,5 +1,6 @@
 pub mod af_boundaries;
 pub mod anti_slop;
+pub mod bot_walls;
 pub mod ts_tok;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,7 @@ use std::process::Command;
 use crate::Violation;
 use crate::repo_guards::af_boundaries::scan_af_boundaries_in_repo;
 use crate::repo_guards::anti_slop::{find_unreferenced_internal_exports, scan_anti_slop_source};
+use crate::repo_guards::bot_walls::scan_bot_walls_in_repo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoGuardRule {
@@ -31,10 +33,14 @@ pub enum RepoGuardRule {
     NoUnreasonedTestSkip,
     NoLowValueComments,
     NoServerRsToDeskGpuiDep,
+    BotWallsCargoDeps,
+    BotWallsRustCdpInjection,
+    BotWallsWebDeps,
+    BotWallsWebStealthScript,
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 21] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -52,6 +58,10 @@ impl RepoGuardRule {
         Self::NoUnreasonedTestSkip,
         Self::NoLowValueComments,
         Self::NoServerRsToDeskGpuiDep,
+        Self::BotWallsCargoDeps,
+        Self::BotWallsRustCdpInjection,
+        Self::BotWallsWebDeps,
+        Self::BotWallsWebStealthScript,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -73,6 +83,10 @@ impl RepoGuardRule {
             Self::NoUnreasonedTestSkip => "no-unreasoned-test-skip",
             Self::NoLowValueComments => "no-low-value-comments",
             Self::NoServerRsToDeskGpuiDep => "no-server-rs-to-desk-gpui-dep",
+            Self::BotWallsCargoDeps => "bot-walls-cargo-deps",
+            Self::BotWallsRustCdpInjection => "bot-walls-rust-cdp-injection",
+            Self::BotWallsWebDeps => "bot-walls-web-deps",
+            Self::BotWallsWebStealthScript => "bot-walls-web-stealth-script",
         }
     }
 }
@@ -228,6 +242,14 @@ pub fn check_repo_guards(
     {
         crate::manifests::check_server_rs_no_desk_gpui_deps(&config.repo_root, violations);
     }
+
+    scan_bot_walls_in_repo(
+        &config.repo_root,
+        config.staged_only,
+        &staged_set,
+        &config.rules,
+        violations,
+    )?;
     Ok(())
 }
 
