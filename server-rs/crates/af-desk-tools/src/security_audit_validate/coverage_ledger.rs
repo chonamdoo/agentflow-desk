@@ -6,10 +6,10 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::common::{
-    ErrorList, MAX_NESTING_DEPTH, MAX_VALIDATION_ERRORS, arr_of, cmp_utf16, deep_equal,
-    encode_canonical_ref, is_canonical_ref, is_owned_artifact_path, is_safe_agent_id,
-    is_safe_relative_path, is_text, is_valid_fingerprint, is_visible_text, json_integer_f64,
-    read_file_within_limit, safe_quote_opt, safe_quote_str, str_of,
+    ErrorList, MAX_NESTING_DEPTH, MAX_VALIDATION_ERRORS, arr_of, cmp_utf16, encode_canonical_ref,
+    is_canonical_ref, is_owned_artifact_path, is_safe_agent_id, is_safe_relative_path, is_text,
+    is_valid_fingerprint, is_visible_text, json_integer_f64, read_file_within_limit,
+    safe_quote_opt, safe_quote_str, str_of,
 };
 
 pub const MAX_UNITS: usize = 10_000;
@@ -80,22 +80,28 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn str_arr(&mut self, obj: &Map<String, Value>, key: &str, rule: ArrayRule) {
-        let loc = format!("{}.{key}", self.base);
+    fn bounded_arr<'b>(&mut self, obj: &'b Map<String, Value>, key: &str) -> Option<&'b [Value]> {
         let Some(arr) = arr_of(obj, key) else {
-            self.errs.push(format!("{loc}: expected array"));
+            self.err(format!(".{key}: expected array"));
+            return None;
+        };
+        if arr.len() > MAX_COLLECTION_ITEMS {
+            self.err(format!(".{key}: exceeds {MAX_COLLECTION_ITEMS} entries"));
+        }
+        Some(&arr[..arr.len().min(MAX_COLLECTION_ITEMS)])
+    }
+
+    fn str_arr(&mut self, obj: &Map<String, Value>, key: &str, rule: ArrayRule) {
+        let Some(arr) = self.bounded_arr(obj, key) else {
             return;
         };
+        let loc = format!("{}.{key}", self.base);
         let is_path = matches!(rule, ArrayRule::Paths | ArrayRule::NonEmptyPaths);
         if matches!(rule, ArrayRule::NonEmptyPaths) && arr.is_empty() {
             self.errs.push(format!("{loc}: must not be empty"));
         }
-        if arr.len() > MAX_COLLECTION_ITEMS {
-            self.errs
-                .push(format!("{loc}: exceeds {MAX_COLLECTION_ITEMS} entries"));
-        }
         let mut seen = HashSet::new();
-        for (i, entry) in arr.iter().take(MAX_COLLECTION_ITEMS).enumerate() {
+        for (i, entry) in arr.iter().enumerate() {
             let eloc = format!("{loc}[{i}]");
             let ok = if is_path {
                 is_safe_relative_path(Some(entry))
@@ -198,9 +204,10 @@ pub fn preflight_json_text(contents: &str) -> Result<(), String> {
                     return fail(format!("exceeds nesting depth limit {MAX_NESTING_DEPTH}"));
                 }
                 let top_level = is_array && frames.is_empty();
+                let state = CState::FirstOrEnd;
                 frames.push(Frame {
                     is_array,
-                    state: CState::FirstOrEnd,
+                    state,
                     count: 0,
                     top_level,
                 });
@@ -273,24 +280,18 @@ fn preflight_document(root: &Value) -> ErrorList {
                     e.push(format!("{loc}: exceeds {lim} entries"));
                     return e;
                 }
-                stack.extend(
-                    arr.iter()
-                        .enumerate()
-                        .rev()
-                        .map(|(i, x)| (x, depth + 1, format!("{loc}[{i}]"))),
-                );
+                for (i, x) in arr.iter().enumerate().rev() {
+                    stack.push((x, depth + 1, format!("{loc}[{i}]")));
+                }
             }
             Value::Object(map) => {
                 if map.len() > MAX_OBJECT_FIELDS {
                     e.push(format!("{loc}: exceeds {MAX_OBJECT_FIELDS} object fields"));
                     return e;
                 }
-                stack.extend(
-                    map.values()
-                        .enumerate()
-                        .rev()
-                        .map(|(i, x)| (x, depth + 1, format!("{loc}{{{i}}}"))),
-                );
+                for (i, x) in map.values().enumerate().rev() {
+                    stack.push((x, depth + 1, format!("{loc}{{{i}}}")));
+                }
             }
             _ => {}
         }
@@ -319,16 +320,11 @@ pub fn canonical_coverage_id(refs: &Value) -> Result<String, &'static str> {
 }
 
 fn validate_checks(obj: &Map<String, Value>, s: &mut Scope<'_>) {
-    let loc = format!("{}.local_checks", s.base);
-    let Some(arr) = arr_of(obj, "local_checks") else {
-        s.err(".local_checks: expected array");
+    let Some(arr) = s.bounded_arr(obj, "local_checks") else {
         return;
     };
-    let lim = MAX_COLLECTION_ITEMS;
-    if arr.len() > lim {
-        s.err(format!(".local_checks: exceeds {lim} entries"));
-    }
-    for (i, item) in arr.iter().take(lim).enumerate() {
+    let loc = format!("{}.local_checks", s.base);
+    for (i, item) in arr.iter().enumerate() {
         let cb = format!("{loc}[{i}]");
         let mut cs = Scope::new(&cb, s.errs);
         let Some(chk) = item.as_object() else {
@@ -402,18 +398,33 @@ fn validate_path_ownership(unit: &Map<String, Value>, s: &mut Scope<'_>) {
     }
 }
 
+#[derive(Eq, PartialEq, Hash)]
+enum JsPrim<'a> {
+    Null,
+    Bool(bool),
+    Num(u64),
+    Str(&'a str),
+}
+
+fn js_prim(v: &Value) -> Option<JsPrim<'_>> {
+    match v {
+        Value::Null => Some(JsPrim::Null),
+        Value::Bool(b) => Some(JsPrim::Bool(*b)),
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| JsPrim::Num(if f == 0.0 { 0 } else { f.to_bits() })),
+        Value::String(s) => Some(JsPrim::Str(s)),
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
 fn validate_excluded_blocks(unit: &Map<String, Value>, s: &mut Scope<'_>) {
-    let loc = format!("{}.excluded_blocks", s.base);
-    let Some(arr) = arr_of(unit, "excluded_blocks") else {
-        s.err(".excluded_blocks: expected array");
+    let Some(arr) = s.bounded_arr(unit, "excluded_blocks") else {
         return;
     };
-    let lim = MAX_COLLECTION_ITEMS;
-    if arr.len() > lim {
-        s.err(format!(".excluded_blocks: exceeds {lim} entries"));
-    }
+    let loc = format!("{}.excluded_blocks", s.base);
     let mut seen = HashSet::new();
-    for (i, item) in arr.iter().take(MAX_COLLECTION_ITEMS).enumerate() {
+    for (i, item) in arr.iter().enumerate() {
         let eb = format!("{loc}[{i}]");
         let mut es = Scope::new(&eb, s.errs);
         let Some(entry) = item.as_object() else {
@@ -543,17 +554,12 @@ fn check_prior_reuse(
 }
 
 fn validate_attempts(unit: &Map<String, Value>, s: &mut Scope<'_>) {
-    let Some(arr) = arr_of(unit, "attempts") else {
-        s.err(".attempts: expected array");
+    let Some(arr) = s.bounded_arr(unit, "attempts") else {
         return;
     };
-    let lim = MAX_COLLECTION_ITEMS;
-    if arr.len() > lim {
-        s.err(format!(".attempts: exceeds {lim} entries"));
-    }
     let (mut owners, mut arts, mut prev_wave) = (HashSet::new(), HashSet::new(), 0.0_f64);
     let unit_wave = json_integer_f64(unit.get("wave"));
-    for (i, item) in arr.iter().take(lim).enumerate() {
+    for (i, item) in arr.iter().enumerate() {
         let ab = format!("{}.attempts[{i}]", s.base);
         let mut a = Scope::new(&ab, s.errs);
         let Some(att) = item.as_object() else {
@@ -671,9 +677,10 @@ fn collect_unit_errors(unit_val: &Value, index: usize) -> Vec<String> {
         arr_of(unit, "selected_companion_blocks"),
         arr_of(unit, "excluded_blocks"),
     ) {
+        let sel_set: HashSet<_> = sel.iter().filter_map(js_prim).collect();
         for (bi, entry) in excl.iter().enumerate() {
             if let Some(block) = entry.as_object().and_then(|o| o.get("block"))
-                && sel.iter().any(|x| deep_equal(x, block))
+                && js_prim(block).is_some_and(|p| sel_set.contains(&p))
             {
                 s.err(format!(
                     ".excluded_blocks[{bi}].block: block is also selected"
@@ -681,13 +688,11 @@ fn collect_unit_errors(unit_val: &Value, index: usize) -> Vec<String> {
             }
         }
     }
-    if !str_of(unit, "prior_status").is_some_and(|v| PRIOR_STATUSES.split(' ').any(|x| x == v)) {
-        let q = safe_quote_opt(unit.get("prior_status"));
-        s.err(format!(".prior_status: invalid value {q}"));
-    }
-    if !str_of(unit, "status").is_some_and(|v| STATUSES.split(' ').any(|x| x == v)) {
-        let q = safe_quote_opt(unit.get("status"));
-        s.err(format!(".status: invalid value {q}"));
+    for (f, allow) in [("prior_status", PRIOR_STATUSES), ("status", STATUSES)] {
+        if !str_of(unit, f).is_some_and(|v| allow.split(' ').any(|x| x == v)) {
+            let q = safe_quote_opt(unit.get(f));
+            s.err(format!(".{f}: invalid value {q}"));
+        }
     }
     if !json_integer_f64(unit.get("wave")).is_some_and(|w| w >= 1.0) {
         s.err(".wave: expected a positive integer");
@@ -703,22 +708,19 @@ fn collect_unit_errors(unit_val: &Value, index: usize) -> Vec<String> {
 }
 
 pub fn validate_document(ledger: &Value) -> Vec<String> {
-    let mut e = ErrorList::default();
     let Some(units) = ledger.as_array() else {
-        e.push("$: expected a top-level array");
-        return e.into_vec();
+        return vec!["$: expected a top-level array".into()];
     };
     if units.len() > MAX_UNITS {
-        e.push(format!("$: exceeds {MAX_UNITS} coverage units"));
-        return e.into_vec();
+        return vec![format!("$: exceeds {MAX_UNITS} coverage units")];
     }
     let pre = preflight_document(ledger).into_vec();
     if !pre.is_empty() {
         return pre;
     }
-    let mut ids: HashMap<String, (usize, Option<SemanticTuple>)> = HashMap::new();
-    let mut semantics: HashMap<SemanticTuple, (String, usize)> = HashMap::new();
-    let mut prev_id: Option<String> = None;
+    let mut e = ErrorList::default();
+    let mut ids: HashMap<&str, (usize, Option<SemanticTuple>)> = HashMap::new();
+    let (mut semantics, mut prev_id) = (HashMap::new(), None);
     for (i, unit) in units.iter().enumerate() {
         if e.is_full() {
             break;
@@ -727,10 +729,10 @@ pub fn validate_document(ledger: &Value) -> Vec<String> {
         if e.is_full() {
             break;
         }
-        let Some((map, cid)) = unit
-            .as_object()
-            .and_then(|m| Some((m, str_of(m, "coverage_id")?)))
-        else {
+        let Some(map) = unit.as_object() else {
+            continue;
+        };
+        let Some(cid) = str_of(map, "coverage_id") else {
             continue;
         };
         let key = semantic_tuple(map);
@@ -742,28 +744,25 @@ pub fn validate_document(ledger: &Value) -> Vec<String> {
             };
             e.push(format!("$[{i}].coverage_id: {qual} at $[{pi}]"));
         } else {
-            ids.insert(cid.into(), (i, key.clone()));
+            ids.insert(cid, (i, key.clone()));
         }
         if let Some(tuple) = key {
-            if let Some((pid, pi)) = semantics.get(&tuple)
+            if let Some(&(pid, pi)) = semantics.get(&tuple)
                 && pid != cid
             {
                 let q = safe_quote_str(pid);
                 let msg = format!("semantic tuple already uses coverage ID {q} at $[{pi}]");
                 e.push(format!("$[{i}].canonical_refs: {msg}"));
             } else {
-                semantics.insert(tuple, (cid.into(), i));
+                semantics.insert(tuple, (cid, i));
             }
         }
-        if prev_id
-            .as_deref()
-            .is_some_and(|p| cmp_utf16(p, cid) == Ordering::Greater)
-        {
+        if prev_id.is_some_and(|p| cmp_utf16(p, cid) == Ordering::Greater) {
             e.push(format!(
                 "$[{i}].coverage_id: units must be sorted lexicographically"
             ));
         }
-        prev_id = Some(cid.into());
+        prev_id = Some(cid);
     }
     e.into_vec()
 }

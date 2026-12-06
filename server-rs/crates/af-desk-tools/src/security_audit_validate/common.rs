@@ -69,7 +69,9 @@ pub fn has_visible_prose(value: &str) -> bool {
 }
 
 fn is_trimmed(s: &str) -> bool {
-    let ws = |c: char| c == '\u{FEFF}' || CodePointSetData::new::<WhiteSpace>().contains(c);
+    let ws = |c: char| {
+        c != '\u{0085}' && (c == '\u{FEFF}' || CodePointSetData::new::<WhiteSpace>().contains(c))
+    };
     !s.chars().next().is_some_and(ws) && !s.chars().next_back().is_some_and(ws)
 }
 
@@ -105,16 +107,13 @@ pub fn safe_quote(value: &Value) -> String {
         }
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n
-            .as_i64()
-            .map(|i| i.to_string())
-            .or_else(|| n.as_u64().map(|u| u.to_string()))
-            .unwrap_or_else(|| match n.as_f64() {
-                Some(0.0) => "0".into(),
-                Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
-                Some(f) => f.to_string(),
-                None => n.to_string(),
-            }),
+        Value::Number(n) => match n.as_f64() {
+            Some(0.0) => "0".into(),
+            Some(f) if f.abs() >= 1e21 => format!("{f:e}").replace('e', "e+"),
+            Some(f) if f.abs() < 1e-6 => format!("{f:e}"),
+            Some(f) => f.to_string(),
+            None => "\"<number>\"".into(),
+        },
         Value::Array(_) => "\"<array>\"".into(),
         Value::Object(_) => "\"<object>\"".into(),
     };
@@ -234,33 +233,8 @@ pub fn is_owned_artifact_path(value: Option<&Value>, agent_id: Option<&Value>) -
 }
 
 pub fn json_integer_f64(value: Option<&Value>) -> Option<f64> {
-    let n = value.and_then(Value::as_number)?;
-    let int = n.is_i64()
-        || n.is_u64()
-        || n.as_f64()
-            .is_some_and(|f| f.is_finite() && f.fract() == 0.0);
-    int.then(|| n.as_f64()).flatten()
-}
-
-pub fn deep_equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
-            (Some(x), Some(y)) => x == y,
-            _ => a.as_u64().zip(b.as_u64()).map_or_else(
-                || a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y),
-                |(x, y)| x == y,
-            ),
-        },
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| deep_equal(x, y))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|rv| deep_equal(v, rv)))
-        }
-        _ => left == right,
-    }
+    let f = value.and_then(Value::as_number)?.as_f64()?;
+    (f.is_finite() && f.fract() == 0.0).then_some(f)
 }
 
 pub fn cmp_utf16(a: &str, b: &str) -> Ordering {
