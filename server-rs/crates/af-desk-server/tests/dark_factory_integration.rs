@@ -1334,3 +1334,93 @@ async fn factory_resume_route_clears_kill_switch_and_resume_required_items() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn vision_put_and_autonomy_enable_validate_vision_protected_paths_fail_closed() {
+    let root = unique_temp_dir("vision-protected-api");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-vision-prot-token-0123456789ab";
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Vision Prot API", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let vis_url = format!("/api/projects/{pid}/vision");
+    let auto_url = format!("/api/projects/{pid}/autonomy");
+    let enable_body = json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 20.0 } });
+    async fn put(port: u16, token: &str, url: &str, body: Value) -> (StatusCode, Value) {
+        http_req(port, token, Method::PUT, url, Some(body)).await
+    }
+    fn assert_err(res: (StatusCode, Value), status: StatusCode, code: &str) {
+        assert_eq!(
+            (res.0, res.1["error"]["code"].as_str()),
+            (status, Some(code))
+        );
+    }
+
+    let r = put(
+        port,
+        token,
+        &vis_url,
+        json!({ "vision": "# 수정 금지 경로\n- ../outside/**\n" }),
+    )
+    .await;
+    assert_err(r, StatusCode::BAD_REQUEST, "invalid_vision_protected_paths");
+    assert!(!repo.join(".agent-flow/VISION.md").exists());
+
+    fs::create_dir_all(repo.join(".agent-flow")).expect("mkdir .agent-flow");
+    fs::write(
+        repo.join(".agent-flow/VISION.md"),
+        "# Protected Paths\n- {auth,billing}/**\n",
+    )
+    .expect("seed");
+    let r = put(port, token, &auto_url, enable_body.clone()).await;
+    assert_err(r, StatusCode::BAD_REQUEST, "invalid_vision_protected_paths");
+
+    let valid =
+        "# 목표\n- 안전\n\n# 수정 금지 경로\n- auth/**\n\n# Protected Paths\n- `billing/**`\n";
+    assert_eq!(
+        put(port, token, &vis_url, json!({ "vision": valid }))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st, ok_auto) = put(port, token, &auto_url, enable_body).await;
+    assert_eq!(
+        (st, ok_auto["mode"].as_str()),
+        (StatusCode::OK, Some("software_factory"))
+    );
+
+    for empty_doc in ["", "   \n\t "] {
+        let r = put(port, token, &vis_url, json!({ "vision": empty_doc })).await;
+        assert_err(r, StatusCode::CONFLICT, "vision_required");
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join(".agent-flow/VISION.md")).expect("read"),
+        valid
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

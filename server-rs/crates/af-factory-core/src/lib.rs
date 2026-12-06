@@ -6,11 +6,14 @@ pub mod limits;
 pub mod metrics;
 pub mod plan;
 pub mod state;
+pub mod vision;
 
 pub use checks::{
-    CiCheckConclusion, CiCheckRun, CiSnapshot, classify_by_labels, counts_as_consecutive_failure,
-    evaluate_ci, evaluate_gates, is_issue_eligible_for_intake, is_protected_path,
-    is_transient_start_code, is_trusted_author, sort_queued_items,
+    CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, GatePolicy,
+    build_protected_path_policy, build_protected_path_policy_with_vision, check_protected_paths,
+    classify_by_labels, counts_as_consecutive_failure, evaluate_ci, evaluate_gates,
+    evaluate_gates_with_vision, is_issue_eligible_for_intake, is_protected_path,
+    is_protected_path_with_vision, is_transient_start_code, is_trusted_author, sort_queued_items,
 };
 pub use events::{
     BoardRunCheck, BoardRunObs, CiStatus, ItemEvent, Rejected, RunDesired, RunEndOutcome,
@@ -35,4 +38,10 @@ pub use plan::{
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,
     RejectedReason, StageData, Timestamp, TrustKind, VerifySubstage, WorkType,
+};
+pub use vision::{
+    MAX_PROTECTED_GLOB_LEN, MAX_PROTECTED_GLOB_SEGMENTS, MAX_PROTECTED_GLOB_WILDCARDS,
+    MAX_VISION_MARKDOWN_BYTES, MAX_VISION_PROTECTED_PATHS, VisionProtectedPathError,
+    is_protected_paths_heading, merge_protected_paths_into_limits, merge_vision_protected_paths,
+    parse_vision_protected_paths,
 };

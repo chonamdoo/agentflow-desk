@@ -12,11 +12,12 @@ use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::new_uuid;
 use af_desk_db::{DbError, DeskDb};
 use af_factory_core::{
-    AutonomyMode, Effect, FactoryLimits, HeldPreviousStage, HeldReason, InboxKind, ItemEvent,
-    ItemStage, ItemState, LocalDay, LoopPhase, LoopState, Observations, PauseReason, PrRef,
-    RunDesired, RunEndOutcome, StageData, StopReason, Timestamp, VerifySubstage, WaitingKind,
-    WorkType, admit_issue, classify_by_labels, is_issue_eligible_for_intake,
-    is_transient_start_code, is_trusted_author, plan as plan_factory_effects, sort_queued_items,
+    AutonomyMode, DiffIntegrity, Effect, FactoryLimits, GateReport, HeldPreviousStage, HeldReason,
+    InboxKind, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase, LoopState, Observations,
+    PauseReason, PrRef, RunDesired, RunEndOutcome, StageData, StopReason, Timestamp,
+    VerifySubstage, WaitingKind, WorkType, admit_issue, classify_by_labels,
+    is_issue_eligible_for_intake, is_transient_start_code, is_trusted_author,
+    plan as plan_factory_effects, sort_queued_items,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,10 @@ use crate::factory::ports::{
     AbortOutcome, AfPort, BoardCapacity, BoardRunObservation, BoardSnapshot, DoneSha, FactoryClock,
     GithubPort, InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture,
     PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome, StartRequest,
+};
+use crate::factory::vision::{
+    DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError, evaluate_project_diff_gates,
+    resolve_project_effective_limits,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
 use crate::routes_batch1::run_db;
@@ -1771,6 +1776,20 @@ impl FactorySupervisor {
             if matches!(
                 items[idx].state.data,
                 StageData::Verifying {
+                    substage: VerifySubstage::Gates,
+                    ..
+                }
+            ) {
+                if let Some(report) = self.process_verifying_gates(ctx, &mut items[idx]).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
+        for idx in 0..items.len() {
+            if matches!(
+                items[idx].state.data,
+                StageData::Verifying {
                     substage: VerifySubstage::Publish,
                     ..
                 }
@@ -1823,6 +1842,97 @@ impl FactorySupervisor {
         } else {
             StartCallResult::Continued
         })
+    }
+
+    async fn process_verifying_gates(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+    ) -> Result<Option<PassReport>, String> {
+        let StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            pr: Some(pr),
+            ..
+        } = &row.state.data
+        else {
+            return Ok(None);
+        };
+        let head_sha = pr.head_sha.clone();
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(Some(report));
+        }
+
+        let project_root = Path::new(&ctx.project.path);
+        let report = match resolve_project_effective_limits(
+            project_root,
+            &ctx.project.vision_path,
+            ctx.limits,
+        ) {
+            Err(err) => {
+                record_error(ctx.last_error, err.to_string());
+                fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+            }
+            Ok(resolved) if !(resolved.vision_exists && resolved.vision_non_empty) => {
+                record_error(
+                    ctx.last_error,
+                    VisionPolicyError::VisionRequired.to_string(),
+                );
+                fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+            }
+            Ok(_) => {
+                let base_branch = ctx
+                    .project
+                    .default_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("main");
+                let diff_text = match self
+                    .await_cancellable(
+                        ctx.entry,
+                        self.ports.af.diff(ctx.project_ref, base_branch, &head_sha),
+                    )
+                    .await?
+                {
+                    Ok(diff) => diff,
+                    Err(err) => {
+                        record_error(ctx.last_error, err.to_string());
+                        return Ok(None);
+                    }
+                };
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(Some(report));
+                }
+                match evaluate_project_diff_gates(&ProjectDiffGateInput {
+                    project_root,
+                    configured_vision_path: &ctx.project.vision_path,
+                    base_limits: ctx.limits,
+                    base_sha: base_branch,
+                    head_sha: &head_sha,
+                    diff_text: &diff_text,
+                    expected_paths: None,
+                    diff_truncated: false,
+                }) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        record_error(ctx.last_error, err.to_string());
+                        fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+                    }
+                }
+            }
+        };
+
+        let _ = self
+            .apply_row_event(
+                ctx,
+                row,
+                ItemEvent::GatesEvaluated {
+                    report,
+                    at: ctx.now,
+                },
+            )
+            .await?;
+        Ok(None)
     }
 
     async fn process_verifying_publish(
@@ -2432,6 +2542,24 @@ impl FactorySupervisor {
         .map_err(|err| err.to_string())?;
         sync_db_events_and_notify(&self.db, &self.realtime).await;
         Ok(())
+    }
+}
+
+fn fail_closed_vision_gate_report(configured_vision_path: &str, head_sha: String) -> GateReport {
+    let marker = configured_vision_path.trim();
+    let vision_marker = if marker.is_empty() {
+        DEFAULT_VISION_REL_PATH.to_string()
+    } else {
+        marker.to_string()
+    };
+    GateReport {
+        passed: false,
+        head_sha,
+        reviewable_lines: 0,
+        reviewable_files: 0,
+        protected_paths: vec![vision_marker],
+        diff_integrity: DiffIntegrity::Complete,
+        failure_reason: Some(HeldReason::ProtectedPath),
     }
 }
 
