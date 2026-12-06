@@ -29,24 +29,33 @@ struct PortPolicy {
 
 impl PortPolicy {
     fn is_protected(&self, port: u16) -> bool {
-        if port == 0 {
-            return false;
-        }
-        if port == self.proxy_port || port == self.debugging_port.load(Ordering::Relaxed) {
+        if port == 0
+            || port == self.proxy_port
+            || port == self.debugging_port.load(Ordering::Relaxed)
+        {
             return true;
         }
         self.protected_ports
             .read()
             .map(|guard| guard.contains(&port))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 }
 
-pub(super) fn insert_protected_port(ports: &RwLock<BTreeSet<u16>>, port: u16) {
-    if port != 0
-        && let Ok(mut guard) = ports.write()
-    {
-        guard.insert(port);
+pub(super) fn insert_protected_port(ports: &RwLock<BTreeSet<u16>>, port: u16) -> bool {
+    if port == 0 {
+        return true;
+    }
+    match ports.write() {
+        Ok(mut guard) => {
+            guard.insert(port);
+            true
+        }
+        Err(mut poisoned) => {
+            eprintln!("qa_browser: protected_ports lock poisoned; preserving fail-closed state");
+            poisoned.get_mut().insert(port);
+            false
+        }
     }
 }
 
@@ -218,6 +227,22 @@ mod tests {
         (stream, reply[1])
     }
 
+    async fn request_ipv6(proxy: &BrowserNetwork, ip: [u8; 16], port: u16) -> (TcpStream, u8) {
+        let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let mut req = Vec::with_capacity(22);
+        req.extend_from_slice(&[5, 1, 0, 4]);
+        req.extend_from_slice(&ip);
+        req.extend_from_slice(&port.to_be_bytes());
+        stream.write_all(&req).await.unwrap();
+        let mut reply = [0; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        (stream, reply[1])
+    }
+
     async fn request_domain(proxy: &BrowserNetwork, host: &str, port: u16) -> (TcpStream, u8) {
         let mut stream = TcpStream::connect(proxy.address).await.unwrap();
         stream.write_all(&[5, 1, 0]).await.unwrap();
@@ -281,7 +306,30 @@ mod tests {
         proxy.block_debugging_port(debug_port);
 
         assert!(!shared_ports.read().unwrap().contains(&0));
+        assert_eq!(request(&proxy, [127, 0, 0, 1], 0).await.1, 2);
+        assert_eq!(
+            request_ipv6(&proxy, Ipv6Addr::LOCALHOST.octets(), 0)
+                .await
+                .1,
+            2
+        );
         assert_eq!(request(&proxy, [127, 0, 0, 1], main_port).await.1, 2);
+        assert_eq!(
+            request_ipv6(&proxy, Ipv6Addr::LOCALHOST.octets(), main_port)
+                .await
+                .1,
+            2
+        );
+        assert_eq!(
+            request_ipv6(
+                &proxy,
+                Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets(),
+                main_port
+            )
+            .await
+            .1,
+            2
+        );
         assert_eq!(request_domain(&proxy, "localhost", main_port).await.1, 2);
         assert_eq!(request(&proxy, [127, 0, 0, 1], debug_port).await.1, 2);
         assert_eq!(
@@ -299,11 +347,27 @@ mod tests {
         ssh_stream.read_exact(&mut pre_buf).await.unwrap();
         assert_eq!(&pre_buf, b"pre");
 
-        insert_protected_port(&shared_ports, 0);
-        insert_protected_port(&shared_ports, ssh_port);
+        assert!(insert_protected_port(&shared_ports, 0));
+        assert!(insert_protected_port(&shared_ports, ssh_port));
         assert!(!shared_ports.read().unwrap().contains(&0));
 
         assert_eq!(request(&proxy, [127, 0, 0, 1], ssh_port).await.1, 2);
+        assert_eq!(
+            request_ipv6(&proxy, Ipv6Addr::LOCALHOST.octets(), ssh_port)
+                .await
+                .1,
+            2
+        );
+        assert_eq!(
+            request_ipv6(
+                &proxy,
+                Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets(),
+                ssh_port
+            )
+            .await
+            .1,
+            2
+        );
         assert_eq!(request_domain(&proxy, "localhost", ssh_port).await.1, 2);
         assert_eq!(request(&proxy, [127, 0, 0, 1], main_port).await.1, 2);
 
@@ -314,5 +378,42 @@ mod tests {
         let mut dev_buf = [0; 3];
         dev_stream.read_exact(&mut dev_buf).await.unwrap();
         assert_eq!(&dev_buf, b"dev");
+    }
+
+    #[tokio::test]
+    async fn proxy_fails_closed_when_protected_ports_lock_is_poisoned() {
+        let dev_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dev_port = dev_listener.local_addr().unwrap().port();
+        let shared_ports = Arc::new(RwLock::new(BTreeSet::new()));
+        let proxy = BrowserNetwork::bind_with_protected_ports(Arc::clone(&shared_ports))
+            .await
+            .unwrap();
+
+        let poison_target = Arc::clone(&shared_ports);
+        let handle = std::thread::spawn(move || {
+            let _guard = poison_target.write().unwrap();
+            panic!("poison protected_ports lock");
+        });
+        assert!(handle.join().is_err());
+        assert!(shared_ports.is_poisoned());
+        assert!(!insert_protected_port(&shared_ports, dev_port));
+
+        assert_eq!(request(&proxy, [127, 0, 0, 1], dev_port).await.1, 2);
+        assert_eq!(
+            request_ipv6(&proxy, Ipv6Addr::LOCALHOST.octets(), dev_port)
+                .await
+                .1,
+            2
+        );
+        assert_eq!(
+            request_ipv6(
+                &proxy,
+                Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets(),
+                dev_port
+            )
+            .await
+            .1,
+            2
+        );
     }
 }

@@ -689,6 +689,9 @@ impl ServerState {
         let attach_port = state.config.effective_attach_port();
         let listener = TcpListener::bind(("127.0.0.1", attach_port)).await?;
         let bound_port = listener.local_addr()?.port();
+        if let Some(manager) = &state.qa_browser {
+            manager.protect_port(bound_port);
+        }
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(serve_ingress_listener(
             listener,
@@ -702,9 +705,6 @@ impl ServerState {
         state
             .ssh_attach
             .set_listener_handle(bound_port, stop_tx, task);
-        if let Some(manager) = &state.qa_browser {
-            manager.protect_port(bound_port);
-        }
         Ok(())
     }
 
