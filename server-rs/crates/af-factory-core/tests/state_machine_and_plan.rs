@@ -165,6 +165,51 @@ fn happy_path_reaches_ready_and_merged() {
             item_id: "item-1".to_string(),
         }]
     );
+
+    let mut item_verifying_gates = admit_issue(
+        "item-v",
+        sample_issue(11, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-v".to_string()),
+    )
+    .expect("intake verifying");
+    item_verifying_gates = next(&item_verifying_gates, ItemEvent::StartInitiated).expect("init");
+    item_verifying_gates = next(
+        &item_verifying_gates,
+        ItemEvent::StartAccepted {
+            run: "run-v".to_string(),
+        },
+    )
+    .expect("accepted");
+    item_verifying_gates = next(
+        &item_verifying_gates,
+        ItemEvent::RunDone {
+            sha: "sha-v".to_string(),
+        },
+    )
+    .expect("done");
+    item_verifying_gates = next(
+        &item_verifying_gates,
+        ItemEvent::Published {
+            pr: PrRef {
+                number: 77,
+                url: "https://github.com/acme/demo/pull/77".to_string(),
+                head_sha: "sha-v".to_string(),
+            },
+        },
+    )
+    .expect("published");
+    let merged_from_gates = next(
+        &item_verifying_gates,
+        ItemEvent::MergedObserved {
+            sha: "merge-v".to_string(),
+            watch_main_ci: false,
+            at: 3100,
+        },
+    )
+    .expect("merged from verifying gates");
+    assert_eq!(merged_from_gates.stage(), ItemStage::Merged);
 }
 
 #[test]

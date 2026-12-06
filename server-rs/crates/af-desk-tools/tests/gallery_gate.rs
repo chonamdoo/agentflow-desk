@@ -419,6 +419,7 @@ impl GateSandbox {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GALLERY_CACHE_DIR")
             .env("AF_GALLERY_STUB_BIN", &self.desk_gpui_stub)
             .env("AF_GALLERY_REAL_UNAME", &self.real_uname)
             .env("AF_GALLERY_WRITE_MODE", opts.write_mode)

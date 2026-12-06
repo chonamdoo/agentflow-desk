@@ -19,6 +19,8 @@ import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EstopState
@@ -58,7 +60,9 @@ import com.agentflow.mobile.core.model.CreateOncallReproPlanDraft
 import com.agentflow.mobile.core.model.HillClimbRunsReport
 import com.agentflow.mobile.core.model.OncallReproPlan
 import com.agentflow.mobile.core.model.OncallReproRunsReport
+import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -456,4 +460,13 @@ interface HealthStudioRepository {
     suspend fun fetchOncallReproRuns(limit: Int = 50): Result<OncallReproRunsReport>
     suspend fun createOncallReproPlan(draft: CreateOncallReproPlanDraft): Result<OncallReproPlan>
     suspend fun fetchHillClimbRuns(limit: Int = 50): Result<HillClimbRunsReport>
+}
+
+interface AccountFailoverRepository {
+    suspend fun load(): Result<AccountFailoverSnapshot>
+    suspend fun patchPolicy(
+        provider: AccountFailoverProvider,
+        autoSwitchOnLimit: Boolean? = null,
+        backupAccountIds: List<String>? = null,
+    ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>>
 }

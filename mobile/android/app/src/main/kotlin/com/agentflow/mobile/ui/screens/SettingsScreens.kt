@@ -51,6 +51,8 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.HostProfile
@@ -92,6 +94,12 @@ fun SettingsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     connectorsState: ConnectorsUiState = ConnectorsUiState(),
+    accountFailoverState: () -> AccountFailoverUiState = { AccountFailoverUiState() },
+    onLoadAccountFailover: () -> Unit = {},
+    onToggleAccountFailover: (AccountFailoverProvider, Boolean) -> Unit = { _, _ -> },
+    onMoveBackupAccount: (AccountFailoverProvider, String, Int) -> Unit = { _, _, _ -> },
+    onAddBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
+    onRemoveBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -188,6 +196,16 @@ fun SettingsScreen(
             }
         }
         if (host != null) {
+            item(key = "account-failover-panel", contentType = "account-failover-panel") {
+                AccountFailoverSectionPanel(
+                    stateProvider = accountFailoverState,
+                    onRetryLoad = onLoadAccountFailover,
+                    onToggleAutoSwitch = onToggleAccountFailover,
+                    onMoveBackup = onMoveBackupAccount,
+                    onAddBackup = onAddBackupAccount,
+                    onRemoveBackup = onRemoveBackupAccount,
+                )
+            }
             item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
             item { SectionLabel("연결 상태") }
             item {

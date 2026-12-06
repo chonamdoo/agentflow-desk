@@ -893,7 +893,7 @@ fn handle_merged_observed(
     let merge_sha = require_non_empty(sha, "sha")?;
     match &state.data {
         StageData::Ready { .. } => {}
-        StageData::Held { .. } => {
+        StageData::Verifying { .. } | StageData::Held { .. } => {
             if state.attached_pr().is_none() {
                 return Err(Rejected::NoPrAttached);
             }

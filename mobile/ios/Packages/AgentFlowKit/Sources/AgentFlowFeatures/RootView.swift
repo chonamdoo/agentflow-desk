@@ -128,8 +128,8 @@ public struct RootView: View {
         }
         .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if hasTopShellBanner {
-                VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if hasTopShellBanner {
                     if stores.connection.state.requiresRepair {
                         HStack(spacing: AgentFlowSpace.u2) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -154,6 +154,9 @@ public struct RootView: View {
                         onResume: { stores.hostMode.send(.resume) },
                         onOpenDetail: { router.push(.hostModeResume) }
                     )
+                }
+                AccountFailoverToastHost(store: stores.accountFailover) {
+                    router.push(.settings)
                 }
             }
         }
@@ -199,10 +202,22 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.orchestrator.send(.resetForConnectionChange)
             stores.healthStudio.send(.resetForConnectionChange)
+            stores.accountFailover.send(.resetForConnectionChange)
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
             }
         }
+        .task(id: stores.connection.state.activeProfile?.id) {
+            guard stores.connection.state.activeProfile != nil else { return }
+            for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
+                stores.accountFailover.send(.receivedRealtime(event))
+            }
+        }
+        .background(
+            AccountFailoverLimitSheetHost(store: stores.accountFailover) {
+                router.push(.settings)
+            }
+        )
         .task(id: scenePhase == .active && stores.shouldPoll) {
             guard scenePhase == .active, stores.shouldPoll else { return }
             while !Task.isCancelled {
@@ -515,9 +530,8 @@ public struct RootView: View {
         case .settings:
             SettingsView(
                 connection: stores.connection,
-                mcpInstalls: stores.bots.state.mcpInstalls,
-                connectors: stores.bots.state.connectors,
-                connectorsError: stores.bots.state.connectorsError,
+                bots: stores.bots,
+                accountFailover: stores.accountFailover,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
                 onOpenUsage: { router.push(.usage) },

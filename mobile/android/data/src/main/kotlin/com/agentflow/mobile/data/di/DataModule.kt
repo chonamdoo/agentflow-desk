@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.di
 
+import com.agentflow.mobile.data.repository.AccountFailoverRepositoryImpl
 import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
 import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
@@ -27,6 +28,7 @@ import com.agentflow.mobile.data.repository.HostModeRepositoryImpl
 import com.agentflow.mobile.data.repository.QaRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
+import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
@@ -183,4 +185,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindHealthStudioRepository(impl: HealthStudioRepositoryImpl): HealthStudioRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindAccountFailoverRepository(impl: AccountFailoverRepositoryImpl): AccountFailoverRepository
 }

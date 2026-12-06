@@ -215,6 +215,45 @@ public enum DeskRealtimeFrameParser {
         return output
     }
 
+    public static func parseAccountFailoverEvents(from data: Data) -> [DeskFailoverRealtimeEvent] {
+        let decoder = JSONDecoder()
+        let envelopes: [WsEventEnvelope]
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data), let events = frame.events {
+            envelopes = events
+        } else if let single = try? decoder.decode(WsEventEnvelope.self, from: data) {
+            envelopes = [single]
+        } else {
+            return []
+        }
+        return envelopes.compactMap { envelope in
+            guard let obj = envelope.payload?.objectValue else { return nil }
+            switch envelope.type {
+            case "provider.failover":
+                let fromObj = obj["from"]?.objectValue, toObj = obj["to"]?.objectValue
+                return .failover(ProviderFailoverNotification(
+                    scope: obj["scope"]?.stringValue ?? "", reason: obj["reason"]?.stringValue ?? "",
+                    fromProvider: fromObj?["provider"]?.stringValue ?? "",
+                    fromAccountLabel: fromObj?["accountLabel"]?.stringValue ?? fromObj?["accountId"]?.stringValue,
+                    toProvider: toObj?["provider"]?.stringValue,
+                    toAccountLabel: toObj?["accountLabel"]?.stringValue ?? toObj?["accountId"]?.stringValue,
+                    resetsAt: obj["resetsAt"]?.stringValue, targetId: obj["targetId"]?.stringValue ?? "",
+                    projectId: obj["projectId"]?.stringValue, title: obj["title"]?.stringValue, body: obj["body"]?.stringValue
+                ))
+            case "provider.limit_reached":
+                return .limitReached(ProviderLimitReachedNotice(
+                    sessionId: obj["sessionId"]?.stringValue ?? "", projectId: obj["projectId"]?.stringValue,
+                    provider: obj["provider"]?.stringValue ?? "", model: obj["model"]?.stringValue,
+                    accountId: obj["accountId"]?.stringValue, accountLabel: obj["accountLabel"]?.stringValue,
+                    resetsAt: obj["resetsAt"]?.stringValue, allBackupsLimited: obj["allBackupsLimited"]?.boolValue ?? false,
+                    recommendedBackupAccountId: obj["recommendedBackupAccountId"]?.stringValue,
+                    recommendedBackupAccountLabel: obj["recommendedBackupAccountLabel"]?.stringValue,
+                    message: obj["message"]?.stringValue ?? "", lastPrompt: obj["lastPrompt"]?.stringValue
+                ))
+            default: return nil
+            }
+        }
+    }
+
     private static func decodeAgUiEnvelope(
         _ envelope: WsEventEnvelope,
         decoder: JSONDecoder
@@ -481,6 +520,12 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             }
         ) { data in
             DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId)
+        }
+    }
+
+    public func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
+        streamWebSocketFrames { data in
+            DeskRealtimeFrameParser.parseAccountFailoverEvents(from: data)
         }
     }
 

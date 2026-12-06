@@ -116,6 +116,168 @@ screens! {
         frame: Center,
         required: [Empty, Typical, Dense, LongText, Blocked],
     },
+    ConnectionsOverview => {
+        key: "connections.overview",
+        entries: fixtures::connections_overview::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked],
+    },
+    ChannelsOps => {
+        key: "channels.ops",
+        entries: fixtures::channels_ops::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText],
+    },
+    AddAccountModal => {
+        key: "modal.add-account",
+        entries: fixtures::add_account_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Blocked, LongText],
+    },
+    FailoverToast => {
+        key: "overlay.failover-toast",
+        entries: fixtures::failover_toast::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, LongText],
+    },
+    BannersShowcase => {
+        key: "banners.showcase",
+        entries: fixtures::banners_showcase::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, Busy, LongText],
+    },
+    FactoryStop => {
+        key: "component.factory-stop",
+        entries: fixtures::factory_stop::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Busy, Blocked],
+    },
+    SelfImprovement => {
+        key: "component.self-improvement",
+        entries: fixtures::self_improvement::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    BotAvatars => {
+        key: "component.bot-avatars",
+        entries: fixtures::bot_avatars::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense],
+    },
+    IconsCatalog => {
+        key: "component.icons",
+        entries: fixtures::icons::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense],
+    },
+    McpMarketplace => {
+        key: "mcp.marketplace",
+        entries: fixtures::mcp_marketplace::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    McpInstallModal => {
+        key: "modal.mcp-install",
+        entries: fixtures::mcp_install_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    AddProjectModal => {
+        key: "modal.add-project",
+        entries: fixtures::add_project_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
+    ConnectWizardModal => {
+        key: "modal.connect-wizard",
+        entries: fixtures::connect_wizard_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Busy, Blocked, LongText],
+    },
+    GlobalSearchModal => {
+        key: "modal.global-search",
+        entries: fixtures::global_search_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Busy, Blocked, LongText],
+    },
+    RoutineModal => {
+        key: "modal.routine",
+        entries: fixtures::routine_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    SetupView => {
+        key: "setup.onboarding",
+        entries: fixtures::setup_view::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
+    MobilePairingView => {
+        key: "modal.mobile-pairing",
+        entries: fixtures::mobile_pairing_view::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
+    ProviderAccountsView => {
+        key: "settings.provider-accounts",
+        entries: fixtures::provider_accounts_view::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    AfStartModal => {
+        key: "modal.af-start",
+        entries: fixtures::af_start_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    AfWorkflowModal => {
+        key: "modal.af-workflow",
+        entries: fixtures::af_workflow_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    WorkflowModal => {
+        key: "modal.workflow",
+        entries: fixtures::workflow_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    WorkflowProgress => {
+        key: "workflow.progress",
+        entries: fixtures::workflow_progress::ENTRIES,
+        frame: Center,
+        required: [Typical, Busy, Blocked, LongText],
+    },
+    AgentConfig => {
+        key: "agent.config",
+        entries: fixtures::agent_config_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    ModelPicker => {
+        key: "component.model-picker",
+        entries: fixtures::model_picker::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    SelectableText => {
+        key: "component.selectable-text",
+        entries: fixtures::selectable_text::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, LongText],
+    },
+    TurnDiff => {
+        key: "thread.turn-diff",
+        entries: fixtures::turn_diff::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    BotImportViews => {
+        key: "modal.bot-import",
+        entries: fixtures::bot_import_views::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,12 +448,12 @@ macro_rules! navigation_table {
 
 navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Home => [],
-    Setup => [],
+    Setup => [SetupView],
     WorkspaceEmpty => [],
     Project => [ProjectHeader],
     Confirm => [],
     Bots => [BotsChat, DecisionCardRoom, DecisionCardChoice],
-    Connections => [],
+    Connections => [ConnectionsOverview],
     Schedule => [],
     HealthStudio => [HealthStudio],
     Reports => [],
@@ -299,7 +461,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     FactoryIncidents => [FactoryAutonomy],
     StudiosThink => [],
     Settings => [SettingsGeneral],
-    AgentConfig => [],
+    AgentConfig => [AgentConfig],
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {

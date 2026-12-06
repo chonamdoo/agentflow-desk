@@ -845,6 +845,19 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         push_env(&mut out, "env:CiObserved(red) -> held(ci_red)", red);
     }
 
+    if matches!(stage, ST_VERIFYING_GATES | ST_VERIFYING_CI) && pr == PR_OPEN {
+        let mut merged = *s;
+        merged[I_STAGE] = ST_MERGED;
+        merged[I_PR] = PR_MERGED;
+        merged[I_MERGED_OBS] = 1;
+        merged[I_AUTO_MERGE] = 0;
+        push_env(
+            &mut out,
+            "env:verifying 중 MergedObserved -> merged",
+            merged,
+        );
+    }
+
     if stage == ST_READY {
         if pr_head == 1 {
             let mut moved = *s;

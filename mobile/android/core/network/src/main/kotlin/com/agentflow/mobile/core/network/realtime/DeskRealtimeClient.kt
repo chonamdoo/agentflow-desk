@@ -276,6 +276,43 @@ object DeskRealtimeEventParser {
                 )
             }
 
+            "provider.failover" -> {
+                val fromObj = payload["from"] as? JsonObject
+                val toObj = payload["to"] as? JsonObject
+                DeskRealtimeEvent.ProviderFailover(
+                    scope = payload.optionalString("scope").orEmpty(),
+                    reason = payload.optionalString("reason").orEmpty(),
+                    fromProvider = fromObj?.optionalString("provider").orEmpty(),
+                    fromAccountLabel = fromObj?.optionalString("accountLabel")
+                        ?: fromObj?.optionalString("accountId"),
+                    toProvider = toObj?.optionalString("provider"),
+                    toAccountLabel = toObj?.optionalString("accountLabel")
+                        ?: toObj?.optionalString("accountId"),
+                    resetsAt = payload.optionalString("resetsAt"),
+                    targetId = payload.optionalString("targetId").orEmpty(),
+                    projectId = payload.optionalString("projectId"),
+                    title = payload.optionalString("title"),
+                    body = payload.optionalString("body"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "provider.limit_reached" -> DeskRealtimeEvent.ProviderLimitReached(
+                sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty(),
+                projectId = payload.optionalString("projectId"),
+                provider = payload.optionalString("provider").orEmpty(),
+                model = payload.optionalString("model"),
+                accountId = payload.optionalString("accountId"),
+                accountLabel = payload.optionalString("accountLabel"),
+                resetsAt = payload.optionalString("resetsAt"),
+                allBackupsLimited = payload.optionalBoolean("allBackupsLimited") ?: false,
+                recommendedBackupAccountId = payload.optionalString("recommendedBackupAccountId"),
+                recommendedBackupAccountLabel = payload.optionalString("recommendedBackupAccountLabel"),
+                message = payload.optionalString("message").orEmpty(),
+                lastPrompt = payload.optionalString("lastPrompt"),
+                timestampEpochMs = timestampMs,
+            )
+
             else -> null
         }
     }

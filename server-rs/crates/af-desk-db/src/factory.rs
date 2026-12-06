@@ -1,11 +1,13 @@
-use af_factory_core::{ItemEvent, ItemState, StageData, next as next_factory_item_state};
+use af_factory_core::{
+    InboxKind, ItemEvent, ItemState, StageData, next as next_factory_item_state,
+};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::ProjectRecord;
-use crate::read::get_project_on_conn;
+use crate::models::{InboxItemRecord, ProjectRecord};
+use crate::read::{get_inbox_item_on_conn, get_project_on_conn};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
 /// Migrates legacy session-permission values stored in `projects.autonomy_mode` into `projects.autonomy` and resets `autonomy_mode` to `'assisted'`.
@@ -172,6 +174,34 @@ fn serialize_factory_item_state(state: &ItemState) -> Result<String, DbError> {
         );
     }
     Ok(serde_json::to_string(&val)?)
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryReviewGateReportInput<'a> {
+    pub project_id: &'a str,
+    pub item_id: &'a str,
+    pub run_id: &'a str,
+    pub head_sha: &'a str,
+    pub manifest_sha256: &'a str,
+    pub report_json: &'a Value,
+    pub mode: &'a str,
+    pub created_at: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryInboxNoticeInput<'a> {
+    pub project_id: &'a str,
+    pub item_id: &'a str,
+    pub core_kind: &'a InboxKind,
+    pub wire_kind: &'a str,
+    pub priority: &'a str,
+    pub title: &'a str,
+    pub body: Option<&'a str>,
+    pub pr: Option<&'a Value>,
+}
+
+fn factory_inbox_row_id(project_id: &str, item_id: &str) -> String {
+    format!("factory:{project_id}:{item_id}")
 }
 
 fn append_factory_item_event_on_conn(
@@ -1019,6 +1049,261 @@ impl DeskDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
+        })
+    }
+
+    pub fn upsert_factory_review_gate_report(
+        &self,
+        input: &FactoryReviewGateReportInput<'_>,
+    ) -> Result<i64, DbError> {
+        let pid = input.project_id.to_string();
+        let iid = input.item_id.to_string();
+        let rid = input.run_id.to_string();
+        let head = input.head_sha.to_string();
+        let manifest_sha = input.manifest_sha256.to_string();
+        let encoded_report = serde_json::to_string(input.report_json)?;
+        let mode = input.mode.to_string();
+        let created_at = input.created_at.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing_round: Option<i64> = tx
+                    .query_row(
+                        "SELECT round FROM factory_review_gate_reports \
+                         WHERE project_id = ?1 AND item_id = ?2 AND run_id = ?3 AND head_sha = ?4 \
+                         ORDER BY round DESC LIMIT 1",
+                        params![pid, iid, rid, head],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(round) = existing_round {
+                    tx.execute(
+                        "UPDATE factory_review_gate_reports \
+                         SET manifest_sha256 = ?6, report = ?7, mode = ?8, created_at = ?9 \
+                         WHERE project_id = ?1 AND item_id = ?2 AND run_id = ?3 AND head_sha = ?4 AND round = ?5",
+                        params![pid, iid, rid, head, round, manifest_sha, encoded_report, mode, created_at],
+                    )?;
+                    return Ok(round);
+                }
+                let next_round: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(round), 0) + 1 FROM factory_review_gate_reports \
+                     WHERE project_id = ?1 AND item_id = ?2 AND run_id = ?3",
+                    params![pid, iid, rid],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO factory_review_gate_reports \
+                     (project_id, item_id, run_id, head_sha, round, manifest_sha256, report, mode, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![pid, iid, rid, head, next_round, manifest_sha, encoded_report, mode, created_at],
+                )?;
+                Ok(next_round)
+            })
+        })
+    }
+
+    pub fn list_factory_review_gate_reports(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<Value>, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, head_sha, round, manifest_sha256, report, mode, created_at \
+                 FROM factory_review_gate_reports \
+                 WHERE project_id = ?1 AND item_id = ?2 ORDER BY round ASC, created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![pid, iid], |r| {
+                    let raw: String = r.get(4)?;
+                    let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+                    Ok(json!({
+                        "runId": r.get::<_, String>(0)?,
+                        "headSha": r.get::<_, String>(1)?,
+                        "round": r.get::<_, i64>(2)?,
+                        "manifestSha256": r.get::<_, String>(3)?,
+                        "report": parsed,
+                        "mode": r.get::<_, String>(5)?,
+                        "createdAt": r.get::<_, String>(6)?,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn raise_factory_inbox_notice(
+        &self,
+        input: &FactoryInboxNoticeInput<'_>,
+    ) -> Result<InboxItemRecord, DbError> {
+        let id = factory_inbox_row_id(input.project_id, input.item_id);
+        let pid = input.project_id.to_string();
+        let iid = input.item_id.to_string();
+        let wire_kind = input.wire_kind.to_string();
+        let priority = input.priority.to_string();
+        let title = input.title.to_string();
+        let body = input.body.map(ToString::to_string);
+        let resolution_json =
+            serde_json::to_string(&json!({ "factoryInboxKind": input.core_kind }))?;
+        let pr_json = input.pr.map(serde_json::to_string).transpose()?;
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                type ExistingInboxTuple = (
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                );
+                let existing: Option<ExistingInboxTuple> = tx
+                    .query_row(
+                        "SELECT status, kind, priority, title, body, issue, pr, resolution \
+                         FROM inbox_items WHERE id = ?1 LIMIT 1",
+                        [&id],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some((st, k, prio, cur_title, cur_body, cur_issue, cur_pr, cur_resolution)) =
+                    existing
+                {
+                    if st == "open"
+                        && k == wire_kind
+                        && prio == priority
+                        && cur_title == title
+                        && cur_body == body
+                        && cur_issue.is_none()
+                        && cur_pr == pr_json
+                        && cur_resolution.as_deref() == Some(resolution_json.as_str())
+                    {
+                        return get_inbox_item_on_conn(tx, &id);
+                    }
+                    tx.execute(
+                        "UPDATE inbox_items \
+                         SET kind = ?2, status = 'open', priority = ?3, notify = 'needs_you', \
+                             title = ?4, body = ?5, project_id = ?6, item_id = ?7, \
+                             issue = NULL, pr = ?8, resolution = ?9, \
+                             attempts = CASE WHEN status = 'open' THEN attempts ELSE attempts + 1 END, \
+                             resolved_at = NULL, updated_at = ?10 \
+                         WHERE id = ?1",
+                        params![
+                            id,
+                            wire_kind,
+                            priority,
+                            title,
+                            body,
+                            pid,
+                            iid,
+                            pr_json,
+                            resolution_json,
+                            now
+                        ],
+                    )?;
+                    let item = get_inbox_item_on_conn(tx, &id)?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "inbox.updated",
+                        &json!({ "id": id, "status": "open", "item": item }),
+                    )?;
+                    return Ok(item);
+                }
+                tx.execute(
+                    "INSERT INTO inbox_items ( \
+                        id, kind, status, priority, notify, title, body, project_id, item_id, \
+                        issue, pr, resolution, attempts, created_at, updated_at, resolved_at \
+                     ) VALUES (?1, ?2, 'open', ?3, 'needs_you', ?4, ?5, ?6, ?7, NULL, ?8, ?9, 1, ?10, ?10, NULL)",
+                    params![
+                        id,
+                        wire_kind,
+                        priority,
+                        title,
+                        body,
+                        pid,
+                        iid,
+                        pr_json,
+                        resolution_json,
+                        now
+                    ],
+                )?;
+                let item = get_inbox_item_on_conn(tx, &id)?;
+                append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+                Ok(item)
+            })
+        })
+    }
+
+    pub fn resolve_factory_inbox_notice(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<bool, DbError> {
+        let id = factory_inbox_row_id(project_id, item_id);
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let resolved_res = json!({ "by": "factory", "note": "resolved" }).to_string();
+                let changed = tx.execute(
+                    "UPDATE inbox_items SET status = 'resolved', resolved_at = ?2, resolution = ?3, updated_at = ?2 \
+                     WHERE id = ?1 AND status = 'open'",
+                    params![id, now, resolved_res],
+                )?;
+                if changed == 0 {
+                    return Ok(false);
+                }
+                let item = get_inbox_item_on_conn(tx, &id).ok();
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "inbox.updated",
+                    &json!({ "id": id, "status": "resolved", "item": item }),
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn get_open_factory_inbox_kind(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Option<InboxKind>, DbError> {
+        let id = factory_inbox_row_id(project_id, item_id);
+        self.with_conn(|conn| {
+            let row: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT kind, resolution FROM inbox_items WHERE id = ?1 AND status = 'open' LIMIT 1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((wire_kind, raw_resolution)) = row else {
+                return Ok(None);
+            };
+            if let Some(parsed) = raw_resolution
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|val| val.get("factoryInboxKind").cloned())
+                .and_then(|kind_val| serde_json::from_value::<InboxKind>(kind_val).ok())
+            {
+                return Ok(Some(parsed));
+            }
+            Ok((wire_kind == "pr_review").then_some(InboxKind::ReadyToMerge))
         })
     }
 
@@ -2135,6 +2420,163 @@ mod tests {
                 .expect("loop row present")
                 .state,
             "paused"
+        );
+    }
+
+    #[test]
+    fn factory_review_gate_report_and_inbox_notice_round_trip() {
+        use af_factory_core::{HeldReason, InboxKind, IssueRef, WorkType, admit_issue};
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Gate Inbox", "path": "/tmp/gate-inbox" }))
+            .expect("create project");
+        let item = admit_issue(
+            "item-s7-db",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 7,
+                title: "Verify gates".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: 1_764_892_800,
+            },
+            true,
+            WorkType::Bug,
+            Some("req-s7".to_string()),
+        )
+        .expect("admit");
+        db.insert_factory_item_from_issue(
+            &proj.id,
+            &item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-s7".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert item");
+
+        let manifest_v1 =
+            json!({ "schema": "af-review-manifest/1", "head_sha": "aaa", "ok": false });
+        let id1 = db
+            .upsert_factory_review_gate_report(&FactoryReviewGateReportInput {
+                project_id: &proj.id,
+                item_id: &item.id,
+                run_id: "run-1",
+                head_sha: "aaa",
+                manifest_sha256: "deadbeef1",
+                report_json: &manifest_v1,
+                mode: "enforce",
+                created_at: "2025-12-05T00:01:00Z",
+            })
+            .expect("upsert 1");
+        let manifest_v1b =
+            json!({ "schema": "af-review-manifest/1", "head_sha": "aaa", "ok": true });
+        let id1b = db
+            .upsert_factory_review_gate_report(&FactoryReviewGateReportInput {
+                project_id: &proj.id,
+                item_id: &item.id,
+                run_id: "run-1",
+                head_sha: "aaa",
+                manifest_sha256: "deadbeef2",
+                report_json: &manifest_v1b,
+                mode: "enforce",
+                created_at: "2025-12-05T00:02:00Z",
+            })
+            .expect("upsert 1b");
+        assert_eq!(id1, id1b);
+
+        let reports = db
+            .list_factory_review_gate_reports(&proj.id, &item.id)
+            .expect("list reports");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["manifestSha256"], "deadbeef2");
+        assert_eq!(reports[0]["report"]["ok"], true);
+
+        let raised = db
+            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
+                project_id: &proj.id,
+                item_id: &item.id,
+                core_kind: &InboxKind::ReadyToMerge,
+                wire_kind: "pr_review",
+                priority: "normal",
+                title: "병합 대기: #7 Verify gates",
+                body: Some("PR #12"),
+                pr: None,
+            })
+            .expect("raise ready");
+        assert_eq!(raised.status, "open");
+        assert_eq!(raised.kind, "pr_review");
+        assert_eq!(raised.notify, "needs_you");
+        assert_eq!(raised.issue, None);
+        assert_eq!(
+            raised
+                .resolution
+                .as_ref()
+                .and_then(|r| r.get("factoryInboxKind")),
+            Some(&json!({ "kind": "ready_to_merge" }))
+        );
+        assert_eq!(raised.attempts, 1);
+        assert_eq!(
+            db.get_open_factory_inbox_kind(&proj.id, &item.id)
+                .expect("open kind"),
+            Some(InboxKind::ReadyToMerge)
+        );
+
+        let idem = db
+            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
+                project_id: &proj.id,
+                item_id: &item.id,
+                core_kind: &InboxKind::ReadyToMerge,
+                wire_kind: "pr_review",
+                priority: "normal",
+                title: "병합 대기: #7 Verify gates",
+                body: Some("PR #12"),
+                pr: None,
+            })
+            .expect("idempotent raise");
+        assert_eq!(idem.attempts, 1);
+
+        assert!(
+            db.resolve_factory_inbox_notice(&proj.id, &item.id)
+                .expect("resolve")
+        );
+        assert!(
+            !db.resolve_factory_inbox_notice(&proj.id, &item.id)
+                .expect("resolve second")
+        );
+        assert_eq!(
+            db.get_open_factory_inbox_kind(&proj.id, &item.id)
+                .expect("closed kind"),
+            None
+        );
+
+        let reopened = db
+            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
+                project_id: &proj.id,
+                item_id: &item.id,
+                core_kind: &InboxKind::Held {
+                    reason: HeldReason::ProtectedPath,
+                },
+                wire_kind: "conflict",
+                priority: "normal",
+                title: "확인 필요 (보호 경로 수정): #7 Verify gates",
+                body: Some("auth/login.rs"),
+                pr: None,
+            })
+            .expect("reopen held");
+        assert_eq!(reopened.status, "open");
+        assert_eq!(reopened.kind, "conflict");
+        assert_eq!(reopened.issue, None);
+        assert_eq!(reopened.attempts, 2);
+        assert_eq!(
+            db.get_open_factory_inbox_kind(&proj.id, &item.id)
+                .expect("held kind"),
+            Some(InboxKind::Held {
+                reason: HeldReason::ProtectedPath
+            })
         );
     }
 }
