@@ -460,3 +460,19 @@ fn r2_regression_non_utf8_file_staged_server_rs_and_stage7_wiring() {
         "tools/check-adr-ci.sh Stage 7 must invoke --check-repo-guards --repo-guards-base"
     );
 }
+
+#[test]
+fn r3_regression_dynamic_import_callbacks_and_ts_import_equals_require() {
+    let cases = [
+        "import tasks = require(\"../../extensions/ext-mcp-tasks/index.js\");\n",
+        "await import(specPath).catch(() => import(\"../../extensions/ext-mcp-tasks/index.js\"));\n",
+        "const loaders = [() => import(specPath), () => require(\"../../extensions/ext-mcp-tasks/index.js\")];\n",
+    ];
+    for src in cases {
+        let hits = scan_all("app/apps/server/src/mcp/endpoint.ts", src);
+        assert!(
+            has(&hits, R::NoStaticExtensionImport),
+            "expected no-static-extension-import hit for {src:?}"
+        );
+    }
+}

@@ -205,6 +205,10 @@ fn check_ts_static_extension_import(
             i += 3;
             continue;
         }
+        if is_imp && next_kind == Some(&TokKind::Punct(b'(')) {
+            i += 2;
+            continue;
+        }
         if is_imp && let Some(TokKind::Str(spec)) = next_kind {
             check_spec(toks[i].offset, spec);
             i += 2;
@@ -221,7 +225,7 @@ fn check_ts_static_extension_import(
             let (mut j, mut depth) = (i + 1, 0usize);
             while j < toks.len() {
                 match &toks[j].kind {
-                    TokKind::Punct(b'{' | b'(') => depth += 1,
+                    TokKind::Punct(b'{') => depth += 1,
                     TokKind::Punct(b'}') => {
                         depth = depth.saturating_sub(1);
                         if depth == 0 && !is_ident_tok(toks.get(j + 1), "from") {
@@ -229,14 +233,14 @@ fn check_ts_static_extension_import(
                             break;
                         }
                     }
-                    TokKind::Punct(b')') => depth = depth.saturating_sub(1),
-                    TokKind::Punct(b';') if depth == 0 => break,
+                    TokKind::Punct(b';' | b'=' | b'(') if depth == 0 => break,
                     TokKind::Ident(s)
                         if depth == 0
                             && matches!(
                                 s.as_str(),
                                 "import"
                                     | "export"
+                                    | "require"
                                     | "function"
                                     | "class"
                                     | "const"
