@@ -79,10 +79,27 @@ fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
         embedded_ids.contains("deep-research"),
         "Bundled deep-research skill missing from embedded skills.lock.json"
     );
-    for id in affinity_skill_ids() {
+    assert!(
+        embedded_ids.contains("oncall-repro"),
+        "Bundled oncall-repro skill missing from embedded skills.lock.json"
+    );
+    let affinity_vec = affinity_skill_ids();
+    let affinity_ids: BTreeSet<&str> = affinity_vec.iter().copied().collect();
+    assert_eq!(
+        affinity_vec.len(),
+        affinity_ids.len(),
+        "Duplicate skill id detected in AFFINITIES"
+    );
+    for id in &affinity_ids {
         assert!(
             embedded_ids.contains(id),
             "Affinity skill '{id}' missing from embedded skills.lock.json"
+        );
+    }
+    for id in &embedded_ids {
+        assert!(
+            affinity_ids.contains(id),
+            "Embedded skill '{id}' missing from AFFINITIES"
         );
     }
 }
@@ -1361,5 +1378,117 @@ fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_with
                 .map(|s| (&s.id, s.score))
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated_pollution() {
+    let releases = reviewed_releases().expect("reviewed releases");
+    let rust_ws = TempWorkspace::new("new-4-skills-rust");
+    rust_ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"desk-app\"\nversion = \"0.1.0\"\n",
+    );
+
+    let cases = [
+        (
+            "app-qa",
+            "1.0.0",
+            AutoSkillTaskKind::Coding,
+            "app-qa android emulator hierarchy element-action",
+        ),
+        (
+            "app-qa",
+            "1.0.0",
+            AutoSkillTaskKind::General,
+            "로컬 브라우저 에뮬레이터 시뮬레이터 UI 계층 요소 조작",
+        ),
+        (
+            "control-desk",
+            "1.0.3",
+            AutoSkillTaskKind::General,
+            "control-desk desk-doctor feature map user pov",
+        ),
+        (
+            "control-desk",
+            "1.0.3",
+            AutoSkillTaskKind::Coding,
+            "피처 맵 사전 진단 desk-doctor gpui-id",
+        ),
+        (
+            "deep-research",
+            "1.0.0",
+            AutoSkillTaskKind::General,
+            "deep-research multi-agent survey synthesis",
+        ),
+        (
+            "deep-research",
+            "1.0.0",
+            AutoSkillTaskKind::General,
+            "심층 조사 시장 조사 비교 리서치",
+        ),
+        (
+            "oncall-repro",
+            "1.0.0",
+            AutoSkillTaskKind::CodeReview,
+            "oncall-repro incident regression repro-plan",
+        ),
+        (
+            "oncall-repro",
+            "1.0.0",
+            AutoSkillTaskKind::General,
+            "온콜 장애 재현 회귀 재현",
+        ),
+    ];
+
+    for (expected_id, expected_ver, task_kind, query) in cases {
+        let embedded = releases
+            .iter()
+            .find(|r| r.id == expected_id && r.release.version == expected_ver)
+            .unwrap_or_else(|| panic!("missing {expected_id}@{expected_ver} in reviewed_releases"));
+        let expected_pin = format!("{expected_id}@sha256:{}", embedded.release.tree.sha256);
+
+        let res = resolve_auto_skills(
+            &rust_ws.root,
+            task_kind,
+            Some(query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve domain query");
+        let hit = res
+            .skills
+            .iter()
+            .find(|s| s.id == expected_id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected {expected_id} for ({task_kind:?}, '{query}'), got {:?}",
+                    res.skills
+                        .iter()
+                        .map(|s| (&s.id, s.score))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(hit.score > 0);
+        assert_eq!(hit.version, expected_ver);
+        assert_eq!(hit.pinned_ref(), expected_pin);
+    }
+
+    for (task_kind, query) in [
+        (AutoSkillTaskKind::Coding, None),
+        (AutoSkillTaskKind::CodeReview, None),
+        (AutoSkillTaskKind::General, None),
+        (AutoSkillTaskKind::General, Some("create react app build")),
+        (AutoSkillTaskKind::General, Some("access control flow")),
+        (AutoSkillTaskKind::General, Some("deep link routing")),
+    ] {
+        let res = resolve_auto_skills(&rust_ws.root, task_kind, query, DEFAULT_MAX_AUTO_SKILLS)
+            .expect("resolve unrelated");
+        for niche_id in ["app-qa", "control-desk", "deep-research", "oncall-repro"] {
+            assert!(
+                !res.skills.iter().any(|s| s.id == niche_id),
+                "unrelated ({task_kind:?}, {query:?}) must not include {niche_id}: {:?}",
+                res.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+            );
+        }
     }
 }

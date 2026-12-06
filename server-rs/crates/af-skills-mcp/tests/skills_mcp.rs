@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::PathBuf;
@@ -5,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use af_skill_bundle::auto_resolve::affinity_skill_ids;
 use af_skill_bundle::lock::{
     SkillLock, SkillLockEntry, SkillRelease, SkillReleaseBody, SkillReleaseFile,
     SkillReleaseProvenance, SkillReleaseSource, SkillReleaseTree, parse_skill_lock_str,
@@ -14,9 +16,7 @@ use af_skill_bundle::tree::sha256_lower_hex;
 #[cfg(feature = "sep2640-beta")]
 use af_skills_mcp::beta_sep2640::{BETA_PROTOCOL_VERSION, SKILLS_EXTENSION_KEY};
 use af_skills_mcp::mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION;
-#[cfg(feature = "sep2640-beta")]
-use af_skills_mcp::publish::load_embedded_publish_config;
-use af_skills_mcp::publish::{ClientConfigTarget, parse_cli_args};
+use af_skills_mcp::publish::{ClientConfigTarget, load_embedded_publish_config, parse_cli_args};
 use af_skills_mcp::transport::{MAX_STDIO_LINE_BYTES, serve_stdio};
 use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
 use serde_json::{Value, json};
@@ -1219,4 +1219,85 @@ fn native_uris_keep_each_published_version_readable_with_its_own_bytes() {
     }
     assert_ne!(texts[0], texts[1]);
     assert!(texts[1].contains("QA Summary v2"));
+}
+
+#[test]
+fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
+    let releases = reviewed_releases().expect("reviewed releases");
+    let mut lock_latest: BTreeMap<&str, &str> = BTreeMap::new();
+    for r in releases {
+        if !r.release.revoked {
+            lock_latest.insert(r.id.as_str(), r.release.version.as_str());
+        }
+    }
+    let lock_ids: BTreeSet<&str> = lock_latest.keys().copied().collect();
+
+    let published = load_embedded_publish_config().expect("publish config");
+    let mut pub_map: BTreeMap<&str, &str> = BTreeMap::new();
+    for (id, ver) in &published {
+        assert!(
+            pub_map.insert(id.as_str(), ver.as_str()).is_none(),
+            "duplicate skill id in publish.config.json: {id}"
+        );
+    }
+    let pub_ids: BTreeSet<&str> = pub_map.keys().copied().collect();
+
+    let aff_vec = affinity_skill_ids();
+    let aff_ids: BTreeSet<&str> = aff_vec.iter().copied().collect();
+    assert_eq!(
+        aff_vec.len(),
+        aff_ids.len(),
+        "duplicate skill id in AFFINITIES"
+    );
+
+    let missing_pub: Vec<&str> = lock_ids.difference(&pub_ids).copied().collect();
+    let extra_pub: Vec<&str> = pub_ids.difference(&lock_ids).copied().collect();
+    let missing_aff: Vec<&str> = lock_ids.difference(&aff_ids).copied().collect();
+    let extra_aff: Vec<&str> = aff_ids.difference(&lock_ids).copied().collect();
+    assert!(
+        missing_pub.is_empty() && extra_pub.is_empty(),
+        "lock vs publish.config.json drift: missing={missing_pub:?}, extra={extra_pub:?}"
+    );
+    assert!(
+        missing_aff.is_empty() && extra_aff.is_empty(),
+        "lock vs AFFINITIES drift: missing={missing_aff:?}, extra={extra_aff:?}"
+    );
+
+    for (id, pub_ver) in &pub_map {
+        assert_eq!(
+            lock_latest.get(id),
+            Some(pub_ver),
+            "publish.config.json version mismatch for {id}"
+        );
+    }
+
+    let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
+    for (id, expected_ver) in [
+        ("app-qa", "1.0.0"),
+        ("control-desk", "1.0.3"),
+        ("deep-research", "1.0.0"),
+        ("oncall-repro", "1.0.0"),
+    ] {
+        let got = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "skills_get", "arguments": { "id": id } }
+            }))
+            .expect("skills_get");
+        assert_eq!(got["result"]["isError"], false, "id={id}");
+        let skill = &got["result"]["structuredContent"]["skill"];
+        assert_eq!(skill["id"], id);
+        assert_eq!(skill["version"], expected_ver);
+        if id == "control-desk" {
+            let files = skill["files"].as_array().expect("files");
+            assert!(
+                files
+                    .iter()
+                    .any(|f| f["relPath"] == "references/desk-feature-map.md"),
+                "control-desk@1.0.3 must serve references/desk-feature-map.md"
+            );
+        }
+    }
 }

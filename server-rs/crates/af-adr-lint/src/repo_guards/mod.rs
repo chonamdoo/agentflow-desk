@@ -1,6 +1,7 @@
 pub mod af_boundaries;
 pub mod anti_slop;
 pub mod bot_walls;
+pub mod skill_parity;
 pub mod ts_tok;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +14,7 @@ use crate::Violation;
 use crate::repo_guards::af_boundaries::scan_af_boundaries_in_repo;
 use crate::repo_guards::anti_slop::{find_unreferenced_internal_exports, scan_anti_slop_source};
 use crate::repo_guards::bot_walls::scan_bot_walls_in_repo;
+use crate::repo_guards::skill_parity::check_skill_catalog_parity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoGuardRule {
@@ -37,10 +39,11 @@ pub enum RepoGuardRule {
     BotWallsRustCdpInjection,
     BotWallsWebDeps,
     BotWallsWebStealthScript,
+    SkillCatalogParity,
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -62,6 +65,7 @@ impl RepoGuardRule {
         Self::BotWallsRustCdpInjection,
         Self::BotWallsWebDeps,
         Self::BotWallsWebStealthScript,
+        Self::SkillCatalogParity,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -87,6 +91,7 @@ impl RepoGuardRule {
             Self::BotWallsRustCdpInjection => "bot-walls-rust-cdp-injection",
             Self::BotWallsWebDeps => "bot-walls-web-deps",
             Self::BotWallsWebStealthScript => "bot-walls-web-stealth-script",
+            Self::SkillCatalogParity => "skill-catalog-parity",
         }
     }
 }
@@ -250,6 +255,8 @@ pub fn check_repo_guards(
         &config.rules,
         violations,
     )?;
+
+    check_skill_catalog_parity(&config.repo_root, &config.rules, violations)?;
     Ok(())
 }
 

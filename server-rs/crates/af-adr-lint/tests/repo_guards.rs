@@ -1791,3 +1791,138 @@ fn bot_walls_changed_mode_ignores_test_dir_web_manifests() {
         "{err}"
     );
 }
+
+fn write_parity_fixture(
+    repo: &TempRepo,
+    lock_json: &str,
+    publish_json: &str,
+    auto_resolve_rs: &str,
+) {
+    repo.write("skills/skills.lock.json", lock_json);
+    repo.write(
+        "server-rs/crates/af-skills-mcp/publish.config.json",
+        publish_json,
+    );
+    repo.write(
+        "server-rs/crates/af-skill-bundle/src/auto_resolve.rs",
+        auto_resolve_rs,
+    );
+}
+
+#[test]
+fn skill_catalog_parity_enforces_three_way_equality_and_disable_to_fail() {
+    let lock_ok = r#"{
+  "schema": 1,
+  "skills": [
+    {"id": "coding-and-review-principles", "releases": [{"version": "1.1.0", "revoked": false}]},
+    {"id": "app-qa", "releases": [{"version": "1.0.0", "revoked": false}]},
+    {"id": "control-desk", "releases": [{"version": "1.0.0", "revoked": false}, {"version": "1.0.3", "revoked": false}]}
+  ]
+}"#;
+    let publish_ok = r#"{
+  "releases": [
+    "coding-and-review-principles@1.1.0",
+    "app-qa@1.0.0",
+    "control-desk@1.0.3"
+  ]
+}"#;
+    let auto_resolve_ok = r#"
+pub const MANDATORY_CODING_PRINCIPLES_SKILL_ID: &str = "coding-and-review-principles";
+struct SkillAffinity { id: &'static str }
+const AFFINITIES: &[SkillAffinity] = &[
+    SkillAffinity { id: MANDATORY_CODING_PRINCIPLES_SKILL_ID },
+    SkillAffinity { id: "app-qa" },
+    SkillAffinity { id: "control-desk" },
+];
+"#;
+
+    let repo = TempRepo::new("skill-parity-ok");
+    repo.git(&["init", "-b", "main"]);
+    write_parity_fixture(&repo, lock_ok, publish_ok, auto_resolve_ok);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    let cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "main".to_string(), false);
+    let mut clean_v = Vec::new();
+    check_repo_guards(&cfg, &mut clean_v).expect("clean parity");
+    assert!(
+        !has(&clean_v, R::SkillCatalogParity),
+        "unexpected violations: {clean_v:?}"
+    );
+
+    let publish_missing = r#"{"releases":["coding-and-review-principles@1.1.0","app-qa@1.0.0"]}"#;
+    write_parity_fixture(&repo, lock_ok, publish_missing, auto_resolve_ok);
+    let mut pub_miss_v = Vec::new();
+    check_repo_guards(&cfg, &mut pub_miss_v).expect("missing publish");
+    assert!(
+        has(&pub_miss_v, R::SkillCatalogParity),
+        "expected SkillCatalogParity on missing publish entry: {pub_miss_v:?}"
+    );
+    let mut disabled_cfg = cfg.clone();
+    disabled_cfg.rules = RepoGuardRules::all().without(R::SkillCatalogParity);
+    let mut disabled_v = Vec::new();
+    check_repo_guards(&disabled_cfg, &mut disabled_v).expect("disabled parity");
+    assert!(!has(&disabled_v, R::SkillCatalogParity));
+
+    let auto_resolve_missing = r#"
+pub const MANDATORY_CODING_PRINCIPLES_SKILL_ID: &str = "coding-and-review-principles";
+struct SkillAffinity { id: &'static str }
+const AFFINITIES: &[SkillAffinity] = &[
+    SkillAffinity { id: MANDATORY_CODING_PRINCIPLES_SKILL_ID },
+    SkillAffinity { id: "control-desk" },
+];
+"#;
+    write_parity_fixture(&repo, lock_ok, publish_ok, auto_resolve_missing);
+    let mut aff_miss_v = Vec::new();
+    check_repo_guards(&cfg, &mut aff_miss_v).expect("missing affinity");
+    assert!(
+        has(&aff_miss_v, R::SkillCatalogParity),
+        "expected SkillCatalogParity on missing AFFINITIES entry: {aff_miss_v:?}"
+    );
+
+    let publish_stale = r#"{
+  "releases": [
+    "coding-and-review-principles@1.1.0",
+    "app-qa@1.0.0",
+    "control-desk@1.0.0"
+  ]
+}"#;
+    write_parity_fixture(&repo, lock_ok, publish_stale, auto_resolve_ok);
+    let mut stale_v = Vec::new();
+    check_repo_guards(&cfg, &mut stale_v).expect("stale publish version");
+    assert!(
+        has(&stale_v, R::SkillCatalogParity),
+        "expected SkillCatalogParity on stale version: {stale_v:?}"
+    );
+
+    let auto_resolve_dup = r#"
+pub const MANDATORY_CODING_PRINCIPLES_SKILL_ID: &str = "coding-and-review-principles";
+struct SkillAffinity { id: &'static str }
+const AFFINITIES: &[SkillAffinity] = &[
+    SkillAffinity { id: MANDATORY_CODING_PRINCIPLES_SKILL_ID },
+    SkillAffinity { id: "app-qa" },
+    SkillAffinity { id: "app-qa" },
+    SkillAffinity { id: "control-desk" },
+];
+"#;
+    write_parity_fixture(&repo, lock_ok, publish_ok, auto_resolve_dup);
+    let mut dup_v = Vec::new();
+    check_repo_guards(&cfg, &mut dup_v).expect("duplicate affinity");
+    assert!(has(&dup_v, R::SkillCatalogParity));
+
+    let real_repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let mut real_v = Vec::new();
+    af_adr_lint::repo_guards::skill_parity::check_skill_catalog_parity(
+        &real_repo_root,
+        &RepoGuardRules::all(),
+        &mut real_v,
+    )
+    .expect("real repo parity");
+    assert!(
+        real_v.is_empty(),
+        "real repo skill catalog parity failed: {real_v:?}"
+    );
+}

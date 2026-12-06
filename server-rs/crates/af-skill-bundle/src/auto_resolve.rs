@@ -278,7 +278,14 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["coding", "implement", "refactor", "discipline", "rust", "tdd"],
+        keywords: &[
+            "coding",
+            "implement",
+            "refactor",
+            "discipline",
+            "rust",
+            "tdd",
+        ],
     },
     SkillAffinity {
         id: "comment-authoring-discipline",
@@ -326,7 +333,14 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["clean", "architecture", "layer", "usecase", "repository", "di"],
+        keywords: &[
+            "clean",
+            "architecture",
+            "layer",
+            "usecase",
+            "repository",
+            "di",
+        ],
     },
     SkillAffinity {
         id: "codebase-design",
@@ -391,7 +405,9 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["api", "http", "rest", "backend", "contract", "endpoint", "server"],
+        keywords: &[
+            "api", "http", "rest", "backend", "contract", "endpoint", "server",
+        ],
     },
     SkillAffinity {
         id: "diagnosing-bugs",
@@ -403,7 +419,15 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: true,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["bug", "debug", "crash", "hang", "flaky", "regression", "performance"],
+        keywords: &[
+            "bug",
+            "debug",
+            "crash",
+            "hang",
+            "flaky",
+            "regression",
+            "performance",
+        ],
     },
     SkillAffinity {
         id: "android-clean-architecture",
@@ -447,14 +471,26 @@ const AFFINITIES: &[SkillAffinity] = &[
             WorkspaceStack::Compose,
             WorkspaceStack::Gradle,
         ],
-        primary_for: &[WorkspaceStack::Android, WorkspaceStack::Compose, WorkspaceStack::Gradle],
+        primary_for: &[
+            WorkspaceStack::Android,
+            WorkspaceStack::Compose,
+            WorkspaceStack::Gradle,
+        ],
         coding_core: false,
         review_core: false,
         review_boost: false,
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["android", "compose", "gradle", "coroutine", "flow", "mvi", "hilt"],
+        keywords: &[
+            "android",
+            "compose",
+            "gradle",
+            "coroutine",
+            "flow",
+            "mvi",
+            "hilt",
+        ],
     },
     SkillAffinity {
         id: "android-appshell-error-handling",
@@ -474,7 +510,11 @@ const AFFINITIES: &[SkillAffinity] = &[
     },
     SkillAffinity {
         id: "android-clean-presentation-architecture",
-        stacks: &[WorkspaceStack::Android, WorkspaceStack::Compose, WorkspaceStack::Kotlin],
+        stacks: &[
+            WorkspaceStack::Android,
+            WorkspaceStack::Compose,
+            WorkspaceStack::Kotlin,
+        ],
         primary_for: &[WorkspaceStack::Compose],
         coding_core: false,
         review_core: false,
@@ -482,7 +522,14 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["android", "compose", "viewmodel", "mvi", "presentation", "ui"],
+        keywords: &[
+            "android",
+            "compose",
+            "viewmodel",
+            "mvi",
+            "presentation",
+            "ui",
+        ],
     },
     SkillAffinity {
         id: "android-debugging",
@@ -498,7 +545,11 @@ const AFFINITIES: &[SkillAffinity] = &[
     },
     SkillAffinity {
         id: "android-module-creator",
-        stacks: &[WorkspaceStack::Android, WorkspaceStack::Gradle, WorkspaceStack::Kotlin],
+        stacks: &[
+            WorkspaceStack::Android,
+            WorkspaceStack::Gradle,
+            WorkspaceStack::Kotlin,
+        ],
         primary_for: &[],
         coding_core: false,
         review_core: false,
@@ -528,7 +579,11 @@ const AFFINITIES: &[SkillAffinity] = &[
             WorkspaceStack::Ktor,
             WorkspaceStack::Gradle,
         ],
-        primary_for: &[WorkspaceStack::Kotlin, WorkspaceStack::SpringBoot, WorkspaceStack::Ktor],
+        primary_for: &[
+            WorkspaceStack::Kotlin,
+            WorkspaceStack::SpringBoot,
+            WorkspaceStack::Ktor,
+        ],
         coding_core: false,
         review_core: false,
         review_boost: false,
@@ -555,7 +610,11 @@ const AFFINITIES: &[SkillAffinity] = &[
     },
     SkillAffinity {
         id: "spring-boot-development-guide",
-        stacks: &[WorkspaceStack::SpringBoot, WorkspaceStack::Kotlin, WorkspaceStack::Gradle],
+        stacks: &[
+            WorkspaceStack::SpringBoot,
+            WorkspaceStack::Kotlin,
+            WorkspaceStack::Gradle,
+        ],
         primary_for: &[WorkspaceStack::SpringBoot],
         coding_core: false,
         review_core: false,
@@ -567,7 +626,11 @@ const AFFINITIES: &[SkillAffinity] = &[
     },
     SkillAffinity {
         id: "ktor-development-guide",
-        stacks: &[WorkspaceStack::Ktor, WorkspaceStack::Kotlin, WorkspaceStack::Gradle],
+        stacks: &[
+            WorkspaceStack::Ktor,
+            WorkspaceStack::Kotlin,
+            WorkspaceStack::Gradle,
+        ],
         primary_for: &[WorkspaceStack::Ktor],
         coding_core: false,
         review_core: false,
@@ -587,7 +650,14 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["react-native", "expo", "mobile", "navigation", "tsx", "native"],
+        keywords: &[
+            "react-native",
+            "expo",
+            "mobile",
+            "navigation",
+            "tsx",
+            "native",
+        ],
     },
     SkillAffinity {
         id: "react-native-clean-architecture",
@@ -647,7 +717,14 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: true,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["hermes", "new-architecture", "fabric", "turbomodule", "upgrade", "rn"],
+        keywords: &[
+            "hermes",
+            "new-architecture",
+            "fabric",
+            "turbomodule",
+            "upgrade",
+            "rn",
+        ],
     },
     SkillAffinity {
         id: "react-development-guide",
@@ -772,7 +849,13 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["tanstack", "react-query", "queryclient", "cache", "mutation"],
+        keywords: &[
+            "tanstack",
+            "react-query",
+            "queryclient",
+            "cache",
+            "mutation",
+        ],
     },
     SkillAffinity {
         id: "react-zod-validation",
@@ -904,7 +987,14 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &["ios", "swift", "swiftui", "uikit", "viewmodel", "observable"],
+        keywords: &[
+            "ios",
+            "swift",
+            "swiftui",
+            "uikit",
+            "viewmodel",
+            "observable",
+        ],
     },
     SkillAffinity {
         id: "ios-app-shell-error-handling",
@@ -1274,6 +1364,107 @@ const AFFINITIES: &[SkillAffinity] = &[
             "typography",
         ],
     },
+    SkillAffinity {
+        id: "app-qa",
+        stacks: &[],
+        primary_for: &[],
+        coding_core: false,
+        review_core: false,
+        review_boost: false,
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &[
+            "app-qa",
+            "qa",
+            "browser",
+            "emulator",
+            "simulator",
+            "avd",
+            "udid",
+            "hierarchy",
+            "element-action",
+            "framestats",
+            "viewport",
+            "diagnostics",
+            "occlusion",
+            "screenshot",
+        ],
+    },
+    SkillAffinity {
+        id: "control-desk",
+        stacks: &[],
+        primary_for: &[],
+        coding_core: false,
+        review_core: false,
+        review_boost: false,
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &[
+            "control-desk",
+            "desk-doctor",
+            "feature-map",
+            "af-feature-map-check",
+            "user-pov",
+            "gpui-id",
+            "ios-id",
+            "android-tag",
+            "boot-hold",
+            "drivable",
+            "desk-gpui",
+            "agentflow-desk",
+            "estop",
+        ],
+    },
+    SkillAffinity {
+        id: "deep-research",
+        stacks: &[],
+        primary_for: &[],
+        coding_core: false,
+        review_core: false,
+        review_boost: false,
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &[
+            "deep-research",
+            "research",
+            "survey",
+            "synthesis",
+            "synthesize",
+            "subagents",
+            "multi-agent",
+            "comparison",
+            "investigate",
+            "investigation",
+            "citations",
+        ],
+    },
+    SkillAffinity {
+        id: "oncall-repro",
+        stacks: &[],
+        primary_for: &[],
+        coding_core: false,
+        review_core: false,
+        review_boost: false,
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &[
+            "oncall-repro",
+            "oncall",
+            "repro",
+            "repro-plan",
+            "reproduce",
+            "reproduction",
+            "incident",
+            "outage",
+            "regression",
+            "sandbox-repro",
+            "verifiedscope",
+        ],
+    },
 ];
 
 /// Returns all skill IDs registered in the static stack-affinity table.
@@ -1506,10 +1697,7 @@ pub fn detect_workspace_stacks(workspace_root: &Path) -> Vec<WorkspaceStack> {
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut entries: Vec<PathBuf> = read_dir
-            .flatten()
-            .map(|entry| entry.path())
-            .collect();
+        let mut entries: Vec<PathBuf> = read_dir.flatten().map(|entry| entry.path()).collect();
         entries.sort();
 
         for path in entries.into_iter().take(MAX_ENTRIES_PER_DIR) {
@@ -1642,6 +1830,24 @@ fn tokenize_query(query: &str) -> Vec<String> {
         ("isolation level", "isolation-level"),
         ("트랜잭션 격리", "isolation-level"),
         ("커서 페이징", "cursor-pagination"),
+        ("에뮬레이터", "emulator"),
+        ("시뮬레이터", "simulator"),
+        ("로컬 브라우저", "app-qa"),
+        ("요소 조작", "element-action"),
+        ("ui 계층", "hierarchy"),
+        ("feature map", "feature-map"),
+        ("desk doctor", "desk-doctor"),
+        ("user pov", "user-pov"),
+        ("사전 진단", "desk-doctor"),
+        ("피처 맵", "feature-map"),
+        ("deep research", "deep-research"),
+        ("심층 조사", "deep-research"),
+        ("시장 조사", "research"),
+        ("리서치", "research"),
+        ("oncall repro", "oncall-repro"),
+        ("온콜", "oncall"),
+        ("장애 재현", "oncall-repro"),
+        ("회귀 재현", "repro"),
     ] {
         if lowered_full.contains(needle) {
             tokens.insert(mapped.to_string());
@@ -1663,11 +1869,9 @@ fn score_candidate(
 ) -> Option<(u32, Vec<String>, Vec<WorkspaceStack>)> {
     if candidate.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
         return match task_kind {
-            AutoSkillTaskKind::Coding => Some((
-                u32::MAX,
-                vec!["mandatory:coding".to_string()],
-                Vec::new(),
-            )),
+            AutoSkillTaskKind::Coding => {
+                Some((u32::MAX, vec!["mandatory:coding".to_string()], Vec::new()))
+            }
             AutoSkillTaskKind::CodeReview => Some((
                 u32::MAX,
                 vec!["mandatory:code_review".to_string()],
@@ -1713,8 +1917,7 @@ fn score_candidate(
                 }
             }
             if primary_hits > 0 {
-                let extra = primary_hits.saturating_sub(1).min(2) * 15
-                    + secondary_hits.min(2) * 10;
+                let extra = primary_hits.saturating_sub(1).min(2) * 15 + secondary_hits.min(2) * 10;
                 score = score.saturating_add(95 + extra);
             } else if secondary_hits > 0 {
                 let base = if aff.niche { 12 } else { 50 };
@@ -1743,7 +1946,8 @@ fn score_candidate(
                 if aff.review_core {
                     score = score.saturating_add(136);
                     reasons.push("core:code_review".to_string());
-                } else if aff.review_boost && (aff.stacks.is_empty() || !matched_stacks.is_empty()) {
+                } else if aff.review_boost && (aff.stacks.is_empty() || !matched_stacks.is_empty())
+                {
                     let boost = if !matched_stacks.is_empty() { 80 } else { 45 };
                     score = score.saturating_add(boost);
                     reasons.push("task:code_review".to_string());
@@ -1762,9 +1966,8 @@ fn score_candidate(
         let mut query_hits = 0u32;
         let mut query_bonus = 0u32;
         let mut exact_id_match = false;
-        let stack_compatible = affinity.is_none_or(|a| {
-            a.stacks.is_empty() || stacks.is_empty() || !matched_stacks.is_empty()
-        });
+        let stack_compatible = affinity
+            .is_none_or(|a| a.stacks.is_empty() || stacks.is_empty() || !matched_stacks.is_empty());
 
         for token in query_tokens {
             if id_lower == *token {
