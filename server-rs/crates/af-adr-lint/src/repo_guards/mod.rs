@@ -3,6 +3,7 @@ pub mod ts_tok;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -143,7 +144,7 @@ pub fn check_repo_guards(
         if !is_checked_code_ext(&rel) {
             continue;
         }
-        let Ok(source) = fs::read_to_string(&full) else {
+        let Some(source) = read_source_lossy(&full)? else {
             continue;
         };
         all_sources.insert(rel.clone(), source.clone());
@@ -167,9 +168,10 @@ pub fn check_repo_guards(
         let mut rs_files = Vec::new();
         walk_dir(&server_rs_dir, &config.repo_root, &mut rs_files)?;
         for (full, rel) in rs_files {
-            if rel.ends_with(".rs")
-                && let Ok(source) = fs::read_to_string(&full)
-            {
+            if !rel.ends_with(".rs") || (config.staged_only && !staged_set.contains(&rel)) {
+                continue;
+            }
+            if let Some(source) = read_source_lossy(&full)? {
                 scan_anti_slop_source(&rel, &source, false, &config.rules, violations);
             }
         }
@@ -262,6 +264,14 @@ fn walk_dir(dir: &Path, rel_base: &Path, out: &mut Vec<(PathBuf, String)>) -> Re
         }
     }
     Ok(())
+}
+
+fn read_source_lossy(path: &Path) -> Result<Option<String>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
 }
 
 fn is_checked_code_ext(rel: &str) -> bool {

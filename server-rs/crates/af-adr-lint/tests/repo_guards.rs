@@ -349,3 +349,114 @@ fn enforces_strict_branch_diff_staged_mode_and_cli_exit_codes() {
     assert!(stderr.contains("no-silent-catch"));
     assert!(stderr.contains("no-unreferenced-internal-export"));
 }
+
+#[test]
+fn r2_regression_jsx_apostrophes_templates_utf8_void0_ext_variants_and_drawer_bypass() {
+    let tsx = concat!(
+        "export function View() { return <p>Don't run; isn't safe</p>; }\n",
+        "const u = \"\\한\\é\";\n",
+        "const t1 = `a ${\"}\"} b ${prefix + \"{\"} c`;\n",
+        "export function bad() { try { work(); } catch { void 0; } try { work(); } catch (e) { void 0; } return { ok: true }; }\n",
+    );
+    let tsx_hits = scan_all("app/apps/web/src/routes/bots.tsx", tsx);
+    assert!(has(&tsx_hits, R::NoSilentCatch));
+    assert!(has(&tsx_hits, R::NoStubOkTrue));
+    assert_eq!(
+        tsx_hits
+            .iter()
+            .filter(|v| v.rule == R::NoSilentCatch.as_str())
+            .count(),
+        2
+    );
+
+    let hot_tpl = "export function tick(xs: string[]) { return `k=${(() => { try { return xs.sort().join(''); } catch {} })()}`; }\n";
+    let hot_hits = scan_all("app/apps/web/src/components/bots/p.hot.ts", hot_tpl);
+    assert!(has(&hot_hits, R::HotPathNoPerTickAllocOrSort));
+    assert!(has(&hot_hits, R::NoSilentCatch));
+
+    let ext_variants = concat!(
+        "export function a() {}\n",
+        "export const b = { import: 1, export: 2 };\n",
+        "export { x } from \"../../extensions/ext-mcp-tasks.js\";\n",
+        "import y from \"../../extensions/ext-mcp-tasks?raw\";\n",
+        "import z from \"../../extensions/ext-mcp-foo_bar/index.js\";\n",
+    );
+    let ext_hits = scan_all("app/apps/server/src/mcp/endpoint.ts", ext_variants);
+    let ext_lines: Vec<usize> = ext_hits.iter().map(|v| v.line).collect();
+    assert_eq!(ext_lines, vec![3, 4, 5]);
+
+    let drawer_bypass = concat!(
+        "export function V() {\n",
+        "  return <div>{/* data-diagnostics-drawer */} L0 InputArbiter</div>;\n",
+        "}\n",
+        "export function W() { return <div>Class\n  B and SOUL\n  SHA-256</div>; }\n",
+    );
+    let ui_hits = scan_all(
+        "app/apps/web/src/components/bots/work-board.tsx",
+        drawer_bypass,
+    );
+    assert_eq!(
+        ui_hits
+            .iter()
+            .filter(|v| v.rule == R::NoPrimaryUiForbiddenTokens.as_str())
+            .count(),
+        3
+    );
+
+    let sub_schema = "app/apps/server/src/db/schema/sub/helper.ts".to_string();
+    let root_schema = "app/apps/server/src/db/schema-p5.ts".to_string();
+    let strict = BTreeMap::from([
+        (
+            sub_schema.clone(),
+            "export function deadSubSchema() { return 1; }\n".to_string(),
+        ),
+        (
+            root_schema.clone(),
+            "export function schemaExport() { return 1; }\n".to_string(),
+        ),
+    ]);
+    let mut exp_hits = Vec::new();
+    find_unreferenced_internal_exports(&strict, &strict, &BTreeMap::new(), &mut exp_hits);
+    assert_eq!(exp_hits.len(), 1);
+    assert_eq!(exp_hits[0].path, sub_schema);
+}
+
+#[test]
+fn r2_regression_non_utf8_file_staged_server_rs_and_stage7_wiring() {
+    let repo = TempRepo::new("non-utf8-and-staged");
+    repo.git(&["init", "-b", "main"]);
+    repo.write("app/apps/web/src/routes/bots.tsx", "export const ok = 1;\n");
+    repo.write("server-rs/crates/demo/src/lib.rs", "pub fn clean() {}\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    let raw_bytes: Vec<u8> =
+        [b"const x = \"\xff\";\nexport function f() { return { ok: true }; }\n".as_slice()]
+            .concat();
+    fs::write(
+        repo.path().join("app/apps/web/src/routes/bots.tsx"),
+        raw_bytes,
+    )
+    .expect("write non-utf8");
+    repo.write("server-rs/crates/demo/src/lib.rs", "mod ext_mcp_tasks;\n");
+    repo.git(&["add", "app/apps/web/src/routes/bots.tsx"]);
+
+    let mut staged_v = Vec::new();
+    let staged_cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "HEAD".to_string(), true);
+    check_repo_guards(&staged_cfg, &mut staged_v).expect("staged check");
+    assert!(has(&staged_v, R::NoStubOkTrue));
+    assert!(!has(&staged_v, R::NoStaticExtensionImport));
+
+    let mut full_v = Vec::new();
+    let full_cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "main".to_string(), false);
+    check_repo_guards(&full_cfg, &mut full_v).expect("full check");
+    assert!(has(&full_v, R::NoStubOkTrue));
+    assert!(has(&full_v, R::NoStaticExtensionImport));
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/check-adr-ci.sh");
+    let body = fs::read_to_string(&script).expect("read tools/check-adr-ci.sh");
+    assert!(
+        body.contains("--check-repo-guards --repo-guards-base"),
+        "tools/check-adr-ci.sh Stage 7 must invoke --check-repo-guards --repo-guards-base"
+    );
+}

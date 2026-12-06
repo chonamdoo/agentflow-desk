@@ -40,10 +40,9 @@ pub fn scan_anti_slop_source(
 ) {
     let is_test = is_anti_slop_test_or_fixture(rel_path);
     let lexed = Language::from_path(rel_path).map(|l| lex_source(l, source));
-    let toks = lexed.as_ref().and_then(|lex| {
-        matches!(lex.language, Language::TsJs { .. })
-            .then(|| tokenize_js(&lex.code_only, &lex.code_no_strings))
-    });
+    let toks = lexed
+        .as_ref()
+        .and_then(|lex| matches!(lex.language, Language::TsJs { .. }).then(|| tokenize_js(lex)));
 
     if !is_test
         && rules.is_enabled(R::NoStaticExtensionImport)
@@ -99,17 +98,15 @@ pub fn scan_anti_slop_source(
         && is_p5_primary_ui_path(rel_path)
     {
         let visible = strip_diagnostics_drawer_blocks(source);
-        for (idx, line) in visible.lines().enumerate() {
-            if let Some(tok) = find_primary_ui_forbidden_token(line) {
-                let msg = format!("forbidden primary UI internal token {tok:?}");
-                push_v(
-                    violations,
-                    R::NoPrimaryUiForbiddenTokens,
-                    rel_path,
-                    idx + 1,
-                    msg,
-                );
-            }
+        for (line_no, tok) in find_primary_ui_forbidden_tokens(&visible) {
+            let msg = format!("forbidden primary UI internal token {tok:?}");
+            push_v(
+                violations,
+                R::NoPrimaryUiForbiddenTokens,
+                rel_path,
+                line_no,
+                msg,
+            );
         }
     }
 
@@ -189,50 +186,99 @@ fn check_ts_static_extension_import(
         }
     };
 
-    for i in 0..toks.len() {
-        if i > 0 && matches!(toks[i - 1].kind, TokKind::Punct(b'.') | TokKind::OptChain) {
+    let mut i = 0usize;
+    while i < toks.len() {
+        let prev_dot =
+            i > 0 && matches!(toks[i - 1].kind, TokKind::Punct(b'.') | TokKind::OptChain);
+        let next_kind = toks.get(i + 1).map(|t| &t.kind);
+        if prev_dot || matches!(next_kind, Some(TokKind::Punct(b'.' | b':'))) {
+            i += 1;
             continue;
         }
         let is_imp = is_ident_tok(Some(&toks[i]), "import");
         let is_exp = is_ident_tok(Some(&toks[i]), "export");
         if (is_imp || is_ident_tok(Some(&toks[i]), "require"))
-            && toks.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Punct(b'('))
+            && next_kind == Some(&TokKind::Punct(b'('))
             && let Some(TokKind::Str(spec)) = toks.get(i + 2).map(|t| &t.kind)
         {
             check_spec(toks[i].offset, spec);
-        } else if is_imp && let Some(TokKind::Str(spec)) = toks.get(i + 1).map(|t| &t.kind) {
+            i += 3;
+            continue;
+        }
+        if is_imp && let Some(TokKind::Str(spec)) = next_kind {
             check_spec(toks[i].offset, spec);
-        } else if is_imp || is_exp {
+            i += 2;
+            continue;
+        }
+        let is_reexport = is_exp
+            && (matches!(next_kind, Some(TokKind::Punct(b'*' | b'{')))
+                || (is_ident_tok(toks.get(i + 1), "type")
+                    && matches!(
+                        toks.get(i + 2).map(|t| &t.kind),
+                        Some(TokKind::Punct(b'*' | b'{'))
+                    )));
+        if is_imp || is_reexport {
             let (mut j, mut depth) = (i + 1, 0usize);
             while j < toks.len() {
                 match &toks[j].kind {
                     TokKind::Punct(b'{' | b'(') => depth += 1,
-                    TokKind::Punct(b'}' | b')') => depth = depth.saturating_sub(1),
+                    TokKind::Punct(b'}') => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 && !is_ident_tok(toks.get(j + 1), "from") {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    TokKind::Punct(b')') => depth = depth.saturating_sub(1),
                     TokKind::Punct(b';') if depth == 0 => break,
+                    TokKind::Ident(s)
+                        if depth == 0
+                            && matches!(
+                                s.as_str(),
+                                "import"
+                                    | "export"
+                                    | "function"
+                                    | "class"
+                                    | "const"
+                                    | "let"
+                                    | "var"
+                                    | "return"
+                            ) =>
+                    {
+                        break;
+                    }
                     TokKind::Ident(s) if depth == 0 && s == "from" => {
                         if let Some(TokKind::Str(spec)) = toks.get(j + 1).map(|t| &t.kind) {
                             check_spec(toks[i].offset, spec);
                         }
+                        j += 1;
                         break;
                     }
                     _ => {}
                 }
                 j += 1;
             }
+            i = j;
+            continue;
         }
+        i += 1;
     }
 }
 
 fn is_forbidden_ext_specifier(spec: &str) -> bool {
     let lower = spec.trim().replace('\\', "/").to_ascii_lowercase();
-    let segs: Vec<&str> = lower.split('/').collect();
-    if segs.windows(2).any(|w| {
-        w[0] == "extensions"
-            && w[1].strip_prefix("ext-mcp-").is_some_and(|rest| {
-                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-    }) {
-        return true;
+    let needle = "extensions/ext-mcp-";
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let after = pos + rel + needle.len();
+        if lower
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return true;
+        }
+        pos = after;
     }
     ["ext-mcp-tasks", "ext-mcp-skills", "ext-mcp-files"]
         .iter()
@@ -410,7 +456,7 @@ fn check_silent_catches(
             || matches!(body, [JsTok { kind: TokKind::Ident(k), .. }] if k == "undefined" || k == "null")
             || (body.len() == 2
                 && is_ident_tok(Some(&body[0]), "void")
-                && matches!(body[1].kind, TokKind::Ident(_)));
+                && matches!(body[1].kind, TokKind::Ident(_) | TokKind::Num(_)));
         if is_silent {
             let msg = "silent or void-only catch block is forbidden".to_string();
             push_v(
@@ -470,6 +516,10 @@ fn strip_diagnostics_drawer_blocks(source: &str) -> String {
             cursor = marker + 1;
             continue;
         };
+        if source[tag_open..marker].contains('>') {
+            cursor = marker + "data-diagnostics-drawer".len();
+            continue;
+        }
         let Some(gt_rel) = source[marker..].find('>') else {
             break;
         };
@@ -496,32 +546,49 @@ fn strip_diagnostics_drawer_blocks(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| source.to_string())
 }
 
-fn find_primary_ui_forbidden_token(line: &str) -> Option<&'static str> {
-    if let Some(&tok) = PRIMARY_UI_SINGLE_TOKENS
-        .iter()
-        .find(|&&t| contains_word(line, t))
-    {
-        return Some(tok);
+fn find_primary_ui_forbidden_tokens(visible: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in visible.lines().enumerate() {
+        if let Some(&tok) = PRIMARY_UI_SINGLE_TOKENS
+            .iter()
+            .find(|&&t| contains_word(line, t))
+        {
+            hits.push((idx + 1, tok));
+        }
     }
-    if contains_two_word_phrase(line, "Class", "B") {
-        return Some("Class B");
+    for (first, second, label) in [
+        ("Class", "B", "Class B"),
+        ("SOUL", "SHA-256", "SOUL SHA-256"),
+    ] {
+        for offset in find_two_word_phrase_offsets(visible, first, second) {
+            let line_no = 1 + visible[..offset].bytes().filter(|&b| b == b'\n').count();
+            hits.push((line_no, label));
+        }
     }
-    contains_two_word_phrase(line, "SOUL", "SHA-256").then_some("SOUL SHA-256")
+    hits
 }
 
-fn contains_two_word_phrase(haystack: &str, first: &str, second: &str) -> bool {
+fn find_two_word_phrase_offsets(haystack: &str, first: &str, second: &str) -> Vec<usize> {
     let (h, f, s) = (haystack.as_bytes(), first.as_bytes(), second.as_bytes());
-    (0..h.len().saturating_sub(f.len())).any(|i| {
+    let mut out = Vec::new();
+    for i in 0..h.len().saturating_sub(f.len()) {
         if &h[i..i + f.len()] != f || !is_word_start(h, i) || !is_word_end(h, i + f.len()) {
-            return false;
+            continue;
         }
         let ws = h[i + f.len()..]
             .iter()
             .take_while(|b| b.is_ascii_whitespace())
             .count();
         let j = i + f.len() + ws;
-        ws > 0 && j + s.len() <= h.len() && &h[j..j + s.len()] == s && is_word_end(h, j + s.len())
-    })
+        if ws > 0
+            && j + s.len() <= h.len()
+            && &h[j..j + s.len()] == s
+            && is_word_end(h, j + s.len())
+        {
+            out.push(i);
+        }
+    }
+    out
 }
 
 fn extract_internal_exports(source: &str) -> Vec<(usize, String)> {
@@ -594,7 +661,8 @@ fn is_entrypoint_or_barrel(rel: &str) -> bool {
     {
         return true;
     }
-    rel.contains("/src/db/schema") && file.ends_with(".ts")
+    rel.split_once("/src/db/schema")
+        .is_some_and(|(_, tail)| !tail.contains('/') && tail.ends_with(".ts"))
 }
 
 fn is_p5_scoped_path(rel: &str) -> bool {

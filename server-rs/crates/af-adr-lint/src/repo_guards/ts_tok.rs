@@ -1,9 +1,11 @@
+use crate::lexer::LexedFile;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokKind {
     Ident(String),
     Str(String),
+    Num(String),
     Template,
-    Regex,
     OptChain,
     Arrow,
     Punct(u8),
@@ -16,43 +18,67 @@ pub struct JsTok {
     pub kind: TokKind,
 }
 
-pub fn tokenize_js(code_only: &str, code_no_strings: &str) -> Vec<JsTok> {
-    let (bytes, nbytes) = (code_only.as_bytes(), code_no_strings.as_bytes());
-    let (mut out, mut i) = (Vec::new(), 0usize);
-    while i < bytes.len() {
-        let b = bytes[i];
+pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
+    let nbytes = lex.code_no_strings.as_bytes();
+    let mut out = Vec::new();
+    let mut str_idx = 0usize;
+    let mut i = 0usize;
+    while i < nbytes.len() {
+        let b = nbytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
         let start = i;
-        let kind = if b == b'/' && nbytes.get(i) == Some(&b' ') {
-            while i < bytes.len() && nbytes.get(i) == Some(&b' ') && bytes[i] != b'\n' {
-                i += 1;
+        if b == b'"' {
+            while str_idx < lex.strings.len() && lex.strings[str_idx].start_byte < i {
+                str_idx += 1;
             }
-            TokKind::Regex
-        } else if b == b'"' || b == b'\'' {
-            let (s, next) = read_quoted(code_only, i, b);
-            i = next;
-            TokKind::Str(s)
-        } else if b == b'`' {
-            i = skip_template(bytes, i);
-            TokKind::Template
-        } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            if let Some(lit) = lex.strings.get(str_idx)
+                && lit.start_byte == i
+            {
+                let first = lit.raw.as_bytes().first().copied();
+                let is_quoted = matches!(first, Some(b'"' | b'\''))
+                    && (lit.raw.len() == lit.value.len() + 2
+                        || (lit.raw.len() == lit.value.len() + 1 && !lit.raw.ends_with('`')));
+                let kind = if is_quoted {
+                    TokKind::Str(decode_js_quoted(&lit.value))
+                } else {
+                    TokKind::Template
+                };
+                i = lit.end_byte.max(i + 1);
+                str_idx += 1;
+                out.push(JsTok {
+                    offset: start,
+                    end: i,
+                    kind,
+                });
+                continue;
+            }
+        }
+        let kind = if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
             i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            while i < nbytes.len()
+                && (nbytes[i].is_ascii_alphanumeric() || nbytes[i] == b'_' || nbytes[i] == b'$')
             {
                 i += 1;
             }
-            TokKind::Ident(code_only[start..i].to_string())
+            TokKind::Ident(lex.code_no_strings[start..i].to_string())
+        } else if b.is_ascii_digit() {
+            i += 1;
+            while i < nbytes.len()
+                && (nbytes[i].is_ascii_alphanumeric() || nbytes[i] == b'_' || nbytes[i] == b'$')
+            {
+                i += 1;
+            }
+            TokKind::Num(lex.code_no_strings[start..i].to_string())
         } else if b == b'?'
-            && bytes.get(i + 1) == Some(&b'.')
-            && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+            && nbytes.get(i + 1) == Some(&b'.')
+            && !nbytes.get(i + 2).is_some_and(u8::is_ascii_digit)
         {
             i += 2;
             TokKind::OptChain
-        } else if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+        } else if b == b'=' && nbytes.get(i + 1) == Some(&b'>') {
             i += 2;
             TokKind::Arrow
         } else {
@@ -68,53 +94,24 @@ pub fn tokenize_js(code_only: &str, code_no_strings: &str) -> Vec<JsTok> {
     out
 }
 
-fn read_quoted(src: &str, start: usize, quote: u8) -> (String, usize) {
-    let bytes = src.as_bytes();
-    let (mut i, mut out) = (start + 1, String::new());
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let ch = match bytes[i + 1] {
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                other => other as char,
-            };
-            out.push(ch);
-            i += 2;
-        } else if bytes[i] == quote {
-            return (out, i + 1);
-        } else {
-            let ch = src[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    (out, bytes.len())
-}
-
-fn skip_template(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    let mut interp_depth = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-        } else if interp_depth == 0 && bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-            interp_depth = 1;
-            i += 2;
-        } else if interp_depth > 0 {
-            match bytes[i] {
-                b'{' => interp_depth += 1,
-                b'}' => interp_depth -= 1,
-                _ => {}
+fn decode_js_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(esc) = chars.next()
+        {
+            match esc {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
             }
-            i += 1;
-        } else if bytes[i] == b'`' {
-            return i + 1;
         } else {
-            i += 1;
+            out.push(ch);
         }
     }
-    bytes.len()
+    out
 }
 
 pub fn matching_close(toks: &[JsTok], open: usize) -> Option<usize> {
