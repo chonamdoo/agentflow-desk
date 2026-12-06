@@ -14,8 +14,11 @@ public enum DecisionEvidenceJsonParser {
         guard case .object(let map) = value, let rawKind = string(map["kind"]) else { return nil }
         let kind = rawKind.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !kind.isEmpty else { return nil }
+        let isFileLine = DecisionEvidenceKind(wireValue: kind) == .fileLine
         return DecisionEvidenceItem(
-            kind: kind, path: string(map["path"]), line: strictInt(map["line"]), lineEnd: strictInt(map["lineEnd"]),
+            kind: kind, path: string(map["path"]),
+            line: strictOptionalInt(map["line"], invalidSentinel: isFileLine ? -1 : nil),
+            lineEnd: strictOptionalInt(map["lineEnd"], invalidSentinel: isFileLine ? -1 : nil),
             command: string(map["command"]), output: string(map["output"]), metric: string(map["metric"]),
             value: string(map["value"]), url: string(map["url"]), title: string(map["title"]), note: string(map["note"])
         )
@@ -65,6 +68,18 @@ public enum DecisionEvidenceJsonParser {
     public static func parseTriangulation(_ value: JsonValue?) -> DecisionCardTriangulation? {
         guard case .object(let map)? = value,
               let outcome = DecisionTriangulationOutcome(wireValue: string(map["outcome"])) else { return nil }
+        let parsedMode: DecisionTriangulationMode?
+        switch map["mode"] {
+        case nil, .null:
+            parsedMode = nil
+        case .string(let rawMode):
+            guard let mode = DecisionTriangulationMode(wireValue: rawMode), mode == .auto || mode == .manual else {
+                return nil
+            }
+            parsedMode = mode
+        default:
+            return nil
+        }
         let votes: [DecisionTriangulationVote] = {
             guard case .array(let rawVotes)? = map["votes"] else { return [] }
             return rawVotes.compactMap { entry in
@@ -80,7 +95,7 @@ public enum DecisionEvidenceJsonParser {
             return DecisionTriangulationEvidenceCheck(verified: strings(checkMap["verified"]), failed: strings(checkMap["failed"]))
         }()
         return DecisionCardTriangulation(
-            mode: DecisionTriangulationMode(wireValue: string(map["mode"])),
+            mode: parsedMode,
             independence: DecisionTriangulationIndependence(wireValue: string(map["independence"])),
             votes: votes,
             outcome: outcome,
@@ -126,6 +141,15 @@ public enum DecisionEvidenceJsonParser {
     private static func strings(_ value: JsonValue?) -> [String] {
         guard case .array(let items)? = value else { return [] }
         return items.compactMap(string)
+    }
+
+    private static func strictOptionalInt(_ value: JsonValue?, invalidSentinel: Int?) -> Int? {
+        switch value {
+        case nil, .null:
+            return nil
+        default:
+            return strictInt(value) ?? invalidSentinel
+        }
     }
 
     private static func strictInt(_ value: JsonValue?) -> Int? {
