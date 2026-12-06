@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 pub const MAX_INPUT_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_NESTING_DEPTH: usize = 64;
+pub const MAX_COLLECTION_ITEMS: usize = 1_000;
 pub const MAX_VALIDATION_ERRORS: usize = 100;
 
 #[derive(Debug, Default)]
@@ -68,11 +69,13 @@ pub fn has_visible_prose(value: &str) -> bool {
         .any(|c| !ws.contains(c) && !is_path_forbidden_char(c))
 }
 
+pub fn is_js_whitespace(ch: char) -> bool {
+    ch != '\u{0085}' && (ch == '\u{FEFF}' || CodePointSetData::new::<WhiteSpace>().contains(ch))
+}
+
 fn is_trimmed(s: &str) -> bool {
-    let ws = |c: char| {
-        c != '\u{0085}' && (c == '\u{FEFF}' || CodePointSetData::new::<WhiteSpace>().contains(c))
-    };
-    !s.chars().next().is_some_and(ws) && !s.chars().next_back().is_some_and(ws)
+    !s.chars().next().is_some_and(is_js_whitespace)
+        && !s.chars().next_back().is_some_and(is_js_whitespace)
 }
 
 pub fn escape_unsafe_diagnostic_characters(value: &str) -> String {
@@ -92,6 +95,60 @@ pub fn escape_unsafe_diagnostic_characters(value: &str) -> String {
     out
 }
 
+pub fn format_js_number(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(0.0) => "0".into(),
+        Some(f) if f.abs() >= 1e21 => format!("{f:e}").replace('e', "e+"),
+        Some(f) if f.abs() < 1e-6 => format!("{f:e}"),
+        Some(f) => f.to_string(),
+        None => "\"<number>\"".into(),
+    }
+}
+
+pub fn json_type_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+pub fn property_path(base: &str, key: &str) -> String {
+    let mut bytes = key.bytes();
+    let ident = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ident {
+        format!("{base}.{key}")
+    } else {
+        format!("{base}[{}]", safe_quote_str(key))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub enum JsPrim<'a> {
+    Null,
+    Bool(bool),
+    Num(u64),
+    Str(&'a str),
+}
+
+pub fn js_prim(v: &Value) -> Option<JsPrim<'_>> {
+    match v {
+        Value::Null => Some(JsPrim::Null),
+        Value::Bool(b) => Some(JsPrim::Bool(*b)),
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| JsPrim::Num(if f == 0.0 { 0 } else { f.to_bits() })),
+        Value::String(s) => Some(JsPrim::Str(s)),
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
 pub fn safe_quote(value: &Value) -> String {
     let raw = match value {
         Value::String(s) => {
@@ -107,13 +164,7 @@ pub fn safe_quote(value: &Value) -> String {
         }
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => match n.as_f64() {
-            Some(0.0) => "0".into(),
-            Some(f) if f.abs() >= 1e21 => format!("{f:e}").replace('e', "e+"),
-            Some(f) if f.abs() < 1e-6 => format!("{f:e}"),
-            Some(f) => f.to_string(),
-            None => "\"<number>\"".into(),
-        },
+        Value::Number(n) => format_js_number(n),
         Value::Array(_) => "\"<array>\"".into(),
         Value::Object(_) => "\"<object>\"".into(),
     };

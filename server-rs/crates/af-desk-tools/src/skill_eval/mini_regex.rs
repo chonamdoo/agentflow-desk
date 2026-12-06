@@ -34,14 +34,27 @@ enum Inst {
 pub struct MiniRegex {
     program: Vec<Inst>,
     case_insensitive: bool,
+    strict_end: bool,
 }
 
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+fn is_word_char(ch: char, strict: bool) -> bool {
+    if strict {
+        ch.is_ascii_alphanumeric() || ch == '_'
+    } else {
+        ch.is_alphanumeric() || ch == '_'
+    }
+}
+
+fn is_space_char(ch: char, strict: bool) -> bool {
+    if strict {
+        ch != '\u{0085}' && (ch == '\u{FEFF}' || ch.is_whitespace())
+    } else {
+        ch.is_whitespace()
+    }
 }
 
 impl ClassItem {
-    fn matches(&self, ch: char, ci: bool) -> bool {
+    fn matches(&self, ch: char, ci: bool, strict: bool) -> bool {
         match self {
             Self::Single(c) => chars_eq(ch, *c, ci),
             Self::Range(lo, hi) => {
@@ -56,10 +69,10 @@ impl ClassItem {
             }
             Self::Digit => ch.is_ascii_digit(),
             Self::NonDigit => !ch.is_ascii_digit(),
-            Self::Word => is_word_char(ch),
-            Self::NonWord => !is_word_char(ch),
-            Self::Space => ch.is_whitespace(),
-            Self::NonSpace => !ch.is_whitespace(),
+            Self::Word => is_word_char(ch, strict),
+            Self::NonWord => !is_word_char(ch, strict),
+            Self::Space => is_space_char(ch, strict),
+            Self::NonSpace => !is_space_char(ch, strict),
         }
     }
 }
@@ -87,20 +100,24 @@ enum Expr {
 
 const MAX_REGEX_DEPTH: usize = 64;
 const MAX_QUANTIFIER_BOUND: usize = 256;
+const MAX_PROGRAM_INSTS: usize = 8_192;
+const MAX_COMPILE_STEPS: usize = 16_384;
 
 struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
     depth: usize,
+    strict: bool,
     _raw: &'a str,
 }
 
 impl<'a> Parser<'a> {
-    fn new(pattern: &'a str) -> Self {
+    fn new(pattern: &'a str, strict: bool) -> Self {
         Self {
             chars: pattern.chars().collect(),
             pos: 0,
             depth: 0,
+            strict,
             _raw: pattern,
         }
     }
@@ -147,57 +164,50 @@ impl<'a> Parser<'a> {
 
     fn parse_quantified(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
+        let mut quantified = false;
         loop {
-            match self.peek() {
+            let bounds = match self.peek() {
                 Some('*') => {
                     self.next();
-                    if self.peek() == Some('?') {
-                        self.next();
-                    }
-                    expr = Expr::Repeat {
-                        inner: Box::new(expr),
-                        min: 0,
-                        max: None,
-                    };
+                    Some((0, None))
                 }
                 Some('+') => {
                     self.next();
-                    if self.peek() == Some('?') {
-                        self.next();
-                    }
-                    expr = Expr::Repeat {
-                        inner: Box::new(expr),
-                        min: 1,
-                        max: None,
-                    };
+                    Some((1, None))
                 }
                 Some('?') => {
                     self.next();
-                    if self.peek() == Some('?') {
-                        self.next();
-                    }
-                    expr = Expr::Repeat {
-                        inner: Box::new(expr),
-                        min: 0,
-                        max: Some(1),
-                    };
+                    Some((0, Some(1)))
                 }
-                Some('{') => {
-                    if let Some((min, max)) = self.try_parse_brace_quantifier()? {
-                        if self.peek() == Some('?') {
-                            self.next();
-                        }
-                        expr = Expr::Repeat {
-                            inner: Box::new(expr),
-                            min,
-                            max,
-                        };
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
+                Some('{') => self.try_parse_brace_quantifier()?,
+                _ => None,
+            };
+            let Some((min, max)) = bounds else {
+                break;
+            };
+            if self.peek() == Some('?') {
+                self.next();
             }
+            if self.strict
+                && (quantified
+                    || matches!(
+                        expr,
+                        Expr::Atom(Atom::AnchorStart | Atom::AnchorEnd | Atom::WordBoundary)
+                    ))
+            {
+                return Err(if quantified {
+                    "Duplicate quantifier in regex"
+                } else {
+                    "Nothing to repeat in regex"
+                }
+                .to_string());
+            }
+            quantified = true;
+            expr = Expr::Repeat {
+                inner: Box::new(expr),
+                min,
+                max,
+            };
         }
         Ok(expr)
     }
@@ -304,6 +314,15 @@ impl<'a> Parser<'a> {
             }
             '[' => self.parse_char_class(),
             '\\' => self.parse_escape(),
+            '{' if self.strict => {
+                self.pos -= 1;
+                if self.try_parse_brace_quantifier()?.is_some() {
+                    return Err("Nothing to repeat in regex".to_string());
+                }
+                self.next();
+                Ok(Expr::Atom(Atom::Literal('{')))
+            }
+            '*' | '+' | '?' if self.strict => Err("Nothing to repeat in regex".to_string()),
             other => Ok(Expr::Atom(Atom::Literal(other))),
         }
     }
@@ -341,6 +360,9 @@ impl<'a> Parser<'a> {
             'n' => Atom::Literal('\n'),
             'r' => Atom::Literal('\r'),
             't' => Atom::Literal('\t'),
+            other if self.strict && other.is_ascii_alphanumeric() => {
+                return Err(format!("Unsupported regex escape '\\{other}'"));
+            }
             other => Atom::Literal(other),
         };
         Ok(Expr::Atom(atom))
@@ -364,6 +386,9 @@ impl<'a> Parser<'a> {
                 'n' => ClassItem::Single('\n'),
                 'r' => ClassItem::Single('\r'),
                 't' => ClassItem::Single('\t'),
+                other if self.strict && other.is_ascii_alphanumeric() => {
+                    return Err(format!("Unsupported regex escape '\\{other}'"));
+                }
                 other => ClassItem::Single(other),
             });
         }
@@ -379,7 +404,7 @@ impl<'a> Parser<'a> {
         };
         let mut ranges = Vec::new();
         while let Some(ch) = self.peek() {
-            if ch == ']' && !ranges.is_empty() {
+            if ch == ']' && (self.strict || !ranges.is_empty()) {
                 self.next();
                 return Ok(Expr::Atom(Atom::Class { negated, ranges }));
             }
@@ -391,6 +416,9 @@ impl<'a> Parser<'a> {
                 self.next();
                 let second = self.parse_class_item_char()?;
                 if let ClassItem::Single(hi) = second {
+                    if self.strict && lo > hi {
+                        return Err("Invalid character range in regex".to_string());
+                    }
                     ranges.push(ClassItem::Range(lo, hi));
                     continue;
                 }
@@ -405,31 +433,46 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) {
+fn push_inst(prog: &mut Vec<Inst>, inst: Inst) -> Result<(), String> {
+    if prog.len() >= MAX_PROGRAM_INSTS {
+        return Err(format!(
+            "Regex program exceeds maximum {MAX_PROGRAM_INSTS} instructions"
+        ));
+    }
+    prog.push(inst);
+    Ok(())
+}
+
+fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(), String> {
+    *steps += 1;
+    if *steps > MAX_COMPILE_STEPS {
+        return Err(format!(
+            "Regex compile exceeds maximum {MAX_COMPILE_STEPS} steps"
+        ));
+    }
     match expr {
         Expr::Empty => {}
-        Expr::Atom(atom) => prog.push(Inst::Atom(atom.clone())),
+        Expr::Atom(atom) => push_inst(prog, Inst::Atom(atom.clone()))?,
         Expr::Concat(items) => {
             for item in items {
-                compile_expr(item, prog);
+                compile_expr(item, prog, steps)?;
             }
         }
         Expr::Alt(branches) => {
             if branches.is_empty() {
-                return;
+                return Ok(());
             }
             let mut jump_patches = Vec::new();
             for (idx, branch) in branches.iter().enumerate() {
-                let is_last = idx + 1 == branches.len();
-                if is_last {
-                    compile_expr(branch, prog);
+                if idx + 1 == branches.len() {
+                    compile_expr(branch, prog, steps)?;
                 } else {
                     let split_pos = prog.len();
-                    prog.push(Inst::Split(0, 0));
+                    push_inst(prog, Inst::Split(0, 0))?;
                     let left_start = prog.len();
-                    compile_expr(branch, prog);
+                    compile_expr(branch, prog, steps)?;
                     let jump_pos = prog.len();
-                    prog.push(Inst::Jump(0));
+                    push_inst(prog, Inst::Jump(0))?;
                     jump_patches.push(jump_pos);
                     let right_start = prog.len();
                     if let Some(slot) = prog.get_mut(split_pos) {
@@ -446,18 +489,29 @@ fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) {
         }
         Expr::Repeat { inner, min, max } => {
             let capped_min = (*min).min(256);
-            for _ in 0..capped_min {
-                compile_expr(inner, prog);
+            if capped_min > 0 {
+                let before = prog.len();
+                compile_expr(inner, prog, steps)?;
+                if prog.len() == before {
+                    return Ok(());
+                }
+                for _ in 1..capped_min {
+                    compile_expr(inner, prog, steps)?;
+                }
             }
             match max {
                 Some(hi) => {
                     let extra = hi.saturating_sub(capped_min).min(256);
-                    for _ in 0..extra {
+                    for i in 0..extra {
                         let split_pos = prog.len();
-                        prog.push(Inst::Split(0, 0));
+                        push_inst(prog, Inst::Split(0, 0))?;
                         let body_start = prog.len();
-                        compile_expr(inner, prog);
+                        compile_expr(inner, prog, steps)?;
                         let after = prog.len();
+                        if i == 0 && after == body_start {
+                            prog.truncate(split_pos);
+                            return Ok(());
+                        }
                         if let Some(slot) = prog.get_mut(split_pos) {
                             *slot = Inst::Split(body_start, after);
                         }
@@ -465,10 +519,14 @@ fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) {
                 }
                 None => {
                     let split_pos = prog.len();
-                    prog.push(Inst::Split(0, 0));
+                    push_inst(prog, Inst::Split(0, 0))?;
                     let body_start = prog.len();
-                    compile_expr(inner, prog);
-                    prog.push(Inst::Jump(split_pos));
+                    compile_expr(inner, prog, steps)?;
+                    if prog.len() == body_start {
+                        prog.truncate(split_pos);
+                        return Ok(());
+                    }
+                    push_inst(prog, Inst::Jump(split_pos))?;
                     let after = prog.len();
                     if let Some(slot) = prog.get_mut(split_pos) {
                         *slot = Inst::Split(body_start, after);
@@ -477,11 +535,20 @@ fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) {
             }
         }
     }
+    Ok(())
 }
 
 impl MiniRegex {
     pub fn new(pattern: &str, case_insensitive: bool) -> Result<Self, String> {
-        let mut parser = Parser::new(pattern);
+        Self::compile(pattern, case_insensitive, false)
+    }
+
+    pub fn new_strict(pattern: &str) -> Result<Self, String> {
+        Self::compile(pattern, false, true)
+    }
+
+    fn compile(pattern: &str, case_insensitive: bool, strict_end: bool) -> Result<Self, String> {
+        let mut parser = Parser::new(pattern, strict_end);
         let expr = parser.parse_alt()?;
         if parser.pos < parser.chars.len() {
             return Err(format!(
@@ -490,66 +557,61 @@ impl MiniRegex {
             ));
         }
         let mut program = Vec::new();
-        compile_expr(&expr, &mut program);
-        program.push(Inst::Match);
+        let mut steps = 0usize;
+        compile_expr(&expr, &mut program, &mut steps)?;
+        push_inst(&mut program, Inst::Match)?;
         Ok(Self {
             program,
             case_insensitive,
+            strict_end,
         })
     }
 
     pub fn is_match(&self, haystack: &str) -> bool {
         let chars: Vec<char> = haystack.chars().collect();
-        for start in 0..=chars.len() {
-            if self.matches_from(&chars, start) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn matches_from(&self, chars: &[char], start: usize) -> bool {
-        let n_inst = self.program.len();
         let mut current = Vec::new();
-        let mut visited = vec![false; n_inst];
-        self.add_state(&mut current, &mut visited, 0, chars, start);
-
-        let mut pos = start;
-        loop {
+        let mut next = Vec::new();
+        let mut visited = vec![0usize; self.program.len()];
+        let mut epoch = 0usize;
+        for pos in 0..=chars.len() {
+            epoch += 1;
             for &pc in &current {
-                if matches!(self.program.get(pc), Some(Inst::Match)) {
-                    return true;
-                }
+                visited[pc] = epoch;
+            }
+            self.add_state(&mut current, &mut visited, epoch, 0, &chars, pos);
+            if current
+                .iter()
+                .any(|&pc| matches!(self.program.get(pc), Some(Inst::Match)))
+            {
+                return true;
             }
             let Some(&ch) = chars.get(pos) else {
                 break;
             };
-            let mut next = Vec::new();
-            visited.fill(false);
+            next.clear();
+            epoch += 1;
             for &pc in &current {
                 if let Some(Inst::Atom(atom)) = self.program.get(pc)
                     && self.atom_consumes(atom, ch)
                 {
-                    self.add_state(&mut next, &mut visited, pc + 1, chars, pos + 1);
+                    self.add_state(&mut next, &mut visited, epoch, pc + 1, &chars, pos + 1);
                 }
             }
-            if next.is_empty() {
-                break;
-            }
-            current = next;
-            pos += 1;
+            std::mem::swap(&mut current, &mut next);
         }
         false
     }
 
     fn atom_consumes(&self, atom: &Atom, ch: char) -> bool {
         match atom {
-            Atom::Any => ch != '\n',
+            Atom::Any => {
+                ch != '\n' && (!self.strict_end || !matches!(ch, '\r' | '\u{2028}' | '\u{2029}'))
+            }
             Atom::Literal(expected) => chars_eq(ch, *expected, self.case_insensitive),
             Atom::Class { negated, ranges } => {
                 let matched = ranges
                     .iter()
-                    .any(|item| item.matches(ch, self.case_insensitive));
+                    .any(|item| item.matches(ch, self.case_insensitive, self.strict_end));
                 if *negated { !matched } else { matched }
             }
             Atom::AnchorStart | Atom::AnchorEnd | Atom::WordBoundary => false,
@@ -559,18 +621,19 @@ impl MiniRegex {
     fn add_state(
         &self,
         list: &mut Vec<usize>,
-        visited: &mut [bool],
+        visited: &mut [usize],
+        epoch: usize,
         pc: usize,
         chars: &[char],
         pos: usize,
     ) {
         let mut stack = vec![pc];
         while let Some(cur) = stack.pop() {
-            if cur >= self.program.len() || visited.get(cur).copied().unwrap_or(true) {
+            if cur >= self.program.len() || visited.get(cur).copied().unwrap_or(epoch) == epoch {
                 continue;
             }
             if let Some(slot) = visited.get_mut(cur) {
-                *slot = true;
+                *slot = epoch;
             }
             match self.program.get(cur) {
                 Some(Inst::Jump(target)) => stack.push(*target),
@@ -585,7 +648,9 @@ impl MiniRegex {
                 }
                 Some(Inst::Atom(Atom::AnchorEnd)) => {
                     let at_end = pos == chars.len()
-                        || (pos + 1 == chars.len() && chars.get(pos) == Some(&'\n'));
+                        || (!self.strict_end
+                            && pos + 1 == chars.len()
+                            && chars.get(pos) == Some(&'\n'));
                     if at_end {
                         stack.push(cur + 1);
                     }
@@ -594,8 +659,10 @@ impl MiniRegex {
                     let prev_word = pos
                         .checked_sub(1)
                         .and_then(|i| chars.get(i))
-                        .is_some_and(|c| is_word_char(*c));
-                    let next_word = chars.get(pos).is_some_and(|c| is_word_char(*c));
+                        .is_some_and(|c| is_word_char(*c, self.strict_end));
+                    let next_word = chars
+                        .get(pos)
+                        .is_some_and(|c| is_word_char(*c, self.strict_end));
                     if prev_word != next_word {
                         stack.push(cur + 1);
                     }
@@ -621,5 +688,25 @@ mod tests {
         let anchored = MiniRegex::new(r"^##\s+Workflow$", false).expect("compile");
         assert!(anchored.is_match("## Workflow"));
         assert!(!anchored.is_match("## Workflow extra"));
+
+        let strict = MiniRegex::new_strict(r"^a.b$").expect("strict");
+        assert!(strict.is_match("axb") && !strict.is_match("axb\n"));
+        assert!(!strict.is_match("a\rb") && !strict.is_match("a\u{2028}b"));
+        let bads = "*bad a** [z-a] ((a{100}){100}) {2} ({2}) a|{2} ^* $+ \\b* \\b? ^[^\\u0000-\\u001f]+$ [\\b] \\x41 \\p{L} \\1 \\B";
+        for bad in bads.split(' ') {
+            assert!(MiniRegex::new_strict(bad).is_err(), "reject {bad}");
+        }
+        assert!(MiniRegex::new("((a{100}){100})", false).is_err());
+        let empty_rep = MiniRegex::new_strict("((((((){256}){256}){256}){256}){256})").unwrap();
+        assert!(empty_rep.is_match(""));
+        let zero_rep = MiniRegex::new_strict("(((((a{0}){256}){256}){256}){256}){256}").unwrap();
+        assert!(zero_rep.is_match("x"));
+        assert!(!MiniRegex::new_strict("[]").unwrap().is_match("a"));
+        assert!(MiniRegex::new_strict("[^]").unwrap().is_match("\n"));
+        let empty_tail = MiniRegex::new_strict("[]a]").unwrap();
+        assert!(!empty_tail.is_match("]") && !empty_tail.is_match("a]"));
+        let linear = MiniRegex::new_strict("a+b").unwrap();
+        assert!(!linear.is_match(&"a".repeat(120_000)));
+        assert!(linear.is_match(&format!("{}b", "a".repeat(120_000))));
     }
 }
