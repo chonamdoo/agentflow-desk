@@ -7,21 +7,31 @@ use std::process::ExitCode;
 fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let Some((command, rest)) = args.split_first() else {
         let _ = writeln!(stderr, "Usage: af-desk-tools <subcommand> [args...]");
-        let _ = writeln!(stderr, "Subcommands: gen-third-party-notices");
+        let _ = writeln!(
+            stderr,
+            "Subcommands: gen-third-party-notices, gen-ts-contracts"
+        );
         return 2;
     };
     match command.as_str() {
         "gen-third-party-notices" => {
             af_desk_tools::third_party_notices::run_cli(rest, stdout, stderr)
         }
+        "gen-ts-contracts" => af_desk_tools::ts_contracts::run_cli(rest, stdout, stderr),
         "-h" | "--help" => {
             let _ = writeln!(stdout, "Usage: af-desk-tools <subcommand> [args...]");
-            let _ = writeln!(stdout, "Subcommands: gen-third-party-notices");
+            let _ = writeln!(
+                stdout,
+                "Subcommands: gen-third-party-notices, gen-ts-contracts"
+            );
             0
         }
         other => {
             let _ = writeln!(stderr, "ERROR: unknown subcommand: {other}");
-            let _ = writeln!(stderr, "Subcommands: gen-third-party-notices");
+            let _ = writeln!(
+                stderr,
+                "Subcommands: gen-third-party-notices, gen-ts-contracts"
+            );
             2
         }
     }

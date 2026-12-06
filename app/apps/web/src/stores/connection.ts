@@ -1,11 +1,6 @@
-import type {
-  HealthResponse,
-  HostMode,
-  HostStatusResponse,
-  RunnerConnectionStatus,
-  RunnerRecord,
-} from "@codeden/contracts";
+import type { HealthResponse, RunnerConnectionStatus, RunnerRecord } from "@codeden/contracts";
 import { create } from "zustand";
+import type { HostMode, HostStatusResponse } from "@/generated/contracts";
 
 export type SocketState = "connecting" | "open" | "closed";
 export type AuthState = "unknown" | "ok" | "unauthorized";

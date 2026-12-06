@@ -6,37 +6,17 @@ use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
+pub use af_protocol::settings::{
+    AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
+    AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
+    AF_ATTACH_MAX_STALLED_TURNS_LIMIT, AF_ATTACH_SAFE_INTEGER_MAX,
+    AfAttachBackoffSettings as AfAttachSettingsData, RESPONSE_STYLE_DEFAULT_PRESET,
+    RESPONSE_STYLE_MAX_CUSTOM_CHARS as RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS,
+    RESPONSE_STYLE_PRESETS,
+};
+
 pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
 pub const SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY: &str = "draft_only";
-pub const RESPONSE_STYLE_PRESETS: &[&str] = &["default", "concise", "friendly", "custom", "none"];
-pub const RESPONSE_STYLE_DEFAULT_PRESET: &str = "default";
-pub const RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS: usize = 4000;
-pub const AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS: u64 = 10_000;
-pub const AF_ATTACH_DEFAULT_MAX_FAST_EXITS: u64 = 3;
-pub const AF_ATTACH_DEFAULT_BACKOFF_MS: u64 = 300_000;
-pub const AF_ATTACH_DEFAULT_MAX_STALLED_TURNS: u64 = 5;
-pub const AF_ATTACH_MAX_STALLED_TURNS_LIMIT: u64 = 100;
-pub const AF_ATTACH_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AfAttachSettingsData {
-    pub fast_exit_threshold_ms: u64,
-    pub max_fast_exits: u64,
-    pub backoff_ms: u64,
-    pub max_stalled_turns: u64,
-}
-
-impl Default for AfAttachSettingsData {
-    fn default() -> Self {
-        Self {
-            fast_exit_threshold_ms: AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
-            max_fast_exits: AF_ATTACH_DEFAULT_MAX_FAST_EXITS,
-            backoff_ms: AF_ATTACH_DEFAULT_BACKOFF_MS,
-            max_stalled_turns: AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
-        }
-    }
-}
 
 pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
     let section = settings

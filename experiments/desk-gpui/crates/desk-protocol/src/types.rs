@@ -1,3 +1,10 @@
+pub use af_protocol::capabilities::{
+    CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
+};
+pub use af_protocol::host_mode::{
+    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -6,6 +13,39 @@ use crate::inbox::InboxItem;
 
 fn default_true() -> bool {
     true
+}
+
+fn deserialize_snapshot_capabilities<'de, D>(
+    deserializer: D,
+) -> Result<Option<Capabilities>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(mut obj)) = raw else {
+        return Ok(None);
+    };
+    let schema = obj
+        .get("schema")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    if schema != Some(CAPABILITIES_SCHEMA) {
+        return Ok(None);
+    }
+    let Some(Value::Object(raw_items)) = obj.remove("items") else {
+        return Ok(None);
+    };
+    let fallback = CapabilityState::Unavailable {
+        reason: CapabilityUnavailableReason::NotBuilt,
+    };
+    let items = raw_items
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(fallback)))
+        .collect();
+    Ok(Some(Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items,
+    }))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +93,8 @@ pub struct Snapshot {
     pub host_mode: Option<HostMode>,
     #[serde(default)]
     pub features: Option<SnapshotFeatures>,
+    #[serde(default, deserialize_with = "deserialize_snapshot_capabilities")]
+    pub capabilities: Option<Capabilities>,
 }
 
 impl Snapshot {
@@ -280,41 +322,6 @@ impl ProviderRegistry {
             .map(|d| d.id.as_str())
             .collect()
     }
-}
-
-/// Operating mode of a headless cloud Desk host (`§7.4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HostMode {
-    Normal,
-    BootHold,
-    Quarantine,
-    Adopting,
-}
-
-/// Response from `GET /api/host/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostStatusResponse {
-    pub mode: HostMode,
-    #[serde(default)]
-    pub headless_host: bool,
-    #[serde(default)]
-    pub can_resume: bool,
-    #[serde(default)]
-    pub instance_id: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-/// Response from `POST /api/host/resume`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostResumeResponse {
-    pub ok: bool,
-    pub mode: HostMode,
-    #[serde(default)]
-    pub restarting: bool,
 }
 
 /// Authenticated session scope mirroring `MobileScope` in `@codeden/contracts`.
@@ -1121,5 +1128,83 @@ mod tests {
         }))
         .expect("empty snapshot");
         assert!(empty.provider_registry().is_empty());
+    }
+
+    #[test]
+    fn snapshot_decodes_typed_capabilities_and_host_mode_from_af_protocol() {
+        let snap: Snapshot = serde_json::from_value(json!({
+            "seq": 7,
+            "hostMode": "boot-hold",
+            "capabilities": {
+                "schema": 1,
+                "items": {
+                    "images.remote_fetch": { "state": "available" },
+                    "github.sync": { "state": "unavailable", "reason": "not_built" }
+                }
+            },
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("snapshot with typed capabilities");
+        assert_eq!(snap.host_mode, Some(HostMode::BootHold));
+        let caps = snap.capabilities.expect("capabilities");
+        assert_eq!(caps.schema, CAPABILITIES_SCHEMA);
+        assert_eq!(
+            caps.items.get("images.remote_fetch"),
+            Some(&CapabilityState::Available)
+        );
+        assert_eq!(
+            caps.items.get("github.sync"),
+            Some(&CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            })
+        );
+    }
+
+    #[test]
+    fn snapshot_capabilities_degrade_leniently_on_unknown_schema_state_and_reason() {
+        let newer: Snapshot = serde_json::from_value(json!({
+            "seq": 8,
+            "capabilities": {
+                "schema": 2,
+                "items": { "images.remote_fetch": { "state": "available" } }
+            },
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("unknown schema must not fail snapshot decode");
+        assert_eq!(newer.capabilities, None);
+
+        let bad_shape: Snapshot = serde_json::from_value(json!({
+            "seq": 9,
+            "capabilities": "not-an-object",
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("malformed capabilities must not fail snapshot decode");
+        assert_eq!(bad_shape.capabilities, None);
+
+        let forward_items: Snapshot = serde_json::from_value(json!({
+            "seq": 10,
+            "capabilities": {
+                "schema": 1,
+                "items": {
+                    "images.remote_fetch": { "state": "available" },
+                    "future.state": { "state": "degraded" },
+                    "future.reason": { "state": "unavailable", "reason": "quota_exhausted" },
+                    "bad.entry": 42
+                }
+            },
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("unknown capability state/reason must degrade to unavailable(not_built)");
+        let caps = forward_items.capabilities.expect("schema 1 capabilities");
+        let unknown = CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::NotBuilt,
+        };
+        assert_eq!(
+            caps.items.get("images.remote_fetch"),
+            Some(&CapabilityState::Available)
+        );
+        assert_eq!(caps.items.get("future.state"), Some(&unknown));
+        assert_eq!(caps.items.get("future.reason"), Some(&unknown));
+        assert_eq!(caps.items.get("bad.entry"), Some(&unknown));
     }
 }

@@ -6,199 +6,32 @@ mod mobile;
 mod sessions;
 mod studio;
 
+pub use af_protocol::capabilities::{
+    CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId as Capability,
+    CapabilityState, CapabilityUnavailableReason as Reason,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
 use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
 
-pub const CAPABILITIES_SCHEMA: u32 = 1;
-pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Capability {
-    SessionsSideChat,
-    SessionsReview,
-    SessionsHandoff,
-    SessionsPromote,
-    SessionsCheckpoints,
-    WorkbenchBrowser,
-    VoiceSpeech,
-    VoiceLocalStt,
-    StudiosBackupVerify,
-    StudiosBotCommand,
-    BotsBrowser,
-    BotsComputerControl,
-    BotsWorkflowDefinitions,
-    BotsTemplates,
-    BotsActionTickets,
-    BotsBackupRestore,
-    BotsLibraryIndex,
-    BotsOnboarding,
-    MobileBiometric,
-    MobilePush,
-    ChannelsDelivery,
-    ConnectorsRuntime,
-    GithubSync,
-    GithubPrMerge,
-    FactorySetType,
-    FactoryFollowUps,
-    ImagesRemoteFetch,
-    ImagesConnectionTest,
-    AppSelfUpdate,
-    QaSummaryModel,
-    AutomationsImport,
-    AutomationsStarter,
-    AutomationsTemplates,
-    AutomationsUpcoming,
-    AutomationsPowerGate,
-    AgentConfigDiff,
-    McpMarketplacePreview,
-    SetupClaudeSdk,
-    ProvidersHistory,
-    McpMarketplaceInstallTest,
-    QaHeadlessBrowser,
-    QaMobileTooling,
-    QaIosSimulatorInput,
-    OncallRepro,
-    AfGcRun,
-}
-
-impl Capability {
-    pub const ALL: &'static [Capability] = &[
-        Capability::SessionsSideChat,
-        Capability::SessionsReview,
-        Capability::SessionsHandoff,
-        Capability::SessionsPromote,
-        Capability::SessionsCheckpoints,
-        Capability::WorkbenchBrowser,
-        Capability::VoiceSpeech,
-        Capability::VoiceLocalStt,
-        Capability::StudiosBackupVerify,
-        Capability::StudiosBotCommand,
-        Capability::BotsBrowser,
-        Capability::BotsComputerControl,
-        Capability::BotsWorkflowDefinitions,
-        Capability::BotsTemplates,
-        Capability::BotsActionTickets,
-        Capability::BotsBackupRestore,
-        Capability::BotsLibraryIndex,
-        Capability::BotsOnboarding,
-        Capability::MobileBiometric,
-        Capability::MobilePush,
-        Capability::ChannelsDelivery,
-        Capability::ConnectorsRuntime,
-        Capability::GithubSync,
-        Capability::GithubPrMerge,
-        Capability::FactorySetType,
-        Capability::FactoryFollowUps,
-        Capability::ImagesRemoteFetch,
-        Capability::ImagesConnectionTest,
-        Capability::AppSelfUpdate,
-        Capability::QaSummaryModel,
-        Capability::AutomationsImport,
-        Capability::AutomationsStarter,
-        Capability::AutomationsTemplates,
-        Capability::AutomationsUpcoming,
-        Capability::AutomationsPowerGate,
-        Capability::AgentConfigDiff,
-        Capability::McpMarketplacePreview,
-        Capability::SetupClaudeSdk,
-        Capability::ProvidersHistory,
-        Capability::McpMarketplaceInstallTest,
-        Capability::QaHeadlessBrowser,
-        Capability::QaMobileTooling,
-        Capability::QaIosSimulatorInput,
-        Capability::OncallRepro,
-        Capability::AfGcRun,
-    ];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Capability::SessionsSideChat => "sessions.side_chat",
-            Capability::SessionsReview => "sessions.review",
-            Capability::SessionsHandoff => "sessions.handoff",
-            Capability::SessionsPromote => "sessions.promote",
-            Capability::SessionsCheckpoints => "sessions.checkpoints",
-            Capability::WorkbenchBrowser => "workbench.browser",
-            Capability::VoiceSpeech => "voice.speech",
-            Capability::VoiceLocalStt => "voice.local_stt",
-            Capability::StudiosBackupVerify => "studios.backup_verify",
-            Capability::StudiosBotCommand => "studios.bot_command",
-            Capability::BotsBrowser => "bots.browser",
-            Capability::BotsComputerControl => "bots.computer_control",
-            Capability::BotsWorkflowDefinitions => "bots.workflow_definitions",
-            Capability::BotsTemplates => "bots.templates",
-            Capability::BotsActionTickets => "bots.action_tickets",
-            Capability::BotsBackupRestore => "bots.backup_restore",
-            Capability::BotsLibraryIndex => "bots.library_index",
-            Capability::BotsOnboarding => "bots.onboarding",
-            Capability::MobileBiometric => "mobile.biometric",
-            Capability::MobilePush => "mobile.push",
-            Capability::ChannelsDelivery => "channels.delivery",
-            Capability::ConnectorsRuntime => "connectors.runtime",
-            Capability::GithubSync => "github.sync",
-            Capability::GithubPrMerge => "github.pr_merge",
-            Capability::FactorySetType => "factory.set_type",
-            Capability::FactoryFollowUps => "factory.follow_ups",
-            Capability::ImagesRemoteFetch => "images.remote_fetch",
-            Capability::ImagesConnectionTest => "images.connection_test",
-            Capability::AppSelfUpdate => "app.self_update",
-            Capability::QaSummaryModel => "qa.summary_model",
-            Capability::AutomationsImport => "automations.import",
-            Capability::AutomationsStarter => "automations.starter",
-            Capability::AutomationsTemplates => "automations.templates",
-            Capability::AutomationsUpcoming => "automations.upcoming",
-            Capability::AutomationsPowerGate => "automations.power_gate",
-            Capability::AgentConfigDiff => "agent_config.diff",
-            Capability::McpMarketplacePreview => "mcp_marketplace.preview",
-            Capability::SetupClaudeSdk => "setup.claude_sdk",
-            Capability::ProvidersHistory => "providers.history",
-            Capability::McpMarketplaceInstallTest => "mcp_marketplace.install_test",
-            Capability::QaHeadlessBrowser => "qa.headless_browser",
-            Capability::QaMobileTooling => "qa.mobile_tooling",
-            Capability::QaIosSimulatorInput => "qa.ios_simulator_input",
-            Capability::OncallRepro => "oncall.repro",
-            Capability::AfGcRun => "af.gc_run",
-        }
+pub fn reason_status(reason: Reason) -> StatusCode {
+    match reason {
+        Reason::NotBuilt | Reason::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
+        Reason::MissingDependency | Reason::Disabled => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    NotBuilt,
-    UnsupportedPlatform,
-    MissingDependency,
-    Disabled,
-}
-
-impl Reason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Reason::NotBuilt => "not_built",
-            Reason::UnsupportedPlatform => "unsupported_platform",
-            Reason::MissingDependency => "missing_dependency",
-            Reason::Disabled => "disabled",
-        }
-    }
-
-    pub fn status(self) -> StatusCode {
-        match self {
-            Reason::NotBuilt | Reason::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
-            Reason::MissingDependency | Reason::Disabled => StatusCode::SERVICE_UNAVAILABLE,
-        }
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Reason::NotBuilt => "This feature is not available in this build.",
-            Reason::UnsupportedPlatform => "This feature is not supported on this platform.",
-            Reason::MissingDependency => "A component this feature needs is not installed.",
-            Reason::Disabled => "This feature is turned off.",
-        }
+fn reason_message(reason: Reason) -> &'static str {
+    match reason {
+        Reason::NotBuilt => "This feature is not available in this build.",
+        Reason::UnsupportedPlatform => "This feature is not supported on this platform.",
+        Reason::MissingDependency => "A component this feature needs is not installed.",
+        Reason::Disabled => "This feature is turned off.",
     }
 }
 
@@ -348,7 +181,13 @@ pub fn unavailable_response(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Response<Full<Bytes>> {
-    unavailable_response_with_message(capability, reason, reason.message(), csp_host, skip_csp)
+    unavailable_response_with_message(
+        capability,
+        reason,
+        reason_message(reason),
+        csp_host,
+        skip_csp,
+    )
 }
 
 pub fn unavailable_response_with_message(
@@ -359,7 +198,7 @@ pub fn unavailable_response_with_message(
     skip_csp: bool,
 ) -> Response<Full<Bytes>> {
     json_response_opts(
-        reason.status(),
+        reason_status(reason),
         &ErrorEnvelope {
             error: ErrorBody {
                 code: CAPABILITY_UNAVAILABLE_CODE,
@@ -392,19 +231,24 @@ pub fn gate(
     }
 }
 
-pub fn snapshot_value(probe: &ProbeCtx<'_>) -> Value {
-    let items: Map<String, Value> = rows()
+pub fn snapshot_capabilities(probe: &ProbeCtx<'_>) -> Capabilities {
+    let items = rows()
         .map(|row| {
-            let item = match (row.state)(probe) {
-                State::Available => json!({ "state": "available" }),
-                State::Unavailable(reason) => {
-                    json!({ "state": "unavailable", "reason": reason.as_str() })
-                }
+            let state = match (row.state)(probe) {
+                State::Available => CapabilityState::Available,
+                State::Unavailable(reason) => CapabilityState::Unavailable { reason },
             };
-            (row.capability.id().to_string(), item)
+            (row.capability.id().to_string(), state)
         })
         .collect();
-    json!({ "schema": CAPABILITIES_SCHEMA, "items": items })
+    Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items,
+    }
+}
+
+pub fn snapshot_value(probe: &ProbeCtx<'_>) -> Value {
+    serde_json::to_value(snapshot_capabilities(probe)).unwrap_or(Value::Null)
 }
 
 fn path_matches(pattern: &str, path: &str) -> bool {
@@ -520,5 +364,113 @@ mod tests {
                 assert!(seen.insert(r.pattern), "{}", r.pattern);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn server_wire_envelopes_decode_into_af_protocol_dtos() {
+        use af_protocol::host_mode::{
+            HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+        };
+        use af_protocol::settings::{AfAttachBackoffSettings, ResponseStylePreset, UiLanguage};
+        use http::Method;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let resp = unavailable_response(Capability::GithubSync, Reason::NotBuilt, None, true);
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        let err_dto: af_protocol::CapabilityUnavailableError =
+            serde_json::from_slice(&raw).expect("decode CapabilityUnavailableError");
+        assert_eq!(err_dto.error.code, CAPABILITY_UNAVAILABLE_CODE);
+        assert_eq!(err_dto.error.capability, Capability::GithubSync.id());
+        assert_eq!(err_dto.error.reason, Reason::NotBuilt);
+        assert!(!err_dto.error.message.is_empty());
+
+        let caps = snapshot_capabilities(&ProbeCtx::default());
+        let val = snapshot_value(&ProbeCtx::default());
+        let decoded: Capabilities = serde_json::from_value(val).expect("decode Capabilities");
+        assert_eq!(decoded, caps);
+
+        let host_state = crate::routes_wave0::HostRuntimeState::new(HostMode::BootHold);
+        let resume_handler: crate::routes_wave0::ResumeHandler = Arc::new(|| {
+            Box::pin(async {
+                Ok(HostResumeResponse {
+                    ok: true,
+                    mode: HostMode::Normal,
+                    restarting: true,
+                })
+            })
+        });
+        let ctx = crate::routes_wave0::Wave0Context {
+            version: "0.0.0-test",
+            started_at: Instant::now(),
+            instance_id: "inst-wire-1",
+            host_state: &host_state,
+            headless_host: true,
+            resume_handler: Some(&resume_handler),
+            csp_host: None,
+            skip_csp: true,
+            proxy_only: false,
+            has_upstream: false,
+        };
+        let status_resp =
+            crate::routes_wave0::try_handle_wave0(&Method::GET, "/api/host/status", &ctx)
+                .await
+                .expect("status response");
+        let status_bytes = status_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("status body")
+            .to_bytes();
+        let status_dto: HostStatusResponse =
+            serde_json::from_slice(&status_bytes).expect("decode HostStatusResponse");
+        assert_eq!(status_dto.mode, HostMode::BootHold);
+        assert!(status_dto.headless_host && status_dto.can_resume);
+        assert_eq!(status_dto.instance_id, "inst-wire-1");
+
+        let resume_resp =
+            crate::routes_wave0::try_handle_wave0(&Method::POST, "/api/host/resume", &ctx)
+                .await
+                .expect("resume response");
+        let resume_bytes = resume_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("resume body")
+            .to_bytes();
+        let resume_val: serde_json::Value =
+            serde_json::from_slice(&resume_bytes).expect("resume json");
+        assert_eq!(
+            resume_val,
+            serde_json::json!({"ok": true, "mode": "normal", "restarting": true})
+        );
+        let resume_dto: HostResumeResponse =
+            serde_json::from_slice(&resume_bytes).expect("decode HostResumeResponse");
+        assert!(resume_dto.ok && resume_dto.restarting && resume_dto.mode == HostMode::Normal);
+
+        let changed = HostModeChangedPayload {
+            mode: HostMode::Normal,
+            instance_id: "inst-wire-1".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&changed).expect("serialize HostModeChangedPayload"),
+            serde_json::json!({"mode": "normal", "instanceId": "inst-wire-1"})
+        );
+
+        let defaults = af_desk_db::settings::default_settings_json();
+        let attach: AfAttachBackoffSettings =
+            serde_json::from_value(defaults["af"]["attach"].clone()).expect("decode af.attach");
+        assert_eq!(
+            attach,
+            af_desk_db::settings::read_af_attach_settings(&defaults)
+        );
+        let preset: ResponseStylePreset =
+            serde_json::from_value(defaults["responseStyle"]["preset"].clone())
+                .expect("decode responseStyle.preset");
+        assert_eq!(preset, ResponseStylePreset::Default);
+        let locale: UiLanguage =
+            serde_json::from_value(defaults["locale"].clone()).expect("decode locale");
+        assert_eq!(locale, UiLanguage::Ko);
     }
 }

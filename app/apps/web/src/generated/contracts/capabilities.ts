@@ -1,0 +1,11 @@
+export type Capabilities = { schema: number, items: { [key in string]: CapabilityState }, };
+
+export type CapabilityId = "sessions.side_chat" | "sessions.review" | "sessions.handoff" | "sessions.promote" | "sessions.checkpoints" | "workbench.browser" | "voice.speech" | "voice.local_stt" | "studios.backup_verify" | "studios.bot_command" | "bots.browser" | "bots.computer_control" | "bots.workflow_definitions" | "bots.templates" | "bots.action_tickets" | "bots.backup_restore" | "bots.library_index" | "bots.onboarding" | "mobile.biometric" | "mobile.push" | "channels.delivery" | "connectors.runtime" | "github.sync" | "github.pr_merge" | "factory.set_type" | "factory.follow_ups" | "images.remote_fetch" | "images.connection_test" | "app.self_update" | "qa.summary_model" | "automations.import" | "automations.starter" | "automations.templates" | "automations.upcoming" | "automations.power_gate" | "agent_config.diff" | "mcp_marketplace.preview" | "setup.claude_sdk" | "providers.history" | "mcp_marketplace.install_test" | "qa.headless_browser" | "qa.mobile_tooling" | "qa.ios_simulator_input" | "oncall.repro" | "af.gc_run";
+
+export type CapabilityState = { "state": "available" } | { "state": "unavailable", reason: CapabilityUnavailableReason, };
+
+export type CapabilityUnavailableError = { error: CapabilityUnavailableErrorBody, };
+
+export type CapabilityUnavailableErrorBody = { code: "capability_unavailable", message: string, capability: string, reason: CapabilityUnavailableReason, };
+
+export type CapabilityUnavailableReason = "not_built" | "unsupported_platform" | "missing_dependency" | "disabled";

@@ -21,6 +21,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1428,6 +1436,7 @@ dependencies = [
 name = "desk-protocol"
 version = "0.1.0"
 dependencies = [
+ "af-protocol",
  "futures-util",
  "http",
  "reqwest",

@@ -12,6 +12,7 @@ test-support = []
 
 [dependencies]
 af-factory-core = { path = "../af-factory-core" }
+af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
 af-skill-bundle = { path = "../af-skill-bundle" }
 chrono = { version = "0.4", features = ["serde"] }

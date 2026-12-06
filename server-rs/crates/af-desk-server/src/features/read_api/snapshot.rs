@@ -9,7 +9,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use crate::capability::snapshot_value;
+use crate::capability::snapshot_capabilities;
 use crate::providers::all_provider_dtos;
 use crate::routes_batch1::{AfAttachReadView, Batch1Context, db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
@@ -29,7 +29,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let version = ctx.version.to_string();
             let host_mode = ctx.host_mode;
             let discovery = ctx.model_discovery.cloned();
-            let capabilities = snapshot_value(&ctx.capability_probe);
+            let capabilities = snapshot_capabilities(&ctx.capability_probe);
             let af_view = ctx.af_attach.clone();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;

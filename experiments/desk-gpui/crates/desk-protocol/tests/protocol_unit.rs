@@ -60,6 +60,7 @@ fn sample_snapshot(seq: u64) -> Snapshot {
         af: None,
         host_mode: None,
         features: None,
+        capabilities: None,
     }
 }
 

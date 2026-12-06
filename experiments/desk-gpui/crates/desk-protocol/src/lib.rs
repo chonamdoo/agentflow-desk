@@ -330,12 +330,15 @@ pub use transcript_repair::{
 };
 pub use types::{
     AfAttachBlocked, AfAttachState, AfAttempt, AfCard, AfHoldState, AfPrRow, AfProjectState,
-    AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile,
-    DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse, HostMode, HostResumeResponse,
-    HostStatusResponse, IngressKind, ModelRefreshDto, Project, ProviderCapabilitiesDto,
-    ProviderDescriptorDto, ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason,
-    RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
-    SessionStatus, Snapshot, SnapshotFeatures, WsClientMessage, WsServerMessage,
+    AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState, CAPABILITIES_SCHEMA,
+    CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
+    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse,
+    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, IngressKind,
+    ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo,
+    ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
+    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, SnapshotFeatures,
+    WsClientMessage, WsServerMessage,
 };
 pub use usage::{
     ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,

@@ -128,6 +128,7 @@ fn sample_snapshot(seq: u64, model_id: &str, with_af: bool) -> Snapshot {
         af_inbox_version: None,
         role_sessions: Some(json!({ "orchestrator": "sess-orch-1" })),
         host_mode: None,
+        capabilities: None,
     }
 }
 

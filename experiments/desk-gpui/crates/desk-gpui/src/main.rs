@@ -17020,6 +17020,7 @@ mod tests {
             af: None,
             host_mode: None,
             features: None,
+            capabilities: None,
         };
         assert_eq!(resolve_orchestrator_session_id(&snap), None);
 

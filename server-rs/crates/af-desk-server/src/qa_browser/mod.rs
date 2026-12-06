@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason};
+use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
 use policy::Viewport;
 use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
 use session::Session;
@@ -224,7 +224,7 @@ impl QaError {
     fn unavailable(capability: Capability, reason: Reason, message: &str) -> Self {
         Self {
             capability: Some((capability, reason)),
-            ..Self::new(reason.status(), CAPABILITY_UNAVAILABLE_CODE, message)
+            ..Self::new(reason_status(reason), CAPABILITY_UNAVAILABLE_CODE, message)
         }
     }
 
@@ -260,7 +260,9 @@ impl QaError {
         Self::new(
             StatusCode::CONFLICT,
             "ambiguous_selector",
-            format!("Selector matched {match_count} elements; narrow the selector to exactly one node"),
+            format!(
+                "Selector matched {match_count} elements; narrow the selector to exactly one node"
+            ),
         )
     }
 
