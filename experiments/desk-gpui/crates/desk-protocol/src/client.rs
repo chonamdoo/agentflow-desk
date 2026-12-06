@@ -393,7 +393,6 @@ impl DeskClient {
         &self.gate
     }
 
-    /// Builds an authenticated HTTP request enforcing the [`SessionGate`] and credential mode.
     pub(crate) fn authorized_request(
         &self,
         method: Method,

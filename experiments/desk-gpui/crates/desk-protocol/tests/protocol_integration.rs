@@ -1121,7 +1121,6 @@ async fn pty_attach_reattach_no_kill_on_drop_and_no_silent_respawn() {
         .unwrap();
     let client = DeskClient::new(cfg.clone()).unwrap();
 
-    // Negative checks: invalid or non-attached PTY must fail explicitly and never omit ptyId.
     let err_missing = PtyClient::attach_existing(&client, "pty-missing", 120, 30)
         .await
         .unwrap_err();
@@ -1137,7 +1136,6 @@ async fn pty_attach_reattach_no_kill_on_drop_and_no_silent_respawn() {
         assert_eq!(g.pty_requests_without_id, 0);
     }
 
-    // Attach to live PTY, verify scrollback/live boundary, send input + resize, persist binding, detach.
     let (pty1, mut rx1) = PtyClient::attach_existing(&client, "pty-live-1", 120, 30)
         .await
         .unwrap();
@@ -1202,7 +1200,6 @@ async fn pty_attach_reattach_no_kill_on_drop_and_no_silent_respawn() {
         }
     }
 
-    // Drop/detach ONLY closes WS and NEVER sends kill.
     pty1.detach().await;
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while state.lock().await.pty_close_count < 1 {
@@ -1211,7 +1208,6 @@ async fn pty_attach_reattach_no_kill_on_drop_and_no_silent_respawn() {
     }
     assert_eq!(state.lock().await.pty_kill_count, 0);
 
-    // Simulate new output accumulated while detached, then client restart reattaching via binding file.
     state
         .lock()
         .await
@@ -1236,7 +1232,6 @@ async fn pty_attach_reattach_no_kill_on_drop_and_no_silent_respawn() {
         }
     );
 
-    // Explicit kill sends kill command and surfaces Exited event.
     pty2.kill().unwrap();
     let mut saw_exited = false;
     for _ in 0..5 {
@@ -1522,7 +1517,6 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
 
     #[cfg(unix)]
     {
-        // Unrelated command line owned by self UID must fail before probing /api/health.
         std::fs::write(
             home.join("server.json"),
             json!({
@@ -1541,7 +1535,6 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
             health_calls_before_pid_reject
         );
 
-        // Stale startedAt simulating PID reuse must fail before probing /api/health.
         std::fs::write(
             home.join("server.json"),
             json!({
@@ -1560,7 +1553,6 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
             health_calls_before_pid_reject
         );
 
-        // Mismatched desktop/backend.json identity must fail before probing /api/health.
         std::fs::create_dir_all(home.join("desktop")).unwrap();
         std::fs::write(
             home.join("desktop/backend.json"),
@@ -1641,7 +1633,6 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
         }
     }
 
-    // Stale closed port must fail discovery without leaking token.
     let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stale_port = stale_listener.local_addr().unwrap().port();
     drop(stale_listener);
