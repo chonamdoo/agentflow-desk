@@ -599,6 +599,15 @@ pub enum AbortOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxPrRef {
+    pub number: u64,
+    pub url: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxNotice {
     pub project_id: String,
     pub item_id: String,
@@ -606,6 +615,8 @@ pub struct InboxNotice {
     pub priority: InboxPriority,
     pub title: String,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub pr: Option<InboxPrRef>,
 }
 
 pub trait GithubPort: Send + Sync {

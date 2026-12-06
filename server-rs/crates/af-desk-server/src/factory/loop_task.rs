@@ -33,8 +33,8 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::af_port::is_valid_commit_sha;
 use crate::factory::ports::{
     AbortOutcome, AfPort, BoardCapacity, BoardRunObservation, BoardSnapshot, DoneSha, FactoryClock,
-    GithubPort, InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture,
-    PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome, StartRequest,
+    GithubPort, InboxNotice, InboxPort, InboxPrRef, IssueSnapshot, IssueState, PortError,
+    PortFuture, PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use crate::factory::vision::{
     DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError,
@@ -135,6 +135,12 @@ impl DbInboxPort {
 impl InboxPort for DbInboxPort {
     fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
+            let pr_value = notice
+                .pr
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|err| PortError::Io(err.to_string()))?;
             let db = Arc::clone(&self.db);
             run_db(&db, move |conn| {
                 let wire_kind = match &notice.kind {
@@ -154,7 +160,7 @@ impl InboxPort for DbInboxPort {
                     priority,
                     title: &notice.title,
                     body: notice.detail.as_deref(),
-                    pr: None,
+                    pr: pr_value.as_ref(),
                 })
                 .map(|_| ())
             })
@@ -2126,39 +2132,47 @@ impl FactorySupervisor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("main");
-                let diff_text = match self
+                match self
                     .await_cancellable(
                         ctx.entry,
                         self.ports.af.diff(ctx.project_ref, base_branch, &head_sha),
                     )
                     .await?
                 {
-                    Ok(diff) => diff,
+                    Ok(diff_text) => {
+                        if let Some(report) = self.mid_pass_stop(ctx).await? {
+                            return Ok(Some(report));
+                        }
+                        match evaluate_project_diff_gates_with_manifest(&ProjectDiffGateInput {
+                            project_root,
+                            configured_vision_path: &ctx.project.vision_path,
+                            base_limits: ctx.limits,
+                            base_sha: base_branch,
+                            head_sha: &head_sha,
+                            diff_text: &diff_text,
+                            expected_paths: None,
+                            diff_truncated: false,
+                        }) {
+                            Ok((report, manifest)) => (report, Some(manifest)),
+                            Err(err) => {
+                                record_error(ctx.last_error, err.to_string());
+                                (
+                                    fail_closed_vision_gate_report(
+                                        &ctx.project.vision_path,
+                                        head_sha,
+                                    ),
+                                    None,
+                                )
+                            }
+                        }
+                    }
+                    Err(PortError::NotFound(msg)) => {
+                        record_error(ctx.last_error, msg);
+                        (fail_closed_missing_diff_gate_report(head_sha), None)
+                    }
                     Err(err) => {
                         record_error(ctx.last_error, err.to_string());
                         return Ok(None);
-                    }
-                };
-                if let Some(report) = self.mid_pass_stop(ctx).await? {
-                    return Ok(Some(report));
-                }
-                match evaluate_project_diff_gates_with_manifest(&ProjectDiffGateInput {
-                    project_root,
-                    configured_vision_path: &ctx.project.vision_path,
-                    base_limits: ctx.limits,
-                    base_sha: base_branch,
-                    head_sha: &head_sha,
-                    diff_text: &diff_text,
-                    expected_paths: None,
-                    diff_truncated: false,
-                }) {
-                    Ok((report, manifest)) => (report, Some(manifest)),
-                    Err(err) => {
-                        record_error(ctx.last_error, err.to_string());
-                        (
-                            fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha),
-                            None,
-                        )
                     }
                 }
             }
@@ -3002,6 +3016,12 @@ fn build_inbox_notice(
     kind: InboxKind,
     priority: InboxPriority,
 ) -> InboxNotice {
+    let pr = item.attached_pr().map(|pr| InboxPrRef {
+        number: pr.number,
+        url: pr.url.clone(),
+        state: "open".to_string(),
+        title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
+    });
     let pr_detail = item
         .attached_pr()
         .map(|pr| format!("PR #{}: {} ({})", pr.number, pr.url, pr.head_sha));
@@ -3042,7 +3062,10 @@ fn build_inbox_notice(
                         g.reviewable_lines, g.reviewable_files
                     )
                 }),
-                HeldReason::DiffIncomplete => Some("diff가 잘렸거나 불완전합니다".to_string()),
+                HeldReason::DiffIncomplete => Some(
+                    "로컬 저장소에서 PR head 커밋 또는 diff를 검증할 수 없습니다 (로컬 커밋 누락 또는 diff 잘림). 로컬 원격(fetch) 및 PR 상태를 확인한 뒤 재시도하세요."
+                        .to_string(),
+                ),
                 HeldReason::CiRed => Some("PR CI 체크가 실패했습니다".to_string()),
                 HeldReason::ItemBudget => Some("이슈 단위 예산 상한에 도달했습니다".to_string()),
                 HeldReason::NeedsHuman => {
@@ -3071,6 +3094,19 @@ fn build_inbox_notice(
         priority,
         title,
         detail,
+        pr,
+    }
+}
+
+fn fail_closed_missing_diff_gate_report(head_sha: String) -> GateReport {
+    GateReport {
+        passed: false,
+        head_sha,
+        reviewable_lines: 0,
+        reviewable_files: 0,
+        protected_paths: Vec::new(),
+        diff_integrity: DiffIntegrity::Truncated,
+        failure_reason: Some(HeldReason::DiffIncomplete),
     }
 }
 

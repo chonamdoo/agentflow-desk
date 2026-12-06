@@ -80,6 +80,49 @@ impl AfInvokerPort {
         .await
         .map_err(map_invoke_error)
     }
+
+    async fn run_local_git_ro(
+        &self,
+        project: &ProjectRef,
+        args: &[&str],
+        op_label: &str,
+    ) -> Result<std::process::Output, PortError> {
+        let mut cmd = Command::new("git");
+        strip_publish_credential_env_with_isolation(&mut cmd, self.publish_credential.is_some());
+        cmd.arg("-C")
+            .arg(&project.repo_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = cmd
+            .spawn()
+            .map_err(|err| PortError::Io(format!("failed to spawn {op_label}: {err}")))?;
+        let timeout = self.timeout_override.unwrap_or(DEFAULT_GIT_DIFF_TIMEOUT);
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(err)) => Err(PortError::Io(format!("{op_label} wait failed: {err}"))),
+            Err(_) => Err(PortError::TimedOut(format!(
+                "{op_label} timed out after {}ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+}
+
+fn is_missing_git_revision(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    [
+        "unknown revision",
+        "bad revision",
+        "bad object",
+        "ambiguous argument",
+        "not a valid object name",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
 }
 
 pub fn format_untrusted_issue_task(title: &str, issue_body: Option<&str>) -> String {
@@ -893,47 +936,38 @@ impl AfPort for AfInvokerPort {
         Box::pin(async move {
             let clean_base = validate_git_ref(base, "base")?;
             let clean_head = validate_git_ref(head_sha, "head_sha")?;
+            let head_commit = format!("{clean_head}^{{commit}}");
+            let cat_out = self
+                .run_local_git_ro(project, &["cat-file", "-e", &head_commit], "git cat-file")
+                .await?;
+            if !cat_out.status.success() {
+                return Err(PortError::NotFound(format!(
+                    "local commit missing for diff head {clean_head}"
+                )));
+            }
             let range = format!("{clean_base}...{clean_head}");
-            let mut cmd = Command::new("git");
-            strip_publish_credential_env_with_isolation(
-                &mut cmd,
-                self.publish_credential.is_some(),
-            );
-            cmd.arg("-C")
-                .arg(&project.repo_path)
-                .args(["diff", "--patch", "--no-color", &range])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-
-            let child = cmd
-                .spawn()
-                .map_err(|err| PortError::Io(format!("failed to spawn git diff: {err}")))?;
-            let timeout = self.timeout_override.unwrap_or(DEFAULT_GIT_DIFF_TIMEOUT);
-            let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) => {
-                    return Err(PortError::Io(format!("git diff wait failed: {err}")));
-                }
-                Err(_) => {
-                    return Err(PortError::TimedOut(format!(
-                        "git diff timed out after {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-            };
+            let output = self
+                .run_local_git_ro(
+                    project,
+                    &["diff", "--patch", "--no-color", &range],
+                    "git diff",
+                )
+                .await?;
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             if !output.status.success() {
+                let message = summarize_error_output(
+                    &stderr,
+                    &stdout,
+                    "git diff failed",
+                    self.publish_credential.as_deref(),
+                );
+                if is_missing_git_revision(&stderr, &stdout) {
+                    return Err(PortError::NotFound(message));
+                }
                 return Err(PortError::CommandFailed {
                     code: output.status.code(),
-                    message: summarize_error_output(
-                        &stderr,
-                        &stdout,
-                        "git diff failed",
-                        self.publish_credential.as_deref(),
-                    ),
+                    message,
                 });
             }
             Ok(stdout)

@@ -450,6 +450,7 @@ async fn fake_inbox_raises_queries_and_resolves() {
         priority: InboxPriority::Normal,
         title: "Protected path touched".to_string(),
         detail: Some(".github/workflows/ci.yml".to_string()),
+        pr: None,
     };
 
     assert_eq!(
@@ -1526,6 +1527,23 @@ async fn af_invoker_port_diff_reads_git_repo_and_blocks_flag_injection() {
     assert!(matches!(
         port.diff(&project, "a..b", &head_sha).await,
         Err(PortError::InvalidInput(_))
+    ));
+
+    let missing_sha = "deadbeef".repeat(5);
+    run_git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://invalid.invalid/no-fetch.git",
+    ]);
+    assert!(matches!(
+        port.diff(&project, &base_sha, &missing_sha).await,
+        Err(PortError::NotFound(ref msg)) if msg.contains(&missing_sha)
+    ));
+    assert!(matches!(
+        port.diff(&project, "refs/heads/no-such-base", &head_sha)
+            .await,
+        Err(PortError::NotFound(_))
     ));
 }
 

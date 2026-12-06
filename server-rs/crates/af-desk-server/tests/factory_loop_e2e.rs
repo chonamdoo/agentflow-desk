@@ -2486,8 +2486,19 @@ exit 1
     assert_eq!(open_inbox.len(), 1);
     assert_eq!(open_inbox[0]["kind"], "pr_review");
     assert_eq!(open_inbox[0]["notify"], "needs_you");
+    assert_eq!(open_inbox[0]["projectId"], env.pid);
     assert_eq!(open_inbox[0]["itemId"], item_id);
+    assert_eq!(open_inbox[0]["attempts"], 1);
     assert!(open_inbox[0]["issue"].is_null());
+    assert_eq!(
+        open_inbox[0]["pr"],
+        json!({
+            "number": 101,
+            "url": "https://github.com/acme/demo/pull/101",
+            "state": "open",
+            "title": "#101 Fix S7 gate wiring",
+        })
+    );
     assert_eq!(
         open_inbox[0]["resolution"]["factoryInboxKind"],
         json!({ "kind": "ready_to_merge" })
@@ -2498,6 +2509,13 @@ exit 1
             .expect("title")
             .contains("병합 대기")
     );
+
+    let p4_repeat = env.pass().await;
+    assert_eq!(p4_repeat.inbox_raised, 0);
+    let open_inbox_repeat = get_inbox(&env, "open").await;
+    assert_eq!(open_inbox_repeat.len(), 1);
+    assert_eq!(open_inbox_repeat[0]["attempts"], 1);
+    assert_eq!(open_inbox_repeat[0]["pr"], open_inbox[0]["pr"]);
 
     fs::write(&gh_pr_file, "merged").expect("set merged");
     let p5 = env.pass().await;
@@ -2627,17 +2645,48 @@ async fn ready_t9_diff_size_protected_paths_and_incomplete_diff_hold_with_inbox(
     assert!(open_inbox.iter().any(|it| {
         it["itemId"] == "item-913"
             && it["kind"] == "pr_review"
+            && it["projectId"] == env.pid
+            && it["issue"].is_null()
+            && it["attempts"] == 1
+            && it["pr"]
+                == json!({
+                    "number": 913,
+                    "url": "https://github.com/acme/demo/pull/913",
+                    "state": "open",
+                    "title": "#913 Seeded #913",
+                })
             && it["title"].as_str().unwrap_or("").contains("병합 대기")
     }));
-    for held_id in ["item-911", "item-912", "item-914", "item-915", "item-916"] {
+    for (num, held_id) in [
+        (911_u64, "item-911"),
+        (912, "item-912"),
+        (914, "item-914"),
+        (915, "item-915"),
+        (916, "item-916"),
+    ] {
         assert!(
             open_inbox.iter().any(|it| it["itemId"] == held_id
                 && it["kind"] == "conflict"
+                && it["projectId"] == env.pid
                 && it["issue"].is_null()
+                && it["attempts"] == 1
+                && it["pr"]
+                    == json!({
+                        "number": num,
+                        "url": format!("https://github.com/acme/demo/pull/{num}"),
+                        "state": "open",
+                        "title": format!("#{num} Seeded #{num}"),
+                    })
                 && it["resolution"]["factoryInboxKind"].is_object()),
             "missing conflict inbox for {held_id}"
         );
     }
+    let p3 = env.pass().await;
+    assert_eq!(p3.gates_evaluated, 0);
+    assert_eq!(p3.inbox_raised, 0);
+    let open_repeat = get_inbox(&env, "open").await;
+    assert_eq!(open_repeat.len(), 6);
+    assert!(open_repeat.iter().all(|it| it["attempts"] == 1));
     let prot_reports = env
         .db()
         .list_factory_review_gate_reports(&env.pid, "item-914")
@@ -2865,4 +2914,208 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
     assert_eq!(env.item(933).state.stage(), ItemStage::Building);
 
     env.finish().await;
+}
+
+#[tokio::test]
+async fn ready_t11_missing_local_head_holds_diff_incomplete_and_real_head_raises_typed_pr_inbox() {
+    use std::process::Command as StdCommand;
+
+    let root = unique_temp_dir("ready-t11");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let git = |args: &[&str]| -> String {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_file = |rel: &str, body: &str, msg: &str| {
+        let p = repo_dir.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, body).expect("write");
+        git(&["add", rel]);
+        git(&["commit", "-m", msg]);
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Factory T11"]);
+    git(&["config", "user.email", "t11@example.invalid"]);
+    commit_file("src/lib.rs", "pub fn base() {}\n", "init");
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://invalid.invalid/no-fetch.git",
+    ]);
+    git(&["checkout", "-b", "feat-t11"]);
+    commit_file("src/ok.rs", "pub fn ok() -> i32 { 7 }\n", "ok");
+    let existing_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let af_home = root.join("af-home");
+    fs::create_dir_all(&af_home).expect("af home");
+    let af_bin = root.join("fake-af.sh");
+    let af_script = r#"#!/bin/sh
+case "$1" in
+  host)
+    printf '0190a1b2-c3d4-7e5f-8a9b-0000000000ab\n'
+    ;;
+  status)
+    if [ "${2-}" = "--board" ]; then
+      printf '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}\n'
+    else
+      exit 1
+    fi
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"#;
+    fs::write(&af_bin, af_script).expect("write af");
+    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod af");
+    fs::write(
+        af_home.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+    )
+    .expect("tools lock");
+
+    let gh_fake = Arc::new(FakeGithub::new("maintainer"));
+    let af_port: Arc<dyn AfPort> =
+        Arc::new(AfInvokerPort::new(af_home).with_state_root(root.join("af-state")));
+    let clock = Arc::new(FakeClock::new(1_764_892_800));
+    let ports = FactoryPorts {
+        github: gh_fake.clone(),
+        af: af_port,
+        clock: clock.clone(),
+        inbox: Arc::new(FakeInbox::new()),
+    };
+    let env = BuildEnv::with_opts(BuildEnvOpts {
+        label: "ready-t11",
+        root: root.clone(),
+        gh_port: gh_fake.clone(),
+        gh_fake,
+        af_fake: Arc::new(FakeAf::new()),
+        ports,
+        clock,
+        limits: json!({ "dailyBudgetUsd": 20.0 }),
+        use_db_inbox: true,
+    })
+    .await;
+
+    let missing_sha = "deadbeef".repeat(5);
+    seed_gates_item(&env, 941, &missing_sha);
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(941, &missing_sha, green_ci()));
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.gates_evaluated, 1);
+    assert_eq!(p1.inbox_raised, 1);
+    assert!(matches!(
+        env.item(941).state.data,
+        StageData::Held {
+            reason: HeldReason::DiffIncomplete,
+            ..
+        }
+    ));
+    let reports_941 = env
+        .db()
+        .list_factory_review_gate_reports(&env.pid, "item-941")
+        .expect("reports 941");
+    assert_eq!(reports_941.len(), 1);
+    assert_eq!(reports_941[0]["headSha"], missing_sha);
+    assert_eq!(reports_941[0]["report"]["gateReport"]["passed"], false);
+    assert_eq!(
+        reports_941[0]["report"]["gateReport"]["diff_integrity"],
+        "truncated"
+    );
+    assert_eq!(
+        reports_941[0]["report"]["gateReport"]["failure_reason"],
+        "diff_incomplete"
+    );
+
+    let open_1 = get_inbox(&env, "open").await;
+    assert_eq!(open_1.len(), 1);
+    assert_eq!(open_1[0]["itemId"], "item-941");
+    assert_eq!(open_1[0]["kind"], "conflict");
+    assert_eq!(open_1[0]["projectId"], env.pid);
+    assert!(open_1[0]["issue"].is_null());
+    assert_eq!(open_1[0]["attempts"], 1);
+    assert_eq!(
+        open_1[0]["pr"],
+        json!({
+            "number": 941,
+            "url": "https://github.com/acme/demo/pull/941",
+            "state": "open",
+            "title": "#941 Seeded #941",
+        })
+    );
+    assert_eq!(
+        open_1[0]["resolution"]["factoryInboxKind"],
+        json!({ "kind": "held", "reason": "diff_incomplete" })
+    );
+    let body_941 = open_1[0]["body"].as_str().expect("body");
+    assert!(body_941.contains("로컬") && body_941.contains("fetch"));
+    assert!(body_941.contains("PR #941"));
+
+    let p2 = env.pass().await;
+    assert_eq!(p2.gates_evaluated, 0);
+    assert_eq!(p2.inbox_raised, 0);
+    let open_2 = get_inbox(&env, "open").await;
+    assert_eq!(open_2.len(), 1);
+    assert_eq!(open_2[0]["attempts"], 1);
+
+    seed_gates_item(&env, 942, &existing_sha);
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(942, &existing_sha, green_ci()));
+
+    let p3 = env.pass().await;
+    assert_eq!(p3.gates_evaluated, 1);
+    assert_gates_passed(&env.item(942));
+
+    let p4 = env.pass().await;
+    assert_eq!(p4.ready_items, 1);
+    assert_eq!(p4.inbox_raised, 1);
+    assert_eq!(env.item(942).state.stage(), ItemStage::Ready);
+
+    let open_3 = get_inbox(&env, "open").await;
+    assert_eq!(open_3.len(), 2);
+    let row_942 = open_3
+        .iter()
+        .find(|it| it["itemId"] == "item-942")
+        .expect("942 inbox");
+    assert_eq!(row_942["kind"], "pr_review");
+    assert_eq!(row_942["projectId"], env.pid);
+    assert!(row_942["issue"].is_null());
+    assert_eq!(row_942["attempts"], 1);
+    assert_eq!(
+        row_942["pr"],
+        json!({
+            "number": 942,
+            "url": "https://github.com/acme/demo/pull/942",
+            "state": "open",
+            "title": "#942 Seeded #942",
+        })
+    );
+
+    let p5 = env.pass().await;
+    assert_eq!(p5.inbox_raised, 0);
+    let open_4 = get_inbox(&env, "open").await;
+    assert_eq!(open_4.len(), 2);
+    let row_942_repeat = open_4
+        .iter()
+        .find(|it| it["itemId"] == "item-942")
+        .expect("942 repeat");
+    assert_eq!(row_942_repeat["attempts"], 1);
+
+    env.finish().await;
+    let _ = fs::remove_dir_all(&root);
 }
