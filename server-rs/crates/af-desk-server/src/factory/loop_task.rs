@@ -3611,4 +3611,178 @@ mod tests {
         assert!(!h.supervisor.has_project_task(&h.project_id));
         assert_eq!(h.supervisor.active_project_task_count(), 0);
     }
+
+    #[test]
+    fn is_active_tracked_item_excludes_ignored_and_terminal_stages() {
+        let item_for = |data: StageData| ItemState {
+            id: "item-stage-check".to_string(),
+            issue: IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 1,
+                title: "Stage check".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: 1_764_892_800,
+            },
+            work_type: Some(WorkType::Chore),
+            trust: None,
+            last_request_id: None,
+            protected_touched: false,
+            retry_count: 0,
+            data,
+        };
+        let pr = PrRef {
+            number: 10,
+            url: "https://github.com/acme/demo/pull/10".to_string(),
+            head_sha: "deadbeef".to_string(),
+        };
+
+        let inactive_stages = [
+            StageData::Ignored,
+            StageData::Merged {
+                merge_sha: "deadbeef".to_string(),
+            },
+            StageData::Reverted { revert_pr: 11 },
+            StageData::Rejected {
+                reason: RejectedReason::Dismissed,
+            },
+        ];
+        for data in inactive_stages {
+            let state = item_for(data);
+            assert!(
+                !is_active_tracked_item(&state),
+                "expected {:?} to be inactive",
+                state.stage()
+            );
+        }
+
+        let active_stages = [
+            StageData::Candidate,
+            StageData::Queued {
+                request_id: "req-1".to_string(),
+                resume_required: false,
+            },
+            StageData::Building {
+                request_id: "req-1".to_string(),
+                run: None,
+            },
+            StageData::Verifying {
+                substage: af_factory_core::VerifySubstage::Ci,
+                run: "run-1".to_string(),
+                done_sha: "deadbeef".to_string(),
+                pr: Some(pr.clone()),
+                gates: None,
+                ci_wait_since: None,
+            },
+            StageData::Ready {
+                run: "run-1".to_string(),
+                done_sha: "deadbeef".to_string(),
+                pr: pr.clone(),
+                head_sha: "deadbeef".to_string(),
+            },
+            StageData::Held {
+                reason: HeldReason::NeedsHuman,
+                previous: Box::new(af_factory_core::HeldPreviousStage::Ready {
+                    run: "run-1".to_string(),
+                    done_sha: "deadbeef".to_string(),
+                    pr,
+                    head_sha: "deadbeef".to_string(),
+                }),
+            },
+            StageData::Watching {
+                merge_sha: "deadbeef".to_string(),
+                since: 1_764_892_800,
+            },
+            StageData::Failed {
+                code: "aborted".to_string(),
+                aborted_by_human: false,
+            },
+        ];
+        for data in active_stages {
+            let state = item_for(data);
+            assert!(
+                is_active_tracked_item(&state),
+                "expected {:?} to be active",
+                state.stage()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_intake_pass_skips_list_issues_when_only_ignored_items_exist() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "ignored-only-sync",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        h.gh.upsert_issue(
+            &h.repo_ref,
+            sample_issue(51, "stranger", "Untrusted issue", base_ts + 5),
+        );
+
+        let r1 = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("initial intake pass");
+        assert_eq!(r1.intaken_ignored, 1);
+        assert_eq!(r1.intaken_queued, 0);
+        let items = h.db.list_factory_item_states(&h.project_id).expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state.stage(), ItemStage::Ignored);
+
+        h.gh.clear_calls();
+        h.clock.advance(30);
+        let r2 = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("non-intake pass with ignored-only item");
+        assert!(!r2.gh_calls_attempted);
+        assert!(h.gh.calls().is_empty());
+
+        let queued_state = admit_issue(
+            "q-52",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 52,
+                title: "Active queued issue".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: base_ts + 10,
+            },
+            true,
+            WorkType::Bug,
+            Some("req-52".to_string()),
+        )
+        .expect("admit queued");
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &queued_state,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-52".to_string()),
+            },
+            "2025-12-05T00:01:00Z",
+        )
+        .expect("insert queued");
+
+        h.gh.clear_calls();
+        h.clock.advance(30);
+        let r3 = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("non-intake pass with active queued item");
+        assert!(r3.gh_calls_attempted);
+        let list_calls =
+            h.gh.calls()
+                .iter()
+                .filter(|c| matches!(c, GithubCall::ListIssues { .. }))
+                .count();
+        assert_eq!(list_calls, 1);
+    }
 }
