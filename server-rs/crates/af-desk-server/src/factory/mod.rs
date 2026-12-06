@@ -492,10 +492,7 @@ async fn handle_project_resume(
         );
     }
     let pid_notify = project_id.clone();
-    let res = run_db(ctx.db, move |db| {
-        db.set_project_kill_switch(&project_id, false)
-    })
-    .await;
+    let res = run_db(ctx.db, move |db| db.resume_project_factory(&project_id)).await;
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {

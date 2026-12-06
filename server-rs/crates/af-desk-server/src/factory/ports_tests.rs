@@ -13,14 +13,15 @@ use serde_json::{Value, json};
 use crate::factory::af_port::{
     AfInvokerPort, COST_UNCONFIRMED_REASON, classify_abort_result, classify_start_result,
     format_untrusted_issue_task, parse_board_snapshot, parse_cost_snapshot, parse_publish_outcome,
+    parse_run_done_summary,
 };
 use crate::factory::github_gh::{AFDESK_TEST_GH_BIN_ENV, GhCli, resolve_gh_binary_with_env};
 use crate::factory::ports::{
-    AbortOutcome, AfCallRecord, AfPort, BoardPrEntry, BoardRunDesired, BoardRunEntry,
-    BoardRunObservation, BoardSnapshot, CostAmount, CostSnapshot, DoneSha, FactoryClock, FakeAf,
-    FakeClock, FakeGithub, FakeInbox, GithubCall, GithubPort, InboxCall, InboxNotice, InboxPort,
-    IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState, ProjectRef,
-    PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
+    AbortOutcome, AfCallRecord, AfPort, BoardCapacity, BoardPrEntry, BoardRunDesired,
+    BoardRunEntry, BoardRunObservation, BoardSnapshot, CostAmount, CostSnapshot, DoneSha,
+    FactoryClock, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, GithubPort, InboxCall,
+    InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState,
+    ProjectRef, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use crate::features::af_cli::cli::AfInvokeResult;
 use crate::publish_credential::{PublishCredentialOptions, load_publish_credential};
@@ -218,6 +219,7 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
                 merged: false,
             }],
             on_hold: false,
+            capacity: None,
         }),
     );
 
@@ -364,6 +366,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         requests: Vec::new(),
         prs: Vec::new(),
         on_hold: false,
+        capacity: None,
     };
 
     assert_eq!(
@@ -402,6 +405,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         requests: Vec::new(),
         prs: Vec::new(),
         on_hold: false,
+        capacity: None,
     };
     assert_eq!(
         board_live_first
@@ -424,6 +428,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         requests: Vec::new(),
         prs: Vec::new(),
         on_hold: false,
+        capacity: None,
     };
     assert_eq!(
         board_unknown_vs_aborted
@@ -1786,5 +1791,326 @@ fn classify_start_and_abort_results_redact_configured_publish_credential() {
     assert!(
         abort_msg.contains("[REDACTED]"),
         "expected [REDACTED] marker in classify_abort_result error: {abort_msg}"
+    );
+}
+
+#[test]
+fn parse_run_done_summary_validates_done_sha_and_fails_closed() {
+    let valid_sha = "0123456789abcdef0123456789abcdef01234567";
+    let valid_event_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let ok_core = parse_run_done_summary(
+        &json!({
+            "summary": { "schema": 1, "run": "r1", "outcome": "done", "sha": valid_sha }
+        })
+        .to_string(),
+        "r1",
+    )
+    .expect("valid core summary");
+    assert_eq!(ok_core, DoneSha::known(valid_sha));
+
+    let ok_with_hash = parse_run_done_summary(
+        &json!({
+            "summary": { "run": "r1", "sha": valid_sha, "run_done_event_sha256": valid_event_hash, "verify": [] }
+        })
+        .to_string(),
+        "r1",
+    )
+    .expect("valid hash summary");
+    assert_eq!(ok_with_hash, DoneSha::known(valid_sha));
+
+    assert_eq!(
+        parse_run_done_summary(r#"{"summary":null}"#, "r1").expect("null summary"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "sha": valid_sha } }).to_string(),
+            "r1"
+        )
+        .expect("missing run and proof fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "sha": valid_sha } }).to_string(),
+            "r1",
+        )
+        .expect("missing outcome and event hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "outcome": "done", "sha": valid_sha } }).to_string(),
+            "r1",
+        )
+        .expect("missing run fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "sha": valid_sha, "run_done_event_sha256": valid_event_hash } })
+                .to_string(),
+            "r1",
+        )
+        .expect("missing run with hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "outcome": "aborted", "sha": valid_sha } })
+                .to_string(),
+            "r1",
+        )
+        .expect("aborted summary"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "outcome": "aborted", "sha": valid_sha, "run_done_event_sha256": valid_event_hash } })
+                .to_string(),
+            "r1",
+        )
+        .expect("aborted summary with hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "sha": valid_sha, "run_done_event_sha256": null } })
+                .to_string(),
+            "r1",
+        )
+        .expect("null event hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert!(matches!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "other", "outcome": "done", "sha": valid_sha } })
+                .to_string(),
+            "r1",
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "outcome": "done", "sha": "not-a-sha" } })
+                .to_string(),
+            "r1",
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "sha": valid_sha, "run_done_event_sha256": "short" } })
+                .to_string(),
+            "r1",
+        ),
+        Err(PortError::ParseError(_))
+    ));
+
+    let large_cap = u64::from(u32::MAX) + 1;
+    let with_cap = parse_board_snapshot(
+        &json!({
+            "schema": "af-board/1",
+            "runs": [],
+            "requests": [],
+            "prs": [],
+            "capacity": { "max_live_runs": large_cap, "counted": large_cap }
+        })
+        .to_string(),
+    )
+    .expect("board with u64 capacity");
+    assert_eq!(
+        with_cap.capacity,
+        Some(BoardCapacity {
+            max_live_runs: large_cap,
+            counted: large_cap,
+        })
+    );
+    assert!(with_cap.capacity.is_some_and(BoardCapacity::is_full));
+    assert!(
+        !BoardCapacity {
+            max_live_runs: 2,
+            counted: 1,
+        }
+        .is_full()
+    );
+    assert!(
+        !BoardCapacity {
+            max_live_runs: 0,
+            counted: 0,
+        }
+        .is_full()
+    );
+    assert!(
+        !BoardCapacity {
+            max_live_runs: 0,
+            counted: 5,
+        }
+        .is_full()
+    );
+    assert!(matches!(
+        parse_board_snapshot(
+            &json!({
+                "schema": "af-board/1",
+                "runs": [],
+                "requests": [],
+                "prs": [],
+                "capacity": { "max_live_runs": "bad", "counted": 1 }
+            })
+            .to_string()
+        ),
+        Err(PortError::ParseError(_))
+    ));
+}
+
+#[test]
+fn board_snapshot_origin_and_request_helpers_isolate_live_done_and_queued() {
+    use crate::factory::ports::BoardRequestEntry;
+
+    let board = BoardSnapshot {
+        runs: vec![
+            BoardRunEntry {
+                run: RunId::new("run-aborted"),
+                origin: Some("issue:10".to_string()),
+                request_id: Some("req-a".to_string()),
+                desired: BoardRunDesired::Aborted,
+                waiting: WaitingKind::None,
+                card_state: "CANCELLED".to_string(),
+                done_sha: DoneSha::Unknown,
+            },
+            BoardRunEntry {
+                run: RunId::new("run-live"),
+                origin: Some("issue:10".to_string()),
+                request_id: Some("req-b".to_string()),
+                desired: BoardRunDesired::Live,
+                waiting: WaitingKind::None,
+                card_state: "WORKING".to_string(),
+                done_sha: DoneSha::Unknown,
+            },
+            BoardRunEntry {
+                run: RunId::new("run-done"),
+                origin: Some("issue:11".to_string()),
+                request_id: Some("req-c".to_string()),
+                desired: BoardRunDesired::Done,
+                waiting: WaitingKind::None,
+                card_state: "READY_TO_MERGE".to_string(),
+                done_sha: DoneSha::Unknown,
+            },
+        ],
+        requests: vec![
+            BoardRequestEntry {
+                request_id: "req-q-1".to_string(),
+                origin: Some("issue:12".to_string()),
+                run: None,
+                state: "queued".to_string(),
+                refused: None,
+            },
+            BoardRequestEntry {
+                request_id: "req-cancel".to_string(),
+                origin: Some("issue:13".to_string()),
+                run: None,
+                state: "cancelled".to_string(),
+                refused: Some("dirty_leader".to_string()),
+            },
+        ],
+        prs: Vec::new(),
+        on_hold: false,
+        capacity: None,
+    };
+
+    assert_eq!(
+        board
+            .observe_unfinished_by_origin("issue:10")
+            .known()
+            .map(|o| o.run.as_str()),
+        Some("run-live")
+    );
+    assert_eq!(
+        board.observe_unfinished_by_origin("issue:11"),
+        BoardRunObservation::NotFound
+    );
+    assert_eq!(
+        board
+            .observe_done_by_origin("issue:11")
+            .known()
+            .map(|o| o.run.as_str()),
+        Some("run-done")
+    );
+    assert_eq!(
+        board.observe_done_by_origin("issue:10"),
+        BoardRunObservation::NotFound
+    );
+    assert_eq!(
+        board
+            .find_request("req-cancel")
+            .and_then(|r| r.refused.as_deref()),
+        Some("dirty_leader")
+    );
+    assert!(board.has_any_queued_request("issue:12"));
+    assert!(!board.has_any_queued_request("issue:13"));
+    assert!(!board.has_other_queued_request("issue:12", "req-q-1"));
+    assert!(board.has_other_queued_request("issue:12", "req-other"));
+}
+
+#[tokio::test]
+async fn af_invoker_run_done_sha_calls_status_summary_with_human_false() {
+    let tmp = TempTestDir::new("af-run-done-sha");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    let log_file = tmp.path().join("calls.log");
+    let sha = "1234567890abcdef1234567890abcdef12345678";
+    let script = format!(
+        "#!/bin/sh\nprintf 'HUMAN=%s ARGS=%s\\n' \"${{AF_HUMAN_SURFACE:-unset}}\" \"$*\" >> '{}'\nprintf '{{\"summary\":{{\"schema\":1,\"run\":\"r-sum\",\"outcome\":\"done\",\"sha\":\"{}\"}}}}\\n'\n",
+        log_file.display(),
+        sha
+    );
+    let _ = install_fake_af(tmp.path(), &home_dir, &script);
+
+    let port = AfInvokerPort::new(home_dir).with_state_root(tmp.path().join("state"));
+    let project = ProjectRef::new("proj-sum", repo_dir);
+    let done = port
+        .run_done_sha(&project, &RunId::new("r-sum"))
+        .await
+        .expect("run_done_sha");
+    assert_eq!(done, DoneSha::known(sha));
+    assert!(matches!(
+        port.run_done_sha(&project, &RunId::new("--evil")).await,
+        Err(PortError::InvalidInput(_))
+    ));
+
+    let log = fs::read_to_string(&log_file).expect("read log");
+    assert_eq!(log.trim(), "HUMAN=unset ARGS=status --run r-sum --summary");
+
+    let fake = FakeAf::new();
+    let run_id = RunId::new("r-fake");
+    assert_eq!(
+        fake.run_done_sha(&project, &run_id)
+            .await
+            .expect("default unknown"),
+        DoneSha::Unknown
+    );
+    fake.set_run_done_sha(&run_id, Ok(DoneSha::known(sha)));
+    assert_eq!(
+        fake.run_done_sha(&project, &run_id)
+            .await
+            .expect("configured known"),
+        DoneSha::known(sha)
+    );
+    assert_eq!(
+        fake.calls(),
+        vec![
+            AfCallRecord::RunDoneSha {
+                project_id: "proj-sum".to_string(),
+                run: run_id.clone(),
+            },
+            AfCallRecord::RunDoneSha {
+                project_id: "proj-sum".to_string(),
+                run: run_id,
+            },
+        ]
     );
 }

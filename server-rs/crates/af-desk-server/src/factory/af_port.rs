@@ -10,9 +10,9 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use crate::factory::ports::{
-    AbortOutcome, AfPort, BoardPrEntry, BoardRequestEntry, BoardRunDesired, BoardRunEntry,
-    BoardSnapshot, CostSnapshot, DoneSha, PortError, PortFuture, ProjectRef, PublishOutcome, RunId,
-    StartOutcome, StartRequest,
+    AbortOutcome, AfPort, BoardCapacity, BoardPrEntry, BoardRequestEntry, BoardRunDesired,
+    BoardRunEntry, BoardSnapshot, CostSnapshot, DoneSha, PortError, PortFuture, ProjectRef,
+    PublishOutcome, RunId, StartOutcome, StartRequest,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, build_af_op_argv,
@@ -452,12 +452,132 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
         }
     };
 
+    let capacity = match obj.get("capacity") {
+        None | Some(Value::Null) => None,
+        Some(cap) => {
+            let cap_obj = cap.as_object().ok_or_else(|| {
+                PortError::ParseError("af board 'capacity' field must be an object".to_string())
+            })?;
+            let max_live_runs = cap_obj
+                .get("max_live_runs")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    PortError::ParseError(
+                        "af board 'capacity' missing valid 'max_live_runs'".to_string(),
+                    )
+                })?;
+            let counted = cap_obj
+                .get("counted")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    PortError::ParseError("af board 'capacity' missing valid 'counted'".to_string())
+                })?;
+            Some(BoardCapacity {
+                max_live_runs,
+                counted,
+            })
+        }
+    };
+
     Ok(BoardSnapshot {
         runs,
         requests,
         prs,
         on_hold,
+        capacity,
     })
+}
+
+fn is_valid_hex_sha(value: &str, allowed_lens: &[usize]) -> bool {
+    allowed_lens.contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn is_valid_commit_sha(value: &str) -> bool {
+    is_valid_hex_sha(value.trim(), &[40, 64])
+}
+
+pub fn parse_run_done_summary(stdout: &str, expected_run: &str) -> Result<DoneSha, PortError> {
+    let root: Value = serde_json::from_str(stdout.trim())
+        .map_err(|err| PortError::ParseError(format!("invalid af summary JSON: {err}")))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| PortError::ParseError("af summary JSON must be an object".to_string()))?;
+    let Some(summary_val) = obj.get("summary") else {
+        return Err(PortError::ParseError(
+            "af summary JSON missing 'summary' field".to_string(),
+        ));
+    };
+    if summary_val.is_null() {
+        return Ok(DoneSha::Unknown);
+    }
+    let summary = summary_val.as_object().ok_or_else(|| {
+        PortError::ParseError("af summary 'summary' field must be an object or null".to_string())
+    })?;
+    match summary.get("run") {
+        None | Some(Value::Null) => return Ok(DoneSha::Unknown),
+        Some(Value::String(s)) => {
+            let actual_run = s.trim();
+            if actual_run != expected_run.trim() {
+                return Err(PortError::ParseError(format!(
+                    "af summary run '{actual_run}' did not match expected '{expected_run}'"
+                )));
+            }
+        }
+        Some(_) => {
+            return Err(PortError::ParseError(
+                "af summary 'run' field must be a string".to_string(),
+            ));
+        }
+    }
+    let mut has_done_proof = false;
+    if let Some(outcome_val) = summary.get("outcome") {
+        let outcome = outcome_val.as_str().map(str::trim).ok_or_else(|| {
+            PortError::ParseError("af summary 'outcome' field must be a string".to_string())
+        })?;
+        if outcome != "done" {
+            return Ok(DoneSha::Unknown);
+        }
+        has_done_proof = true;
+    }
+    if let Some(event_hash_val) = summary.get("run_done_event_sha256") {
+        let hash_str = match event_hash_val {
+            Value::Null => return Ok(DoneSha::Unknown),
+            Value::String(s) => s.trim(),
+            _ => {
+                return Err(PortError::ParseError(
+                    "af summary 'run_done_event_sha256' must be a 64-hex string or null"
+                        .to_string(),
+                ));
+            }
+        };
+        if !is_valid_hex_sha(hash_str, &[64]) {
+            return Err(PortError::ParseError(format!(
+                "af summary invalid run_done_event_sha256 '{hash_str}'"
+            )));
+        }
+        has_done_proof = true;
+    }
+    if !has_done_proof {
+        return Ok(DoneSha::Unknown);
+    }
+    let sha = match summary.get("sha") {
+        None | Some(Value::Null) => return Ok(DoneSha::Unknown),
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => {
+            return Err(PortError::ParseError(
+                "af summary 'sha' field must be a string or null".to_string(),
+            ));
+        }
+    };
+    if !is_valid_commit_sha(sha) {
+        return Err(PortError::ParseError(format!(
+            "af summary invalid commit sha '{sha}'"
+        )));
+    }
+    Ok(DoneSha::known(sha))
 }
 
 pub fn parse_publish_outcome(stdout: &str) -> Result<PublishOutcome, PortError> {
@@ -575,6 +695,40 @@ impl AfPort for AfInvokerPort {
                 });
             }
             parse_board_snapshot(&out.stdout)
+        })
+    }
+
+    fn run_done_sha<'a>(
+        &'a self,
+        project: &'a ProjectRef,
+        run: &'a RunId,
+    ) -> PortFuture<'a, Result<DoneSha, PortError>> {
+        Box::pin(async move {
+            let clean_run = validate_safe_token(run.as_str(), "run")?;
+            let argv = vec![
+                "status".to_string(),
+                "--run".to_string(),
+                clean_run.clone(),
+                "--summary".to_string(),
+            ];
+            let out = self.invoke(project, &argv, AfCallKind::Read, None).await?;
+            if out.timed_out {
+                return Err(PortError::TimedOut(
+                    "af status --run --summary timed out".to_string(),
+                ));
+            }
+            if out.code != Some(0) {
+                return Err(PortError::CommandFailed {
+                    code: out.code,
+                    message: summarize_error_output(
+                        &out.stderr,
+                        &out.stdout,
+                        "af status --run --summary failed",
+                        self.publish_credential.as_deref(),
+                    ),
+                });
+            }
+            parse_run_done_summary(&out.stdout, &clean_run)
         })
     }
 

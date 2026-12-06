@@ -1,4 +1,4 @@
-use af_factory_core::{ItemEvent, ItemState, next as next_factory_item_state};
+use af_factory_core::{ItemEvent, ItemState, StageData, next as next_factory_item_state};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -376,6 +376,128 @@ impl DeskDb {
                     "projectId": pid,
                     "killSwitch": active,
                     "state": loop_state,
+                    "loop": loop_obj,
+                    "updatedAt": now,
+                    "project": updated_project
+                }))
+            })
+        })
+    }
+
+    pub fn resume_project_factory(&self, project_id: &str) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let _ = get_project_on_conn(tx, &pid)?;
+                tx.execute(
+                    "UPDATE projects SET kill_switch = 0, updated_at = ?1 WHERE id = ?2",
+                    params![now, pid],
+                )?;
+                let existing_loop: Option<String> = tx
+                    .query_row(
+                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
+                        [&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let mut loop_obj = parse_existing_loop_object(existing_loop);
+                if let Some(map) = loop_obj.as_object_mut() {
+                    map.insert("killSwitch".to_string(), Value::Bool(false));
+                    map.insert("consecutiveFailures".to_string(), Value::from(0));
+                    if map
+                        .get("pausedReason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| matches!(r.trim(), "failures" | "regression"))
+                    {
+                        map.insert("pausedReason".to_string(), Value::Null);
+                    }
+                }
+                let next_loop_state = if loop_obj
+                    .get("pausedReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.trim().is_empty())
+                {
+                    "paused"
+                } else {
+                    "idle"
+                };
+                let loop_json = serde_json::to_string(&loop_obj)?;
+                tx.execute(
+                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+                    params![pid, next_loop_state, loop_json, now],
+                )?;
+
+                let queued_rows: Vec<(String, String, i64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, item, rev FROM factory_items \
+                         WHERE project_id = ?1 AND LOWER(stage) = 'queued' \
+                         ORDER BY created_at ASC, id ASC",
+                    )?;
+                    stmt.query_map([&pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+
+                let mut resumed_items = 0usize;
+                for (item_id, raw_item, current_rev) in queued_rows {
+                    let Ok(current_state) = serde_json::from_str::<ItemState>(&raw_item) else {
+                        continue;
+                    };
+                    if !matches!(
+                        current_state.data,
+                        StageData::Queued {
+                            resume_required: true,
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    let next_state =
+                        next_factory_item_state(&current_state, ItemEvent::Resume).map_err(
+                            |rejected| DbError::Conflict {
+                                code: "invalid_factory_transition",
+                                message: rejected.to_string(),
+                            },
+                        )?;
+                    let next_stage = next_state.stage().as_str().to_string();
+                    let next_rev = current_rev.saturating_add(1);
+                    let encoded = serialize_factory_item_state(&next_state)?;
+                    tx.execute(
+                        "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
+                         WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
+                        params![item_id, pid, next_stage, encoded, next_rev, now, current_rev],
+                    )?;
+                    append_factory_item_event_on_conn(tx, &pid, &item_id, &ItemEvent::Resume, &now)?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "factory.item.updated",
+                        &json!({ "projectId": pid, "itemId": item_id, "stage": next_stage }),
+                    )?;
+                    resumed_items = resumed_items.saturating_add(1);
+                }
+
+                let updated_project = get_project_on_conn(tx, &pid)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "project.updated",
+                    &json!({ "project": updated_project }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.loop.updated",
+                    &json!({ "projectId": pid, "state": next_loop_state, "killSwitch": false }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "projectId": pid,
+                    "killSwitch": false,
+                    "state": next_loop_state,
+                    "resumedItems": resumed_items,
                     "loop": loop_obj,
                     "updatedAt": now,
                     "project": updated_project
@@ -1828,6 +1950,149 @@ mod tests {
         assert_eq!(
             state["loop"]["loop"]["pausedReason"],
             "daily_budget_required"
+        );
+    }
+
+    #[test]
+    fn resume_project_factory_clears_kill_switch_and_resumes_only_resume_required_items() {
+        use af_factory_core::{IssueRef, WorkType, admit_issue};
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Resume Proj", "path": "/tmp/resume-proj" }))
+            .expect("create project");
+        db.set_project_kill_switch(&proj.id, true)
+            .expect("activate kill switch");
+        db.merge_factory_loop_state(
+            &proj.id,
+            "stopped",
+            &json!({ "pausedReason": " failures ", "consecutiveFailures": 3 }),
+        )
+        .expect("seed failure pause");
+
+        let queued_aborted = admit_issue(
+            "item-ks",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 1,
+                title: "Kill aborted".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: 1_764_892_800,
+            },
+            true,
+            WorkType::Bug,
+            Some("req-1".to_string()),
+        )
+        .expect("admit 1");
+        let building = next_factory_item_state(&queued_aborted, ItemEvent::StartInitiated)
+            .expect("start initiated");
+        let ks_requeued = next_factory_item_state(
+            &building,
+            ItemEvent::KillSwitchAborted {
+                next_request_id: "req-2".to_string(),
+            },
+        )
+        .expect("kill switch aborted");
+        db.insert_factory_item_from_issue(
+            &proj.id,
+            &ks_requeued,
+            &ItemEvent::KillSwitchAborted {
+                next_request_id: "req-2".to_string(),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert ks item");
+
+        let plain_queued = admit_issue(
+            "item-plain",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 2,
+                title: "Plain queued".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: 1_764_892_801,
+            },
+            true,
+            WorkType::Chore,
+            Some("req-plain".to_string()),
+        )
+        .expect("admit 2");
+        db.insert_factory_item_from_issue(
+            &proj.id,
+            &plain_queued,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Chore,
+                request_id: Some("req-plain".to_string()),
+            },
+            "2025-12-05T00:00:01Z",
+        )
+        .expect("insert plain item");
+
+        let res = db.resume_project_factory(&proj.id).expect("resume factory");
+        assert_eq!(res["killSwitch"], false);
+        assert_eq!(res["project"]["killSwitch"], false);
+        assert!(
+            !db.get_project(&proj.id)
+                .expect("reload project")
+                .kill_switch
+        );
+        assert_eq!(res["state"], "idle");
+        assert_eq!(res["resumedItems"], 1);
+        assert_eq!(res["loop"]["pausedReason"], Value::Null);
+        assert_eq!(res["loop"]["consecutiveFailures"], 0);
+        assert_eq!(
+            db.get_factory_loop_row(&proj.id)
+                .expect("loop row after idle resume")
+                .expect("loop row present")
+                .state,
+            "idle"
+        );
+
+        let ks_row = db
+            .get_factory_item_state(&proj.id, "item-ks")
+            .expect("load ks")
+            .expect("ks row");
+        assert_eq!(
+            ks_row.state.data,
+            StageData::Queued {
+                request_id: "req-2".to_string(),
+                resume_required: false,
+            }
+        );
+        assert_eq!(ks_row.rev, 2);
+
+        let plain_row = db
+            .get_factory_item_state(&proj.id, "item-plain")
+            .expect("load plain")
+            .expect("plain row");
+        assert_eq!(plain_row.rev, 1);
+
+        let events = db
+            .list_factory_item_events(&proj.id, "item-ks")
+            .expect("ks events");
+        assert_eq!(events.last().expect("last event").1["type"], "resume");
+
+        db.merge_factory_loop_state(
+            &proj.id,
+            "paused",
+            &json!({ "pausedReason": "daily_budget" }),
+        )
+        .expect("seed daily_budget pause");
+        let after_budget = db
+            .resume_project_factory(&proj.id)
+            .expect("resume preserves daily_budget");
+        assert_eq!(after_budget["resumedItems"], 0);
+        assert_eq!(after_budget["state"], "paused");
+        assert_eq!(after_budget["loop"]["pausedReason"], "daily_budget");
+        assert_eq!(
+            db.get_factory_loop_row(&proj.id)
+                .expect("loop row after budget resume")
+                .expect("loop row present")
+                .state,
+            "paused"
         );
     }
 }

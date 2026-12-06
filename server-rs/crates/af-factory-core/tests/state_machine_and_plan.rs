@@ -2015,3 +2015,92 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
         }]
     );
 }
+
+#[test]
+fn start_deferred_returns_unattached_building_to_queued_preserving_request_id() {
+    let queued = admit_issue(
+        "item-61",
+        sample_issue(61, "alice", 100),
+        true,
+        WorkType::Bug,
+        Some("req-61".to_string()),
+    )
+    .expect("queued");
+    let initiated = next(&queued, ItemEvent::StartInitiated).expect("initiated");
+    for code in ["at_capacity", "busy", "on_hold"] {
+        let deferred = next(
+            &initiated,
+            ItemEvent::StartDeferred {
+                code: code.to_string(),
+            },
+        )
+        .expect("transient start deferred");
+        assert_eq!(
+            deferred.data,
+            StageData::Queued {
+                request_id: "req-61".to_string(),
+                resume_required: false,
+            }
+        );
+        assert_eq!(deferred.last_request_id.as_deref(), Some("req-61"));
+        assert_eq!(deferred.retry_count, 0);
+    }
+
+    assert_eq!(
+        next(
+            &initiated,
+            ItemEvent::StartDeferred {
+                code: "dirty_leader".to_string(),
+            },
+        ),
+        Err(Rejected::NonTransientStartCode {
+            code: "dirty_leader".to_string(),
+        })
+    );
+    assert_eq!(
+        next(
+            &initiated,
+            ItemEvent::StartDeferred {
+                code: "   ".to_string(),
+            },
+        ),
+        Err(Rejected::EmptyField { field: "code" })
+    );
+    assert!(matches!(
+        next(
+            &queued,
+            ItemEvent::StartDeferred {
+                code: "busy".to_string(),
+            },
+        ),
+        Err(Rejected::InvalidTransition { .. })
+    ));
+
+    let attached = next(
+        &initiated,
+        ItemEvent::StartAccepted {
+            run: "run-61".to_string(),
+        },
+    )
+    .expect("attached");
+    assert!(matches!(
+        next(
+            &attached,
+            ItemEvent::StartDeferred {
+                code: "busy".to_string(),
+            },
+        ),
+        Err(Rejected::InvalidTransition { .. })
+    ));
+
+    let dismissed = next(&queued, ItemEvent::Dismiss).expect("dismissed");
+    assert!(matches!(
+        next(
+            &dismissed,
+            ItemEvent::StartDeferred {
+                code: "busy".to_string(),
+            },
+        ),
+        Err(Rejected::TerminalState { .. })
+    ));
+}
