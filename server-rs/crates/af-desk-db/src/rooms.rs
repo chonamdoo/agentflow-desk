@@ -2051,7 +2051,6 @@ impl DeskDb {
         })
     }
 
-    /// Loads the current room state, ordered members, messages, and chain visit counts for execution.
     pub fn is_p4_room_tainted(&self, room_id: &str) -> Result<bool, DbError> {
         self.with_conn(|conn| {
             let _ = load_room_row(conn, room_id)?;
@@ -2080,7 +2079,11 @@ impl DeskDb {
             } else {
                 trimmed
             };
-            raw.chars().take(2048).collect()
+            let mut end = raw.len().min(2048);
+            while !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            raw[..end].to_string()
         };
         self.with_conn(|conn| {
             let row: Option<(String, i64, i64, i64)> = conn
@@ -2192,6 +2195,7 @@ impl DeskDb {
         })
     }
 
+    /// Loads the current room state, ordered members, messages, and chain visit counts for execution.
     pub fn load_p4_room_execution_snapshot(
         &self,
         room_id: &str,
@@ -5244,5 +5248,12 @@ mod tests {
             .expect("paused decision");
         assert_eq!(paused.effect, crate::bot_policy::DecisionEffect::Deny);
         assert_eq!(paused.reason_code, "bot_paused");
+
+        let multibyte_target = "가".repeat(1000);
+        let long_utf8 = db
+            .evaluate_af_delegation_policy("bot-del-l3", &multibyte_target, false, None)
+            .expect("long utf8 decision");
+        assert_eq!(long_utf8.effect, crate::bot_policy::DecisionEffect::Allow);
+        assert_eq!(long_utf8.effective_class, ActionClass::AfDelegate);
     }
 }

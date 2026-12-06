@@ -2862,5 +2862,21 @@ esac
         Some(true)
     );
 
+    db.set_estop(true).expect("enable estop");
+    let (st_estop, estop_err) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-1ae/delegate-af",
+            json!({
+                "projectId": "proj-1ae",
+                "botId": "bot-1ae-active",
+                "task": "Delegation blocked by global estop",
+                "ownerConfirmed": true
+            }),
+        )
+        .await;
+    assert_eq!(st_estop, StatusCode::CONFLICT, "{estop_err}");
+    assert_eq!(estop_err["error"]["code"], "estop_active");
+
     fixture.finish().await;
 }

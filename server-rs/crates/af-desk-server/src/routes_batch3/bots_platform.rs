@@ -1100,13 +1100,6 @@ async fn handle_room_delegate_af(
             &format!("Bot {canonical_bot_id} is not an invited member of room {room_id}"),
         );
     }
-    if bot_state != "active" {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "bot_not_active",
-            &format!("Bot {canonical_bot_id} is not active (state={bot_state})"),
-        );
-    }
     if decision.effect == DecisionEffect::Deny {
         return match decision.reason_code.as_str() {
             "bot_paused" | "bot_archived" => ctx.err(
@@ -1128,6 +1121,13 @@ async fn handle_room_delegate_af(
                 &format!("af delegation denied by policy ({})", decision.reason_code),
             ),
         };
+    }
+    if bot_state != "active" {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "bot_not_active",
+            &format!("Bot {canonical_bot_id} is not active (state={bot_state})"),
+        );
     }
 
     if room_tainted && decision.effect == DecisionEffect::Ask {
@@ -2032,11 +2032,13 @@ async fn handle_room_card_commit(
     let loaded = run_db(ctx.db, move |db| {
         let room = db.get_p4_room(&rid_load)?;
         let card = db.get_p4_room_owner_card(&rid_load, &cid_load)?;
-        Ok((room, card))
+        let room_tainted =
+            room["taint"].as_i64().unwrap_or(0) != 0 || db.is_p4_room_tainted(&rid_load)?;
+        Ok((room, card, room_tainted))
     })
     .await;
-    let (room, card) = match loaded {
-        Ok(pair) => pair,
+    let (room, card, room_tainted) = match loaded {
+        Ok(triple) => triple,
         Err(err) => return db_error_response(err, &b1),
     };
 
@@ -2273,13 +2275,6 @@ async fn handle_room_card_commit(
                 .map(|p| p.id.as_str())
                 .unwrap_or("unscoped")
                 .to_string();
-            let room_tainted = room["taint"].as_i64().unwrap_or(0) != 0
-                || run_db(ctx.db, {
-                    let rid = room_id.to_string();
-                    move |db| db.is_p4_room_tainted(&rid)
-                })
-                .await
-                .unwrap_or(false);
             let outcome = start_af_delegation(
                 ctx.db,
                 ctx.realtime,
@@ -6485,5 +6480,22 @@ mod tests {
             serde_json::from_slice(&guard_denied.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(guard_denied_json["error"]["code"], "af_delegate_denied");
+
+        db.set_estop(true).expect("enable estop");
+        let estop_denied = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "task": "Blocked by global estop",
+                "ownerConfirmed": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(estop_denied.status(), StatusCode::CONFLICT);
+        let estop_denied_json: Value =
+            serde_json::from_slice(&estop_denied.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(estop_denied_json["error"]["code"], "estop_active");
     }
 }

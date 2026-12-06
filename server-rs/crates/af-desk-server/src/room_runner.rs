@@ -441,7 +441,7 @@ fn strip_self_closing_tag(
             return (raw.to_string(), masked.to_string(), None);
         };
         let candidate = search_from + rel;
-        let boundary_ok = masked
+        let boundary_ok = raw
             .get(candidate + prefix.len()..)
             .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '/'));
         if boundary_ok {
@@ -690,7 +690,7 @@ fn mask_non_mention_regions(prompt: &str) -> String {
             let mut end = k + scheme.len();
             while end < masked.len()
                 && !masked[end].is_ascii_whitespace()
-                && !matches!(masked[end], b')' | b']' | b'>' | b'"' | b'\'' | b'`')
+                && !matches!(masked[end], b')' | b']' | b'>' | b'<' | b'"' | b'\'' | b'`')
             {
                 end += 1;
             }
@@ -5622,5 +5622,31 @@ mod tests {
                 .contains("<handoff_summary>Real summary")
         );
         assert!(!parsed_mixed.content.contains("Real `next` step"));
+
+        let url_before_close = concat!(
+            "Summary follows.\n",
+            "<handoff_summary>See https://example.com/spec</handoff_summary>"
+        );
+        let parsed_url_close = parse_room_response(url_before_close);
+        assert_eq!(
+            parsed_url_close.handoff_summary.as_deref(),
+            Some("See https://example.com/spec")
+        );
+        assert_eq!(parsed_url_close.content, "Summary follows.");
+        assert!(!parsed_url_close.content.contains("</handoff_summary>"));
+
+        let url_before_handoff =
+            "Ref: https://example.com/spec<handoff to=\"bot-b\" brief=\"next\"/>";
+        let parsed_url_handoff = parse_room_response(url_before_handoff);
+        assert_eq!(parsed_url_handoff.handoff_to.as_deref(), Some("bot-b"));
+        assert_eq!(parsed_url_handoff.handoff_brief.as_deref(), Some("next"));
+        assert_eq!(parsed_url_handoff.content, "Ref: https://example.com/spec");
+        assert!(!parsed_url_handoff.content.contains("<handoff"));
+
+        let backtick_after_prefix = "<handoff` to=\"bot-b\" brief=\"x\"`/>";
+        let parsed_backtick_prefix = parse_room_response(backtick_after_prefix);
+        assert_eq!(parsed_backtick_prefix.handoff_to, None);
+        assert_eq!(parsed_backtick_prefix.handoff_brief, None);
+        assert_eq!(parsed_backtick_prefix.content, backtick_after_prefix);
     }
 }
