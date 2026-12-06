@@ -1,6 +1,7 @@
 use http::Method;
 
 pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+pub const MCP_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 pub const AUTOMATION_IMPORT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE_WRITE_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 pub const QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES: usize = 20 * 1024 * 1024;
@@ -39,7 +40,14 @@ pub fn is_qa_artifact_upload_route(method: &Method, pathname: &str) -> bool {
         )
 }
 
+pub fn is_mcp_path(decoded_path: &str) -> bool {
+    decoded_path == "/mcp" || decoded_path.starts_with("/mcp/")
+}
+
 pub fn resolve_request_body_limit(method: &Method, decoded_path: &str) -> usize {
+    if is_mcp_path(decoded_path) {
+        return MCP_BODY_LIMIT_BYTES;
+    }
     if !decoded_path.starts_with("/api/") && decoded_path != "/api" {
         return ATTACHMENT_API_BODY_LIMIT_BYTES;
     }
