@@ -26,6 +26,26 @@ fn unwrap_parens(mut e: &Expr) -> &Expr {
     e
 }
 
+fn expr_attrs(expr: &Expr) -> &[Attribute] {
+    match expr {
+        Expr::Array(x) => &x.attrs,
+        Expr::Block(x) => &x.attrs,
+        Expr::Call(x) => &x.attrs,
+        Expr::Closure(x) => &x.attrs,
+        Expr::Field(x) => &x.attrs,
+        Expr::ForLoop(x) => &x.attrs,
+        Expr::If(x) => &x.attrs,
+        Expr::Let(x) => &x.attrs,
+        Expr::Macro(x) => &x.attrs,
+        Expr::Match(x) => &x.attrs,
+        Expr::MethodCall(x) => &x.attrs,
+        Expr::Path(x) => &x.attrs,
+        Expr::Return(x) => &x.attrs,
+        Expr::Struct(x) => &x.attrs,
+        _ => &[],
+    }
+}
+
 fn unwrap_pat_ty(mut p: &Pat) -> &Pat {
     while let Pat::Type(PatType { pat, .. })
     | Pat::Paren(PatParen { pat, .. })
@@ -126,20 +146,22 @@ impl<'ast> Visit<'ast> for ExprScan {
                 self.has_disallowed_op_or_const = true;
             }
             Expr::Path(ep) => {
-                let s = segs(&ep.path);
-                if (s.len() >= 2
-                    && s[s.len() - 2] == "SupportedProvider"
-                    && s[s.len() - 1] != "from_id")
-                    || s.last().is_some_and(|x| x == "ResponseTags")
-                {
-                    self.has_disallowed_op_or_const = true;
-                }
                 if path_ends(&ep.path, &["SupportedProvider", "Agy"])
                     || path_ends(&ep.path, &["BotRouting", "DeskMcpTools"])
                 {
                     self.mentions_agy = true;
                 }
+                if !path_ends(&ep.path, &["BotRouting", "DeskMcpTools"])
+                    && ep.path.segments.last().is_some_and(|seg| {
+                        seg.ident
+                            .to_string()
+                            .starts_with(|c: char| c.is_ascii_uppercase())
+                    })
+                {
+                    self.has_disallowed_op_or_const = true;
+                }
             }
+            Expr::Let(_) => self.has_disallowed_op_or_const = true,
             Expr::Lit(el) => {
                 if let Some((s, _)) = lit_str(&el.lit) {
                     if matches!(s.as_str(), "agy" | "antigravity") {
@@ -173,6 +195,12 @@ impl<'ast> Visit<'ast> for ExprScan {
         }
         visit::visit_expr(self, e);
     }
+
+    fn visit_pat(&mut self, p: &'ast Pat) {
+        if pat_mentions_agy(p) {
+            self.mentions_agy = true;
+        }
+    }
 }
 
 fn scan_cond(e: &Expr) -> ExprScan {
@@ -192,6 +220,8 @@ impl<'ast> Visit<'ast> for PatScan {
             Pat::Path(PatPath { path, .. }) => {
                 if path_ends(path, &["SupportedProvider", "Agy"])
                     || path_ends(path, &["BotRouting", "DeskMcpTools"])
+                    || path.is_ident("Agy")
+                    || path.is_ident("DeskMcpTools")
                 {
                     self.mentions_agy = true;
                 }
@@ -215,23 +245,17 @@ fn pat_mentions_agy(p: &Pat) -> bool {
     s.mentions_agy
 }
 
-fn is_non_const_from_id_arg(e: &Expr) -> bool {
-    let u = unwrap_e(e);
-    if scan_cond(u).has_disallowed_op_or_const {
-        return false;
-    }
-    match u {
-        Expr::Path(p) => {
-            let last = p.path.segments.last().map(|s| s.ident.to_string());
-            !last.is_some_and(|id| {
-                id.chars().any(|c| c.is_ascii_uppercase())
-                    && id
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-            })
+fn expr_root_ident(mut e: &Expr) -> Option<String> {
+    loop {
+        e = unwrap_e(e);
+        match e {
+            Expr::Field(f) => e = &f.base,
+            Expr::MethodCall(mc) => e = &mc.receiver,
+            Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                return Some(p.path.segments[0].ident.to_string());
+            }
+            _ => return None,
         }
-        Expr::Field(_) | Expr::MethodCall(_) => true,
-        _ => false,
     }
 }
 
@@ -244,16 +268,25 @@ fn is_valid_routing_operand(e: &Expr) -> bool {
     matches!(u, Expr::Path(_) | Expr::Field(_) | Expr::MethodCall(_))
 }
 
-fn is_routing_eq_target(e: &Expr, target: &[&str]) -> bool {
+fn routing_eq_operand<'a>(e: &'a Expr, target: &[&str]) -> Option<&'a Expr> {
     let u = unwrap_parens(e);
     let Expr::Binary(b) = u else {
-        return false;
+        return None;
     };
     if !matches!(b.op, BinOp::Eq(_)) {
-        return false;
+        return None;
     }
-    (expr_path_ends(&b.right, target) && is_valid_routing_operand(&b.left))
-        || (expr_path_ends(&b.left, target) && is_valid_routing_operand(&b.right))
+    if expr_path_ends(&b.right, target) && is_valid_routing_operand(&b.left) {
+        Some(&b.left)
+    } else if expr_path_ends(&b.left, target) && is_valid_routing_operand(&b.right) {
+        Some(&b.right)
+    } else {
+        None
+    }
+}
+
+fn is_routing_eq_target(e: &Expr, target: &[&str]) -> bool {
+    routing_eq_operand(e, target).is_some()
 }
 
 fn is_trusted_mcp_flag_init(e: &Expr) -> bool {
@@ -271,13 +304,15 @@ fn is_trusted_mcp_flag_init(e: &Expr) -> bool {
         && let Expr::Path(recv_p) = unwrap_parens(&recv_call.func)
         && path_ends(&recv_p.path, &["SupportedProvider", "from_id"])
         && recv_call.args.len() == 1
-        && is_non_const_from_id_arg(&recv_call.args[0])
+        && is_valid_routing_operand(unwrap_e(&recv_call.args[0]))
         && let Expr::Closure(cl) = unwrap_parens(&mc.args[0])
         && cl.inputs.len() == 1
-        && matches!(unwrap_pat_ty(&cl.inputs[0]), Pat::Ident(pi) if pi.ident != "_")
+        && let Pat::Ident(pi) = unwrap_pat_ty(&cl.inputs[0])
+        && !pi.ident.to_string().starts_with('_')
     {
         let body = unwrap_single_expr_block(&cl.body);
-        return is_routing_eq_target(body, &["BotRouting", "DeskMcpTools"]);
+        return routing_eq_operand(body, &["BotRouting", "DeskMcpTools"])
+            .is_some_and(|op| expr_root_ident(op).as_deref() == Some(&pi.ident.to_string()));
     }
     false
 }
@@ -354,6 +389,42 @@ impl CallsiteWalker<'_> {
                 s.set_in_top(id, false);
             }
         }
+    }
+
+    fn invalidate_assign_lhs(&mut self, left: &Expr) {
+        if let Expr::Path(p) = unwrap_e(left)
+            && p.qself.is_none()
+            && p.path.segments.len() == 1
+            && let Some(fs) = self.fn_scopes.last_mut()
+        {
+            fs.invalidate(&p.path.segments[0].ident.to_string());
+        }
+    }
+
+    fn push_frame(&mut self) -> bool {
+        if let Some(fs) = self.fn_scopes.last_mut() {
+            fs.frames.push(BTreeMap::new());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_frame(&mut self, pushed: bool) {
+        if pushed && let Some(fs) = self.fn_scopes.last_mut() {
+            fs.frames.pop();
+        }
+    }
+
+    fn push_let_frame(&mut self, cond: &Expr) -> bool {
+        let Expr::Let(el) = unwrap_parens(cond) else {
+            return false;
+        };
+        let pushed = self.push_frame();
+        if pushed {
+            self.invalidate_pat(&el.pat);
+        }
+        pushed
     }
 
     fn is_guarded_non_mcp(&self) -> bool {
@@ -537,11 +608,11 @@ impl CallsiteWalker<'_> {
         } else {
             None
         };
-        if let Some((_, g)) = &arm.guard {
-            self.visit_expr(g);
-        }
         if let Some(gk) = arm_guard {
             self.guards.push(gk);
+        }
+        if let Some((_, g)) = &arm.guard {
+            self.visit_expr(g);
         }
         self.visit_expr(&arm.body);
         if arm_guard.is_some() {
@@ -679,36 +750,13 @@ impl<'ast> Visit<'ast> for CallsiteWalker<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        let attrs: &[Attribute] = match expr {
-            Expr::Array(x) => &x.attrs,
-            Expr::Block(x) => &x.attrs,
-            Expr::Call(x) => &x.attrs,
-            Expr::Closure(x) => &x.attrs,
-            Expr::Field(x) => &x.attrs,
-            Expr::ForLoop(x) => &x.attrs,
-            Expr::If(x) => &x.attrs,
-            Expr::Let(x) => &x.attrs,
-            Expr::Macro(x) => &x.attrs,
-            Expr::Match(x) => &x.attrs,
-            Expr::MethodCall(x) => &x.attrs,
-            Expr::Path(x) => &x.attrs,
-            Expr::Return(x) => &x.attrs,
-            Expr::Struct(x) => &x.attrs,
-            _ => &[],
-        };
-        if super::has_cfg_test(attrs) {
+        if super::has_cfg_test(expr_attrs(expr)) {
             return;
         }
         match expr {
             Expr::Macro(m) => self.scan_macro_tokens(&m.mac, false),
             Expr::Assign(a) => {
-                if let Expr::Path(p) = unwrap_e(&a.left)
-                    && p.qself.is_none()
-                    && p.path.segments.len() == 1
-                    && let Some(fs) = self.fn_scopes.last_mut()
-                {
-                    fs.invalidate(&p.path.segments[0].ident.to_string());
-                }
+                self.invalidate_assign_lhs(&a.left);
                 visit::visit_expr_assign(self, a);
             }
             Expr::Binary(b)
@@ -717,65 +765,38 @@ impl<'ast> Visit<'ast> for CallsiteWalker<'_> {
                     BinOp::BitAndAssign(_) | BinOp::BitOrAssign(_) | BinOp::BitXorAssign(_)
                 ) =>
             {
-                if let Expr::Path(p) = unwrap_e(&b.left)
-                    && p.qself.is_none()
-                    && p.path.segments.len() == 1
-                    && let Some(fs) = self.fn_scopes.last_mut()
-                {
-                    fs.invalidate(&p.path.segments[0].ident.to_string());
-                }
+                self.invalidate_assign_lhs(&b.left);
                 visit::visit_expr_binary(self, b);
             }
             Expr::Closure(cl) => {
                 self.with_isolated_scope(false, |w| {
-                    let pushed = if let Some(fs) = w.fn_scopes.last_mut() {
-                        fs.frames.push(BTreeMap::new());
-                        true
-                    } else {
-                        false
-                    };
+                    let pushed = w.push_frame();
                     for input in &cl.inputs {
                         w.invalidate_pat(input);
                     }
                     w.visit_expr(&cl.body);
-                    if pushed && let Some(fs) = w.fn_scopes.last_mut() {
-                        fs.frames.pop();
-                    }
+                    w.pop_frame(pushed);
                 });
             }
             Expr::ForLoop(fl) => {
                 self.visit_expr(&fl.expr);
-                let pushed = if let Some(fs) = self.fn_scopes.last_mut() {
-                    fs.frames.push(BTreeMap::new());
-                    true
-                } else {
-                    false
-                };
+                let pushed = self.push_frame();
                 self.invalidate_pat(&fl.pat);
                 self.visit_block(&fl.body);
-                if pushed && let Some(fs) = self.fn_scopes.last_mut() {
-                    fs.frames.pop();
-                }
+                self.pop_frame(pushed);
             }
             Expr::While(ew) => {
                 self.visit_expr(&ew.cond);
-                let pushed_let = if let Expr::Let(el) = unwrap_parens(&ew.cond)
-                    && let Some(fs) = self.fn_scopes.last_mut()
-                {
-                    fs.frames.push(BTreeMap::new());
-                    let mut ids = Vec::new();
-                    collect_pat_idents(&el.pat, &mut ids);
-                    for id in ids {
-                        fs.set_in_top(id, false);
-                    }
-                    true
-                } else {
-                    false
-                };
-                self.visit_block(&ew.body);
-                if pushed_let && let Some(fs) = self.fn_scopes.last_mut() {
-                    fs.frames.pop();
+                let while_agy = scan_cond(&ew.cond).mentions_agy;
+                let pushed_let = self.push_let_frame(&ew.cond);
+                if while_agy {
+                    self.guards.push(GuardKind::McpBranch);
                 }
+                self.visit_block(&ew.body);
+                if while_agy {
+                    self.guards.pop();
+                }
+                self.pop_frame(pushed_let);
             }
             Expr::If(ExprIf {
                 cond,
@@ -785,19 +806,7 @@ impl<'ast> Visit<'ast> for CallsiteWalker<'_> {
             }) => {
                 self.visit_expr(cond);
                 let (then_g, else_g) = self.classify_if_cond(cond);
-                let pushed_let = if let Expr::Let(el) = unwrap_parens(cond)
-                    && let Some(fs) = self.fn_scopes.last_mut()
-                {
-                    fs.frames.push(BTreeMap::new());
-                    let mut ids = Vec::new();
-                    collect_pat_idents(&el.pat, &mut ids);
-                    for id in ids {
-                        fs.set_in_top(id, false);
-                    }
-                    true
-                } else {
-                    false
-                };
+                let pushed_let = self.push_let_frame(cond);
                 if let Some(gk) = then_g {
                     self.guards.push(gk);
                 }
@@ -805,9 +814,7 @@ impl<'ast> Visit<'ast> for CallsiteWalker<'_> {
                 if then_g.is_some() {
                     self.guards.pop();
                 }
-                if pushed_let && let Some(fs) = self.fn_scopes.last_mut() {
-                    fs.frames.pop();
-                }
+                self.pop_frame(pushed_let);
                 if let Some((_, eb)) = else_branch {
                     if let Some(gk) = else_g {
                         self.guards.push(gk);
@@ -881,6 +888,7 @@ struct DescWalker<'a> {
     bot_routing_idents: BTreeSet<String>,
     desk_mcp_idents: BTreeSet<String>,
     response_tags_idents: BTreeSet<String>,
+    in_descriptor_const: bool,
     saw_provider_descriptor: bool,
     saw_valid_descriptor_caps: bool,
     saw_valid_standalone_caps: bool,
@@ -1005,7 +1013,13 @@ impl DescWalker<'_> {
         ok_routing && ok_text_only
     }
 
-    fn check_const_binding(&mut self, ident: &syn::Ident, ty: &Type, expr: &Expr) {
+    fn with_const_binding(
+        &mut self,
+        ident: &syn::Ident,
+        ty: &Type,
+        expr: &Expr,
+        f: impl FnOnce(&mut Self),
+    ) {
         let ty_name = match ty {
             Type::Path(tp) => tp.path.segments.last().map(|s| s.ident.to_string()),
             _ => None,
@@ -1022,6 +1036,10 @@ impl DescWalker<'_> {
             self.em
                 .emit(self.path, ln(expr.span()), MSG_T3_DESC_DESK_MCP);
         }
+        let prev = self.in_descriptor_const;
+        self.in_descriptor_const |= is_desc;
+        f(self);
+        self.in_descriptor_const = prev;
     }
 
     fn check_macro(&mut self, mac: &Macro, reject_unconditionally: bool) {
@@ -1074,14 +1092,12 @@ impl<'ast> Visit<'ast> for DescWalker<'_> {
                 self.walk_use_tree(&mut Vec::new(), &u.tree);
             }
             Item::Use(_) => {}
-            Item::Const(c) => {
-                self.check_const_binding(&c.ident, &c.ty, &c.expr);
-                visit::visit_item_const(self, c);
-            }
-            Item::Static(s) => {
-                self.check_const_binding(&s.ident, &s.ty, &s.expr);
-                visit::visit_item_static(self, s);
-            }
+            Item::Const(c) => self.with_const_binding(&c.ident, &c.ty, &c.expr, |w| {
+                visit::visit_item_const(w, c);
+            }),
+            Item::Static(s) => self.with_const_binding(&s.ident, &s.ty, &s.expr, |w| {
+                visit::visit_item_static(w, s);
+            }),
             Item::Macro(m) if !super::has_cfg_test(&m.attrs) => self.check_macro(&m.mac, true),
             Item::Macro(_) => {}
             _ => visit::visit_item(self, item),
@@ -1091,10 +1107,9 @@ impl<'ast> Visit<'ast> for DescWalker<'_> {
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
         match item {
             ImplItem::Const(c) if super::has_cfg_test(&c.attrs) => {}
-            ImplItem::Const(c) => {
-                self.check_const_binding(&c.ident, &c.ty, &c.expr);
-                visit::visit_impl_item_const(self, c);
-            }
+            ImplItem::Const(c) => self.with_const_binding(&c.ident, &c.ty, &c.expr, |w| {
+                visit::visit_impl_item_const(w, c);
+            }),
             ImplItem::Fn(f) if super::has_cfg_test(&f.attrs) => {}
             ImplItem::Macro(m) if !super::has_cfg_test(&m.attrs) => self.check_macro(&m.mac, true),
             ImplItem::Macro(_) => {}
@@ -1130,22 +1145,7 @@ impl<'ast> Visit<'ast> for DescWalker<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        let attrs: &[Attribute] = match expr {
-            Expr::Array(x) => &x.attrs,
-            Expr::Block(x) => &x.attrs,
-            Expr::Call(x) => &x.attrs,
-            Expr::Field(x) => &x.attrs,
-            Expr::If(x) => &x.attrs,
-            Expr::Let(x) => &x.attrs,
-            Expr::Macro(x) => &x.attrs,
-            Expr::Match(x) => &x.attrs,
-            Expr::MethodCall(x) => &x.attrs,
-            Expr::Path(x) => &x.attrs,
-            Expr::Return(x) => &x.attrs,
-            Expr::Struct(x) => &x.attrs,
-            _ => &[],
-        };
-        if super::has_cfg_test(attrs) {
+        if super::has_cfg_test(expr_attrs(expr)) {
             return;
         }
         match expr {
@@ -1168,7 +1168,8 @@ impl<'ast> Visit<'ast> for DescWalker<'_> {
                     .fields
                     .iter()
                     .find(|f| matches!(&f.member, Member::Named(id) if id == "capabilities"));
-                if st_name == "ProviderDescriptor" || cap_field.is_some() {
+                if st_name == "ProviderDescriptor" || (self.in_descriptor_const && cap_field.is_some())
+                {
                     self.saw_provider_descriptor = true;
                     if st.rest.is_some() {
                         self.em.emit(self.path, ln(st.span()), MSG_T3_DESC_DESK_MCP);
@@ -1211,6 +1212,7 @@ pub(crate) fn check_descriptor_file(path: &str, file: &File, em: &mut Emitter) {
         desk_mcp_idents: BTreeSet::new(),
         response_tags_idents: BTreeSet::new(),
         saw_provider_descriptor: false,
+        in_descriptor_const: false,
         saw_valid_descriptor_caps: false,
         saw_valid_standalone_caps: false,
     };
