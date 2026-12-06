@@ -19,6 +19,9 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 const APPLY_OBSERVE_STUB: &str = r#"#!/bin/sh
 set -eu
 mkdir -p "$1"
+if [ -n "${AF_GALLERY_APPLY_LOG:-}" ]; then
+  printf '%s\n' "$1" >> "$AF_GALLERY_APPLY_LOG"
+fi
 printf '%s\n' "$1"
 "#;
 
@@ -42,10 +45,21 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$MANIFEST" ] && [ -n "$TARGET_DIR" ]
-COPY_LOCK="$(dirname -- "$MANIFEST")/Cargo.lock"
+MANIFEST_DIR=$(dirname -- "$MANIFEST")
+MARKER="unknown"
+if [ -f "$MANIFEST_DIR/marker.txt" ]; then
+  MARKER=$(cat "$MANIFEST_DIR/marker.txt")
+fi
+if [ -n "${AF_GALLERY_BUILD_LOG:-}" ]; then
+  printf '%s|%s|%s\n' "$MANIFEST_DIR" "$TARGET_DIR" "$MARKER" >> "$AF_GALLERY_BUILD_LOG"
+fi
+COPY_LOCK="$MANIFEST_DIR/Cargo.lock"
 printf '[[package]]\nname = "gpui"\nversion = "0.2.2"\n' > "$COPY_LOCK"
 mkdir -p "$TARGET_DIR/debug"
-cp "$AF_GALLERY_STUB_BIN" "$TARGET_DIR/debug/desk-gpui"
+cat > "$TARGET_DIR/debug/desk-gpui" <<EOF
+#!/bin/sh
+AF_GALLERY_BUILT_MARKER="$MARKER" exec "$AF_GALLERY_STUB_BIN" "\$@"
+EOF
 chmod +x "$TARGET_DIR/debug/desk-gpui"
 "#;
 
@@ -86,10 +100,14 @@ case "$CMD" in
     exit 0
     ;;
   check)
+    ONLY_ARG=""
     JSON_PATH=""
     while [ "$#" -gt 0 ]; do
       if [ "$1" = "--json" ] && [ "$#" -ge 2 ]; then
         JSON_PATH=$2
+        shift 2
+      elif [ "$1" = "--only" ] && [ "$#" -ge 2 ]; then
+        ONLY_ARG=$2
         shift 2
       else
         shift
@@ -97,12 +115,22 @@ case "$CMD" in
     done
     OUT_DIR=$(dirname -- "$JSON_PATH")
     BASE=$(basename -- "$JSON_PATH")
+    if [ -n "${AF_GALLERY_CHECK_LOG:-}" ]; then
+      printf '%s|%s|%s\n' "${AF_GALLERY_BUILT_MARKER:-}" "$ONLY_ARG" "$BASE" >> "$AF_GALLERY_CHECK_LOG"
+    fi
     if [ -n "${AF_GALLERY_OBSERVE_LOG:-}" ] && [ "$BASE" = "tree-1.json" ]; then
       printf 'tree1=%s tree2=%s check2=%s\n' \
         "$([ -e "$OUT_DIR/tree-1.json" ] && echo present || echo absent)" \
         "$([ -e "$OUT_DIR/tree-2.json" ] && echo present || echo absent)" \
         "$([ -e "$OUT_DIR/check-2.log" ] && echo present || echo absent)" \
         > "$AF_GALLERY_OBSERVE_LOG"
+    fi
+    if [ "${AF_GALLERY_BUILT_MARKER:-}" = "base" ]; then
+      if [ -n "$JSON_PATH" ]; then
+        printf '%s\n' "${AF_GALLERY_BASE_JSON:-$AF_GALLERY_FRESH_JSON}" > "$JSON_PATH"
+      fi
+      echo "gallery check: items=1 rendered=1 entries=1 screens=1/6 viewports=1 themes=1 reduced=0 failed=0 render_ms=1 process_ms=1 scale=2"
+      exit 0
     fi
     if [ "${AF_GALLERY_WRITE_MODE:-both}" = "run2-silent-exit" ] && [ "$BASE" = "tree-2.json" ]; then
       exit 0
@@ -122,14 +150,95 @@ case "$CMD" in
     echo "gallery check: items=1 rendered=1 entries=1 screens=1/6 viewports=1 themes=1 reduced=0 failed=0 render_ms=1 process_ms=1 scale=2"
     exit 0
     ;;
+  diff)
+    BASE_TREE=""
+    HEAD_TREE=""
+    SHEET_DIR=""
+    DIRTY=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --base-tree) BASE_TREE=$2; shift 2 ;;
+        --head-tree) HEAD_TREE=$2; shift 2 ;;
+        --sheet-dir) SHEET_DIR=$2; shift 2 ;;
+        --head-dirty) DIRTY=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    if [ -n "${AF_GALLERY_DIFF_LOG:-}" ]; then
+      printf 'base=%s\nhead=%s\nsheet=%s\ndirty=%s\nbase_body=%s\nhead_body=%s\n' \
+        "$BASE_TREE" "$HEAD_TREE" "$SHEET_DIR" "$DIRTY" \
+        "$(tr -d '\n' < "$BASE_TREE")" "$(tr -d '\n' < "$HEAD_TREE")" \
+        > "$AF_GALLERY_DIFF_LOG"
+    fi
+    case "${AF_GALLERY_DIFF_MODE:-ok}" in
+      ok)
+        mkdir -p "$SHEET_DIR"
+        if cmp -s "$BASE_TREE" "$HEAD_TREE"; then
+          VERDICT="pass"
+        else
+          VERDICT="needs-approval"
+        fi
+        printf '{"verdict":"%s"}\n' "$VERDICT" > "$SHEET_DIR/sheet.json"
+        printf '<html><body>%s</body></html>\n' "$VERDICT" > "$SHEET_DIR/index.html"
+        echo "gallery diff: verdict=$VERDICT changed_screens=0/1 changed_items=0/1 changed_groups=0 unchanged_items=1 observed_violations=0 enforced_violations=0 sheet_digest=deadbeef"
+        exit 0
+        ;;
+      fail)
+        mkdir -p "$SHEET_DIR"
+        printf '{"verdict":"fail"}\n' > "$SHEET_DIR/sheet.json"
+        printf '<html><body>fail</body></html>\n' > "$SHEET_DIR/index.html"
+        echo "gallery diff: verdict=fail changed_screens=0/1 changed_items=0/1 changed_groups=0 unchanged_items=1 observed_violations=0 enforced_violations=1 sheet_digest=deadbeef"
+        exit 1
+        ;;
+      omit-sheet)
+        echo "gallery diff: verdict=pass changed_screens=0/1 changed_items=0/1 changed_groups=0 unchanged_items=1 observed_violations=0 enforced_violations=0 sheet_digest=deadbeef"
+        exit 0
+        ;;
+      *)
+        exit 99
+        ;;
+    esac
+    ;;
   *)
     exit 2
     ;;
 esac
 "#;
 
+struct RunOpts<'a> {
+    args: &'a [&'a str],
+    write_mode: &'a str,
+    fresh_json: &'a str,
+    base_json: Option<&'a str>,
+    diff_mode: &'a str,
+    observe_log: Option<&'a Path>,
+    build_log: Option<&'a Path>,
+    diff_log: Option<&'a Path>,
+    apply_log: Option<&'a Path>,
+    check_log: Option<&'a Path>,
+}
+
+impl<'a> RunOpts<'a> {
+    fn simple(write_mode: &'a str, fresh_json: &'a str, observe_log: Option<&'a Path>) -> Self {
+        Self {
+            args: &["--only", "*"],
+            write_mode,
+            fresh_json,
+            base_json: None,
+            diff_mode: "ok",
+            observe_log,
+            build_log: None,
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        }
+    }
+}
+
 struct GateSandbox {
     root: PathBuf,
+    repo: PathBuf,
+    product_dir: PathBuf,
     gate_script: PathBuf,
     target_dir: PathBuf,
     out_dir: PathBuf,
@@ -141,6 +250,10 @@ struct GateSandbox {
 
 impl GateSandbox {
     fn new(name: &str) -> Self {
+        Self::create(name, true)
+    }
+
+    fn create(name: &str, with_patch_in_base: bool) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir().join(format!(
             "af-gallery-gate-{name}-{}-{seq}",
@@ -168,12 +281,21 @@ impl GateSandbox {
             &gallery_dir.join("apply-gpui-observe.sh"),
             APPLY_OBSERVE_STUB,
         );
+        if with_patch_in_base {
+            fs::write(gallery_dir.join("gpui-observe.patch"), "patch-v1\n")
+                .expect("write gpui-observe.patch");
+        }
         fs::write(
             product_dir.join("Cargo.toml"),
             "[workspace]\nmembers = []\n",
         )
         .expect("write Cargo.toml");
         fs::write(product_dir.join("Cargo.lock"), LOCK_WITH_GPUI).expect("write Cargo.lock");
+        fs::write(product_dir.join("marker.txt"), "base").expect("write marker.txt");
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "baseline"]);
 
         let orig_path = env::var("PATH").unwrap_or_default();
         let real_uname = find_in_path("uname", &orig_path).expect("locate uname in PATH");
@@ -187,6 +309,8 @@ impl GateSandbox {
 
         Self {
             root,
+            repo,
+            product_dir,
             gate_script,
             target_dir,
             out_dir,
@@ -201,24 +325,77 @@ impl GateSandbox {
         fs::write(self.out_dir.join(name), body).expect("seed gallery-gate output");
     }
 
-    fn run(&self, write_mode: &str, fresh_json: &str, observe_log: Option<&Path>) -> Output {
+    fn commit_product_marker(&self, marker: &str, message: &str) {
+        fs::write(self.product_dir.join("marker.txt"), marker).expect("update marker.txt");
+        run_git(&self.repo, &["add", "experiments/desk-gpui/marker.txt"]);
+        run_git(&self.repo, &["commit", "-m", message]);
+    }
+
+    fn git_head_sha(&self) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["rev-parse", "HEAD"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git rev-parse HEAD");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn run(&self, opts: RunOpts<'_>) -> Output {
         let mut command = Command::new("sh");
         command
             .arg(&self.gate_script)
-            .args(["--only", "*"])
+            .args(opts.args)
             .env("CARGO_TARGET_DIR", &self.target_dir)
             .env(
                 "PATH",
                 format!("{}:{}", self.stub_bin.display(), self.orig_path),
             )
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .env("AF_GALLERY_STUB_BIN", &self.desk_gpui_stub)
             .env("AF_GALLERY_REAL_UNAME", &self.real_uname)
-            .env("AF_GALLERY_WRITE_MODE", write_mode)
-            .env("AF_GALLERY_FRESH_JSON", fresh_json);
-        if let Some(log_path) = observe_log {
+            .env("AF_GALLERY_WRITE_MODE", opts.write_mode)
+            .env("AF_GALLERY_FRESH_JSON", opts.fresh_json)
+            .env("AF_GALLERY_DIFF_MODE", opts.diff_mode);
+        if let Some(base_json) = opts.base_json {
+            command.env("AF_GALLERY_BASE_JSON", base_json);
+        } else {
+            command.env_remove("AF_GALLERY_BASE_JSON");
+        }
+        if let Some(log_path) = opts.observe_log {
             command.env("AF_GALLERY_OBSERVE_LOG", log_path);
         } else {
             command.env_remove("AF_GALLERY_OBSERVE_LOG");
+        }
+        if let Some(log_path) = opts.build_log {
+            command.env("AF_GALLERY_BUILD_LOG", log_path);
+        } else {
+            command.env_remove("AF_GALLERY_BUILD_LOG");
+        }
+        if let Some(log_path) = opts.diff_log {
+            command.env("AF_GALLERY_DIFF_LOG", log_path);
+        } else {
+            command.env_remove("AF_GALLERY_DIFF_LOG");
+        }
+        if let Some(log_path) = opts.apply_log {
+            command.env("AF_GALLERY_APPLY_LOG", log_path);
+        } else {
+            command.env_remove("AF_GALLERY_APPLY_LOG");
+        }
+        if let Some(log_path) = opts.check_log {
+            command.env("AF_GALLERY_CHECK_LOG", log_path);
+        } else {
+            command.env_remove("AF_GALLERY_CHECK_LOG");
         }
         command.output().expect("execute gallery-gate.sh")
     }
@@ -228,6 +405,30 @@ impl Drop for GateSandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn run_git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("run git in sandbox");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn repo_root() -> PathBuf {
@@ -270,7 +471,7 @@ fn gallery_gate_clears_stale_outputs_and_writes_fresh_tree_json() {
     sandbox.seed_out("check.log", "stale-check-log\n");
     sandbox.seed_out("check-2.log", "stale-check-2-log\n");
 
-    let output = sandbox.run("both", fresh_json, Some(&observe_log));
+    let output = sandbox.run(RunOpts::simple("both", fresh_json, Some(&observe_log)));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -318,8 +519,9 @@ fn gallery_gate_fails_when_neither_run_writes_tree_json_despite_stale_files() {
     let stale_json = "{\"items\":[\"stale-prior\"]}\n";
     sandbox.seed_out("tree-1.json", stale_json);
     sandbox.seed_out("tree-2.json", stale_json);
+    sandbox.commit_product_marker("head", "head");
 
-    let output = sandbox.run("none", "{\"items\":[\"unused\"]}", None);
+    let output = sandbox.run(RunOpts::simple("none", "{\"items\":[\"unused\"]}", None));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -345,8 +547,9 @@ fn gallery_gate_fails_when_run_2_omits_tree_json_despite_matching_stale_tree_2()
     let sandbox = GateSandbox::new("stale-run2");
     let fresh_json = "{\"items\":[\"same-commit\"]}";
     sandbox.seed_out("tree-2.json", &format!("{fresh_json}\n"));
+    sandbox.commit_product_marker("head", "head");
 
-    let output = sandbox.run("only-run-1", fresh_json, None);
+    let output = sandbox.run(RunOpts::simple("only-run-1", fresh_json, None));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -369,8 +572,9 @@ fn gallery_gate_fails_when_run_1_omits_tree_json_despite_matching_stale_tree_1()
     let sandbox = GateSandbox::new("stale-run1");
     let fresh_json = "{\"items\":[\"same-commit\"]}";
     sandbox.seed_out("tree-1.json", &format!("{fresh_json}\n"));
+    sandbox.commit_product_marker("head", "head");
 
-    let output = sandbox.run("only-run-2", fresh_json, None);
+    let output = sandbox.run(RunOpts::simple("only-run-2", fresh_json, None));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -398,8 +602,9 @@ fn gallery_gate_returns_unavailable_and_clears_stale_tree_when_run_2_exits_witho
         "check-2.log",
         "gallery check: items=1 rendered=1 entries=1 screens=1/6 viewports=1 themes=1 reduced=0 failed=0 render_ms=1 process_ms=1 scale=2\n",
     );
+    sandbox.commit_product_marker("head", "head");
 
-    let output = sandbox.run("run2-silent-exit", fresh_json, None);
+    let output = sandbox.run(RunOpts::simple("run2-silent-exit", fresh_json, None));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -419,4 +624,533 @@ fn gallery_gate_returns_unavailable_and_clears_stale_tree_when_run_2_exits_witho
     assert!(stdout.contains("run2=none"), "stdout:\n{stdout}");
     assert!(sandbox.out_dir.join("tree-1.json").exists());
     assert!(!sandbox.out_dir.join("tree-2.json").exists());
+}
+
+#[test]
+fn gallery_gate_builds_archived_baseline_on_cache_miss_and_reuses_cache_on_hit() {
+    let sandbox = GateSandbox::new("base-cache");
+    run_git(&sandbox.repo, &["checkout", "-b", "feature"]);
+    sandbox.commit_product_marker("head", "mutate padding");
+    let head_sha = sandbox.git_head_sha();
+
+    let build_log = sandbox.root.join("builds.log");
+    let diff_log = sandbox.root.join("diff.log");
+    let base_json = "{\"items\":[\"baseline-tree\"]}";
+    let head_json = "{\"items\":[\"head-tree\"]}";
+
+    let first = sandbox.run(RunOpts {
+        args: &["--base", "main", "--only", "*"],
+        write_mode: "both",
+        fresh_json: head_json,
+        base_json: Some(base_json),
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: Some(&diff_log),
+        apply_log: None,
+        check_log: None,
+    });
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stdout:\n{first_out}\nstderr:\n{first_err}"
+    );
+    assert!(
+        first_out.contains("cache=miss verdict=needs-approval"),
+        "stdout:\n{first_out}"
+    );
+    let first_builds = fs::read_to_string(&build_log).expect("read first build log");
+    let build_lines: Vec<&str> = first_builds.lines().collect();
+    assert_eq!(build_lines.len(), 2, "builds:\n{first_builds}");
+    assert!(build_lines[0].ends_with("|head"), "builds:\n{first_builds}");
+    assert!(build_lines[1].ends_with("|base"), "builds:\n{first_builds}");
+    let head_target = build_lines[0].split('|').nth(1).expect("head target dir");
+    let base_target = build_lines[1].split('|').nth(1).expect("base target dir");
+    assert_ne!(
+        head_target, base_target,
+        "head and base must use isolated Cargo target dirs"
+    );
+    assert!(!sandbox.target_dir.join("gallery-base-stage").exists());
+
+    let diff_text = fs::read_to_string(&diff_log).expect("read diff log");
+    assert!(
+        diff_text.contains(&format!("base_body={base_json}")),
+        "diff:\n{diff_text}"
+    );
+    assert!(
+        diff_text.contains(&format!("head_body={head_json}")),
+        "diff:\n{diff_text}"
+    );
+    assert!(diff_text.contains("dirty=0"), "diff:\n{diff_text}");
+    let sheet_dir = sandbox.target_dir.join(&head_sha).join("sheet");
+    assert!(sheet_dir.join("sheet.json").is_file());
+    assert!(sheet_dir.join("index.html").is_file());
+
+    fs::write(&build_log, "").expect("clear build log");
+    let second = sandbox.run(RunOpts {
+        args: &["--base", "main", "--only", "*"],
+        write_mode: "both",
+        fresh_json: head_json,
+        base_json: Some(base_json),
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: Some(&diff_log),
+        apply_log: None,
+        check_log: None,
+    });
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "stdout:\n{second_out}\nstderr:\n{second_err}"
+    );
+    assert!(
+        second_out.contains("cache=hit verdict=needs-approval"),
+        "stdout:\n{second_out}"
+    );
+    let second_builds = fs::read_to_string(&build_log).expect("read second build log");
+    let second_lines: Vec<&str> = second_builds.lines().collect();
+    assert_eq!(second_lines.len(), 1, "builds:\n{second_builds}");
+    assert!(
+        second_lines[0].ends_with("|head"),
+        "builds:\n{second_builds}"
+    );
+}
+
+#[test]
+fn gallery_gate_dirty_worktree_builds_clean_baseline_from_git() {
+    let sandbox = GateSandbox::new("dirty-base");
+    fs::write(sandbox.product_dir.join("marker.txt"), "dirty-head").expect("dirty marker");
+    let build_log = sandbox.root.join("builds.log");
+    let diff_log = sandbox.root.join("diff.log");
+    let base_json = "{\"items\":[\"clean-base\"]}";
+    let head_json = "{\"items\":[\"dirty-head\"]}";
+
+    let output = sandbox.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: head_json,
+        base_json: Some(base_json),
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: Some(&diff_log),
+        apply_log: None,
+        check_log: None,
+    });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("cache=miss verdict=needs-approval"),
+        "stdout:\n{stdout}"
+    );
+    let builds = fs::read_to_string(&build_log).expect("read build log");
+    let lines: Vec<&str> = builds.lines().collect();
+    assert_eq!(lines.len(), 2, "builds:\n{builds}");
+    assert!(lines[0].ends_with("|dirty-head"), "builds:\n{builds}");
+    assert!(lines[1].ends_with("|base"), "builds:\n{builds}");
+    let diff_text = fs::read_to_string(&diff_log).expect("read diff log");
+    assert!(diff_text.contains("dirty=1"), "diff:\n{diff_text}");
+    assert!(
+        diff_text.contains(&format!("base_body={base_json}")),
+        "diff:\n{diff_text}"
+    );
+}
+
+#[test]
+fn gallery_gate_rejects_invalid_base_ref() {
+    let sandbox = GateSandbox::new("bad-base");
+    let output = sandbox.run(RunOpts {
+        args: &["--base", "refs/heads/nonexistent", "--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[]}",
+        base_json: None,
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: None,
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid --base ref"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn gallery_gate_fails_closed_when_diff_fails_or_omits_sheet() {
+    let sandbox_fail = GateSandbox::new("diff-fail");
+    let out_fail = sandbox_fail.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"a\"]}",
+        base_json: None,
+        diff_mode: "fail",
+        observe_log: None,
+        build_log: None,
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    let fail_stdout = String::from_utf8_lossy(&out_fail.stdout);
+    assert_eq!(out_fail.status.code(), Some(1), "stdout:\n{fail_stdout}");
+    assert!(
+        fail_stdout.contains("verdict=fail"),
+        "stdout:\n{fail_stdout}"
+    );
+
+    let sandbox_omit = GateSandbox::new("diff-omit");
+    let head_sha = sandbox_omit.git_head_sha();
+    let stale_sheet_dir = sandbox_omit.target_dir.join(&head_sha).join("sheet");
+    fs::create_dir_all(&stale_sheet_dir).expect("create stale sheet dir");
+    fs::write(
+        stale_sheet_dir.join("sheet.json"),
+        "{\"verdict\":\"stale\"}\n",
+    )
+    .expect("seed stale sheet.json");
+    fs::write(
+        stale_sheet_dir.join("index.html"),
+        "<html><body>stale</body></html>\n",
+    )
+    .expect("seed stale index.html");
+
+    let out_omit = sandbox_omit.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"a\"]}",
+        base_json: None,
+        diff_mode: "omit-sheet",
+        observe_log: None,
+        build_log: None,
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    let omit_stdout = String::from_utf8_lossy(&out_omit.stdout);
+    let omit_stderr = String::from_utf8_lossy(&out_omit.stderr);
+    assert_eq!(
+        out_omit.status.code(),
+        Some(1),
+        "stdout:\n{omit_stdout}\nstderr:\n{omit_stderr}"
+    );
+    assert!(
+        omit_stdout.contains("verdict=fail"),
+        "stdout:\n{omit_stdout}"
+    );
+    assert!(
+        omit_stderr.contains("did not emit verdict and sheet outputs"),
+        "stderr:\n{omit_stderr}"
+    );
+    assert!(!stale_sheet_dir.join("sheet.json").exists());
+    assert!(!stale_sheet_dir.join("index.html").exists());
+}
+
+#[test]
+fn gallery_gate_fails_closed_when_baseline_predates_observe_patch() {
+    let sandbox = GateSandbox::create("no-patch-base", false);
+    let output = sandbox.run(RunOpts::simple("both", "{\"items\":[\"a\"]}", None));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("predates tools/gallery/gpui-observe.patch")
+    );
+}
+
+#[test]
+fn gallery_gate_divergent_baseline_patch_uses_gpui_observe_anchor() {
+    let sandbox = GateSandbox::new("base-patch-anchor");
+    run_git(&sandbox.repo, &["checkout", "-b", "feature-patch"]);
+    fs::write(
+        sandbox.repo.join("tools/gallery/gpui-observe.patch"),
+        "patch-v2\n",
+    )
+    .expect("update gpui-observe.patch");
+    run_git(&sandbox.repo, &["add", "tools/gallery/gpui-observe.patch"]);
+    sandbox.commit_product_marker("head", "update observe patch and product");
+
+    let apply_log = sandbox.root.join("apply.log");
+    let output = sandbox.run(RunOpts {
+        args: &["--base", "main", "--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"head\"]}",
+        base_json: Some("{\"items\":[\"base\"]}"),
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: None,
+        diff_log: None,
+        apply_log: Some(&apply_log),
+        check_log: None,
+    });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("cache=miss"), "stdout:\n{stdout}");
+
+    let applied = fs::read_to_string(&apply_log).expect("read apply log");
+    let lines: Vec<&str> = applied.lines().collect();
+    assert_eq!(lines.len(), 2, "apply log:\n{applied}");
+    assert!(
+        lines[0].ends_with("/gpui-observe"),
+        "head path: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].ends_with("/base-patch/gpui-observe"),
+        "baseline path must end with /gpui-observe anchor: {}",
+        lines[1]
+    );
+    assert_ne!(lines[0], lines[1]);
+}
+
+#[test]
+fn gallery_gate_invalidates_cache_when_base_tree_patch_or_apply_script_changes() {
+    let sandbox = GateSandbox::new("cache-invalidation");
+    let build_log = sandbox.root.join("builds.log");
+
+    run_git(&sandbox.repo, &["checkout", "-b", "feat-1"]);
+    sandbox.commit_product_marker("head-1", "head 1");
+
+    let run_once = |head_json: &str, base_json: &str| {
+        fs::write(&build_log, "").expect("clear build log");
+        let output = sandbox.run(RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: head_json,
+            base_json: Some(base_json),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        });
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let builds = fs::read_to_string(&build_log).expect("read build log");
+        (stdout, builds.lines().count())
+    };
+
+    let (out1, builds1) = run_once("{\"items\":[\"h1\"]}", "{\"items\":[\"b1\"]}");
+    assert!(out1.contains("cache=miss"), "out1:\n{out1}");
+    assert_eq!(builds1, 2);
+
+    let (out2, builds2) = run_once("{\"items\":[\"h1\"]}", "{\"items\":[\"b1\"]}");
+    assert!(out2.contains("cache=hit"), "out2:\n{out2}");
+    assert_eq!(builds2, 1);
+
+    run_git(&sandbox.repo, &["checkout", "main"]);
+    fs::write(
+        sandbox.repo.join("tools/gallery/gpui-observe.patch"),
+        "patch-v2\n",
+    )
+    .expect("update patch on main");
+    run_git(&sandbox.repo, &["add", "tools/gallery/gpui-observe.patch"]);
+    run_git(&sandbox.repo, &["commit", "-m", "bump observe patch"]);
+    run_git(&sandbox.repo, &["checkout", "-b", "feat-2"]);
+    sandbox.commit_product_marker("head-2", "head 2");
+
+    let (out3, builds3) = run_once("{\"items\":[\"h2\"]}", "{\"items\":[\"b2\"]}");
+    assert!(
+        out3.contains("cache=miss"),
+        "patch change must miss:\n{out3}"
+    );
+    assert_eq!(builds3, 2);
+
+    run_git(&sandbox.repo, &["checkout", "main"]);
+    let updated_apply = format!("{APPLY_OBSERVE_STUB}true\n");
+    write_executable(
+        &sandbox.repo.join("tools/gallery/apply-gpui-observe.sh"),
+        &updated_apply,
+    );
+    run_git(
+        &sandbox.repo,
+        &["add", "tools/gallery/apply-gpui-observe.sh"],
+    );
+    run_git(&sandbox.repo, &["commit", "-m", "bump apply script"]);
+    run_git(&sandbox.repo, &["checkout", "-b", "feat-3"]);
+    sandbox.commit_product_marker("head-3", "head 3");
+
+    let (out4, builds4) = run_once("{\"items\":[\"h3\"]}", "{\"items\":[\"b3\"]}");
+    assert!(
+        out4.contains("cache=miss"),
+        "apply-gpui-observe.sh change must miss:\n{out4}"
+    );
+    assert_eq!(builds4, 2);
+
+    run_git(&sandbox.repo, &["checkout", "main"]);
+    sandbox.commit_product_marker("base-v2", "update base desk-gpui tree");
+    run_git(&sandbox.repo, &["checkout", "-b", "feat-4"]);
+    sandbox.commit_product_marker("head-4", "head 4");
+
+    let (out5, builds5) = run_once("{\"items\":[\"h4\"]}", "{\"items\":[\"b4\"]}");
+    assert!(
+        out5.contains("cache=miss"),
+        "base tree change must miss:\n{out5}"
+    );
+    assert_eq!(builds5, 2);
+}
+
+#[test]
+fn gallery_gate_seeds_cache_when_worktree_matches_baseline_unfiltered() {
+    let sandbox = GateSandbox::new("seed-cache");
+    let build_log = sandbox.root.join("builds.log");
+
+    let first = sandbox.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"clean-base\"]}",
+        base_json: None,
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stdout:\n{first_out}\nstderr:\n{first_err}"
+    );
+    assert!(
+        first_out.contains("cache=seeded verdict=pass"),
+        "stdout:\n{first_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&build_log)
+            .expect("read build log")
+            .lines()
+            .count(),
+        1
+    );
+
+    fs::write(&build_log, "").expect("clear build log");
+    let second = sandbox.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"clean-base\"]}",
+        base_json: None,
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert_eq!(second.status.code(), Some(0), "stdout:\n{second_out}");
+    assert!(
+        second_out.contains("cache=hit verdict=pass"),
+        "stdout:\n{second_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&build_log)
+            .expect("read build log")
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn gallery_gate_renders_full_baseline_cache_when_worktree_matches_baseline_filtered() {
+    let sandbox = GateSandbox::new("filtered-equal-base");
+    let build_log = sandbox.root.join("builds.log");
+    let check_log = sandbox.root.join("checks.log");
+
+    let first = sandbox.run(RunOpts {
+        args: &["--only", "settings.general/*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"clean-base\"]}",
+        base_json: None,
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: None,
+        apply_log: None,
+        check_log: Some(&check_log),
+    });
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stdout:\n{first_out}\nstderr:\n{first_err}"
+    );
+    assert!(
+        first_out.contains("cache=miss verdict=pass"),
+        "stdout:\n{first_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&build_log)
+            .expect("read build log")
+            .lines()
+            .count(),
+        1
+    );
+    let checks = fs::read_to_string(&check_log).expect("read check log");
+    let check_lines: Vec<&str> = checks.lines().collect();
+    assert_eq!(check_lines.len(), 3, "checks:\n{checks}");
+    assert!(
+        check_lines[0].contains("|settings.general/*|tree-1.json"),
+        "checks:\n{checks}"
+    );
+    assert!(
+        check_lines[1].contains("|settings.general/*|tree-2.json"),
+        "checks:\n{checks}"
+    );
+    assert!(
+        check_lines[2].contains("|*|"),
+        "filtered equal-base miss must render full '*' baseline cache:\n{checks}"
+    );
+
+    fs::write(&check_log, "").expect("clear check log");
+    let second = sandbox.run(RunOpts {
+        args: &["--only", "settings.general/*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"clean-base\"]}",
+        base_json: None,
+        diff_mode: "ok",
+        observe_log: None,
+        build_log: Some(&build_log),
+        diff_log: None,
+        apply_log: None,
+        check_log: Some(&check_log),
+    });
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert_eq!(second.status.code(), Some(0), "stdout:\n{second_out}");
+    assert!(
+        second_out.contains("cache=hit verdict=pass"),
+        "stdout:\n{second_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&check_log)
+            .expect("read second check log")
+            .lines()
+            .count(),
+        2
+    );
 }
