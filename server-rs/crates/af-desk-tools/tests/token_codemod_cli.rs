@@ -363,70 +363,98 @@ fn rewritten_pattern_shadowed_px_files_compile_with_rustc() {
 
     let root = fresh_copy("rustc_compile");
     let _guard = TempDirGuard(root.clone());
-    let snippet = r#"use gpui::{Div, Styled, div, px};
+    let cases = [
+        (
+            "for_loop",
+            r#"use gpui::{Div, Styled, div, px};
 
-pub fn for_loop() -> Div {
-    let mut last = div();
+pub fn run_case() -> Div {
+    let mut last = div().p(px(1.0));
     for px in [1.0_f32] {
         let _ = px;
         last = div().p_2();
     }
     last
 }
+"#,
+        ),
+        (
+            "match_arm",
+            r#"use gpui::{Div, Styled, div, px};
 
-pub fn match_arm(v: Option<f32>) -> Div {
+pub fn run_case(v: Option<f32>) -> Div {
     match v {
         Some(px) => {
             let _ = px;
             div().p_2()
         }
-        None => div(),
+        None => div().p(px(1.0)),
     }
 }
+"#,
+        ),
+        (
+            "closure_second_param",
+            r#"use gpui::{Div, Styled, div, px};
 
 fn call_pair(f: impl Fn((), f32) -> Div) -> Div {
     f((), 1.0)
 }
 
-pub fn closure_second_param() -> Div {
+pub fn run_case() -> Div {
+    let _ = div().p(px(1.0));
     call_pair(|el, px| {
         let _ = (el, px);
         div().p_2()
     })
 }
+"#,
+        ),
+        (
+            "if_let_arm",
+            r#"use gpui::{Div, Styled, div, px};
 
-pub fn if_let_arm(v: Option<f32>) -> Div {
+pub fn run_case(v: Option<f32>) -> Div {
     if let Some(px) = v {
         let _ = px;
         div().p_2()
     } else {
-        div()
+        div().p(px(1.0))
     }
 }
+"#,
+        ),
+        (
+            "struct_destructure",
+            r#"use gpui::{Div, Styled, div, px};
 
 pub struct Boxed {
     pub px: f32,
 }
 
-pub fn struct_destructure(s: Boxed) -> Div {
+pub fn run_case(s: Boxed) -> Div {
     let Boxed { px, .. } = s;
     let _ = px;
-    div().p_2()
+    div().p_2().p(gpui::px(1.0))
 }
+"#,
+        ),
+    ];
 
-pub fn normal_px_call() -> Div {
-    div().p(px(1.0))
-}
-"#;
-    fs::write(root.join("repro.rs"), snippet).expect("write repro");
+    for (name, snippet) in cases {
+        fs::write(root.join(format!("{name}.rs")), snippet).expect("write case");
+    }
     stdout(&run(&root, "--apply"));
-    let rewritten = fs::read_to_string(root.join("repro.rs")).expect("read rewritten repro");
-    assert!(
-        rewritten.contains("gpui::px(space::S2U)"),
-        "expected gpui::px qualification:\n{rewritten}"
-    );
-    let crate_src = format!(
-        r#"pub mod gpui {{
+
+    for (name, _) in cases {
+        let rewritten =
+            fs::read_to_string(root.join(format!("{name}.rs"))).expect("read rewritten case");
+        assert!(
+            rewritten.contains("gpui::px(space::S2U)"),
+            "{name}: expected gpui::px qualification:\n{rewritten}"
+        );
+        let crate_src = format!(
+            r#"pub mod gpui {{
     #[derive(Clone, Copy)]
     pub struct Pixels(pub f32);
     pub fn px(v: f32) -> Pixels {{
@@ -452,27 +480,28 @@ pub mod theme {{
 
 {rewritten}
 "#
-    );
-    let lib_rs = root.join("compile_check.rs");
-    let out_rlib = root.join("libcompile_check.rlib");
-    fs::write(&lib_rs, crate_src).expect("write compile_check.rs");
-    let rustc = Command::new("rustc")
-        .args([
-            "--edition",
-            "2024",
-            "--crate-type",
-            "lib",
-            "-o",
-            &out_rlib.display().to_string(),
-            &lib_rs.display().to_string(),
-        ])
-        .output()
-        .expect("invoke rustc");
-    assert!(
-        rustc.status.success(),
-        "rustc failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
-        rustc.status.code(),
-        String::from_utf8_lossy(&rustc.stdout),
-        String::from_utf8_lossy(&rustc.stderr)
-    );
+        );
+        let lib_rs = root.join(format!("compile_{name}.rs"));
+        let out_rlib = root.join(format!("libcompile_{name}.rlib"));
+        fs::write(&lib_rs, crate_src).expect("write compile source");
+        let rustc = Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "-o",
+                &out_rlib.display().to_string(),
+                &lib_rs.display().to_string(),
+            ])
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            rustc.status.success(),
+            "{name}: rustc failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            rustc.status.code(),
+            String::from_utf8_lossy(&rustc.stdout),
+            String::from_utf8_lossy(&rustc.stderr)
+        );
+    }
 }
