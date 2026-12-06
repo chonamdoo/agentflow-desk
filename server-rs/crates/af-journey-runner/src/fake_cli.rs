@@ -100,6 +100,10 @@ pub struct FakeAfBoardState {
     pub origin: Option<String>,
     pub request_id: Option<String>,
     pub done_sha: Option<String>,
+    #[serde(default)]
+    pub cost_unknown: bool,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 struct CliCtx<'a> {
@@ -789,6 +793,93 @@ fn parse_decl_nodes(yaml: &str) -> (String, String, Vec<Value>) {
     (id, entry, nodes)
 }
 
+fn normalize_fake_cost_usd(raw: f64) -> Result<f64, String> {
+    if !raw.is_finite() || raw < 0.0 {
+        return Err(format!("invalid fake cost_usd: {raw}"));
+    }
+    Ok(if raw == 0.0 { 0.0 } else { raw })
+}
+
+pub fn build_fake_cost_payload(cli: &[String], board: &FakeAfBoardState) -> Result<Value, String> {
+    let by = fval(cli, "--by")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "run".into());
+    let run_arg = fval(cli, "--run")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let board_run = board
+        .active_run
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    if board.cost_unknown {
+        let run_key = run_arg
+            .or(board_run)
+            .unwrap_or_else(|| "run-unknown".into());
+        return Ok(json!({
+            "format": "af-cost/1",
+            "currency": "USD",
+            "by": by,
+            "summary": {
+                "calls": 1,
+                "usd": Value::Null,
+                "known_usd": 0.0,
+                "usd_missing": 1
+            },
+            "calls": [{ "run": run_key, "usd": Value::Null }],
+            "groups": []
+        }));
+    }
+    let known_usd = match board.cost_usd {
+        Some(raw) => Some(normalize_fake_cost_usd(raw)?),
+        None => None,
+    };
+    let run_key = run_arg.or(board_run);
+    match known_usd {
+        Some(usd) => {
+            let effective_run = run_key.unwrap_or_else(|| "run-1".into());
+            let groups = if by == "run" {
+                json!([{
+                    "key": effective_run,
+                    "usd": usd,
+                    "known_usd": usd,
+                    "usd_missing": 0
+                }])
+            } else {
+                json!([])
+            };
+            Ok(json!({
+                "format": "af-cost/1",
+                "currency": "USD",
+                "by": by,
+                "summary": {
+                    "calls": 1,
+                    "usd": usd,
+                    "known_usd": usd,
+                    "usd_missing": 0
+                },
+                "calls": [{ "run": effective_run, "usd": usd }],
+                "groups": groups
+            }))
+        }
+        None => Ok(json!({
+            "format": "af-cost/1",
+            "currency": "USD",
+            "by": by,
+            "summary": {
+                "calls": 0,
+                "usd": 0.0,
+                "known_usd": 0.0,
+                "usd_missing": 0
+            },
+            "calls": [],
+            "groups": []
+        })),
+    }
+}
+
 pub fn run_fake_af_main(args: &[String]) -> i32 {
     let run = || -> Result<i32, String> {
         let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -954,7 +1045,9 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
                 Ok(0)
             }
             "cost" => {
-                println!(r#"{{"format":"af-cost/1","summary":{{"usd":null}}}}"#);
+                let board = read_af_board_state(&dir)?;
+                let payload = build_fake_cost_payload(cli, &board)?;
+                println!("{payload}");
                 Ok(0)
             }
             "doctor" | "board" => {
@@ -1285,6 +1378,140 @@ mod tests {
         assert_eq!(recs[0].composition.as_deref(), Some("j3-flow"));
         assert_eq!(recs[1].command, "start");
         assert_eq!(recs[1].provider.as_deref(), Some("claude"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_fake_cost_payload_handles_known_default_override_and_unknown() {
+        let legacy: FakeAfBoardState =
+            serde_json::from_str(r#"{"mode":"live","runSeq":2,"activeRun":"run-live"}"#)
+                .expect("legacy af-board.json");
+        assert!(!legacy.cost_unknown);
+        assert_eq!(legacy.cost_usd, None);
+
+        let default_cli = vec!["cost".into(), "--by".into(), "run".into()];
+        let default_payload =
+            build_fake_cost_payload(&default_cli, &FakeAfBoardState::default()).expect("default");
+        assert_eq!(default_payload["format"], "af-cost/1");
+        assert_eq!(default_payload["currency"], "USD");
+        assert_eq!(default_payload["by"], "run");
+        assert_eq!(default_payload["summary"]["calls"], 0);
+        assert_eq!(default_payload["summary"]["usd"], 0.0);
+        assert_eq!(default_payload["summary"]["known_usd"], 0.0);
+        assert_eq!(default_payload["summary"]["usd_missing"], 0);
+        assert_eq!(default_payload["calls"], json!([]));
+        assert_eq!(default_payload["groups"], json!([]));
+
+        let mut board_usd = FakeAfBoardState {
+            active_run: Some("run-board".into()),
+            cost_usd: Some(2.75),
+            ..FakeAfBoardState::default()
+        };
+        let run_cli = vec![
+            "cost".into(),
+            "--run".into(),
+            "run-flag".into(),
+            "--by".into(),
+            "run".into(),
+        ];
+        let run_payload = build_fake_cost_payload(&run_cli, &board_usd).expect("run override");
+        assert_eq!(run_payload["summary"]["calls"], 1);
+        assert_eq!(run_payload["summary"]["usd"], 2.75);
+        assert_eq!(run_payload["summary"]["known_usd"], 2.75);
+        assert_eq!(run_payload["summary"]["usd_missing"], 0);
+        assert_eq!(
+            run_payload["calls"],
+            json!([{"run": "run-flag", "usd": 2.75}])
+        );
+        assert_eq!(
+            run_payload["groups"],
+            json!([{"key": "run-flag", "usd": 2.75, "known_usd": 2.75, "usd_missing": 0}])
+        );
+
+        let day_cli = vec!["cost".into(), "--by".into(), "day".into()];
+        let day_payload = build_fake_cost_payload(&day_cli, &board_usd).expect("by day");
+        assert_eq!(day_payload["by"], "day");
+        assert_eq!(
+            day_payload["calls"],
+            json!([{"run": "run-board", "usd": 2.75}])
+        );
+        assert_eq!(day_payload["groups"], json!([]));
+
+        board_usd.cost_usd = Some(-0.0);
+        let neg_zero_payload = build_fake_cost_payload(&default_cli, &board_usd).expect("neg zero");
+        assert_eq!(neg_zero_payload["summary"]["usd"], 0.0);
+
+        board_usd.cost_usd = Some(-1.0);
+        assert!(build_fake_cost_payload(&default_cli, &board_usd).is_err());
+        board_usd.cost_usd = Some(f64::NAN);
+        assert!(build_fake_cost_payload(&default_cli, &board_usd).is_err());
+
+        let unknown_board = FakeAfBoardState {
+            active_run: Some("run-unk".into()),
+            cost_unknown: true,
+            cost_usd: Some(5.0),
+            ..FakeAfBoardState::default()
+        };
+        let unknown_payload =
+            build_fake_cost_payload(&default_cli, &unknown_board).expect("unknown");
+        assert_eq!(unknown_payload["format"], "af-cost/1");
+        assert_eq!(unknown_payload["currency"], "USD");
+        assert_eq!(unknown_payload["by"], "run");
+        assert_eq!(unknown_payload["summary"]["calls"], 1);
+        assert!(unknown_payload["summary"]["usd"].is_null());
+        assert_eq!(unknown_payload["summary"]["known_usd"], 0.0);
+        assert_eq!(unknown_payload["summary"]["usd_missing"], 1);
+        assert_eq!(
+            unknown_payload["calls"],
+            json!([{"run": "run-unk", "usd": Value::Null}])
+        );
+        assert_eq!(unknown_payload["groups"], json!([]));
+    }
+
+    #[test]
+    fn run_fake_af_cost_returns_zero_when_valid_and_nonzero_on_invalid_cost_usd() {
+        let root = temp_root("fake-af-cost");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::new(),
+            audit_env: false,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+        let sd = state_dir.display().to_string();
+        let cost_args: Vec<String> = [
+            "--state-dir",
+            sd.as_str(),
+            "--",
+            "cost",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--by",
+            "run",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(run_fake_af_main(&cost_args), 0);
+
+        update_af_board_state(&state_dir, |board| {
+            board.cost_unknown = true;
+        })
+        .expect("update unknown");
+        assert_eq!(run_fake_af_main(&cost_args), 0);
+
+        update_af_board_state(&state_dir, |board| {
+            board.cost_unknown = false;
+            board.cost_usd = Some(-2.0);
+        })
+        .expect("update invalid");
+        assert_ne!(run_fake_af_main(&cost_args), 0);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
