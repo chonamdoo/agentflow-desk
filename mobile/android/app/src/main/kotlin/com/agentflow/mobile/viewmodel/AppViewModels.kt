@@ -2221,6 +2221,7 @@ class SettingsViewModel @Inject constructor(
     val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
+    private var failoverSnapshotLoaded = false
     private var savingProviders = emptySet<AccountFailoverProvider>()
     private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
     private var realtimeJob: Job? = null
@@ -2258,7 +2259,7 @@ class SettingsViewModel @Inject constructor(
 
     fun resetAccountFailoverForConnectionChange() {
         loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1; providerPatchEpochs.clear()
-        failoverSnapshot = AccountFailoverSnapshot(); savingProviders = emptySet(); providerErrors = emptyMap()
+        failoverSnapshot = AccountFailoverSnapshot(); failoverSnapshotLoaded = false; savingProviders = emptySet(); providerErrors = emptyMap()
         mutableFailoverToast.value = null; mutableLimitNotice.value = null; mutableAccountFailover.value = AccountFailoverUiState()
     }
 
@@ -2278,7 +2279,7 @@ class SettingsViewModel @Inject constructor(
                             failoverSnapshot.policies[p]?.let { mergedPolicies[p] = it } ?: mergedPolicies.remove(p)
                         }
                     }
-                    failoverSnapshot = loaded.copy(policies = mergedPolicies.toImmutableMap())
+                    failoverSnapshot = loaded.copy(policies = mergedPolicies.toImmutableMap()); failoverSnapshotLoaded = true
                     providerErrors = providerErrors.filterKeys { it in savingProviders }
                     publishFailoverState(false, null)
                 }
@@ -2304,7 +2305,7 @@ class SettingsViewModel @Inject constructor(
     fun enableAutoSwitchFromLimitNotice(notice: DeskRealtimeEvent.ProviderLimitReached) {
         mutableLimitNotice.value = null
         val provider = AccountFailoverProvider.fromWire(notice.provider) ?: return
-        val rec = notice.recommendedBackupAccountId?.trim()?.takeIf { it.isNotEmpty() && currentBackupIds(provider).isEmpty() }
+        val rec = notice.recommendedBackupAccountId?.trim()?.takeIf { it.isNotEmpty() && failoverSnapshotLoaded && currentBackupIds(provider).isEmpty() }
         patchProvider(provider, true, rec?.let(::listOf))
     }
 

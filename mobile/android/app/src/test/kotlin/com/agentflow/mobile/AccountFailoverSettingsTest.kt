@@ -488,4 +488,93 @@ class AccountFailoverSettingsTest {
         assertNull(vm.activeFailoverToast.value)
         assertNull(vm.activeLimitNotice.value)
     }
+
+    @Test
+    fun limitNoticeBeforeLoadOmitsBackupsAndDelayedHostAPatchAfterResetIsIgnored() = runTest {
+        val hostAPatchGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val hostAFailGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val hostBPatchGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val patchLogs = mutableListOf<Triple<AccountFailoverProvider, Boolean?, List<String>?>>()
+        var codexAttempts = 0
+        val repo = object : AccountFailoverRepository {
+            override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(
+                AccountFailoverSnapshot(
+                    policies = persistentMapOf(
+                        AccountFailoverProvider.AGY to ProviderFailoverPolicyData(false, persistentListOf()),
+                    ),
+                    accounts = persistentListOf(
+                        ProviderAccountItem("acc-a1", AccountFailoverProvider.AGY, "Agy 1", "subscription_cli", true, 0),
+                        ProviderAccountItem("acc-old", AccountFailoverProvider.CODEX, "Old", "subscription_cli", true, 0),
+                        ProviderAccountItem("acc-new", AccountFailoverProvider.CODEX, "New", "subscription_cli", true, 1),
+                    ),
+                ),
+            )
+            override suspend fun patchPolicy(
+                provider: AccountFailoverProvider,
+                autoSwitchOnLimit: Boolean?,
+                backupAccountIds: List<String>?,
+            ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> {
+                patchLogs += Triple(provider, autoSwitchOnLimit, backupAccountIds)
+                if (provider == AccountFailoverProvider.CLAUDE) {
+                    hostAFailGate.await()
+                    return Result.failure(IllegalStateException("stale host A error"))
+                }
+                if (provider == AccountFailoverProvider.CODEX) {
+                    codexAttempts += 1
+                    if (codexAttempts == 1) {
+                        hostAPatchGate.await()
+                        return Result.success(persistentMapOf(AccountFailoverProvider.CODEX to ProviderFailoverPolicyData(true, persistentListOf("acc-old"))))
+                    }
+                    hostBPatchGate.await()
+                    return Result.success(persistentMapOf(AccountFailoverProvider.CODEX to ProviderFailoverPolicyData(false, persistentListOf("acc-new"))))
+                }
+                return Result.success(
+                    persistentMapOf(
+                        provider to ProviderFailoverPolicyData(autoSwitchOnLimit ?: false, backupAccountIds?.toImmutableList() ?: persistentListOf("server-kept")),
+                    ),
+                )
+            }
+        }
+        val (vm, _) = makeViewModel(repo = repo)
+        val agyNotice = DeskRealtimeEvent.ProviderLimitReached(
+            sessionId = "s1", projectId = null, provider = "agy", model = null, accountId = "acc-a0",
+            accountLabel = null, resetsAt = null, allBackupsLimited = false,
+            recommendedBackupAccountId = "acc-a1", recommendedBackupAccountLabel = "Agy 1",
+            message = "limit", lastPrompt = null, timestampEpochMs = 100L,
+        )
+
+        vm.enableAutoSwitchFromLimitNotice(agyNotice)
+        advanceUntilIdle()
+        assertEquals(Triple(AccountFailoverProvider.AGY, true, null), patchLogs.last())
+
+        vm.setAutoSwitchOnLimit(AccountFailoverProvider.CODEX, true)
+        vm.setAutoSwitchOnLimit(AccountFailoverProvider.CLAUDE, true)
+        testDispatcher.scheduler.runCurrent()
+
+        vm.resetAccountFailoverForConnectionChange()
+        vm.loadAccountFailover()
+        advanceUntilIdle()
+        vm.setAutoSwitchOnLimit(AccountFailoverProvider.CODEX, false)
+        testDispatcher.scheduler.runCurrent()
+
+        hostAPatchGate.complete(Unit)
+        hostAFailGate.complete(Unit)
+        advanceUntilIdle()
+        val midCodex = vm.accountFailover.value.slices.first { it.provider == AccountFailoverProvider.CODEX }
+        val midClaude = vm.accountFailover.value.slices.first { it.provider == AccountFailoverProvider.CLAUDE }
+        assertTrue(midCodex.isSaving)
+        assertTrue(midCodex.backupAccounts.isEmpty())
+        assertNull(midClaude.errorMessage)
+
+        hostBPatchGate.complete(Unit)
+        advanceUntilIdle()
+        val finalCodex = vm.accountFailover.value.slices.first { it.provider == AccountFailoverProvider.CODEX }
+        assertFalse(finalCodex.isSaving)
+        assertFalse(finalCodex.autoSwitchOnLimit)
+        assertEquals(listOf("acc-new"), finalCodex.backupAccounts.map { it.id })
+
+        vm.enableAutoSwitchFromLimitNotice(agyNotice)
+        advanceUntilIdle()
+        assertEquals(Triple(AccountFailoverProvider.AGY, true, listOf("acc-a1")), patchLogs.last())
+    }
 }

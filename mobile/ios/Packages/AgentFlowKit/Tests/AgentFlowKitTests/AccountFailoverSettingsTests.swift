@@ -555,4 +555,68 @@ final class AccountFailoverSettingsTests: XCTestCase {
         win.close()
         #endif
     }
+
+    @MainActor
+    func testLimitNoticeBeforeLoadOmitsBackupsAndResetKeepsEpochMonotonic() throws {
+        let reducer = AccountFailoverReducer()
+        let agyNotice = ProviderLimitReachedNotice(
+            sessionId: "s1", projectId: nil, provider: "agy", model: nil, accountId: "acc-a0",
+            accountLabel: nil, resetsAt: nil, allBackupsLimited: false,
+            recommendedBackupAccountId: "acc-a1", recommendedBackupAccountLabel: "Agy 1",
+            message: "limit", lastPrompt: nil
+        )
+        let preLoad = reducer.reduce(state: AccountFailoverState(), intent: .enableAutoSwitchFromLimitNotice(agyNotice))
+        guard case .patchPolicy(.agy, true, nil, _, true) = preLoad.effects.first else {
+            return XCTFail("Expected nil backupAccountIds before snapshot load")
+        }
+
+        let loadedSnapshot = AccountFailoverSnapshot(
+            policies: [.agy: ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: [])],
+            accounts: [ProviderAccountItem(id: "acc-a1", provider: .agy, label: "Agy 1", authMode: "subscription_cli", enabled: true, priority: 0)]
+        )
+        var loadedState = reducer.reduce(state: AccountFailoverState(), intent: .load).state
+        loadedState = reducer.reduce(state: loadedState, intent: .loaded(loadedSnapshot, generation: loadedState.loadGeneration, startEpoch: 0)).state
+        let postLoad = reducer.reduce(state: loadedState, intent: .enableAutoSwitchFromLimitNotice(agyNotice))
+        guard case .patchPolicy(.agy, true, ["acc-a1"], _, true) = postLoad.effects.first else {
+            return XCTFail("Expected [recommendedId] after snapshot load with empty backups")
+        }
+
+        var connState = AccountFailoverState()
+        let hostAPatch = reducer.reduce(state: connState, intent: .setAutoSwitch(provider: .codex, enabled: true))
+        guard case .patchPolicy(.codex, true, nil, let genA, false) = hostAPatch.effects.first else {
+            return XCTFail("Expected host A patch effect")
+        }
+        XCTAssertEqual(genA, 1)
+        connState = reducer.reduce(state: hostAPatch.state, intent: .resetForConnectionChange).state
+        XCTAssertFalse(connState.hasLoadedSnapshot)
+
+        let hostBPatch = reducer.reduce(state: connState, intent: .setAutoSwitch(provider: .codex, enabled: false))
+        guard case .patchPolicy(.codex, false, nil, let genB, false) = hostBPatch.effects.first else {
+            return XCTFail("Expected host B patch effect")
+        }
+        XCTAssertGreaterThanOrEqual(genB, 2)
+        connState = hostBPatch.state
+
+        let staleSuccess = reducer.reduce(
+            state: connState,
+            intent: .patchSucceeded(provider: .codex, policies: [.codex: ProviderFailoverPolicyData(autoSwitchOnLimit: true, backupAccountIds: ["acc-old"])], generation: genA)
+        ).state
+        XCTAssertEqual(staleSuccess.savingProviders, [.codex])
+        XCTAssertNil(staleSuccess.snapshot.policies[.codex])
+
+        let staleFail = reducer.reduce(
+            state: staleSuccess,
+            intent: .patchFailed(provider: .codex, message: "host A err", generation: genA, fromLimitNotice: true)
+        ).state
+        XCTAssertEqual(staleFail.savingProviders, [.codex])
+        XCTAssertNil(staleFail.providerErrors[.codex])
+        XCTAssertNil(staleFail.shellErrorMessage)
+
+        let hostBDone = reducer.reduce(
+            state: staleFail,
+            intent: .patchSucceeded(provider: .codex, policies: [.codex: ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: ["acc-new"])], generation: genB)
+        ).state
+        XCTAssertTrue(hostBDone.savingProviders.isEmpty)
+        XCTAssertEqual(hostBDone.snapshot.policies[.codex], ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: ["acc-new"]))
+    }
 }

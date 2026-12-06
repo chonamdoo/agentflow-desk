@@ -149,6 +149,7 @@ public struct AccountFailoverState: Sendable, Equatable {
     public var activeLimitNotice: ProviderLimitReachedNotice?
     public var loadGeneration: Int = 0
     public var policyEpoch: Int = 0
+    public var hasLoadedSnapshot: Bool = false
     public var providerPatchEpochs: [AccountFailoverProvider: Int] = [:]
 
     public init(snapshot: AccountFailoverSnapshot = AccountFailoverSnapshot(), savingProviders: Set<AccountFailoverProvider> = [], providerErrors: [AccountFailoverProvider: String] = [:], isLoading: Bool = false, errorMessage: String? = nil, activeFailoverToast: ProviderFailoverNotification? = nil, activeLimitNotice: ProviderLimitReachedNotice? = nil) {
@@ -196,7 +197,7 @@ public struct AccountFailoverReducer: MviReducer {
                 if let local = next.snapshot.policies[p] { merged[p] = local } else { merged.removeValue(forKey: p) }
             }
             next.snapshot = AccountFailoverSnapshot(policies: merged, accounts: snapshot.accounts)
-            next.isLoading = false; next.errorMessage = nil
+            next.hasLoadedSnapshot = true; next.isLoading = false; next.errorMessage = nil
             next.providerErrors = next.providerErrors.filter { next.savingProviders.contains($0.key) }
             next.rebuildSlice(); return ReduceResult(state: next)
         case .loadFailed(let message, let gen):
@@ -230,14 +231,14 @@ public struct AccountFailoverReducer: MviReducer {
             next.activeLimitNotice = nil
             guard let provider = AccountFailoverProvider(wire: notice.provider) else { return ReduceResult(state: next) }
             let rec = notice.recommendedBackupAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let backups = (rec?.isEmpty == false && currentBackupIds(state: next, provider: provider).isEmpty) ? rec.map { [$0] } : nil
+            let backups = (next.hasLoadedSnapshot && rec?.isEmpty == false && currentBackupIds(state: next, provider: provider).isEmpty) ? rec.map { [$0] } : nil
             return beginPatch(&next, provider: provider, autoSwitchOnLimit: true, backupAccountIds: backups, fromLimitNotice: true)
         case .dismissFailoverToast: next.activeFailoverToast = nil; return ReduceResult(state: next)
         case .dismissLimitNotice: next.activeLimitNotice = nil; return ReduceResult(state: next)
         case .dismissShellError: next.shellErrorMessage = nil; return ReduceResult(state: next)
         case .resetForConnectionChange:
-            next.loadGeneration += 1; next.policyEpoch = 0; next.providerPatchEpochs = [:]
-            next.snapshot = AccountFailoverSnapshot(); next.savingProviders = []; next.providerErrors = [:]
+            next.loadGeneration += 1; next.policyEpoch += 1; next.providerPatchEpochs = [:]
+            next.snapshot = AccountFailoverSnapshot(); next.hasLoadedSnapshot = false; next.savingProviders = []; next.providerErrors = [:]
             next.isLoading = false; next.errorMessage = nil; next.shellErrorMessage = nil
             next.activeFailoverToast = nil; next.activeLimitNotice = nil; next.rebuildSlice(); return ReduceResult(state: next)
         }
