@@ -93,7 +93,7 @@
 
 | 대상 | 부류 | 삭제 조건 (Unship Trigger) |
 |---|---|---|
-| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층, 트리 모델, 규칙, selftest), feature `gallery`와 `gallery-observe`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`와 `rules.rs`의 호출 한 줄도 함께 지운다 |
+| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층, 트리 모델, 규칙, selftest), feature `gallery`와 `gallery-observe`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs`, `af-desk-tools`의 `tests/gallery_gate.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`·`rules.rs`의 호출 한 줄·`tests/gallery_gate.rs`도 함께 지운다 |
 | `src/gallery/unregistered-sources.txt` | 임시 | 모든 그리는 파일이 등록되면 비우고 지운다(G4) |
 
 삭제 시험: `src/gallery/`, feature 줄, `main.rs`의 `cfg(feature = "gallery")` 두 곳, `tools/gallery/`의 패치 파일을 지운 사본에서 `cargo build --locked`가 통과해야 한다. G1 PR과 G2 PR에서 실행했다.
