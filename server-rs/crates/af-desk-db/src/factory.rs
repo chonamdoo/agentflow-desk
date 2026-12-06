@@ -838,28 +838,46 @@ impl DeskDb {
         })
     }
 
-    pub fn insert_factory_item_from_issue(
+    pub fn insert_factory_item_state(
         &self,
         project_id: &str,
+        work_key: &str,
         state: &ItemState,
         event: &ItemEvent,
         at: &str,
     ) -> Result<FactoryItemStateRow, DbError> {
         let pid = project_id.to_string();
+        let wk = work_key.to_string();
         let item_state = state.clone();
         let ev = event.clone();
         let ts = at.to_string();
         let stage = item_state.stage().as_str().to_string();
-        let work_key = item_state.work_key();
         let encoded = serialize_factory_item_state(&item_state)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if wk != "work" {
+                    let existing_key: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM factory_items WHERE project_id = ?1 AND work_key = ?2 LIMIT 1",
+                            params![pid, wk],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if existing_key.is_some() {
+                        return Err(DbError::Conflict {
+                            code: "factory_item_work_key_exists",
+                            message: format!(
+                                "A factory item for {wk} already exists in this project"
+                            ),
+                        });
+                    }
+                }
                 tx.execute(
                     "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
-                    params![item_state.id, pid, stage, work_key, encoded, ts],
+                    params![item_state.id, pid, stage, wk, encoded, ts],
                 )
-                .map_err(|err| work_key_conflict(err, &work_key))?;
+                .map_err(|err| insert_factory_item_conflict(err, &item_state.id, &wk))?;
                 append_factory_item_event_on_conn(tx, &pid, &item_state.id, &ev, &ts)?;
                 append_event_on_conn(
                     tx,
@@ -871,13 +889,23 @@ impl DeskDb {
                     id: item_state.id.clone(),
                     project_id: pid,
                     rev: 1,
-                    work_key,
+                    work_key: wk,
                     state: item_state,
                     created_at: ts.clone(),
                     updated_at: ts,
                 })
             })
         })
+    }
+
+    pub fn insert_factory_item_from_issue(
+        &self,
+        project_id: &str,
+        state: &ItemState,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, DbError> {
+        self.insert_factory_item_state(project_id, &state.work_key(), state, event, at)
     }
 
     pub fn apply_item_event(
@@ -1623,6 +1651,20 @@ impl DeskDb {
                 }
             }))
         })
+    }
+}
+
+fn insert_factory_item_conflict(err: rusqlite::Error, item_id: &str, work_key: &str) -> DbError {
+    match err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+        {
+            DbError::Conflict {
+                code: "factory_item_exists",
+                message: format!("Factory item {item_id} already exists in this project"),
+            }
+        }
+        other => work_key_conflict(other, work_key),
     }
 }
 

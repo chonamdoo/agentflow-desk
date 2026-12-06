@@ -208,6 +208,29 @@ pub fn is_autonomy_mode_button_enabled(
     true
 }
 
+fn should_apply_admit_response(
+    current_generation: u64,
+    request_generation: u64,
+    active_project_id: Option<&str>,
+    request_project_id: &str,
+) -> bool {
+    current_generation == request_generation && active_project_id == Some(request_project_id)
+}
+
+fn resolve_factory_item_title(item: &Value, work_key: &str) -> String {
+    item.get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            item.get("issue")
+                .and_then(|issue| issue.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(work_key)
+        .to_string()
+}
+
 pub fn build_daily_budget_limits(
     current_limits: Option<&Value>,
     daily_budget_usd: Option<f64>,
@@ -1196,6 +1219,7 @@ pub struct FactoryIncidentsPane {
     read_generation: u64,
     vision_save_generation: u64,
     autonomy_mutation_generation: u64,
+    admit_mutation_generation: u64,
     loading: bool,
     busy: bool,
     vision_saving: bool,
@@ -1246,6 +1270,7 @@ impl FactoryIncidentsPane {
             read_generation: 0,
             vision_save_generation: 0,
             autonomy_mutation_generation: 0,
+            admit_mutation_generation: 0,
             loading: false,
             busy: false,
             vision_saving: false,
@@ -1375,6 +1400,7 @@ impl FactoryIncidentsPane {
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
             self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+            self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
             self.busy = false;
             self.factory_limits = None;
             self.has_snapshot_limits = false;
@@ -1410,6 +1436,7 @@ impl FactoryIncidentsPane {
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
             self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+            self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
             self.busy = false;
             self.factory_limits = None;
             self.has_snapshot_limits = false;
@@ -1839,6 +1866,9 @@ impl FactoryIncidentsPane {
     }
 
     fn admit_work(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1862,19 +1892,30 @@ impl FactoryIncidentsPane {
             },
             description: None,
         };
+        self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
+        let mutation_gen = self.admit_mutation_generation;
         self.busy = true;
         self.error_message = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
                 .admit_factory_item(&pid, &req)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
+            let _ = tx.send((pid, res)).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if !should_apply_admit_response(
+                        pane.admit_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(item) => {
@@ -3378,12 +3419,7 @@ impl FactoryIncidentsPane {
         } else {
             for (ix, item) in items.iter().enumerate() {
                 let (stage_label, tone) = factory_stage_badge(&item.stage);
-                let title = item
-                    .item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&item.work_key)
-                    .to_string();
+                let title = resolve_factory_item_title(&item.item, &item.work_key);
                 let spec_pending = item.stage == "building"
                     && item
                         .item
@@ -5690,5 +5726,58 @@ mod tests {
             super::DAILY_BUDGET_REQUIRED_ERROR_KO,
             "일일 예산이 없어 공장 모드를 켤 수 없어요."
         );
+    }
+
+    #[test]
+    fn resolve_factory_item_title_falls_back_on_empty_or_whitespace_title() {
+        let with_empty_title = serde_json::json!({
+            "title": "   ",
+            "issue": { "title": "Issue fallback title" }
+        });
+        assert_eq!(
+            super::resolve_factory_item_title(&with_empty_title, "issue:acme/demo#1"),
+            "Issue fallback title"
+        );
+
+        let with_both_blank = serde_json::json!({
+            "title": "",
+            "issue": { "title": "\t\n" }
+        });
+        assert_eq!(
+            super::resolve_factory_item_title(&with_both_blank, "issue:acme/demo#2"),
+            "issue:acme/demo#2"
+        );
+
+        let with_direct_title = serde_json::json!({
+            "title": "Direct item title",
+            "issue": { "title": "Issue fallback title" }
+        });
+        assert_eq!(
+            super::resolve_factory_item_title(&with_direct_title, "issue:acme/demo#3"),
+            "Direct item title"
+        );
+    }
+
+    #[test]
+    fn should_apply_admit_response_rejects_aba_stale_generation() {
+        assert!(super::should_apply_admit_response(
+            3,
+            3,
+            Some("proj-a"),
+            "proj-a"
+        ));
+        assert!(!super::should_apply_admit_response(
+            5,
+            3,
+            Some("proj-a"),
+            "proj-a"
+        ));
+        assert!(!super::should_apply_admit_response(
+            3,
+            3,
+            Some("proj-b"),
+            "proj-a"
+        ));
+        assert!(!super::should_apply_admit_response(3, 3, None, "proj-a"));
     }
 }

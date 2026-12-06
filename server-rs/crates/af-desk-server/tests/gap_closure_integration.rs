@@ -1430,23 +1430,27 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, f_admit) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/projects/{}/factory/admit", proj.id),
-        Some(json!({
-            "id": "fi-1",
-            "workKey": "issue-10",
-            "stage": "building",
-            "builderProvider": "codex",
-            "reviewerProvider": "claude",
-            "specApproval": { "state": "pending" }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    assert_eq!(f_admit["id"], "fi-1");
+    {
+        let state_ref = srv.state();
+        let db = state_ref.db.as_ref().expect("db");
+        let f_admit = db
+            .upsert_factory_item(
+                &proj.id,
+                Some("fi-1"),
+                "building",
+                "issue-10",
+                &json!({
+                    "id": "fi-1",
+                    "workKey": "issue-10",
+                    "stage": "building",
+                    "builderProvider": "codex",
+                    "reviewerProvider": "claude",
+                    "specApproval": { "state": "pending" }
+                }),
+            )
+            .expect("seed fi-1");
+        assert_eq!(f_admit["id"], "fi-1");
+    }
 
     let (st, f_spec) = http_req(
         port,
@@ -1481,22 +1485,25 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::OK);
     assert_eq!(f_dismiss["stage"], "rejected");
 
-    let (st, _) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/projects/{}/factory/admit", proj.id),
-        Some(json!({
-            "id": "fi-2",
-            "workKey": "issue-11",
-            "stage": "merged",
-            "builderProvider": "codex",
-            "reviewerProvider": "claude",
-            "attempts": 0
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    {
+        let state_ref = srv.state();
+        let db = state_ref.db.as_ref().expect("db");
+        db.upsert_factory_item(
+            &proj.id,
+            Some("fi-2"),
+            "merged",
+            "issue-11",
+            &json!({
+                "id": "fi-2",
+                "workKey": "issue-11",
+                "stage": "merged",
+                "builderProvider": "codex",
+                "reviewerProvider": "claude",
+                "attempts": 0
+            }),
+        )
+        .expect("seed fi-2");
+    }
     let (st, f_spot) = http_req(
         port,
         token,
