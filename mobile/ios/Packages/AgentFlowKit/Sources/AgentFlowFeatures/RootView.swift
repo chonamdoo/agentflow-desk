@@ -530,10 +530,8 @@ public struct RootView: View {
         case .settings:
             SettingsView(
                 connection: stores.connection,
+                bots: stores.bots,
                 accountFailover: stores.accountFailover,
-                mcpInstalls: stores.bots.state.mcpInstalls,
-                connectors: stores.bots.state.connectors,
-                connectorsError: stores.bots.state.connectorsError,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
                 onOpenUsage: { router.push(.usage) },
