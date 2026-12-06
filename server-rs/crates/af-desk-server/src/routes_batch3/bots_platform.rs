@@ -4836,13 +4836,26 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let prompt_override = body
-                .get("prompt")
-                .or_else(|| body.get("promptMd"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let run_opts = match crate::schedule::parse_routine_run_request(&body) {
+                Ok(opts) => opts,
+                Err((code, msg)) => return Some(ctx.err(StatusCode::BAD_REQUEST, code, &msg)),
+            };
+            if run_opts.dry_run {
+                let res = crate::schedule::preview_bot_routine_dry_run(
+                    ctx.db,
+                    bot_id,
+                    routine_id.to_string(),
+                    run_opts.prompt_override,
+                    run_opts.tz_offset_minutes,
+                )
+                .await;
+                return Some(match res {
+                    Ok(preview) => {
+                        json_response_opts(StatusCode::OK, &preview, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
             let runtime = BotChatRuntime {
                 db: Arc::clone(ctx.db),
                 state: Arc::clone(ctx.state),
@@ -4853,7 +4866,7 @@ async fn handle_bot_subroute(
                 runtime,
                 bot_id,
                 routine_id.to_string(),
-                prompt_override,
+                run_opts.prompt_override,
             )
             .await;
             return Some(match res {

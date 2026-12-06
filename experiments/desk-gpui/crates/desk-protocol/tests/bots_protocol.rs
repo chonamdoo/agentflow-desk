@@ -1531,3 +1531,155 @@ async fn transcript_paging_and_tool_output_blob_round_trip() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn dry_run_bot_routine_posts_dry_run_true_and_decodes_preview_for_gpui_and_typed_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for idx in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            assert_eq!(
+                (parts[0], parts[1]),
+                (
+                    "POST",
+                    "/api/bots/bot-g12/routines/bot-g12%3Adaily-brief/run"
+                )
+            );
+
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            reader.read_exact(&mut body_bytes).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body_bytes).unwrap(),
+                json!({ "dryRun": true })
+            );
+
+            let mut stream = reader.into_inner();
+            let payload = if idx < 2 {
+                json!({
+                    "ok": true, "botId": "bot-g12", "routineId": "bot-g12:daily-brief",
+                    "routineRemainedPaused": false, "externalWritesAttempted": 0, "state": "DONE",
+                    "summary": "정상(매일 09:00 · 다음 예정 2026-12-07 09:00 Asia/Seoul) · 외부 쓰기 0건 · 실행 없음",
+                    "dryRun": {
+                        "result": "정상(매일 09:00 · 다음 예정 2026-12-07 09:00 Asia/Seoul) · 외부 쓰기 0건 · 실행 없음",
+                        "valid": true, "wouldExecute": true, "sideEffects": false,
+                        "botRunCreated": false, "providerInvoked": false, "estopActive": false,
+                        "botArchived": false, "paused": false, "activeRunExists": false,
+                        "scheduleMode": "daily", "scheduleSummary": "매일 09:00", "cron": "0 9 * * *",
+                        "timezone": "Asia/Seoul", "nextRunAtMs": 1796601600000_i64,
+                        "nextScheduledSlotMs": 1796601600000_i64, "nextRunLabel": "2026-12-07 09:00 Asia/Seoul",
+                        "missedPolicy": "skip", "overlapPolicy": "skip",
+                        "quietHours": { "start": "22:00", "end": "07:00" },
+                        "deepDrill": false, "promptPreview": "Check daily metrics",
+                        "warnings": [], "errors": []
+                    }
+                })
+            } else {
+                json!({
+                    "ok": false, "botId": "bot-g12", "routineId": "bot-g12:daily-brief",
+                    "routineRemainedPaused": true, "externalWritesAttempted": 0, "state": "FAILED",
+                    "summary": "점검 실패(invalid_cron) · 외부 쓰기 0건 · 실행 없음",
+                    "dryRun": {
+                        "result": "점검 실패(invalid_cron) · 외부 쓰기 0건 · 실행 없음",
+                        "valid": false, "wouldExecute": false, "sideEffects": false,
+                        "botRunCreated": false, "providerInvoked": false, "estopActive": true,
+                        "botArchived": false, "paused": true, "activeRunExists": false,
+                        "scheduleMode": "custom", "scheduleSummary": "bad cron", "cron": "bad cron",
+                        "timezone": "Asia/Seoul", "nextRunAtMs": null, "nextScheduledSlotMs": null,
+                        "nextRunLabel": null, "missedPolicy": "skip", "overlapPolicy": "skip",
+                        "quietHours": null, "deepDrill": false, "promptPreview": "Check daily metrics",
+                        "warnings": ["estop_active", "routine_paused"], "errors": ["invalid_cron"]
+                    }
+                })
+            };
+            write_json(&mut stream, 200, &payload).await.unwrap();
+        }
+    });
+
+    let client = make_client(&format!("http://{addr}"), TEST_TOKEN);
+    assert!(matches!(
+        client.dry_run_bot_routine("bot-g12", "..").await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+
+    let raw = client
+        .dry_run_bot_routine("bot-g12", "bot-g12:daily-brief")
+        .await
+        .unwrap();
+    let gpui_label = raw
+        .get("dryRun")
+        .and_then(|d| d.get("result"))
+        .and_then(|r| r.as_str())
+        .expect("dryRun.result");
+    assert!(gpui_label.contains("외부 쓰기 0건"));
+
+    let typed = client
+        .dry_run_bot_routine_preview("bot-g12", "bot-g12:daily-brief")
+        .await
+        .unwrap();
+    assert!(typed.ok && !typed.routine_remained_paused && typed.external_writes_attempted == 0);
+    assert_eq!(
+        (
+            typed.bot_id.as_str(),
+            typed.routine_id.as_str(),
+            typed.state.as_str()
+        ),
+        ("bot-g12", "bot-g12:daily-brief", "DONE")
+    );
+    assert!(
+        typed.dry_run.valid
+            && typed.dry_run.would_execute
+            && !typed.dry_run.side_effects
+            && !typed.dry_run.bot_run_created
+            && !typed.dry_run.provider_invoked
+    );
+    assert_eq!(
+        (
+            typed.dry_run.cron.as_deref(),
+            typed.dry_run.next_run_at_ms,
+            typed.dry_run.schedule_summary.as_str()
+        ),
+        (Some("0 9 * * *"), Some(1796601600000), "매일 09:00")
+    );
+    assert_eq!(
+        typed.dry_run.quiet_hours.as_ref().map(|q| q.start.as_str()),
+        Some("22:00")
+    );
+    assert!(typed.dry_run.warnings.is_empty() && typed.dry_run.errors.is_empty());
+
+    let bad = client
+        .dry_run_bot_routine_preview("bot-g12", "bot-g12:daily-brief")
+        .await
+        .unwrap();
+    assert!(!bad.ok && bad.routine_remained_paused && bad.state == "FAILED");
+    assert!(
+        !bad.dry_run.valid
+            && !bad.dry_run.would_execute
+            && bad.dry_run.estop_active
+            && bad.dry_run.paused
+            && bad.dry_run.next_run_at_ms.is_none()
+    );
+    assert_eq!(bad.dry_run.warnings, vec!["estop_active", "routine_paused"]);
+    assert_eq!(bad.dry_run.errors, vec!["invalid_cron"]);
+
+    server.await.unwrap();
+}

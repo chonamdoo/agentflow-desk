@@ -782,3 +782,401 @@ async fn routine_run_failure_and_empty_prompt_fallback_clear_active_guard() {
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+fn read_invocation_lines(log_path: &Path) -> Vec<String> {
+    if !log_path.exists() {
+        return Vec::new();
+    }
+    fs::read_to_string(log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn dry_run_has_code(resp: &Value, field: &str, code: &str) -> bool {
+    resp["dryRun"][field]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|item| item == code))
+}
+
+async fn get_auth_ok(port: u16, path: &str) -> Value {
+    let (st, body) = send_request(port, "GET", path, Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "GET {path} -> {st} {body}");
+    body
+}
+
+async fn post_auth(port: u16, path: &str, payload: Value) -> (StatusCode, Value) {
+    send_request(port, "POST", path, Some(TEST_TOKEN), Some(&payload)).await
+}
+
+async fn create_codex_bot(port: u16, name: &str) -> String {
+    let (st, resp) = post_auth(
+        port,
+        "/api/bots",
+        json!({ "displayName": name, "role": "ops", "agentHarness": "codex" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| resp["botId"].as_str())
+        .expect("botId")
+        .to_string()
+}
+
+async fn create_routine_ok(port: u16, bot_id: &str, payload: Value) -> String {
+    let (st, resp) = post_auth(port, &format!("/api/bots/{bot_id}/routines"), payload).await;
+    assert_eq!(st, StatusCode::CREATED, "create routine -> {st} {resp}");
+    resp["routineId"].as_str().expect("routineId").to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_dry_run_never_creates_bot_runs_mutates_state_or_invokes_provider() {
+    let root = temp_dir("g12-dry-run");
+    let inv_log = root.join("invocations.jsonl");
+    let fake_cli = root.join("fake-codex-cli.sh");
+    write_fake_cli(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '{{\"invoked\":true,\"argc\":%d}}\\n' \"$#\" >> \"{}\"\nprintf '%s\\n' '{{\"thread_id\":\"g12-th\",\"last_agent_message\":\"live run output\"}}'\n",
+            inv_log.display()
+        ),
+    );
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+
+    let bot_id = create_codex_bot(port, "G12 DryRun Bot").await;
+    let daily_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "daily-brief",
+            "title": "아침 브리핑",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "paused": false,
+            "promptMd": "Check daily metrics without side effects"
+        }),
+    )
+    .await;
+    let paused_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "paused-weekly",
+            "title": "주간 점검",
+            "scheduleMode": "weekly",
+            "daysOfWeek": ["mon", "fri"],
+            "timeOfDay": "14:30",
+            "timezone": "Asia/Seoul",
+            "paused": true,
+            "promptMd": "Run weekly paused check"
+        }),
+    )
+    .await;
+
+    let routines_before = get_auth_ok(port, &format!("/api/bots/{bot_id}/routines")).await;
+    let now_before = now_millis();
+    let daily_run_path = format!("/api/bots/{bot_id}/routines/{daily_rid}/run");
+    let (dry_st, dry_resp) = post_auth(port, &daily_run_path, json!({ "dryRun": true })).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let runs_after = get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await;
+    let runs_vec = runs_after["runs"].as_array().expect("runs");
+    let invocations = read_invocation_lines(&inv_log);
+    assert!(
+        runs_vec.is_empty(),
+        "dryRun: true must NEVER create bot_runs (status={dry_st}, runs={}, invocations={}, body={dry_resp})",
+        runs_vec.len(),
+        invocations.len()
+    );
+    assert!(invocations.is_empty(), "provider invoked: {invocations:?}");
+    assert_eq!(dry_st, StatusCode::OK);
+    assert_eq!(dry_resp["ok"], true);
+    assert_eq!(dry_resp["botId"], bot_id);
+    assert_eq!(dry_resp["routineId"], daily_rid);
+    assert!(dry_resp.get("runId").is_none());
+    assert_eq!(dry_resp["routineRemainedPaused"], false);
+    assert_eq!(dry_resp["externalWritesAttempted"], 0);
+    assert_eq!(dry_resp["state"], "DONE");
+    assert!(
+        dry_resp["summary"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    );
+    let d = &dry_resp["dryRun"];
+    assert!(d["result"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    assert_eq!(d["valid"], true);
+    assert_eq!(d["wouldExecute"], true);
+    assert_eq!(d["sideEffects"], false);
+    assert_eq!(d["botRunCreated"], false);
+    assert_eq!(d["providerInvoked"], false);
+    assert_eq!(d["estopActive"], false);
+    assert_eq!(d["paused"], false);
+    assert_eq!(d["activeRunExists"], false);
+    assert_eq!(d["scheduleMode"], "daily");
+    assert_eq!(d["scheduleSummary"], "매일 09:00");
+    assert_eq!(d["timezone"], "Asia/Seoul");
+    assert_eq!(d["cron"], "0 9 * * *");
+    let next_slot = d["nextRunAtMs"].as_i64().expect("nextRunAtMs");
+    assert!(next_slot > now_before);
+    assert_eq!(d["nextScheduledSlotMs"], next_slot);
+    assert!(
+        d["promptPreview"]
+            .as_str()
+            .is_some_and(|s| s.contains("Check daily metrics without side effects"))
+    );
+    assert!(d["warnings"].as_array().expect("warnings").is_empty());
+    assert!(d["errors"].as_array().expect("errors").is_empty());
+
+    let msgs = get_auth_ok(port, &format!("/api/bots/{bot_id}/messages")).await;
+    assert!(msgs["messages"].as_array().expect("messages").is_empty());
+    assert_eq!(
+        routines_before,
+        get_auth_ok(port, &format!("/api/bots/{bot_id}/routines")).await
+    );
+
+    let (paused_st, paused_dry) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{paused_rid}/run"),
+        json!({ "dryRun": true, "prompt": "Preview override prompt" }),
+    )
+    .await;
+    assert_eq!(paused_st, StatusCode::OK);
+    assert_eq!(paused_dry["ok"], true);
+    assert_eq!(paused_dry["routineRemainedPaused"], true);
+    assert_eq!(paused_dry["externalWritesAttempted"], 0);
+    assert_eq!(paused_dry["state"], "NEEDS_YOU");
+    assert_eq!(paused_dry["dryRun"]["valid"], true);
+    assert_eq!(paused_dry["dryRun"]["paused"], true);
+    assert_eq!(paused_dry["dryRun"]["wouldExecute"], false);
+    assert!(paused_dry["dryRun"]["nextRunAtMs"].is_null());
+    assert!(
+        paused_dry["dryRun"]["nextScheduledSlotMs"]
+            .as_i64()
+            .is_some()
+    );
+    assert!(
+        paused_dry["dryRun"]["promptPreview"]
+            .as_str()
+            .is_some_and(|s| s.contains("Preview override prompt"))
+    );
+    assert!(dry_run_has_code(&paused_dry, "warnings", "routine_paused"));
+
+    assert_eq!(
+        post_auth(port, "/api/bots/estop", json!({ "enabled": true }))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (estop_st, estop_dry) = post_auth(port, &daily_run_path, json!({ "dryRun": true })).await;
+    assert_eq!(estop_st, StatusCode::OK);
+    assert_eq!(estop_dry["ok"], true);
+    assert_eq!(estop_dry["state"], "ESTOPPED");
+    assert_eq!(estop_dry["externalWritesAttempted"], 0);
+    assert_eq!(estop_dry["dryRun"]["estopActive"], true);
+    assert_eq!(estop_dry["dryRun"]["wouldExecute"], false);
+    assert!(dry_run_has_code(&estop_dry, "warnings", "estop_active"));
+    assert_eq!(
+        post_auth(port, "/api/bots/estop", json!({ "enabled": false }))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+            .as_array()
+            .expect("runs")
+            .is_empty()
+    );
+    assert!(read_invocation_lines(&inv_log).is_empty());
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_dry_run_validates_ownership_policies_invalid_types_and_preserves_live_run() {
+    let root = temp_dir("g12-val-live");
+    let inv_log = root.join("invocations.jsonl");
+    let fake_cli = root.join("fake-codex-live.sh");
+    write_fake_cli(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '{{\"invoked\":true,\"argc\":%d}}\\n' \"$#\" >> \"{}\"\nprintf '%s\\n' '{{\"thread_id\":\"g12-live\",\"last_agent_message\":\"live ok\"}}'\n",
+            inv_log.display()
+        ),
+    );
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+
+    let bot_a = create_codex_bot(port, "Bot A").await;
+    let bot_b = create_codex_bot(port, "Bot B").await;
+    let valid_rid = create_routine_ok(
+        port,
+        &bot_a,
+        json!({
+            "routineId": "valid-rt",
+            "title": "정상 루틴",
+            "scheduleMode": "daily",
+            "timeOfDay": "23:30",
+            "timezone": "Asia/Seoul",
+            "quietHours": { "start": "22:00", "end": "07:00" },
+            "paused": false,
+            "promptMd": "Execute valid live prompt"
+        }),
+    )
+    .await;
+    let broken_rid = create_routine_ok(
+        port,
+        &bot_a,
+        json!({
+            "routineId": "broken-rt",
+            "title": "잘못된 크론 루틴",
+            "scheduleMode": "custom",
+            "cron": "not a valid cron",
+            "missedPolicy": "bogus_missed",
+            "overlapPolicy": "bogus_overlap",
+            "paused": false
+        }),
+    )
+    .await;
+
+    let (st, body) = post_auth(
+        port,
+        "/api/bots/does-not-exist/routines/valid-rt/run",
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "bot_not_found");
+
+    let (st, body) = post_auth(
+        port,
+        &format!("/api/bots/{bot_a}/routines/no-such-routine/run"),
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "routine_not_found");
+
+    let (st, body) = post_auth(
+        port,
+        &format!("/api/bots/{bot_b}/routines/{valid_rid}/run"),
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "routine_not_found");
+
+    let run_path = format!("/api/bots/{bot_a}/routines/{valid_rid}/run");
+    for bad in [
+        json!({ "dryRun": "true" }),
+        json!({ "dryRun": 1 }),
+        json!({ "dryRun": null }),
+        json!({ "dryRun": [] }),
+        json!({ "dryRun": {} }),
+        json!({ "dry_run": "yes" }),
+        json!({ "dryRun": true, "dry_run": false }),
+    ] {
+        let (st, err_body) = post_auth(port, &run_path, bad.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "payload={bad} body={err_body}");
+        assert_eq!(err_body["error"]["code"], "invalid_dry_run");
+    }
+
+    let (st, non_obj) = post_auth(port, &run_path, json!(["not-an-object"])).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(non_obj["error"]["code"], "invalid_routine_run");
+
+    let (st, quiet_dry) = post_auth(port, &run_path, json!({ "dryRun": true })).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(quiet_dry["dryRun"]["valid"], true);
+    assert!(dry_run_has_code(
+        &quiet_dry,
+        "warnings",
+        "next_slot_in_quiet_hours"
+    ));
+
+    let (st, broken_dry) = post_auth(
+        port,
+        &format!("/api/bots/{bot_a}/routines/{broken_rid}/run"),
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(broken_dry["ok"], false);
+    assert_eq!(broken_dry["state"], "FAILED");
+    assert_eq!(broken_dry["externalWritesAttempted"], 0);
+    assert_eq!(broken_dry["dryRun"]["valid"], false);
+    assert_eq!(broken_dry["dryRun"]["wouldExecute"], false);
+    assert!(broken_dry["dryRun"]["nextRunAtMs"].is_null());
+    assert!(dry_run_has_code(&broken_dry, "errors", "invalid_cron"));
+    assert!(dry_run_has_code(
+        &broken_dry,
+        "errors",
+        "invalid_missed_policy"
+    ));
+    assert!(dry_run_has_code(
+        &broken_dry,
+        "errors",
+        "invalid_overlap_policy"
+    ));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        get_auth_ok(port, &format!("/api/bots/{bot_a}/runs")).await["runs"]
+            .as_array()
+            .expect("runs")
+            .is_empty()
+    );
+    assert!(read_invocation_lines(&inv_log).is_empty());
+
+    let (st, run_false) = post_auth(port, &run_path, json!({ "dryRun": false })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    wait_for_run_terminal_state(port, &bot_a, run_false["runId"].as_str().unwrap(), "DONE").await;
+    assert_eq!(read_invocation_lines(&inv_log).len(), 1);
+
+    let (st, run_omitted) = post_auth(port, &run_path, json!({})).await;
+    assert_eq!(st, StatusCode::CREATED);
+    wait_for_run_terminal_state(port, &bot_a, run_omitted["runId"].as_str().unwrap(), "DONE").await;
+    assert_eq!(read_invocation_lines(&inv_log).len(), 2);
+
+    let (st, run_empty) = send_request(port, "POST", &run_path, Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    wait_for_run_terminal_state(port, &bot_a, run_empty["runId"].as_str().unwrap(), "DONE").await;
+    assert_eq!(read_invocation_lines(&inv_log).len(), 3);
+
+    let slow_cli = root.join("slow-codex-live.sh");
+    write_fake_cli(
+        &slow_cli,
+        &format!(
+            "#!/bin/sh\nset -eu\n/bin/sleep 0.4\nprintf '{{\"invoked\":true,\"slow\":true}}\\n' >> \"{}\"\nprintf '%s\\n' '{{\"thread_id\":\"g12-slow\",\"last_agent_message\":\"slow ok\"}}'\n",
+            inv_log.display()
+        ),
+    );
+    server.set_test_provider_bin(Some(slow_cli));
+
+    let (st, run_slow) = post_auth(port, &run_path, json!({ "dryRun": false })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, active_dry) = post_auth(port, &run_path, json!({ "dryRun": true })).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(active_dry["dryRun"]["activeRunExists"], true);
+    assert_eq!(active_dry["dryRun"]["wouldExecute"], false);
+    assert!(dry_run_has_code(
+        &active_dry,
+        "warnings",
+        "routine_run_active"
+    ));
+    wait_for_run_terminal_state(port, &bot_a, run_slow["runId"].as_str().unwrap(), "DONE").await;
+    assert_eq!(read_invocation_lines(&inv_log).len(), 4);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
