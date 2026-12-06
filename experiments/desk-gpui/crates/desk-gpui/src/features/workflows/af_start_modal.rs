@@ -16,8 +16,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill,
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 
 use super::af_workflow_codec::{
@@ -997,19 +997,24 @@ impl Render for AfStartTaskModal {
         let on_open_tasks_pr = self.callbacks.on_open_tasks_pr.clone();
         let project_id = self.state.project_id.clone();
 
-        let mut body_col = div().w_full().flex().flex_col().gap(px(12.0)).py(px(8.0));
+        let mut body_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .py(px(space::S2U));
 
         if let Some(err) = &self.state.validation_error_ko {
             body_col = body_col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1022,17 +1027,17 @@ impl Render for AfStartTaskModal {
             let mut box_el = div()
                 .w_full()
                 .flex_shrink_0()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(danger_fg)
                         .child(banner.summary_ko.clone()),
@@ -1041,7 +1046,7 @@ impl Render for AfStartTaskModal {
             for finding_ko in &banner.finding_summaries_ko {
                 box_el = box_el.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .child(format!("• {finding_ko}")),
                 );
@@ -1053,17 +1058,17 @@ impl Render for AfStartTaskModal {
                 let kit_cb = on_install_kit.clone();
                 let tasks_cb = on_open_tasks_pr.clone();
                 box_el = box_el.child(
-                    div().flex().items_center().gap(px(6.0)).child(
+                    div().flex().items_center().gap(px(space::S1_5U)).child(
                         div()
                             .id("af-start-refusal-action")
-                            .px(px(9.0))
-                            .py(px(4.0))
+                            .px(px(space::legacy::PX9))
+                            .py(px(space::S1U))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .cursor_pointer()
@@ -1087,7 +1092,7 @@ impl Render for AfStartTaskModal {
             box_el = box_el.child(
                 div()
                     .id("af-start-diag-toggle")
-                    .pt(px(4.0))
+                    .pt(px(space::S1U))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1098,14 +1103,14 @@ impl Render for AfStartTaskModal {
                     }))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("문제 해결 정보"),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(if diag_open {
                                 "접기 ▾"
@@ -1118,11 +1123,11 @@ impl Render for AfStartTaskModal {
                 box_el = box_el.child(
                     div()
                         .w_full()
-                        .p(px(8.0))
+                        .p(px(space::S2U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.sunk))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg3))
                         .child(banner.raw_detail),
                 );
@@ -1140,10 +1145,10 @@ impl Render for AfStartTaskModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("작업 제목"),
@@ -1188,10 +1193,10 @@ impl Render for AfStartTaskModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("작업 내용"),
@@ -1236,7 +1241,7 @@ impl Render for AfStartTaskModal {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .flex()
@@ -1244,7 +1249,7 @@ impl Render for AfStartTaskModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("작업 흐름 선택"),
@@ -1257,14 +1262,14 @@ impl Render for AfStartTaskModal {
                             .id("af-start-open-wf-editor")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(8.0))
+                            .px(px(space::S2U))
                             .py(px(2.5))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
@@ -1274,7 +1279,7 @@ impl Render for AfStartTaskModal {
                     }),
             );
 
-        let mut flow_chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+        let mut flow_chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         if self.state.builtins.is_empty() && self.state.customs.is_empty() {
             for (idx, id) in ["core-stage1", "bugfix", "refactor"].iter().enumerate() {
                 let active = self.state.selected_selector == *id;
@@ -1293,8 +1298,8 @@ impl Render for AfStartTaskModal {
                 flow_chips = flow_chips.child(
                     div()
                         .id(("af-start-fallback-flow", idx))
-                        .px(px(9.0))
-                        .py(px(4.0))
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::S1U))
                         .rounded(px(radius::MD))
                         .bg(if active {
                             rgb(palette.s3)
@@ -1307,7 +1312,7 @@ impl Render for AfStartTaskModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1342,8 +1347,8 @@ impl Render for AfStartTaskModal {
                 flow_chips = flow_chips.child(
                     div()
                         .id(("af-start-flow-chip", idx))
-                        .px(px(9.0))
-                        .py(px(4.0))
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::S1U))
                         .rounded(px(radius::MD))
                         .bg(if active {
                             rgb(palette.s3)
@@ -1358,7 +1363,7 @@ impl Render for AfStartTaskModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if !item.valid {
                             danger_fg
                         } else if active {
@@ -1381,19 +1386,19 @@ impl Render for AfStartTaskModal {
             flow_picker = flow_picker.child(
                 div()
                     .w_full()
-                    .p(px(8.0))
+                    .p(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(summary),
             );
         }
         body_col = body_col.child(flow_picker);
 
-        let mut provider_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        let mut provider_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for (pidx, choice) in self
             .state
             .available_provider_choices()
@@ -1409,7 +1414,7 @@ impl Render for AfStartTaskModal {
             provider_row = provider_row.child(
                 div()
                     .id(("af-start-provider", pidx))
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if active {
@@ -1423,7 +1428,7 @@ impl Render for AfStartTaskModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -1439,7 +1444,11 @@ impl Render for AfStartTaskModal {
         }
 
         let step_override_count = self.state.selected_workflow_step_override_count();
-        let mut badges_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut badges_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         if step_override_count > 0 {
             badges_row = badges_row.child(status_pill(
                 palette,
@@ -1473,10 +1482,10 @@ impl Render for AfStartTaskModal {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child("실행 프로바이더 (선택)"),
@@ -1489,7 +1498,7 @@ impl Render for AfStartTaskModal {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(space::legacy::PX5))
                 .child(provider_header)
                 .child(provider_row),
         );
@@ -1524,7 +1533,7 @@ impl Render for AfStartTaskModal {
         let mut model_row = div().w_full().flex().flex_wrap().gap(px(6.0)).child(
             div()
                 .id("af-start-model-default")
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(4.5))
                 .rounded(px(radius::MD))
                 .bg(if self.state.selected_model.is_none() {
@@ -1538,7 +1547,7 @@ impl Render for AfStartTaskModal {
                 } else {
                     rgba(palette.line)
                 })
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(if self.state.selected_model.is_none() {
                     rgb(palette.fg)
                 } else {
@@ -1555,14 +1564,14 @@ impl Render for AfStartTaskModal {
             model_row = model_row.child(
                 div()
                     .id("af-start-model-custom")
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s3))
                     .border_1()
                     .border_color(palette.active_border())
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
                     .child(custom_id),
             );
@@ -1573,7 +1582,7 @@ impl Render for AfStartTaskModal {
             model_row = model_row.child(
                 div()
                     .id(("af-start-model", midx))
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if active {
@@ -1587,7 +1596,7 @@ impl Render for AfStartTaskModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -1609,16 +1618,16 @@ impl Render for AfStartTaskModal {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(space::legacy::PX5))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
                                 .child("모델 (선택)"),
@@ -1628,14 +1637,14 @@ impl Render for AfStartTaskModal {
                                 .id("af-start-refresh-models")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(space::S2U))
+                                .py(px(space::legacy::PX3))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| {
@@ -1652,7 +1661,7 @@ impl Render for AfStartTaskModal {
                     });
                     d.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(msg),
                     )
@@ -1664,7 +1673,7 @@ impl Render for AfStartTaskModal {
             let mut effort_row = div().w_full().flex().flex_wrap().gap(px(6.0)).child(
                 div()
                     .id("af-start-effort-default")
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if self.state.selected_effort.is_none() {
@@ -1678,7 +1687,7 @@ impl Render for AfStartTaskModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if self.state.selected_effort.is_none() {
                         rgb(palette.fg)
                     } else {
@@ -1697,7 +1706,7 @@ impl Render for AfStartTaskModal {
                 effort_row = effort_row.child(
                     div()
                         .id(("af-start-effort", eidx))
-                        .px(px(10.0))
+                        .px(px(space::S2_5U))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
                         .bg(if active {
@@ -1711,7 +1720,7 @@ impl Render for AfStartTaskModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -1731,10 +1740,10 @@ impl Render for AfStartTaskModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(space::legacy::PX5))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("추론 강도 (선택)"),
@@ -1769,21 +1778,21 @@ impl Render for AfStartTaskModal {
             .p(px(18.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1799,13 +1808,13 @@ impl Render for AfStartTaskModal {
                                         .flex_shrink_0()
                                         .max_w(px(260.0))
                                         .truncate()
-                                        .px(px(8.0))
+                                        .px(px(space::S2U))
                                         .py(px(2.5))
                                         .rounded(px(radius::PILL))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg2))
                                         .child(format!("• {}", self.state.project_name)),
@@ -1816,8 +1825,8 @@ impl Render for AfStartTaskModal {
                         div()
                             .id("af-start-modal-close")
                             .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -1834,7 +1843,7 @@ impl Render for AfStartTaskModal {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child("작업 흐름과 프로바이더를 확인한 뒤 시작합니다. 보내는 순간 작업 흐름이 고정됩니다."),
             )
@@ -1842,20 +1851,20 @@ impl Render for AfStartTaskModal {
             .child(
                 div()
                     .flex_shrink_0()
-                    .pt(px(8.0))
+                    .pt(px(space::S2U))
                     .border_t_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_end()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("af-start-cancel")
                             .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -1872,8 +1881,8 @@ impl Render for AfStartTaskModal {
                         div()
                             .id("af-start-submit")
                             .flex_shrink_0()
-                            .px(px(14.0))
-                            .py(px(6.0))
+                            .px(px(space::S3_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .text_xs()

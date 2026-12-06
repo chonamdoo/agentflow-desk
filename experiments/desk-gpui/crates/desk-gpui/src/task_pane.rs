@@ -22,6 +22,7 @@ use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state,
     badge_for_session_status, danger_pill_colors, kbd_chip, radius, sidebar_scroll, space,
+    type_scale,
 };
 
 actions!(desk_tasks, [TaskFilterPaste]);
@@ -1404,7 +1405,7 @@ impl Render for TaskListPane {
             .w_full()
             .flex_shrink_0()
             .pl(px(brand_header_pad_left))
-            .pr(px(14.0))
+            .pr(px(space::S3_5U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
@@ -1417,7 +1418,7 @@ impl Render for TaskListPane {
                     .rounded(px(radius::SM))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(move |_, _, _| on_brand_home())
                     .child(
@@ -1440,7 +1441,7 @@ impl Render for TaskListPane {
                     )
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
@@ -1452,9 +1453,9 @@ impl Render for TaskListPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(10.0))
-                .pt(px(10.0))
-                .pb(px(6.0))
+                .px(px(space::S2_5U))
+                .pt(px(space::S2_5U))
+                .pb(px(space::S1_5U))
                 .child(
                     div()
                         .when_some(self.layout_probe.clone(), |el, probe| {
@@ -1479,8 +1480,8 @@ impl Render for TaskListPane {
                         .w_full()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
-                        .px(px(10.0))
+                        .gap(px(space::legacy::PX7))
+                        .px(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -1557,15 +1558,15 @@ impl Render for TaskListPane {
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgba(palette.line))
-            .px(px(14.0))
-            .py(px(10.0))
+            .px(px(space::S3_5U))
+            .py(px(space::S2_5U))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .whitespace_nowrap()
@@ -1575,7 +1576,7 @@ impl Render for TaskListPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(render_sidebar_footer_icon_btn(
                         "sidebar-footer-settings",
                         IconName::Settings,
@@ -1767,8 +1768,8 @@ impl Render for TaskListPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .px(px(8.0))
+            .gap(px(space::S0_5U))
+            .px(px(space::S2U))
             .pt(px(if density.compact_height { 4.0 } else { 6.0 }))
             .pb(px(space::S0_5U))
             .child(render_primary_sidebar_row(
@@ -1865,14 +1866,14 @@ impl Render for TaskListPane {
                 div()
                     .flex_shrink_0()
                     .mt(px(density.section_top_margin_px))
-                    .mb(px(4.0))
-                    .px(px(10.0))
+                    .mb(px(space::S1U))
+                    .px(px(space::S2_5U))
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg4))
                             .child("프로젝트"),
@@ -1899,9 +1900,9 @@ impl Render for TaskListPane {
             flat_nav = flat_nav.child(
                 div()
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .text_size(px(12.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg4))
                     .child("등록된 프로젝트가 없습니다"),
             );
@@ -1989,15 +1990,15 @@ impl Render for TaskListPane {
 
                 if !is_collapsed && !project.tasks.is_empty() {
                     let mut child_stack = div()
-                        .ml(px(16.0))
-                        .pl(px(8.0))
-                        .mt(px(2.0))
-                        .mb(px(4.0))
+                        .ml(px(space::S4U))
+                        .pl(px(space::S2U))
+                        .mt(px(space::S0_5U))
+                        .mb(px(space::S1U))
                         .border_l_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0));
+                        .gap(px(space::S0_5U));
 
                     for task in visible_tasks {
                         let task_active = is_active
@@ -2025,8 +2026,8 @@ impl Render for TaskListPane {
                                 .w_full()
                                 .flex_shrink_0()
                                 .rounded(px(radius::SM))
-                                .py(px(4.0))
-                                .px(px(8.0))
+                                .py(px(space::S1U))
+                                .px(px(space::S2U))
                                 .hover(|s| s.bg(palette.sidebar_hover_bg()))
                                 .active(|s| s.bg(palette.sidebar_active_bg()))
                                 .cursor_pointer()
@@ -2037,7 +2038,7 @@ impl Render for TaskListPane {
                                     cx.stop_propagation();
                                     this.toggle_project_overflow(&pid_for_overflow, cx);
                                 }))
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg4))
                                 .child(toggle_label),
@@ -2079,9 +2080,9 @@ impl Render for TaskListPane {
                 flat_nav = flat_nav.child(
                     div()
                         .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .text_size(px(12.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg4))
                         .child("등록된 봇이 없습니다"),
                 );
@@ -2200,9 +2201,9 @@ impl Render for TaskListPane {
                     flat_nav = flat_nav.child(
                         div()
                             .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .text_size(px(12.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg4))
                             .child("열린 그룹 대화가 없습니다"),
                     );
@@ -2456,13 +2457,13 @@ fn render_primary_sidebar_row(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(10.0))
+        .px(px(space::S2_5U))
         .py(px(7.5))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .cursor_pointer()
         .bg(if active {
             palette.sidebar_active_bg()
@@ -2484,7 +2485,7 @@ fn render_primary_sidebar_row(
                 .flex_1()
                 .flex()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(space::legacy::PX9))
                 .min_w_0()
                 .child(
                     div()
@@ -2496,7 +2497,7 @@ fn render_primary_sidebar_row(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -2517,9 +2518,9 @@ fn render_primary_sidebar_row(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(4.0))
+                .px(px(space::S1U))
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(count_color)
                 .child(count_text),
@@ -2639,9 +2640,9 @@ fn render_collapsible_section_header(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(4.0))
-        .py(px(2.0))
-        .pr(px(4.0))
+        .gap(px(space::S1U))
+        .py(px(space::S0_5U))
+        .pr(px(space::S1U))
         .rounded(px(radius::SM))
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
@@ -2651,7 +2652,7 @@ fn render_collapsible_section_header(
             div()
                 .size(px(18.0))
                 .flex_shrink_0()
-                .rounded(px(5.0))
+                .rounded(px(radius::XS))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2661,7 +2662,7 @@ fn render_collapsible_section_header(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg4))
                 .child(spec.title),
@@ -2672,13 +2673,13 @@ fn render_collapsible_section_header(
             div()
                 .flex_shrink_0()
                 .px(px(5.5))
-                .py(px(1.0))
+                .py(px(space::legacy::PX1))
                 .rounded_full()
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
@@ -2706,12 +2707,12 @@ fn render_collapsible_section_header(
         .min_w_0()
         .flex_shrink_0()
         .mt(px(spec.top_margin_px))
-        .mb(px(4.0))
-        .px(px(10.0))
+        .mb(px(space::S1U))
+        .px(px(space::S2_5U))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(toggle)
         .when(spec.show_action, |d| {
             d.child(
@@ -2751,8 +2752,8 @@ fn render_sidebar_section_overflow_toggle(
         .w_full()
         .flex_shrink_0()
         .rounded(px(radius::SM))
-        .py(px(4.0))
-        .px(px(10.0))
+        .py(px(space::S1U))
+        .px(px(space::S2_5U))
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
         .cursor_pointer()
@@ -2760,7 +2761,7 @@ fn render_sidebar_section_overflow_toggle(
             cx.stop_propagation();
         })
         .on_click(on_click)
-        .text_size(px(11.0))
+        .text_size(px(type_scale::XS2))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg4))
         .whitespace_nowrap()
@@ -2821,13 +2822,13 @@ fn render_sidebar_room_row(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(10.0))
+        .px(px(space::S2_5U))
         .py(px(params.vertical_pad_px))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .cursor_pointer()
         .bg(if params.active {
             palette.sidebar_active_bg()
@@ -2860,7 +2861,7 @@ fn render_sidebar_room_row(
                 .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(if resolved_avatars.is_empty() {
                     div()
                         .flex_shrink_0()
@@ -2893,8 +2894,8 @@ fn render_sidebar_room_row(
                         .min_w_0()
                         .flex_1()
                         .overflow_hidden()
-                        .pr(px(2.0))
-                        .text_size(px(12.5))
+                        .pr(px(space::S0_5U))
+                        .text_size(px(type_scale::UI))
                         .font_weight(if params.active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -2913,7 +2914,7 @@ fn render_sidebar_room_row(
             div()
                 .flex_shrink_0()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(badge_color)
                 .whitespace_nowrap()
@@ -2970,13 +2971,13 @@ fn render_sidebar_bot_row(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(10.0))
+        .px(px(space::S2_5U))
         .py(px(params.vertical_pad_px))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .cursor_pointer()
         .bg(if params.active {
             palette.sidebar_active_bg()
@@ -3008,7 +3009,7 @@ fn render_sidebar_bot_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(space::legacy::PX9))
                 .overflow_hidden()
                 .child(
                     render_resolved_bot_avatar(
@@ -3025,9 +3026,9 @@ fn render_sidebar_bot_row(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .pr(px(2.0))
+                        .pr(px(space::S0_5U))
                         .truncate()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(if params.active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3042,20 +3043,24 @@ fn render_sidebar_bot_row(
                 ),
         );
 
-    let mut trailing = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+    let mut trailing = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S1U));
 
     if let Some(pill) = params.badge {
         let (fg, bg, border) = palette.badge_colors(pill.tone);
         trailing = trailing.child(
             div()
                 .flex_shrink_0()
-                .px(px(6.0))
+                .px(px(space::S1_5U))
                 .py(px(1.5))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .whitespace_nowrap()
@@ -3134,14 +3139,14 @@ fn render_flat_entity_row(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .pl(px(6.0))
-        .pr(px(6.0))
-        .py(px(7.0))
+        .pl(px(space::S1_5U))
+        .pr(px(space::S1_5U))
+        .py(px(space::legacy::PX7))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(4.0))
+        .gap(px(space::S1U))
         .cursor_pointer()
         .bg(if row_highlighted {
             palette.sidebar_active_bg()
@@ -3164,13 +3169,13 @@ fn render_flat_entity_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(space::legacy::PX5))
                 .child(
                     div()
                         .id(toggle_id)
                         .size(px(18.0))
                         .flex_shrink_0()
-                        .rounded(px(5.0))
+                        .rounded(px(radius::XS))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .active(|s| s.bg(rgb(palette.s2)))
                         .flex()
@@ -3193,7 +3198,7 @@ fn render_flat_entity_row(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3213,13 +3218,13 @@ fn render_flat_entity_row(
         row = row.child(
             div()
                 .flex_shrink_0()
-                .px(px(6.0))
+                .px(px(space::S1_5U))
                 .py(px(1.5))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .whitespace_nowrap()
@@ -3252,7 +3257,7 @@ fn render_flat_entity_row(
         div()
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(space::S0_5U))
             .flex_shrink_0()
             .child(
                 div()
@@ -3304,13 +3309,13 @@ fn render_sidebar_project_task_row(
         .w_full()
         .flex_shrink_0()
         .rounded(px(radius::SM))
-        .py(px(5.0))
-        .pl(px(8.0))
-        .pr(px(5.0))
+        .py(px(space::legacy::PX5))
+        .pl(px(space::S2U))
+        .pr(px(space::legacy::PX5))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(5.0))
+        .gap(px(space::legacy::PX5))
         .cursor_pointer()
         .bg(if active {
             palette.sidebar_active_bg()
@@ -3348,7 +3353,7 @@ fn render_sidebar_project_task_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(space::legacy::PX7))
                 .child(
                     div()
                         .size(px(6.0))
@@ -3361,7 +3366,7 @@ fn render_sidebar_project_task_row(
                         .min_w_0()
                         .flex_1()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3378,20 +3383,24 @@ fn render_sidebar_project_task_row(
                 ),
         );
 
-    let mut trailing = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+    let mut trailing = div()
+        .flex()
+        .items_center()
+        .gap(px(space::S1U))
+        .flex_shrink_0();
 
     if let Some((tag_label, tag_tone)) = project_task_status_tag(task) {
         let (fg, bg, border) = palette.badge_colors(tag_tone);
         trailing = trailing.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.0))
+                .px(px(space::legacy::PX5))
+                .py(px(space::legacy::PX1))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .text_size(px(9.5))
+                .text_size(px(type_scale::legacy::T9_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .whitespace_nowrap()
@@ -3648,13 +3657,13 @@ fn render_task_row(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(5.0))
-                            .py(px(1.0))
+                            .px(px(space::legacy::PX5))
+                            .py(px(space::legacy::PX1))
                             .rounded_full()
                             .bg(qbg)
                             .border_1()
                             .border_color(qborder)
-                            .text_size(px(9.5))
+                            .text_size(px(type_scale::legacy::T9_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(qfg)
                             .child(format!("QA {}", verdict.label())),
@@ -3705,7 +3714,7 @@ fn render_task_row(
         .id(("task-row-wrap", ix))
         .h(px(48.0))
         .w_full()
-        .pb(px(3.0))
+        .pb(px(space::legacy::PX3))
         .child(
             div()
                 .when_some(probe_for_inner, |el, probe| {

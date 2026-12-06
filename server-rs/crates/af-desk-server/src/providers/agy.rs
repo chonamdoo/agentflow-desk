@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,9 +9,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
+use crate::agy_account::{AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, resolve_agy_account_env};
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
-use crate::model_discovery::{ChildDiscoveryEnv, apply_child_discovery_env, terminate_child};
+use crate::model_discovery::{
+    ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary, terminate_child,
+};
 use crate::providers::agy_model_discovery::{
     AGY_ACP_MODEL_DISCOVERY_ENABLED, AGY_MODEL_DISCOVERY_ACP_ARGS, AGY_MODELS_SUBCOMMAND_ARGS,
     AgyModelDiscoveryOptions, AgyThoughtLevelSpec, JSONRPC_METHOD_NOT_FOUND,
@@ -19,28 +23,42 @@ use crate::providers::agy_model_discovery::{
     build_acp_set_model_request, extract_acp_base_models, extract_acp_config_current_value,
     extract_acp_thought_levels,
 };
+use crate::providers::agy_usage_probe::{
+    AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS, AGY_USAGE_PROBE_CACHE_TTL, AgyProbeCommand,
+    AgyQuotaCacheKey, AgyQuotaProbeCache, AgyUsageProbeOptions, AgyUsageProbeOutcome,
+    apply_agy_usage_outcome_to_check, is_isolated_agy_account, is_parent_session_env_key,
+    meets_min_usage_probe_version, parse_agy_usage_probe_output,
+};
 use crate::providers::drivers::{
-    JsonStreamIngestor, ProcessGroupGuard, StreamingUsageTracker, frame_prompt, json_f64, json_i64,
-    non_empty_trimmed, parse_json_values_fwd, parse_single_json_payload, reap_child_process_group,
+    JsonStreamIngestor, ProcessGroupGuard, StreamingUsageTracker, build_enriched_path,
+    frame_prompt, json_f64, json_i64, non_empty_trimmed, parse_json_values_fwd,
+    parse_single_json_payload, reap_child_process_group,
 };
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, DiscoveryContext,
     InstallHint, InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification,
     ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec,
     ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy,
-    ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, TurnLauncher, TurnRequest, TurnSpec,
-    TurnTransport, UsageMode,
+    ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, SupportedProvider, TurnLauncher,
+    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+};
+use crate::publish_credential::{
+    is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
 };
 use crate::session_runner::{
-    CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
-    extract_claude_or_agy_tool_events,
+    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
+    UsageSnapshotSink, extract_claude_or_agy_tool_events, pgid_reap_grace_duration,
 };
 use crate::setup_status::{
-    SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, find_executable, fix_cmd,
+    CommandRun, DEFAULT_COMMAND_TIMEOUT, SetupCheck, SetupProbeEnv, base_provider_check,
+    elapsed_ms, find_executable, fix_cmd, parse_version,
 };
 use crate::turn_files::FileEvidence;
 
 const SANDBOX_ARG: &str = "--sandbox";
+const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+static GLOBAL_AGY_QUOTA_CACHE: LazyLock<AgyQuotaProbeCache> =
+    LazyLock::new(AgyQuotaProbeCache::default);
 
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,29 +264,114 @@ impl TurnLauncher for AgyAdapter {
 
 impl SetupProbe for AgyAdapter {
     async fn probe(&self, env: &SetupProbeEnv) -> SetupCheck {
-        let started = Instant::now();
-        let desc = &Self::DESCRIPTOR;
-        let mut check = base_provider_check(desc);
-        let Some(bin) = find_executable(desc.binary_name, env) else {
-            check.message = format!("{}가 설치되지 않았습니다", desc.setup.label);
-            check.fix = Some(fix_cmd(
-                "install",
-                desc.setup.install.command,
-                desc.setup.install.docs_url,
-            ));
-            check.duration_ms = elapsed_ms(started);
-            return check;
-        };
-
-        check.installed = true;
-        check.executable_path = Some(bin.display().to_string());
-        check.state = "unknown".to_string();
-        check.logged_in = None;
-        check.message = "세션 시작 시 확인".to_string();
-        check.fix = Some(fix_cmd("login", desc.setup.login_command, None));
-        check.duration_ms = elapsed_ms(started);
-        check
+        probe_agy_setup_for_account(env, &env.home, None).await
     }
+}
+
+pub async fn probe_agy_setup_for_account(
+    env: &SetupProbeEnv,
+    data_dir: &Path,
+    account: Option<&Value>,
+) -> SetupCheck {
+    let started = Instant::now();
+    let desc = &AgyAdapter::DESCRIPTOR;
+    let mut check = base_provider_check(desc);
+    let Some(bin) = find_executable(desc.binary_name, env) else {
+        check.message = format!("{}가 설치되지 않았습니다", desc.setup.label);
+        check.fix = Some(fix_cmd(
+            "install",
+            desc.setup.install.command,
+            desc.setup.install.docs_url,
+        ));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    check.state = "unknown".to_string();
+    check.logged_in = None;
+    check.message = "세션 시작 시 확인".to_string();
+    check.fix = Some(fix_cmd("login", desc.setup.login_command, None));
+
+    let options = AgyUsageProbeOptions {
+        enabled: env.agy_usage_probe_enabled,
+        allow_isolated_accounts: AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS,
+        class_b_off: env.class_b_off_override,
+        allow_system_dirs: env.use_enriched_home_dirs,
+        timeout: env.agy_usage_probe_timeout,
+        cache_ttl: AGY_USAGE_PROBE_CACHE_TTL,
+    };
+    if !options.is_active() {
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+    if account
+        .and_then(|acc| acc.get("authMode").and_then(Value::as_str))
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("api_key"))
+    {
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+    if !options.allow_isolated_accounts && is_isolated_agy_account(account) {
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
+    let env_agy_home = env
+        .agy_home_override
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .or_else(|| {
+            env.use_enriched_home_dirs
+                .then(|| std::env::var("AGY_HOME").ok())
+                .flatten()
+        });
+    let resolved = resolve_agy_account_env(data_dir, &env.home, env_agy_home.as_deref(), account);
+    let search_path = env.effective_search_path();
+
+    let ver_run = run_agy_probe_command(
+        &bin,
+        AgyProbeCommand::Version,
+        &search_path,
+        &env.home,
+        &resolved.env,
+        env.command_timeout,
+    )
+    .await;
+    let parsed_version = if !ver_run.timed_out && ver_run.code == Some(0) {
+        parse_version(&ver_run.stdout)
+    } else {
+        None
+    };
+    check.version = parsed_version.clone();
+    if !parsed_version
+        .as_deref()
+        .is_some_and(meets_min_usage_probe_version)
+    {
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
+    let usage_run = run_agy_probe_command(
+        &bin,
+        AgyProbeCommand::UsageJson,
+        &search_path,
+        &env.home,
+        &resolved.env,
+        options.timeout,
+    )
+    .await;
+    let outcome = parse_agy_usage_probe_output(
+        usage_run.code,
+        usage_run.timed_out,
+        usage_run.spawn_error.as_deref(),
+        &usage_run.stdout,
+        &usage_run.stderr,
+    );
+    apply_agy_usage_outcome_to_check(&mut check, outcome, desc);
+    check.duration_ms = elapsed_ms(started);
+    check
 }
 
 impl ModelDiscoverer for AgyAdapter {
@@ -280,12 +383,262 @@ impl ModelDiscoverer for AgyAdapter {
 impl QuotaProbe for AgyAdapter {
     async fn probe_quota(
         &self,
-        _data_dir: &Path,
-        _home: &Path,
-        _env_path: Option<&str>,
-        _account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
-        None
+        data_dir: &Path,
+        home: &Path,
+        env_path: Option<&str>,
+        account: Option<&Value>,
+    ) -> Option<Vec<CliRateLimitWindow>> {
+        let options = AgyUsageProbeOptions::production();
+        probe_agy_quota_with_options(
+            &GLOBAL_AGY_QUOTA_CACHE,
+            data_dir,
+            home,
+            env_path,
+            account,
+            &options,
+            false,
+        )
+        .await
+    }
+}
+
+pub async fn probe_agy_quota_with_options(
+    cache: &AgyQuotaProbeCache,
+    data_dir: &Path,
+    home: &Path,
+    env_path: Option<&str>,
+    account: Option<&Value>,
+    options: &AgyUsageProbeOptions,
+    refresh: bool,
+) -> Option<Vec<CliRateLimitWindow>> {
+    if !options.is_active() {
+        return None;
+    }
+    if account
+        .and_then(|acc| acc.get("authMode").and_then(Value::as_str))
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("api_key"))
+    {
+        return None;
+    }
+    if !options.allow_isolated_accounts && is_isolated_agy_account(account) {
+        return None;
+    }
+    let bin = if options.allow_system_dirs {
+        resolve_discovery_binary(SupportedProvider::Agy, Some(home), env_path)?
+    } else {
+        let isolated_env = SetupProbeEnv::for_isolated_path(
+            env_path.map(Path::new)?.to_path_buf(),
+            home.to_path_buf(),
+            options.timeout,
+        );
+        find_executable(AgyAdapter::DESCRIPTOR.binary_name, &isolated_env)?
+    };
+    let env_agy_home = options
+        .allow_system_dirs
+        .then(|| std::env::var("AGY_HOME").ok())
+        .flatten();
+    let resolved = resolve_agy_account_env(data_dir, home, env_agy_home.as_deref(), account);
+    let force_file_token_storage = resolved
+        .env
+        .get(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV)
+        .is_some_and(|v| v == "1");
+    let cache_key =
+        AgyQuotaCacheKey::from_probe_env(&bin, home, &resolved.agy_home, force_file_token_storage);
+
+    if !refresh && let Some(cached) = cache.read_fresh_cached(&cache_key, options.cache_ttl) {
+        return cached;
+    }
+    let _refresh_guard = cache.lock_refresh().await;
+    if !refresh && let Some(cached) = cache.read_fresh_cached(&cache_key, options.cache_ttl) {
+        return cached;
+    }
+
+    let search_path = if options.allow_system_dirs {
+        build_enriched_path(Some(home), env_path)
+    } else {
+        env_path.unwrap_or_default().to_string()
+    };
+    let ver_timeout = DEFAULT_COMMAND_TIMEOUT.min(options.timeout);
+    let ver_run = run_agy_probe_command(
+        &bin,
+        AgyProbeCommand::Version,
+        &search_path,
+        home,
+        &resolved.env,
+        ver_timeout,
+    )
+    .await;
+    let version_ok = !ver_run.timed_out
+        && ver_run.code == Some(0)
+        && parse_version(&ver_run.stdout)
+            .as_deref()
+            .is_some_and(meets_min_usage_probe_version);
+    if !version_ok {
+        cache.store(cache_key, None);
+        return None;
+    }
+
+    let usage_run = run_agy_probe_command(
+        &bin,
+        AgyProbeCommand::UsageJson,
+        &search_path,
+        home,
+        &resolved.env,
+        options.timeout,
+    )
+    .await;
+    let windows = match parse_agy_usage_probe_output(
+        usage_run.code,
+        usage_run.timed_out,
+        usage_run.spawn_error.as_deref(),
+        &usage_run.stdout,
+        &usage_run.stderr,
+    ) {
+        AgyUsageProbeOutcome::LoggedIn { windows } => (!windows.is_empty()).then_some(windows),
+        AgyUsageProbeOutcome::LoggedOut
+        | AgyUsageProbeOutcome::TimedOut
+        | AgyUsageProbeOutcome::SpawnError
+        | AgyUsageProbeOutcome::Unknown => None,
+    };
+    cache.store(cache_key, windows.clone());
+    windows
+}
+
+pub fn build_agy_probe_child_env(
+    parent_env: &[(String, String)],
+    search_path: &str,
+    home: &Path,
+    account_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let publish_isolation_active = is_publish_credential_isolation_active_in_env(parent_env);
+    let mut child_env = BTreeMap::new();
+    for (key, value) in parent_env {
+        if is_stripped_publish_credential_env_key(key, publish_isolation_active) {
+            continue;
+        }
+        if !account_env.contains_key(key)
+            && (AGY_ACP_STRIP_ENV_KEYS.contains(&key.as_str())
+                || AgyAdapter::DESCRIPTOR
+                    .account_env
+                    .subscription_env_removals
+                    .contains(&key.as_str())
+                || is_parent_session_env_key(key))
+        {
+            continue;
+        }
+        child_env.insert(key.clone(), value.clone());
+    }
+    child_env.insert("PATH".to_string(), search_path.to_string());
+    child_env.insert("HOME".to_string(), home.display().to_string());
+    for (key, value) in AGY_ACP_ENV_DEFAULTS {
+        child_env.insert(key.to_string(), value.to_string());
+    }
+    for (key, value) in account_env {
+        child_env.insert(key.clone(), value.clone());
+    }
+    child_env
+}
+
+async fn read_capped_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    limit: usize,
+) -> String {
+    let Some(reader) = stream else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let mut limited = reader.take(limit as u64);
+    let _ = limited.read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn run_agy_probe_command(
+    bin: &Path,
+    subcommand: AgyProbeCommand,
+    search_path: &str,
+    home: &Path,
+    account_env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> CommandRun {
+    let parent_env: Vec<(String, String)> = std::env::vars().collect();
+    let child_env = build_agy_probe_child_env(&parent_env, search_path, home, account_env);
+
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
+        .envs(&child_env)
+        .args(subcommand.args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let child_pgid = child.id();
+    let reap_grace = pgid_reap_grace_duration();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let wait_result = tokio::time::timeout(timeout, async {
+        let out_fut = read_capped_stream(stdout, MAX_PROBE_OUTPUT_BYTES);
+        let err_fut = read_capped_stream(stderr, MAX_PROBE_OUTPUT_BYTES);
+        let (status_res, out_text, err_text) = tokio::join!(child.wait(), out_fut, err_fut);
+        status_res.map(|status| (status, out_text, err_text))
+    })
+    .await;
+
+    match wait_result {
+        Ok(Ok((status, out_text, err_text))) => {
+            reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            CommandRun {
+                code: status.code(),
+                stdout: out_text,
+                stderr: err_text,
+                timed_out: false,
+                spawn_error: None,
+            }
+        }
+        Ok(Err(err)) => {
+            reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(err.to_string()),
+            }
+        }
+        Err(_) => {
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
+            pgid_guard.disarm();
+            CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: true,
+                spawn_error: None,
+            }
+        }
     }
 }
 

@@ -14,7 +14,7 @@ use crate::env;
 use crate::envelope;
 use crate::error::{ExecError, ExecResult};
 use crate::harness;
-use crate::json::{self, JsonValue};
+use crate::json::JsonValue;
 use crate::lock::{self, VerifyLockRequest};
 use crate::mcp_redact;
 use crate::rpc;
@@ -40,68 +40,17 @@ const HOTPATH_KEYS: [&str; 12] = [
     "check_egress_ip",
 ];
 
-const MANDATORY_PARITY_HOTPATHS: [&str; 11] = [
-    "sanitize_env",
-    "frame_rpc",
-    "check_scope",
-    "resolve_harness",
-    "verify_lock",
-    "verify_skill_manifest",
-    "redact_mcp_target",
-    "shim_report",
-    "validate_envelope",
-    "subscription_step",
-    "check_egress_ip",
-];
-
-const JS_BENCH_MJS: &str = concat!(
-    r#"import{createHash}from"node:crypto";import{readFileSync}from"node:fs";import{join}from"node:path";import{pathToFileURL}from"node:url";"#,
-    r#"const[,,distPath,iterRaw,lockRoot,skillRoot]=process.argv;const iterations=Number(iterRaw||"1000");"#,
-    r#"const ls=performance.now();const twins=await import(pathToFileURL(distPath).href);const moduleLoadMs=performance.now()-ls;"#,
-    r#"const payload=Buffer.alloc(4096,0x61);const envObj={PATH:"/usr/bin"};"#,
-    r#"for(let i=0;i<20;i++)envObj["XDG_VAR_"+i]="value_"+i;"#,
-    r#"for(let i=0;i<10;i++){envObj["SVC_"+i+"_API_KEY"]="secret_"+i;envObj["SVC_"+i+"_TOKEN"]="tok_"+i;}"#,
-    r#"const envOpts={allowKeys:["SVC_0_API_KEY"],stripKeys:["XDG_VAR_0"]};"#,
-    r#"const rpcSample='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n{"jsonrpc":"2.0","method":"session/update","params":{"text":"hello"}}\n{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n';"#,
-    r#"const sampleScope={run:"r-bench",attempt:0,statusFile:"/tmp/bench-status.json",afPath:"/usr/local/bin/af"};"#,
-    r#"const noNativeOpts={nativeExecPath:"__bench_ts_only__"};"#,
-    r#"const skillManifestRaw=readFileSync(join(skillRoot,"manifest.json"),"utf8");"#,
-    r#"const redactSample='{"capability":"io.modelcontextprotocol/files","event":"upload","bytes":2048,"status_class":"2xx","code":"ok","url":"https://storage.example.com/upload?sig=secret","headers":{"Authorization":"Bearer tok"},"requestState":"state"}';"#,
-    r#"const shimReportSample='{"today":"2026-11-25","zeroDays":2,"minEvaluations":10,"registry":[{"shimId":"s1","capability":"io.modelcontextprotocol/tasks","category":"polyfill"}],"rows":[{"shimId":"s1","bucketDay":"2026-11-23","capability":"io.modelcontextprotocol/tasks","category":"polyfill","evaluations":15,"bypassed":15,"firings":0,"bucketComplete":true,"lastFiredAt":null},{"shimId":"s1","bucketDay":"2026-11-24","capability":"io.modelcontextprotocol/tasks","category":"polyfill","evaluations":18,"bypassed":18,"firings":0,"bucketComplete":true,"lastFiredAt":null}]}';"#,
-    r#"const envelopeSample='{"source":"watch","trust":"trusted","taint":0,"authority_ceiling":3}';"#,
-    r#"const stepSample='{"state":"open","event":"abort"}';"#,
-    r#"let sink="";const t0=performance.now();for(let i=0;i<iterations;i++)sink=createHash("sha256").update(payload).digest("hex");const shaMs=performance.now()-t0;"#,
-    r#"let envCount=0;const t1=performance.now();for(let i=0;i<iterations;i++)envCount+=JSON.stringify(twins.agentEnv({},envObj,envOpts)).length;const envMs=performance.now()-t1;"#,
-    r#"let rpcBytes=0;const t2=performance.now();for(let i=0;i<iterations;i++)rpcBytes+=twins.frameRpcLines(rpcSample).join("\n").length;const rpcMs=performance.now()-t2;"#,
-    r#"let scopeAcc=0;const t3=performance.now();for(let i=0;i<iterations;i++){const tier=twins.scopeTierForProvider("claude");twins.assertScopeSupported("claude",tier,sampleScope,noNativeOpts);scopeAcc+=tier.length;}const scopeMs=performance.now()-t3;"#,
-    r#"let harnessAcc=0;const t4=performance.now();for(let i=0;i<iterations;i++){const e=twins.getHarnessEntry("claude-code");harnessAcc+=e&&e.providerId?e.providerId.length:0;}const harnessMs=performance.now()-t4;"#,
-    r#"let lockAcc=0;const t5=performance.now();for(let i=0;i<iterations;i++)lockAcc+=(await twins.verifyToolsLock(lockRoot,"claude")).afPath.length;const lockMs=performance.now()-t5;"#,
-    r#"let skillAcc=0;const t6=performance.now();for(let i=0;i<iterations;i++)skillAcc+=twins.verifySkillManifest(skillRoot,skillManifestRaw).verified.length;const skillMs=performance.now()-t6;"#,
-    r#"let redactAcc=0;const t7=performance.now();for(let i=0;i<iterations;i++)redactAcc+=JSON.stringify(twins.redactMcpTarget(redactSample)).length;const redactMs=performance.now()-t7;"#,
-    r#"let reportAcc=0;const t8=performance.now();for(let i=0;i<iterations;i++)reportAcc+=JSON.stringify(twins.computeShimReport(JSON.parse(shimReportSample))).length;const reportMs=performance.now()-t8;"#,
-    r#"let envlAcc=0;const t9=performance.now();for(let i=0;i<iterations;i++)envlAcc+=JSON.stringify(twins.validateEnvelope("subscription",JSON.parse(envelopeSample))).length;const envlMs=performance.now()-t9;"#,
-    r#"let fsmAcc=0;const t10=performance.now();for(let i=0;i<iterations;i++)fsmAcc+=JSON.stringify(twins.subscriptionStep(JSON.parse(stepSample))).length;const fsmMs=performance.now()-t10;"#,
-    r#"const egressSamples=["93.184.216.34","2606:4700:4700::1111","::ffff:127.0.0.1","100.64.0.1"];let egressAcc=0;const t11=performance.now();for(let i=0;i<iterations;i++){const s=egressSamples[i&3];try{egressAcc+=JSON.stringify(twins.checkEgressIp(s,false)).length;}catch(e){egressAcc+=String(e.code||"").length;}}const egressMs=performance.now()-t11;"#,
-    r#"process.stdout.write(JSON.stringify({module_load_ms:moduleLoadMs,sha256_ms:shaMs,sanitize_env_ms:envMs,frame_rpc_ms:rpcMs,check_scope_ms:scopeMs,resolve_harness_ms:harnessMs,verify_lock_ms:lockMs,verify_skill_manifest_ms:skillMs,redact_mcp_target_ms:redactMs,shim_report_ms:reportMs,validate_envelope_ms:envlMs,subscription_step_ms:fsmMs,check_egress_ip_ms:egressMs,total_ms:shaMs+envMs+rpcMs+scopeMs+harnessMs+lockMs+skillMs+redactMs+reportMs+envlMs+fsmMs+egressMs,sink_len:sink.length+envCount+rpcBytes+scopeAcc+harnessAcc+lockAcc+skillAcc+redactAcc+reportAcc+envlAcc+fsmAcc+egressAcc}));"#
-);
-
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
     pub iterations: usize,
-    pub require_runtimes: Vec<String>,
     pub timeout: Duration,
-    pub enforce_speed_gate: bool,
-    pub providers_dist_path: Option<PathBuf>,
 }
 
 impl BenchOptions {
     pub fn new(iterations: usize) -> Self {
         Self {
             iterations,
-            require_runtimes: vec!["node".to_string(), "bun".to_string()],
             timeout: DEFAULT_RUNTIME_TIMEOUT,
-            enforce_speed_gate: false,
-            providers_dist_path: None,
         }
     }
 }
@@ -137,7 +86,6 @@ struct TempBenchDir {
     root: PathBuf,
     lock_root: PathBuf,
     skill_root: PathBuf,
-    js_script_path: PathBuf,
     sha_sample_path: PathBuf,
     skill_manifest_json: String,
 }
@@ -158,7 +106,6 @@ impl TempBenchDir {
         ));
         let lock_root = root.join("lock");
         let skill_root = root.join("skill");
-        let js_script_path = root.join("run-twins-bench.mjs");
         let sha_sample_path = root.join("sha256-sample.bin");
         fs::create_dir_all(&lock_root)
             .and_then(|()| fs::create_dir_all(skill_root.join("references")))
@@ -198,15 +145,12 @@ impl TempBenchDir {
             sha256::digest_hex(ref_bytes),
             ref_bytes.len()
         );
-        fs::write(skill_root.join("manifest.json"), &skill_manifest_json)
-            .and_then(|()| fs::write(&js_script_path, JS_BENCH_MJS))
-            .map_err(io_err)?;
+        fs::write(skill_root.join("manifest.json"), &skill_manifest_json).map_err(io_err)?;
 
         Ok(Self {
             root,
             lock_root,
             skill_root,
-            js_script_path,
             sha_sample_path,
             skill_manifest_json,
         })
@@ -219,79 +163,11 @@ impl Drop for TempBenchDir {
     }
 }
 
-fn find_providers_dist_from_base(base: &Path) -> Option<PathBuf> {
-    let mut cur = Some(base);
-    while let Some(dir) = cur {
-        for rel in [
-            "app/packages/providers/dist/index.js",
-            "packages/providers/dist/index.js",
-        ] {
-            let candidate = dir.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-pub fn resolve_providers_dist(override_path: Option<&Path>) -> ExecResult<PathBuf> {
-    if let Some(path) = override_path {
-        if path.is_file() {
-            return Ok(path.to_path_buf());
-        }
-        return Err(ExecError::new(
-            "providers_dist_missing",
-            format!("compiled TS twins not found at {}", path.display()),
-            2,
-        ));
-    }
-    if let Some(env_path) = std::env::var_os("AF_PROVIDERS_DIST") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(ExecError::new(
-            "providers_dist_missing",
-            format!(
-                "compiled TS twins not found at AF_PROVIDERS_DIST={}",
-                p.display()
-            ),
-            2,
-        ));
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(found) = find_providers_dist_from_base(&cwd)
-    {
-        return Ok(found);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(found) = find_providers_dist_from_base(&exe)
-    {
-        return Ok(found);
-    }
-    let manifest_candidate =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/packages/providers/dist/index.js");
-    if manifest_candidate.is_file() {
-        return Ok(manifest_candidate);
-    }
-    Err(ExecError::new(
-        "providers_dist_missing",
-        "compiled TS twins not found at app/packages/providers/dist/index.js; run 'pnpm --dir app --filter @codeden/providers build'",
-        2,
-    ))
-}
-
 enum CommandOutcome {
     Missing,
     TimedOut,
-    SpawnFailed(String),
-    Completed {
-        status: ExitStatus,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    },
+    SpawnFailed,
+    Completed { status: ExitStatus, stdout: Vec<u8> },
 }
 
 fn read_all_pipe<R: Read>(mut reader: R) -> Vec<u8> {
@@ -317,7 +193,7 @@ fn run_command_with_timeout(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == ErrorKind::NotFound => return CommandOutcome::Missing,
-        Err(err) => return CommandOutcome::SpawnFailed(err.to_string()),
+        Err(_) => return CommandOutcome::SpawnFailed,
     };
 
     let stdout = child.stdout.take();
@@ -347,13 +223,12 @@ fn run_command_with_timeout(
     };
 
     let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
+    let _ = err_handle.join();
 
     match status {
         Some(status) => CommandOutcome::Completed {
             status,
             stdout: out_bytes,
-            stderr: err_bytes,
         },
         None => CommandOutcome::TimedOut,
     }
@@ -382,7 +257,9 @@ fn measure_program_startup_ms(
     for slot in &mut samples {
         let start = Instant::now();
         match run_command_with_timeout(program, args, sanitized_env, timeout) {
-            CommandOutcome::Completed { status, .. } if status.success() => {
+            CommandOutcome::Completed { status, stdout }
+                if status.success() && !stdout.is_empty() =>
+            {
                 *slot = start.elapsed().as_secs_f64() * 1000.0;
             }
             _ => return None,
@@ -610,320 +487,8 @@ fn bench_check_egress_ip(iterations: usize) -> Timing {
     Timing::from_elapsed(start.elapsed().as_secs_f64(), iterations)
 }
 
-fn unavailable_runtime(status: &str, detail: Option<String>, timed_out: bool) -> JsonValue {
-    let mut map = BTreeMap::new();
-    map.insert("available".to_string(), JsonValue::Bool(false));
-    map.insert("status".to_string(), JsonValue::string(status));
-    if timed_out {
-        map.insert("timed_out".to_string(), JsonValue::Bool(true));
-    }
-    if let Some(msg) = detail {
-        map.insert("error".to_string(), JsonValue::string(msg));
-    }
-    JsonValue::Object(map)
-}
-
-fn json_number_as_f64(val: &JsonValue) -> Option<f64> {
-    match val {
-        JsonValue::Number(raw) => raw.parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
-struct RuntimeBenchOutcome {
-    report: JsonValue,
-    available: bool,
-    total_ms: Option<f64>,
-    startup_ms: Option<f64>,
-    sha256_cli_wall_ms: Option<f64>,
-    in_process_ms: BTreeMap<String, f64>,
-}
-
-struct JsBenchContext<'a> {
-    dist_path: &'a Path,
-    iterations: usize,
-    rust_timings: &'a BTreeMap<&'static str, Timing>,
-    rust_total_ms: f64,
-    rust_sha256_cli_ms: Option<f64>,
-    bench_dir: &'a TempBenchDir,
-    sanitized_env: &'a BTreeMap<String, String>,
-    timeout: Duration,
-}
-
-fn unavailable_outcome(
-    status: &str,
-    detail: Option<String>,
-    timed_out: bool,
-) -> RuntimeBenchOutcome {
-    RuntimeBenchOutcome {
-        report: unavailable_runtime(status, detail, timed_out),
-        available: false,
-        total_ms: None,
-        startup_ms: None,
-        sha256_cli_wall_ms: None,
-        in_process_ms: BTreeMap::new(),
-    }
-}
-
-fn run_js_checked(
-    runtime: &str,
-    args: &[&str],
-    sanitized_env: &BTreeMap<String, String>,
-    timeout: Duration,
-    timeout_msg: &str,
-) -> Result<String, RuntimeBenchOutcome> {
-    match run_command_with_timeout(runtime, args, sanitized_env, timeout) {
-        CommandOutcome::Missing => Err(unavailable_outcome("skipped_missing", None, false)),
-        CommandOutcome::TimedOut => Err(unavailable_outcome(
-            "timed_out",
-            Some(timeout_msg.to_string()),
-            true,
-        )),
-        CommandOutcome::SpawnFailed(err) => Err(unavailable_outcome("failed", Some(err), false)),
-        CommandOutcome::Completed {
-            status,
-            stdout,
-            stderr,
-        } => {
-            if !status.success() {
-                let err = String::from_utf8_lossy(&stderr).trim().to_string();
-                return Err(unavailable_outcome("failed", Some(err), false));
-            }
-            Ok(String::from_utf8_lossy(&stdout).into_owned())
-        }
-    }
-}
-
-fn run_js_runtime_bench(runtime: &str, ctx: &JsBenchContext<'_>) -> RuntimeBenchOutcome {
-    let dist_path = ctx.dist_path;
-    let iterations = ctx.iterations;
-    let rust_timings = ctx.rust_timings;
-    let rust_total_ms = ctx.rust_total_ms;
-    let bench_dir = ctx.bench_dir;
-    let sanitized_env = ctx.sanitized_env;
-    let timeout = ctx.timeout;
-    let version_str = match run_js_checked(
-        runtime,
-        &["--version"],
-        sanitized_env,
-        timeout,
-        "version probe timed out",
-    ) {
-        Ok(out) => out.trim().to_string(),
-        Err(fail) => return fail,
-    };
-
-    let startup_ms =
-        measure_program_startup_ms(runtime, &["-e", "process.exit(0)"], sanitized_env, timeout);
-    let sha256_cli_wall_ms = bench_dir.sha_sample_path.to_str().and_then(|sample| {
-        measure_program_startup_ms(
-            runtime,
-            &[
-                "-e",
-                "const{createHash}=require('node:crypto');const{readFileSync}=require('node:fs');process.stdout.write(createHash('sha256').update(readFileSync(process.argv[1])).digest('hex'))",
-                sample,
-            ],
-            sanitized_env,
-            timeout,
-        )
-    });
-
-    let script_arg = bench_dir.js_script_path.to_string_lossy().into_owned();
-    let dist_arg = dist_path.to_string_lossy().into_owned();
-    let iter_arg = iterations.to_string();
-    let lock_arg = bench_dir.lock_root.to_string_lossy().into_owned();
-    let skill_arg = bench_dir.skill_root.to_string_lossy().into_owned();
-    let wall_start = Instant::now();
-    let stdout_text = match run_js_checked(
-        runtime,
-        &[&script_arg, &dist_arg, &iter_arg, &lock_arg, &skill_arg],
-        sanitized_env,
-        timeout,
-        "benchmark timed out",
-    ) {
-        Ok(out) => out,
-        Err(fail) => return fail,
-    };
-    let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
-
-    let Ok(parsed) = json::parse(stdout_text.trim()) else {
-        return unavailable_outcome(
-            "failed",
-            Some("invalid benchmark json output".to_string()),
-            false,
-        );
-    };
-
-    let mut map = BTreeMap::new();
-    map.insert("available".to_string(), JsonValue::Bool(true));
-    map.insert("status".to_string(), JsonValue::string("ok"));
-    map.insert("version".to_string(), JsonValue::string(version_str));
-    if let Some(s) = startup_ms {
-        map.insert("startup_ms".to_string(), JsonValue::f64(s));
-    }
-    if let Some(s) = sha256_cli_wall_ms {
-        map.insert("sha256_cli_wall_ms".to_string(), JsonValue::f64(s));
-    }
-    map.insert("process_wall_ms".to_string(), JsonValue::f64(wall_ms));
-
-    let mut total_ms = None;
-    let mut in_process_ms = BTreeMap::new();
-
-    if let Some(obj) = parsed.as_object() {
-        if let Some(load_ms) = obj.get("module_load_ms").and_then(json_number_as_f64) {
-            map.insert("module_load_ms".to_string(), JsonValue::f64(load_ms));
-        }
-        if let Some(total) = obj.get("total_ms").and_then(json_number_as_f64) {
-            total_ms = Some(total);
-            let speedup = if rust_total_ms > 0.0 {
-                total / rust_total_ms
-            } else {
-                0.0
-            };
-            map.insert(
-                "rust_in_process_speedup".to_string(),
-                JsonValue::f64(speedup),
-            );
-        }
-        let mut per_path_speedup = BTreeMap::new();
-        for key in HOTPATH_KEYS {
-            let ms_key = format!("{key}_ms");
-            if let Some(js_ms) = obj.get(&ms_key).and_then(json_number_as_f64) {
-                in_process_ms.insert(key.to_string(), js_ms);
-                if let Some(rust_t) = rust_timings.get(key) {
-                    let ratio = if rust_t.total_ms > 0.0 {
-                        js_ms / rust_t.total_ms
-                    } else {
-                        0.0
-                    };
-                    per_path_speedup.insert(key.to_string(), JsonValue::f64(ratio));
-                }
-            }
-        }
-        if let (Some(rust_cli), Some(js_cli)) = (ctx.rust_sha256_cli_ms, sha256_cli_wall_ms) {
-            let ratio = if rust_cli > 0.0 {
-                js_cli / rust_cli
-            } else {
-                0.0
-            };
-            per_path_speedup.insert("sha256_cli".to_string(), JsonValue::f64(ratio));
-        }
-        map.insert(
-            "per_path_speedup".to_string(),
-            JsonValue::Object(per_path_speedup),
-        );
-        map.insert("in_process".to_string(), parsed);
-    }
-
-    RuntimeBenchOutcome {
-        report: JsonValue::Object(map),
-        available: true,
-        total_ms,
-        startup_ms,
-        sha256_cli_wall_ms,
-        in_process_ms,
-    }
-}
-
 pub fn run_bench(iterations: usize) -> ExecResult<JsonValue> {
     run_bench_with_options(&BenchOptions::new(iterations))
-}
-
-fn push_metric_regression(
-    out: &mut Vec<String>,
-    runtime: &str,
-    metric: &str,
-    rust_ms: f64,
-    js_ms: Option<f64>,
-) {
-    match js_ms {
-        Some(js) if rust_ms >= js => out.push(format!(
-            "{runtime}.{metric}: rust {}ms >= {runtime} {}ms",
-            json::format_fixed_4(rust_ms),
-            json::format_fixed_4(js)
-        )),
-        None => out.push(format!("{runtime}.{metric}: missing")),
-        _ => {}
-    }
-}
-
-fn collect_bench_regressions(
-    rust_timings: &BTreeMap<&str, Timing>,
-    rust_total_ms: f64,
-    rust_startup_ms: Option<f64>,
-    rust_sha256_cli_ms: Option<f64>,
-    outcomes: &BTreeMap<String, RuntimeBenchOutcome>,
-) -> Vec<String> {
-    let mut regressions = Vec::new();
-    for (runtime, outcome) in outcomes {
-        if !outcome.available {
-            continue;
-        }
-        push_metric_regression(
-            &mut regressions,
-            runtime,
-            "total_ms",
-            rust_total_ms,
-            outcome.total_ms,
-        );
-        match rust_sha256_cli_ms {
-            Some(rust_cli) => push_metric_regression(
-                &mut regressions,
-                runtime,
-                "sha256_cli_wall_ms",
-                rust_cli,
-                outcome.sha256_cli_wall_ms,
-            ),
-            None => regressions.push(format!("{runtime}.sha256_cli_wall_ms: missing")),
-        }
-        match (rust_startup_ms, outcome.startup_ms) {
-            (Some(rust_start), Some(js_start)) => push_metric_regression(
-                &mut regressions,
-                runtime,
-                "startup_ms",
-                rust_start,
-                Some(js_start),
-            ),
-            _ => regressions.push(format!("{runtime}.startup_ms: missing")),
-        }
-        for key in MANDATORY_PARITY_HOTPATHS {
-            if let Some(rust_t) = rust_timings.get(key) {
-                push_metric_regression(
-                    &mut regressions,
-                    runtime,
-                    key,
-                    rust_t.total_ms,
-                    outcome.in_process_ms.get(key).copied(),
-                );
-            }
-        }
-    }
-    regressions
-}
-
-fn check_speed_gate(
-    rust_timings: &BTreeMap<&str, Timing>,
-    rust_total_ms: f64,
-    rust_startup_ms: Option<f64>,
-    rust_sha256_cli_ms: Option<f64>,
-    outcomes: &BTreeMap<String, RuntimeBenchOutcome>,
-    enforce_speed_gate: bool,
-) -> ExecResult<Vec<String>> {
-    let regressions = collect_bench_regressions(
-        rust_timings,
-        rust_total_ms,
-        rust_startup_ms,
-        rust_sha256_cli_ms,
-        outcomes,
-    );
-    if enforce_speed_gate && !regressions.is_empty() {
-        return Err(ExecError::new(
-            "bench_regression",
-            format!("rust slower than js runtime: {}", regressions.join("; ")),
-            2,
-        ));
-    }
-    Ok(regressions)
 }
 
 fn run_rust_stage(key: &str, iterations: usize, bench_dir: &TempBenchDir) -> ExecResult<Timing> {
@@ -953,7 +518,6 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
         return Err(ExecError::invalid_args("--iterations must be at least 1"));
     }
 
-    let dist_path = resolve_providers_dist(options.providers_dist_path.as_deref())?;
     let bench_dir = TempBenchDir::create()?;
 
     let mut rust_timings = BTreeMap::new();
@@ -994,72 +558,13 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
     }
     rust_map.insert("total_ms".to_string(), JsonValue::f64(rust_total_ms));
 
-    let mut comparisons = BTreeMap::new();
-    let mut outcomes = BTreeMap::new();
-    let js_ctx = JsBenchContext {
-        dist_path: &dist_path,
-        iterations: options.iterations,
-        rust_timings: &rust_timings,
-        rust_total_ms,
-        rust_sha256_cli_ms,
-        bench_dir: &bench_dir,
-        sanitized_env: &sanitized_env,
-        timeout: options.timeout,
-    };
-
-    for runtime in ["node", "bun"] {
-        let outcome = run_js_runtime_bench(runtime, &js_ctx);
-        comparisons.insert(runtime.to_string(), outcome.report.clone());
-        outcomes.insert(runtime.to_string(), outcome);
-    }
-
-    for required in &options.require_runtimes {
-        let available = if let Some(known) = outcomes.get(required.as_str()) {
-            known.available
-        } else {
-            let outcome = run_js_runtime_bench(required, &js_ctx);
-            let ok = outcome.available;
-            comparisons.insert(required.clone(), outcome.report.clone());
-            outcomes.insert(required.clone(), outcome);
-            ok
-        };
-        if !available {
-            return Err(ExecError::new(
-                "runtime_unavailable",
-                format!("required runtime '{required}' is unavailable or failed benchmark"),
-                2,
-            )
-            .with_detail("runtime", JsonValue::string(required)));
-        }
-    }
-
-    let regressions = check_speed_gate(
-        &rust_timings,
-        rust_total_ms,
-        rust_startup_ms,
-        rust_sha256_cli_ms,
-        &outcomes,
-        options.enforce_speed_gate,
-    )?;
-
     let mut result = BTreeMap::new();
-    result.insert("ok".to_string(), JsonValue::Bool(regressions.is_empty()));
+    result.insert("ok".to_string(), JsonValue::Bool(true));
     result.insert(
         "iterations".to_string(),
         JsonValue::usize(options.iterations),
     );
-    result.insert(
-        "providers_dist".to_string(),
-        JsonValue::string(dist_path.to_string_lossy().into_owned()),
-    );
     result.insert("rust".to_string(), JsonValue::Object(rust_map));
-    result.insert("comparisons".to_string(), JsonValue::Object(comparisons));
-    if !regressions.is_empty() {
-        result.insert(
-            "regressions".to_string(),
-            JsonValue::Array(regressions.into_iter().map(JsonValue::string).collect()),
-        );
-    }
     Ok(JsonValue::Object(result))
 }
 
@@ -1095,115 +600,62 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_runtime_and_errors_when_required() {
-        let bench_dir = TempBenchDir::create().expect("bench dir");
-        let dist_path = resolve_providers_dist(None).expect("compiled twins");
-        let rust_timings = BTreeMap::from([("sha256", bench_sha256(5))]);
-        let sanitized = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-        let outcome = run_js_runtime_bench(
-            "af-nonexistent-runtime-xyz-123",
-            &JsBenchContext {
-                dist_path: &dist_path,
-                iterations: 5,
-                rust_timings: &rust_timings,
-                rust_total_ms: 1.0,
-                rust_sha256_cli_ms: None,
-                bench_dir: &bench_dir,
-                sanitized_env: &sanitized,
-                timeout: Duration::from_secs(2),
-            },
-        );
-        assert!(!outcome.available);
-        let obj = outcome.report.as_object().expect("object");
-        assert_eq!(obj.get("available"), Some(&JsonValue::Bool(false)));
-        assert_eq!(
-            obj.get("status").and_then(JsonValue::as_str),
-            Some("skipped_missing")
-        );
-
-        let err = run_bench_with_options(&BenchOptions {
-            iterations: 5,
-            require_runtimes: vec!["af-nonexistent-runtime-xyz-123".to_string()],
-            timeout: Duration::from_secs(2),
-            enforce_speed_gate: false,
-            providers_dist_path: Some(dist_path),
-        })
-        .expect_err("required missing runtime must fail");
-        assert_eq!(err.code, "runtime_unavailable");
-    }
-
-    #[test]
-    fn requires_node_benchmark_to_succeed_and_enforces_timeout() {
-        let bench_dir = TempBenchDir::create().expect("bench dir");
-        let dist_path = resolve_providers_dist(None).expect("compiled twins");
-        let result = run_bench_with_options(&BenchOptions {
-            iterations: 5,
-            require_runtimes: vec!["node".to_string()],
-            timeout: Duration::from_secs(10),
-            enforce_speed_gate: false,
-            providers_dist_path: Some(dist_path.clone()),
-        })
-        .expect("node runtime benchmark must run and pass");
+    fn runs_full_rust_benchmark_report() {
+        let result = run_bench_with_options(&BenchOptions::new(5))
+            .expect("pure-rust benchmark must succeed");
         let obj = result.as_object().expect("json object");
+        assert_eq!(obj.get("ok"), Some(&JsonValue::Bool(true)));
+        assert_eq!(obj.get("iterations"), Some(&JsonValue::usize(5)));
         let rust_obj = obj
             .get("rust")
             .and_then(JsonValue::as_object)
             .expect("rust");
         for key in HOTPATH_KEYS {
-            assert!(rust_obj.contains_key(key), "missing rust bench key {key}");
+            let entry = rust_obj
+                .get(key)
+                .and_then(JsonValue::as_object)
+                .unwrap_or_else(|| panic!("missing rust bench key {key}"));
+            assert!(entry.contains_key("total_ms"), "missing total_ms for {key}");
+            assert!(
+                entry.contains_key("ops_per_sec"),
+                "missing ops_per_sec for {key}"
+            );
+            assert!(
+                entry.contains_key("ns_per_op"),
+                "missing ns_per_op for {key}"
+            );
         }
-        let node = obj
-            .get("comparisons")
-            .and_then(JsonValue::as_object)
-            .and_then(|c| c.get("node"))
-            .and_then(JsonValue::as_object)
-            .expect("node comparison");
-        assert_eq!(node.get("available"), Some(&JsonValue::Bool(true)));
-        assert_eq!(node.get("status").and_then(JsonValue::as_str), Some("ok"));
-        assert!(node.contains_key("startup_ms"));
-        assert!(node.contains_key("module_load_ms"));
-        assert!(node.contains_key("per_path_speedup"));
+        assert!(rust_obj.contains_key("total_ms"));
+    }
 
+    #[test]
+    fn reports_missing_subprocess_command() {
+        let sanitized = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let outcome = run_command_with_timeout(
+            "af-nonexistent-runtime-xyz-123",
+            &["--version"],
+            &sanitized,
+            Duration::from_secs(2),
+        );
+        assert!(matches!(outcome, CommandOutcome::Missing));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforces_subprocess_timeout() {
         let sanitized = env::collect_sanitized_os_env();
-        let rust_timings = BTreeMap::from([("sha256", bench_sha256(5))]);
-        let timed_out = run_js_runtime_bench(
-            "node",
-            &JsBenchContext {
-                dist_path: &dist_path,
-                iterations: 5,
-                rust_timings: &rust_timings,
-                rust_total_ms: 1.0,
-                rust_sha256_cli_ms: None,
-                bench_dir: &bench_dir,
-                sanitized_env: &sanitized,
-                timeout: Duration::from_millis(1),
-            },
+        let outcome = run_command_with_timeout(
+            "sh",
+            &["-c", "sleep 2"],
+            &sanitized,
+            Duration::from_millis(20),
         );
-        assert!(!timed_out.available);
-        let to_obj = timed_out.report.as_object().expect("object");
-        assert_eq!(
-            to_obj.get("status").and_then(JsonValue::as_str),
-            Some("timed_out")
-        );
-        assert_eq!(to_obj.get("timed_out"), Some(&JsonValue::Bool(true)));
+        assert!(matches!(outcome, CommandOutcome::TimedOut));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn fails_when_providers_dist_is_missing() {
-        let missing = std::env::temp_dir().join("nonexistent-providers-dist-index.js");
-        let err = run_bench_with_options(&BenchOptions {
-            iterations: 5,
-            require_runtimes: Vec::new(),
-            timeout: Duration::from_secs(2),
-            enforce_speed_gate: false,
-            providers_dist_path: Some(missing),
-        })
-        .expect_err("missing dist must fail");
-        assert_eq!(err.code, "providers_dist_missing");
-    }
-
-    #[test]
-    fn sanitizes_child_env_passed_to_node_subprocess() {
+    fn sanitizes_child_env_passed_to_subprocess() {
         let mut raw_env = env::collect_os_env();
         raw_env.insert("OPENAI_API_KEY".to_string(), "sk-leak".to_string());
         raw_env.insert("CODEDEN_HOME".to_string(), "/tmp/cd".to_string());
@@ -1211,23 +663,20 @@ mod tests {
         let sanitized = env::sanitize_map(&raw_env, &BTreeSet::new(), &BTreeSet::new());
 
         let outcome = run_command_with_timeout(
-            "node",
+            "sh",
             &[
-                "-e",
-                "process.stdout.write(JSON.stringify({k:process.env.OPENAI_API_KEY||null,c:process.env.CODEDEN_HOME||null,l:process.env.LD_PRELOAD||null,p:Boolean(process.env.PATH)}))",
+                "-c",
+                r#"printf '%s|%s|%s|%s' "${OPENAI_API_KEY:-}" "${CODEDEN_HOME:-}" "${LD_PRELOAD:-}" "${PATH:+1}""#,
             ],
             &sanitized,
             Duration::from_secs(5),
         );
         match outcome {
-            CommandOutcome::Completed { status, stdout, .. } => {
+            CommandOutcome::Completed { status, stdout } => {
                 assert!(status.success());
-                assert_eq!(
-                    String::from_utf8_lossy(&stdout),
-                    r#"{"k":null,"c":null,"l":null,"p":true}"#
-                );
+                assert_eq!(String::from_utf8_lossy(&stdout), "|||1");
             }
-            _ => panic!("expected node subprocess to complete cleanly"),
+            _ => panic!("expected subprocess to complete cleanly"),
         }
     }
 
@@ -1235,46 +684,6 @@ mod tests {
     fn rejects_zero_iterations() {
         let err = run_bench(0).expect_err("zero iterations must fail");
         assert_eq!(err.code, "invalid_args");
-    }
-
-    #[test]
-    fn enforces_non_zero_gate_on_regression() {
-        let defaults = BenchOptions::new(100);
-        assert_eq!(
-            defaults.require_runtimes,
-            vec!["node".to_string(), "bun".to_string()]
-        );
-
-        let rust_timings = BTreeMap::from([(
-            "sanitize_env",
-            Timing {
-                total_ms: 5.0,
-                ops_per_sec: 1000.0,
-                ns_per_op: 5000.0,
-            },
-        )]);
-        let outcomes = BTreeMap::from([(
-            "node".to_string(),
-            RuntimeBenchOutcome {
-                report: JsonValue::Null,
-                available: true,
-                total_ms: Some(10.0),
-                startup_ms: Some(20.0),
-                sha256_cli_wall_ms: Some(2.0),
-                in_process_ms: BTreeMap::from([("sanitize_env".to_string(), 2.0)]),
-            },
-        )]);
-        let err = check_speed_gate(&rust_timings, 5.0, Some(2.0), Some(3.0), &outcomes, true)
-            .expect_err("speed gate must fail when rust hotpath or sha256 cli is slower");
-        assert_eq!(err.code, "bench_regression");
-        let list = check_speed_gate(&rust_timings, 5.0, Some(2.0), Some(3.0), &outcomes, false)
-            .expect("report mode ok");
-        assert_eq!(list.len(), 2);
-        assert!(
-            list.iter()
-                .any(|s| s.starts_with("node.sha256_cli_wall_ms:"))
-        );
-        assert!(list.iter().any(|s| s.starts_with("node.sanitize_env:")));
     }
 
     #[test]

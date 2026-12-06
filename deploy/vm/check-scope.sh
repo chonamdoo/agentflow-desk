@@ -86,7 +86,6 @@ check_unit_cgroup() {
   echo "OK: $unit (pid $pid) cgroup=$cg"
 }
 
-check_unit_cgroup afdesk-runner.service
 check_unit_cgroup afdesk-server.service
 
 TMP_REPO=$(mktemp -d "$AFDESK_HOME/.check-scope-XXXXXX")
@@ -137,15 +136,13 @@ esac
 echo "OK: fake worker (pid $WORKER_PID) cgroup=$WORKER_CG"
 
 if [ "$NO_DISRUPT" -eq 0 ]; then
-  RUNNER_PID_BEFORE=$(as_afdesk_user systemctl --user show -p MainPID --value afdesk-runner.service)
   SERVER_STOPPED=1
   as_afdesk_user systemctl --user stop afdesk-server.service
   sleep 1
-  kill -0 "$RUNNER_PID_BEFORE" 2>/dev/null || fail "afdesk-runner (pid $RUNNER_PID_BEFORE) died when afdesk-server stopped"
   kill -0 "$WORKER_PID" 2>/dev/null || fail "fake worker (pid $WORKER_PID) died when afdesk-server stopped"
   as_afdesk_user systemctl --user start afdesk-server.service
   SERVER_STOPPED=0
-  echo "OK: runner (pid $RUNNER_PID_BEFORE) and fake worker (pid $WORKER_PID) survived afdesk-server stop"
+  echo "OK: fake worker (pid $WORKER_PID) survived afdesk-server stop"
 fi
 
 kill "$SUP_PID" 2>/dev/null || true

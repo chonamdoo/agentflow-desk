@@ -39,7 +39,7 @@ as_afdesk_user() {
   sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="$RUNTIME_DIR" "$@"
 }
 
-for unit in afdesk-server.service afdesk-runner.service afdesk-reconcile-all.service; do
+for unit in afdesk-server.service afdesk-reconcile-all.service; do
   if grep -Eq 'AGENT_FLOW_STATE_ROOT|XDG_STATE_HOME' "/etc/systemd/user/$unit"; then
     fail "$unit must not set AGENT_FLOW_STATE_ROOT or XDG_STATE_HOME (§4.1)"
   fi

@@ -5,23 +5,39 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PRODUCT="$ROOT/experiments/desk-gpui"
 LOCK="$PRODUCT/Cargo.lock"
 TARGET=${CARGO_TARGET_DIR:-"$PRODUCT/target/gallery"}
+if [ -n "${GALLERY_CACHE_DIR:-}" ]; then
+  CACHE_ROOT="$GALLERY_CACHE_DIR"
+elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  CACHE_ROOT="$CARGO_TARGET_DIR/gallery-cache"
+else
+  CACHE_ROOT="$PRODUCT/target/gallery-cache"
+fi
 COPY="$TARGET/gallery-copy"
+BASE_COPY="$TARGET/gallery-base-copy"
 PATCHED_DIR="$TARGET/gpui-observe"
+BASE_PATCHED_DIR="$TARGET/base-patch/gpui-observe"
+BASE_STAGE="$TARGET/gallery-base-stage"
 BUILD_DIR="$TARGET/observe-target"
+BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
+BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
+CACHE_SCHEMA_SALT="tree-v1"
+CACHE_TMP=""
 
 usage() {
-  echo "usage: sh tools/gallery-gate.sh [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]" >&2
+  echo "usage: sh tools/gallery-gate.sh [--base <ref>] [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]" >&2
   exit 2
 }
 
+BASE_REF=""
 ONLY='*'
 VIEWPORT=""
 THEME=""
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
   case "$1" in
+    --base) BASE_REF=$2 ;;
     --only) ONLY=$2 ;;
     --viewport) VIEWPORT=$2 ;;
     --theme) THEME=$2 ;;
@@ -42,6 +58,64 @@ if [ -n "$VIEWPORT" ] && ! printf '%s\n' "$VIEWPORT" | grep -Eqx '[0-9]+(\.[0-9]
   exit 2
 fi
 
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "gallery-gate: unavailable (needs macOS with a window session)" >&2
+  exit 3
+fi
+
+HEAD_SHA=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+if [ -z "$HEAD_SHA" ]; then
+  echo "gallery-gate: FAIL repository HEAD could not be resolved" >&2
+  exit 1
+fi
+if [ -n "$BASE_REF" ]; then
+  if ! git -C "$ROOT" rev-parse --verify "${BASE_REF}^{commit}" >/dev/null 2>&1; then
+    echo "gallery-gate: FAIL invalid --base ref '$BASE_REF'" >&2
+    exit 2
+  fi
+  BASE_SHA=$(git -C "$ROOT" merge-base "$BASE_REF" HEAD 2>/dev/null || true)
+else
+  if git -C "$ROOT" rev-parse --verify "origin/main^{commit}" >/dev/null 2>&1; then
+    BASE_REF="origin/main"
+  elif git -C "$ROOT" rev-parse --verify "main^{commit}" >/dev/null 2>&1; then
+    BASE_REF="main"
+  else
+    BASE_REF="HEAD"
+  fi
+  BASE_SHA=$(git -C "$ROOT" merge-base "$BASE_REF" HEAD 2>/dev/null || true)
+fi
+if [ -z "$BASE_SHA" ]; then
+  echo "gallery-gate: FAIL could not compute merge-base for '$BASE_REF'" >&2
+  exit 1
+fi
+BASE_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:experiments/desk-gpui" 2>/dev/null || true)
+if [ -z "$BASE_TREE_HASH" ]; then
+  echo "gallery-gate: FAIL baseline commit $BASE_SHA has no experiments/desk-gpui tree" >&2
+  exit 1
+fi
+BASE_PATCH_BLOB=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:tools/gallery/gpui-observe.patch" 2>/dev/null || true)
+if [ -z "$BASE_PATCH_BLOB" ]; then
+  echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/gpui-observe.patch" >&2
+  exit 1
+fi
+BASE_APPLY_BLOB=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:tools/gallery/apply-gpui-observe.sh" 2>/dev/null || true)
+if [ -z "$BASE_APPLY_BLOB" ]; then
+  echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/apply-gpui-observe.sh" >&2
+  exit 1
+fi
+
+HEAD_DIRTY=0
+if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+  HEAD_DIRTY=1
+fi
+BASE_EQUALS_WORKTREE=0
+if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
+  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+  BASE_EQUALS_WORKTREE=1
+fi
+
+SHEET_DIR="$TARGET/$HEAD_SHA/sheet"
+
 set -- --gallery check --only "$ONLY"
 if [ -n "$VIEWPORT" ]; then
   set -- "$@" --viewport "$VIEWPORT"
@@ -50,14 +124,44 @@ if [ -n "$THEME" ]; then
   set -- "$@" --theme "$THEME"
 fi
 
-if [ "$(uname -s)" != "Darwin" ]; then
-  echo "gallery-gate: unavailable (needs macOS with a window session)" >&2
-  exit 3
-fi
+mkdir -p "$OUT" "$CACHE_ROOT"
+cleanup_tmp() {
+  if [ -n "${CACHE_TMP:-}" ]; then
+    rm -f "$CACHE_TMP"
+  fi
+  if [ -n "${BASE_STAGE:-}" ]; then
+    rm -rf "$BASE_STAGE"
+  fi
+  if [ -n "${OUT:-}" ]; then
+    rm -f "$OUT/base.tar"
+  fi
+}
+trap cleanup_tmp EXIT
+trap 'trap - EXIT; cleanup_tmp; exit 130' INT
+trap 'trap - EXIT; cleanup_tmp; exit 143' TERM
+trap 'trap - EXIT; cleanup_tmp; exit 129' HUP
+lock_sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+gpui_version_of() { awk '/^name = "gpui"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$1"; }
+check_copy_lock_gpui_only() {
+  _orig_lock=$1
+  _copy_lock=$2
+  _diff_file=$3
+  diff "$_orig_lock" "$_copy_lock" > "$_diff_file"
+  _hunk=$(sed -n 's/^\([0-9][0-9]*\),\([0-9][0-9]*\)d[0-9][0-9]*$/\1 \2/p' "$_diff_file")
+  _first=${_hunk%% *}
+  if [ "$(grep -c '^[0-9]' "$_diff_file")" -ne 1 ] \
+    || [ "$(grep -c '^[<>]' "$_diff_file")" -ne 2 ] \
+    || [ "$(grep -c '^< source = "registry+' "$_diff_file")" -ne 1 ] \
+    || [ "$(grep -c '^< checksum = ' "$_diff_file")" -ne 1 ] \
+    || [ -z "$_hunk" ] \
+    || [ "$(awk -v first="${_first:-0}" '/^name = / { name = $0; version = "" } /^version = / { version = $0 } NR == first { print name "|" version; exit }' "$_orig_lock")" != 'name = "gpui"|version = "0.2.2"' ]; then
+    return 1
+  fi
+  return 0
+}
 
-mkdir -p "$OUT"
-lock_sha() { shasum -a 256 "$LOCK" | cut -d' ' -f1; }
-LOCK_BEFORE=$(lock_sha)
+LOCK_BEFORE=$(lock_sha "$LOCK")
+GPUI_VER=$(gpui_version_of "$LOCK")
 
 BUILD_START=$(date +%s)
 if ! PATCHED=$(sh "$ROOT/tools/gallery/apply-gpui-observe.sh" "$PATCHED_DIR" 2> "$OUT/apply.log"); then
@@ -66,7 +170,7 @@ if ! PATCHED=$(sh "$ROOT/tools/gallery/apply-gpui-observe.sh" "$PATCHED_DIR" 2> 
   exit 1
 fi
 mkdir -p "$COPY"
-if ! rsync -a --delete --exclude 'target/' "$PRODUCT/" "$COPY/" > "$OUT/copy.log" 2>&1; then
+if ! rsync -rlpc --delete --exclude 'target/' "$PRODUCT/" "$COPY/" > "$OUT/copy.log" 2>&1; then
   cat "$OUT/copy.log" >&2
   echo "gallery-gate: FAIL could not copy $PRODUCT to $COPY" >&2
   exit 1
@@ -79,14 +183,8 @@ if ! cargo build --manifest-path "$COPY/Cargo.toml" -p desk-gpui --features gall
 fi
 BUILD_S=$(($(date +%s) - BUILD_START))
 
-diff "$LOCK" "$COPY/Cargo.lock" > "$OUT/copy-lock.diff"
 COPY_LOCK_RC=0
-LOCK_HUNK=$(sed -n 's/^\([0-9][0-9]*\),\([0-9][0-9]*\)d[0-9][0-9]*$/\1 \2/p' "$OUT/copy-lock.diff")
-LOCK_FIRST=${LOCK_HUNK%% *}
-if [ "$(grep -c '^[0-9]' "$OUT/copy-lock.diff")" -ne 1 ] || [ "$(grep -c '^[<>]' "$OUT/copy-lock.diff")" -ne 2 ] \
-  || [ "$(grep -c '^< source = "registry+' "$OUT/copy-lock.diff")" -ne 1 ] \
-  || [ "$(grep -c '^< checksum = ' "$OUT/copy-lock.diff")" -ne 1 ] || [ -z "$LOCK_HUNK" ] \
-  || [ "$(awk -v first="${LOCK_FIRST:-0}" '/^name = / { name = $0; version = "" } /^version = / { version = $0 } NR == first { print name "|" version; exit }' "$LOCK")" != 'name = "gpui"|version = "0.2.2"' ]; then
+if ! check_copy_lock_gpui_only "$LOCK" "$COPY/Cargo.lock" "$OUT/copy-lock.diff"; then
   echo "gallery-gate: FAIL the patched copy's Cargo.lock differs beyond the gpui 0.2.2 source and checksum lines (see $OUT/copy-lock.diff)" >&2
   COPY_LOCK_RC=1
 fi
@@ -97,20 +195,14 @@ STATIC_RC=$?
 "$BIN" --gallery selftest > "$OUT/selftest.log" 2>&1
 SELFTEST_RC=$?
 
-rm -f "$OUT/tree-1.json" "$OUT/tree-2.json" "$OUT/check.log" "$OUT/check-2.log"
+rm -f "$OUT/tree-1.json" "$OUT/tree-2.json" "$OUT/check.log" "$OUT/check-2.log" "$OUT/diff.log" \
+  "$SHEET_DIR/sheet.json" "$SHEET_DIR/index.html"
 RUN_START=$(date +%s)
 "$BIN" "$@" --json "$OUT/tree-1.json" > "$OUT/check.log" 2>&1
 CHECK_RC=$?
 RUN_S=$(($(date +%s) - RUN_START))
 "$BIN" "$@" --json "$OUT/tree-2.json" > "$OUT/check-2.log" 2>&1
 CHECK2_RC=$?
-
-LOCK_AFTER=$(lock_sha)
-LOCK_RC=0
-if [ "$LOCK_BEFORE" != "$LOCK_AFTER" ]; then
-  echo "gallery-gate: FAIL product Cargo.lock changed during the gate" >&2
-  LOCK_RC=1
-fi
 
 tree_sha() { [ -s "$1" ] && shasum -a 256 "$1" | cut -d' ' -f1 || echo none; }
 SHA1=$(tree_sha "$OUT/tree-1.json")
@@ -121,15 +213,13 @@ if [ "$SHA1" = none ] || [ "$SHA1" != "$SHA2" ]; then
   SAME_RC=1
 fi
 
-cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" "$OUT/check-2.log" | grep '^FAIL ' | head -n 40 >&2
-cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" | grep '^gallery '
 ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check.log")
 ITEMS2=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check-2.log")
-echo "gallery-gate: tree sha256 run1=$SHA1 run2=$SHA2 bytes=$(wc -c < "$OUT/tree-1.json" 2> /dev/null | tr -d ' ')"
-echo "gallery-gate: only='$ONLY' items=${ITEMS:-0} build_s=$BUILD_S run_s=$RUN_S static_rc=$STATIC_RC selftest_rc=$SELFTEST_RC check_rc=$CHECK_RC/$CHECK2_RC lock_unchanged=$([ "$LOCK_RC" -eq 0 ] && echo yes || echo no) copy_lock_gpui_only=$([ "$COPY_LOCK_RC" -eq 0 ] && echo yes || echo no) macOS=$(sw_vers -productVersion)"
-echo "logs: $OUT"
+SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/check.log")
+MACOS_VER=$(sw_vers -productVersion)
 
 if [ "$CHECK_RC" -eq 2 ]; then
+  cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" | grep '^gallery '
   sed -n '1,2p' "$OUT/check.log" >&2
   echo "gallery-gate: FAIL invalid gallery arguments" >&2
   exit 2
@@ -138,9 +228,179 @@ if [ "$CHECK_RC" -eq 3 ] || [ "$CHECK2_RC" -eq 3 ] || [ "$SELFTEST_RC" -eq 3 ] \
   || { [ -z "$ITEMS" ] && ! grep -q '^FAIL ' "$OUT/check.log"; } \
   || { [ -z "$ITEMS2" ] && ! grep -q '^FAIL ' "$OUT/check-2.log"; } \
   || ! grep -q '^gallery selftest: ' "$OUT/selftest.log"; then
+  cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" "$OUT/check-2.log" | grep '^FAIL ' | head -n 40 >&2
+  cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" | grep '^gallery '
+  echo "gallery-gate: tree sha256 run1=$SHA1 run2=$SHA2 bytes=$(wc -c < "$OUT/tree-1.json" 2> /dev/null | tr -d ' ')"
   echo "gallery-gate: unavailable (a gallery run ended without a result line, check_rc=$CHECK_RC/$CHECK2_RC selftest_rc=$SELFTEST_RC). Not run is not pass." >&2
   exit 3
 fi
+
+BASE_RC=0
+DIFF_RC=0
+CACHE_STATUS="skip"
+VERDICT="fail"
+SHEET_DIGEST="none"
+BASE_TREE_JSON=""
+
+if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEMS:-0}" ]; then
+  if [ -z "$SCALE" ]; then
+    echo "gallery-gate: FAIL head check did not report display scale" >&2
+    BASE_RC=1
+  else
+    SAFE_MACOS=$(printf '%s' "$MACOS_VER" | tr -cs 'A-Za-z0-9._-' '_')
+    SAFE_SCALE=$(printf '%s' "$SCALE" | tr -cs 'A-Za-z0-9._-' '_')
+    CACHE_KEY="${CACHE_SCHEMA_SALT}-${BASE_TREE_HASH}-macos-${SAFE_MACOS}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}-apply-${BASE_APPLY_BLOB}"
+    CACHE_FILE="$CACHE_ROOT/${CACHE_KEY}.json"
+    CACHE_TMP="$CACHE_ROOT/${CACHE_KEY}.tmp.$$"
+
+    if [ -s "$CACHE_FILE" ]; then
+      CACHE_STATUS="hit"
+      BASE_TREE_JSON="$CACHE_FILE"
+    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$ONLY" = '*' ] && [ -z "$VIEWPORT" ] && [ -z "$THEME" ] && [ "$CHECK_RC" -eq 0 ]; then
+      if cp "$OUT/tree-1.json" "$CACHE_TMP" && mv "$CACHE_TMP" "$CACHE_FILE"; then
+        CACHE_STATUS="seeded"
+        BASE_TREE_JSON="$CACHE_FILE"
+      else
+        rm -f "$CACHE_TMP"
+        echo "gallery-gate: FAIL could not write baseline cache $CACHE_FILE" >&2
+        BASE_RC=1
+      fi
+    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$CHECK_RC" -eq 0 ]; then
+      CACHE_STATUS="miss"
+      rm -f "$CACHE_TMP" "$OUT/base-check.log"
+      "$BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
+      BASE_CHECK_RC=$?
+      BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log")
+      BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log")
+      if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
+        BASE_TREE_JSON="$CACHE_FILE"
+      else
+        rm -f "$CACHE_TMP"
+        echo "gallery-gate: FAIL baseline full render failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none})" >&2
+        BASE_RC=1
+      fi
+    else
+      CACHE_STATUS="miss"
+      rm -rf "$BASE_STAGE" "$CACHE_TMP" "$OUT/base.tar" "$OUT/base-archive.log" "$OUT/base-build.log" "$OUT/base-check.log"
+      mkdir -p "$BASE_STAGE" "$BASE_COPY"
+      if ! git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui > "$OUT/base.tar" 2> "$OUT/base-archive.log" \
+        || ! tar -xmf "$OUT/base.tar" -C "$BASE_STAGE" 2>> "$OUT/base-archive.log" \
+        || ! rsync -rlpc --delete --exclude 'target/' "$BASE_STAGE/experiments/desk-gpui/" "$BASE_COPY/" >> "$OUT/base-archive.log" 2>&1; then
+        cat "$OUT/base-archive.log" >&2
+        echo "gallery-gate: FAIL could not extract baseline commit $BASE_SHA" >&2
+        BASE_RC=1
+      fi
+      rm -f "$OUT/base.tar"
+      rm -rf "$BASE_STAGE"
+
+      if [ "$BASE_RC" -eq 0 ]; then
+        cp "$BASE_COPY/Cargo.lock" "$OUT/base-Cargo.lock.orig"
+        if ! git -C "$ROOT" show "${BASE_SHA}:tools/gallery/gpui-observe.patch" > "$OUT/base-gpui-observe.patch" 2> "$OUT/base-apply.log"; then
+          cat "$OUT/base-apply.log" >&2
+          echo "gallery-gate: FAIL could not read baseline gpui observe patch at $BASE_SHA" >&2
+          BASE_RC=1
+        fi
+      fi
+      if [ "$BASE_RC" -eq 0 ]; then
+        BASE_GPUI_VER=$(gpui_version_of "$OUT/base-Cargo.lock.orig")
+        if [ "$(lock_sha "$OUT/base-gpui-observe.patch")" = "$(lock_sha "$ROOT/tools/gallery/gpui-observe.patch")" ] \
+          && [ "$BASE_GPUI_VER" = "$GPUI_VER" ]; then
+          BASE_PATCHED="$PATCHED"
+        elif ! BASE_PATCHED=$(GPUI_OBSERVE_PATCH="$OUT/base-gpui-observe.patch" GPUI_OBSERVE_LOCK="$OUT/base-Cargo.lock.orig" sh "$ROOT/tools/gallery/apply-gpui-observe.sh" "$BASE_PATCHED_DIR" 2> "$OUT/base-apply.log"); then
+          cat "$OUT/base-apply.log" >&2
+          echo "gallery-gate: FAIL baseline gpui observe patch did not apply" >&2
+          BASE_RC=1
+        fi
+      fi
+      if [ "$BASE_RC" -eq 0 ]; then
+        if ! cargo build --manifest-path "$BASE_COPY/Cargo.toml" -p desk-gpui --features gallery-observe \
+          --config "patch.crates-io.gpui.path=\"$BASE_PATCHED\"" --target-dir "$BASE_BUILD_DIR" > "$OUT/base-build.log" 2>&1; then
+          tail -n 20 "$OUT/base-build.log" >&2
+          echo "gallery-gate: FAIL baseline gallery build at $BASE_SHA (see $OUT/base-build.log)" >&2
+          BASE_RC=1
+        fi
+      fi
+      if [ "$BASE_RC" -eq 0 ]; then
+        if ! check_copy_lock_gpui_only "$OUT/base-Cargo.lock.orig" "$BASE_COPY/Cargo.lock" "$OUT/base-copy-lock.diff"; then
+          echo "gallery-gate: FAIL baseline copy Cargo.lock differs beyond gpui 0.2.2 source/checksum" >&2
+          BASE_RC=1
+        fi
+      fi
+      if [ "$BASE_RC" -eq 0 ]; then
+        "$BASE_BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
+        BASE_CHECK_RC=$?
+        BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log")
+        BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log")
+        if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
+          BASE_TREE_JSON="$CACHE_FILE"
+        else
+          rm -f "$CACHE_TMP"
+          echo "gallery-gate: FAIL baseline render at $BASE_SHA failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none}, see $OUT/base-check.log)" >&2
+          BASE_RC=1
+        fi
+      fi
+    fi
+  fi
+fi
+
+LOCK_AFTER=$(lock_sha "$LOCK")
+LOCK_RC=0
+if [ "$LOCK_BEFORE" != "$LOCK_AFTER" ]; then
+  echo "gallery-gate: FAIL product Cargo.lock changed during the gate" >&2
+  LOCK_RC=1
+fi
+
+if [ "$BASE_RC" -eq 0 ] && [ -n "$BASE_TREE_JSON" ] && [ -s "$OUT/tree-1.json" ]; then
+  HARD_FAILURES=0
+  [ "$STATIC_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
+  [ "$SELFTEST_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
+  [ "$CHECK_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
+  [ "$CHECK2_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
+  [ "$COPY_LOCK_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
+  [ "$LOCK_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
+
+  set -- --gallery diff \
+    --base-tree "$BASE_TREE_JSON" \
+    --head-tree "$OUT/tree-1.json" \
+    --base-sha "$BASE_SHA" \
+    --head-sha "$HEAD_SHA" \
+    --macos "$MACOS_VER" \
+    --scale "$SCALE" \
+    --gpui "${GPUI_VER:-unknown}" \
+    --sheet-dir "$SHEET_DIR" \
+    --hard-failures "$HARD_FAILURES" \
+    --only "$ONLY"
+  if [ -n "$VIEWPORT" ]; then
+    set -- "$@" --viewport "$VIEWPORT"
+  fi
+  if [ -n "$THEME" ]; then
+    set -- "$@" --theme "$THEME"
+  fi
+  if [ "$HEAD_DIRTY" -eq 1 ]; then
+    set -- "$@" --head-dirty
+  fi
+
+  "$BIN" "$@" > "$OUT/diff.log" 2>&1
+  DIFF_RC=$?
+  VERDICT=$(sed -n 's/^gallery diff: verdict=\([^ ]*\).*/\1/p' "$OUT/diff.log")
+  SHEET_DIGEST=$(sed -n 's/^gallery diff: .* sheet_digest=\([^ ]*\).*/\1/p' "$OUT/diff.log")
+  if [ -z "$VERDICT" ] || [ -z "$SHEET_DIGEST" ] || [ ! -s "$SHEET_DIR/sheet.json" ] || [ ! -s "$SHEET_DIR/index.html" ]; then
+    echo "gallery-gate: FAIL coordinate diff did not emit verdict and sheet outputs (see $OUT/diff.log)" >&2
+    DIFF_RC=1
+    VERDICT="fail"
+    SHEET_DIGEST="none"
+  fi
+else
+  DIFF_RC=1
+fi
+
+cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" "$OUT/check-2.log" "$OUT/diff.log" 2>/dev/null | grep '^FAIL ' | head -n 40 >&2
+cat "$OUT/static.log" "$OUT/selftest.log" "$OUT/check.log" "$OUT/diff.log" 2>/dev/null | grep '^gallery '
+echo "gallery-gate: tree sha256 run1=$SHA1 run2=$SHA2 bytes=$(wc -c < "$OUT/tree-1.json" 2> /dev/null | tr -d ' ')"
+echo "gallery-gate: only='$ONLY' items=${ITEMS:-0} build_s=$BUILD_S run_s=$RUN_S static_rc=$STATIC_RC selftest_rc=$SELFTEST_RC check_rc=$CHECK_RC/$CHECK2_RC base_rc=$BASE_RC diff_rc=$DIFF_RC base=$BASE_SHA cache=$CACHE_STATUS verdict=$VERDICT sheet_digest=$SHEET_DIGEST lock_unchanged=$([ "$LOCK_RC" -eq 0 ] && echo yes || echo no) copy_lock_gpui_only=$([ "$COPY_LOCK_RC" -eq 0 ] && echo yes || echo no) macOS=$MACOS_VER"
+echo "logs: $OUT"
+
 [ "$STATIC_RC" -eq 0 ] && [ "$SELFTEST_RC" -eq 0 ] && [ "$CHECK_RC" -eq 0 ] && [ "$CHECK2_RC" -eq 0 ] \
-  && [ "$LOCK_RC" -eq 0 ] && [ "$COPY_LOCK_RC" -eq 0 ] && [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] \
-  && [ "${ITEMS2:-0}" = "${ITEMS:-0}" ]
+  && [ "$LOCK_RC" -eq 0 ] && [ "$COPY_LOCK_RC" -eq 0 ] && [ "$SAME_RC" -eq 0 ] \
+  && [ "$BASE_RC" -eq 0 ] && [ "$DIFF_RC" -eq 0 ] \
+  && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEMS:-0}" ]

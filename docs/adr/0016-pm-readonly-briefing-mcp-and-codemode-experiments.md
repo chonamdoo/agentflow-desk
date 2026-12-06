@@ -1,15 +1,15 @@
 ---
 status: accepted
 date: 2026-12-03
-revised: 2026-12-03 (ADR-0002 삭제 전제(Unship) 경계·트리거, MCP readOnly annotations 요건 및 라이브 CLI 실측 결과 반영)
-scope: agentflow-desk (server-rs/crates/af-desk-db, server-rs/crates/af-desk-server, experiments/pi-codemode-harness, experiments/code-mode-bench)
+revised: 2026-12-06 (Lane 2 실험 하네스 Unship 완료 — 삭제 전 기준 커밋 8c3af9916 고정; 2026-12-03 ADR-0002 삭제 전제(Unship) 경계·트리거, MCP readOnly annotations 요건 및 라이브 CLI 실측 결과 반영)
+scope: agentflow-desk (server-rs/crates/af-desk-db, server-rs/crates/af-desk-server; experiments/pi-codemode-harness·experiments/code-mode-bench는 8c3af9916 이후 삭제)
 issue: chonamdoo/agentflow-desk#211
 related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 ---
 
 # ADR-0016: PM 봇 공통 읽기 전용 브리핑 MCP(`afdesk_ro`)와 Codex·Pi Code Mode 실험 경계
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `qa.read` 판정 `server-rs/crates/af-desk-db/src/skill_release.rs:75`(`is_host_only_capability`)와 `afdesk_ro` 서버 `server-rs/crates/af-desk-server/src/readonly_brief_mcp.rs:39`다. `project-discovery.ts:146-171`이 하던 일의 Rust 대응은 [미확인]. 인용한 마이그레이션은 #219 뒤 `server-rs/crates/af-desk-db/migrations/20261126121645_af_delegation_approvals_run_step/`에 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `qa.read` 판정 `server-rs/crates/af-desk-db/src/skill_release.rs:75`(`is_host_only_capability`)와 `afdesk_ro` 서버 `server-rs/crates/af-desk-server/src/readonly_brief_mcp.rs:39`다. `project-discovery.ts:146-171`이 하던 일의 Rust 대응은 [미확인]. 인용한 마이그레이션은 #219 뒤 `server-rs/crates/af-desk-db/migrations/20261126121645_af_delegation_approvals_run_step/`에 있다. `8c3af9916`(`8c3af991612f0c4ffb5c0e991a74e856040d4421`) 이후 `experiments/pi-codemode-harness/`·`experiments/code-mode-bench/`는 §2.4 Unship 절차에 따라 삭제했고, 계약 골든 픽스처 `afdesk-ro-contract.json`은 `server-rs/crates/af-desk-server/tests/fixtures/afdesk-ro-contract.json`으로 이관해 `shared_contract_snapshot_matches_live_rust_tools_and_output_schemas` 회귀 시험을 유지한다. 아래 본문의 삭제된 경로는 결정 당시 근거로 둔다.
 
 **결정 한 줄:** PM 봇의 프로젝트 브리핑(QA·미완료 작업·AF Core 실행 상태)은 기존 `/mcp`가 아니라 **턴 수명 로컬 루프백 읽기 전용 MCP 서버(`afdesk_ro`)**로 통합 제공한다. 프로바이더 연결·권한·데이터 원천·완료 증거는 **`1A / 2B / 3B / 4A`** 조합으로 고정한다. Code Mode는 기본 기능으로 넣지 않고 P1(Codex 네이티브 `--enable code_mode` 실험)과 P2(격리된 Pi RPC·QuickJS-WASI 하네스)에서 정확도·권한 통과 후 토큰·왕복·지연 이득을 실측해 선택 채택한다. 본 ADR의 모든 실험 하네스·옵트인 플래그·전송 브리지는 [`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md)(삭제 가능한 하네스·Ship & Unship 적합성·Class A/B 경계)의 삭제 전제(Unship) 원칙을 따른다.
 
@@ -79,14 +79,14 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 
 | 구성 요소 | `ADR-0002` 계층 구분 | 삭제·교체 경계 | Unship 트리거 (삭제·철회 조건) |
 | --- | --- | --- | --- |
-| `experiments/pi-codemode-harness/` · `experiments/code-mode-bench/` | Lane 2 격리 실험 하네스 | Desk 런타임·빌드·DB·UI 코어 의존성 0개(`SupportedProvider`·`Cargo.toml`·`app/` 비연결, `AFDESK_EXPERIMENT_PI=1` 외부 게이트). 단일 `rm -rf`로 제거(교차 픽스처 스냅샷 시험 1건만 동반 정리) | 4-arm 벤치마크 의사결정 확정(승격 또는 기각), 정확도·권한 회귀 또는 `brief` 대비 ROI 음수 실측, 업스트림 CLI 네이티브 Code Mode 안정화로 비교군 불필요 |
+| `experiments/pi-codemode-harness/` · `experiments/code-mode-bench/` *(Unship 완료 · 삭제 전 기준 `8c3af9916`)* | Lane 2 격리 실험 하네스 | Desk 런타임·빌드·DB·UI 코어 의존성 0개(`SupportedProvider`·`Cargo.toml`·`app/` 비연결, `AFDESK_EXPERIMENT_PI=1` 외부 게이트). 단일 `rm -rf`로 제거(`afdesk-ro-contract.json`은 `server-rs/crates/af-desk-server/tests/fixtures/`로 이관해 골든 시험 유지) | 4-arm 벤치마크 의사결정 확정(승격 또는 기각), 정확도·권한 회귀 또는 `brief` 대비 ROI 음수 실측, 업스트림 CLI 네이티브 Code Mode 안정화로 비교군 불필요 — **2026-12-06 Unship 실행(보존 커밋 `8c3af9916`)** |
 | Codex `CodexCodeModeExperiment` 옵트인 플래그 (`--enable code_mode` / `code_mode_only`) | Lane 2 옵트인 심 (기본 `None`) | `providers/mod.rs` enum·필드와 `providers/codex.rs` 인자 주입 분기 1곳에만 국소화. 기존 `--sandbox read-only`·`approval_policy="never"` 무변경으로 단일 소규모 diff로 제거 | 업스트림 `codex-cli`의 `code_mode` 기본 안정화·플래그 폐기/변경, P1 벤치마크 정확도·권한 실패 또는 ROI 음수, `under development` 변경에 따른 적합성 회귀 |
 | 선택적 Stage 2a/2b (`run_readonly_codemode`) | Class B / Lane 2 확장 도구 | `afdesk_ro` 단일 도구 심(`run_readonly_codemode`) 뒤에만 배치. 도구 등록 1종과 사이드카/크레이트만 제거하면 기존 4종 읽기 도구 무변경 유지 | 주력 프로바이더 CLI(`claude`/`codex`/`agy`)의 네이티브 MCP Code Mode 안정화, 실사용 `get_project_brief` 대비 ROI 음수 또는 유효 노출 하 연속 미사용(사람 승인 Unship), WASI 런타임 보안·자원·번들 예산 위반 |
 | P0 `afdesk_ro` 전송 브리지 vs `af-desk-db::project_brief_read` | 전송 브리지(교체 가능) / DB 읽기·`outputSchema`(Class A 코어) | `readonly_brief_mcp.rs` 루프백 HTTP 서버와 프로바이더별 `Option<ReadOnlyMcpAttachment>` 배선을 순수 읽기 쿼리(`project_brief_read.rs`)·`outputSchema`(`afdesk.project-brief/1`) 계약과 분리 | 지원 프로바이더 전체가 공통 표준 로컬 전송으로 수렴해 루프백 TCP·임시 `--mcp-config` 브리지가 불필요해진 시점, 상위 통합 읽기 전용 전송 계층으로 교체 시(코어 DB 쿼리·스키마 계약은 무변경 보존) |
 
-1. **실험 하네스 (`experiments/pi-codemode-harness/`, `experiments/code-mode-bench/`):**
+1. **실험 하네스 (`experiments/pi-codemode-harness/`, `experiments/code-mode-bench/` — 2026-12-06 Unship 완료, 삭제 전 커밋 `8c3af9916`):**
    - `ADR-0002` §2.6의 "디렉터리 구조 = 결정론적 컨텍스트"에 따라 실험 코드를 `experiments/` 아래에 물리 격리한다. `server-rs/crates/af-desk-server/src/`, `af-desk-db`, `app/`, `experiments/desk-gpui/`, `SupportedProvider` enum 어디에도 정적·런타임 의존성을 두지 않는다.
-   - 두 디렉터리는 `rm -rf experiments/pi-codemode-harness experiments/code-mode-bench` 한 번으로 Rust 서버·DB·UI를 수정하지 않고 제거할 수 있다(Pi 계약 스냅샷을 대조하는 `server-rs/crates/af-desk-server/tests/project_brief_mcp_e2e.rs`의 `shared_contract_snapshot_matches_live_rust_tools_and_output_schemas` 시험 1건만 함께 삭제).
+   - 두 디렉터리는 `rm -rf experiments/pi-codemode-harness experiments/code-mode-bench` 한 번으로 Rust 서버·DB·UI를 수정하지 않고 제거할 수 있으며, 2026-12-06 비-웹 TS/JS 제거에서 삭제했다(전체 코드 보존 커밋: `8c3af9916`). 단, `afdesk-ro-contract.json`은 Rust 도구 정의·`outputSchema` 골든 회귀 감지를 위해 `server-rs/crates/af-desk-server/tests/fixtures/afdesk-ro-contract.json`으로 이관했고, `server-rs/crates/af-desk-server/tests/project_brief_mcp_e2e.rs`의 `shared_contract_snapshot_matches_live_rust_tools_and_output_schemas` 시험은 계속 활성 상태로 유지한다.
 2. **Codex `CodexCodeModeExperiment` 옵트인 플래그:**
    - `server-rs/crates/af-desk-server/src/providers/mod.rs`의 `CodexCodeModeExperiment`(`CodeMode` / `CodeModeOnly`)와 `ReadOnlyMcpAttachment::codex_code_mode`는 기본값 `None`인 순수 옵트인 경로이며, 실제 CLI 인자 주입은 `server-rs/crates/af-desk-server/src/providers/codex.rs`의 분기 1곳에 국한된다.
    - 업스트림 `codex-cli`가 `code_mode`를 안정화해 기본 활성화하거나, 플래그 사양이 바뀌거나, P1 벤치마크 ROI가 음수이면 해당 enum·필드·분기만 단일 소규모 diff로 제거한다. 제거해도 P0 `afdesk_ro`와 기존 Codex 봇 격리 계약은 영향을 받지 않는다.

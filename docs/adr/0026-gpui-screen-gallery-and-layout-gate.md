@@ -68,7 +68,7 @@
 
 ### 2.5 게이트
 
-- 로컬 명령: `sh tools/gallery-gate.sh [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]`. 정적 층, selftest, 검사 두 번을 차례로 돌리고 항목 수, L01~L03 위반 수, 두 트리 JSON의 sha256, 빌드·실행 시간, 잠금 파일 변화 여부를 낸다.
+- 로컬 명령: `sh tools/gallery-gate.sh [--base <ref>] [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]`. 정적 층, selftest, 검사 두 번, 기준 커밋 좌표 비교와 시트 v1 생성을 차례로 돌리고 항목 수, L01~L03 위반 수, 두 트리 JSON의 sha256, 기준 캐시 적중 여부, 판정(`pass`/`needs-approval`/`fail`)과 `sheet_digest`, 빌드·실행 시간, 잠금 파일 변화 여부를 낸다.
 - macOS가 아니거나, 숨긴 창이 열리지 않거나, 검사가 결과 줄(`gallery check: items=…`) 없이 끝나면 `unavailable`로 코드 3을 낸다. macOS에서는 앱이 끝나면 프로세스가 코드 0으로 바로 끝나므로, 결과 줄이 없는 것을 게이트가 따로 본다. 실행하지 않은 것은 통과가 아니다.
 - G1 실측(2026-12-05, macOS 27.2.1, 배율 2, 디버그 빌드): 화면 5개, 항목 13개, 조합 130개를 그리는 데 약 1.1초, 프로세스 전체 약 1.2초. 설계 §0.1 M6의 목표(전체 규칙 3분)보다 짧다. 규칙이 붙는 G2 이후 다시 잰다.
 - G2 실측(같은 기계): 화면 6개, 항목 15개, 조합 150개, 노드 18,900개. 트리 수집과 L01~L03을 합쳐 그리는 데 약 1.7초, 프로세스 전체 약 1.9초. 트리 JSON은 약 6.7MB다. 사본의 첫 빌드는 62초 걸렸다.
@@ -89,11 +89,20 @@
 - G2의 `Busy`는 `thread.working-card/sending`이다. 제품 코드를 고치지 않고, 픽스처가 `build_thread_working_card_data`에 시작 시각과 그로부터 12,000ms 뒤의 `now`를 넘겨 카드 자료를 만든 뒤 `render_working_card`로 카드만 그린다. 항목의 `expect`가 `format_elapsed_ko(12_000, false)`(`12초`)를 요구하므로, `now`를 실제 시각으로 바꾸면 `fixture-expect`로 실패한다.
 - 패널 안의 `Busy`(컴포저 위 카드 배치)는 뒤의 `thread_pane.rs` 포맷 커밋과 함께 다시 올린다.
 
+### 2.7 좌표 비교, 기준 캐시, 시트 v1 (G3)
+
+- 기준 커밋 대조: 기본 기준은 `origin/main`과의 `merge-base`(`origin/main`이 없으면 `main`, 그것도 없으면 `HEAD`)이며 `--base <ref>`로 바꿀 수 있다. 기준 커밋에 `experiments/desk-gpui` 트리나 `tools/gallery/gpui-observe.patch`가 없으면 실패한다.
+- 캐시: 기준 커밋의 전체(`--only '*'`) 트리 JSON은 스키마 식별자, `experiments/desk-gpui` 트리 해시, macOS 판, 배율, `gpui-observe.patch`와 `apply-gpui-observe.sh` 블롭 해시를 묶은 키로 `experiments/desk-gpui/target/gallery-cache/`(또는 `$CARGO_TARGET_DIR/gallery-cache/`)에 둔다. 캐시가 비면 기준 커밋을 `git archive`로 임시 디렉터리에 풀어 빌드·실행한 뒤 원자적으로 저장하며 제품 작업 트리와 `Cargo.lock`을 건드리지 않는다. 작업 트리에 미커밋 변경이 있으면 기준과 같은 커밋이라도 작업 트리의 결과를 기준 캐시로 재사용하지 않고 깨끗한 기준 커밋을 꺼내 비교한다.
+- 좌표 비교(`src/gallery/coords.rs`, `--gallery diff`): 노드는 정규화한 `id` 경로(gpui 실행 순번 `view-<숫자>`는 `view`로 통일), 소스 위치, 노드 종류, 형제 순번 경로로 짝짓는다. 정확한 `파일:줄:열` 일치를 먼저 짝짓고, 줄 번호만 밀린 나머지 노드는 같은 파일 경로 기준으로 다시 짝지어 좌표 변화가 없는 리팩터링·치환이 오탐으로 잡히지 않게 한다. 짝지은 노드의 네 변(`left`, `top`, `right`, `bottom`) 중 어느 하나라도 0.5px 넘게 움직이거나 노드가 생기거나 사라지면 그 항목과 화면을 `"바뀜"`으로 표시한다.
+- 묶기: 같은 `<screen>/<state>` 항목의 여러 창 크기·테마에서 바뀐 노드 집합이 같으면 한 묶음으로 접는다(예: `"10장에서 같은 변화"`).
+- 시트 v1(`src/gallery/sheet.rs`): `experiments/desk-gpui/target/gallery/<head-sha>/sheet/`(또는 `$CARGO_TARGET_DIR/<head-sha>/sheet/`)에 외부 자원 없는 정적 와이어프레임 HTML(`index.html`)과 `sheet.json`을 쓴다. `index.html`은 판정·수치, 규칙 위반, 바뀐 묶음별 3칸 와이어프레임(`기준` | `현재` | `차이 겹침`)과 움직인 노드의 `id`·`파일:줄`·전후 좌표, 바뀌지 않은 항목 수만 차례로 싣는다. 바뀐 묶음이 40개를 넘으면 맨 위에 `"한 번에 승인하기에 크다. PR을 나눈다"` 경고를 띄운다.
+- 판정과 다이제스트: `sheet_digest`는 `requested_at`을 뺀 정규화 시트 내용의 SHA-256이라 같은 변경을 다시 돌려도 값이 같고 좌표가 바뀌면 달라진다. G3에서는 L01~L03이 관측 모드이고 승인 기록은 G5에서 붙이므로 `pass`와 `needs-approval`은 코드 0으로 판정과 `sheet_digest`를 출력하고, 강제 위반이나 검사 실패(`fail`)는 코드 1로 끝낸다.
+
 ## 3. 부류 (ADR-0002 §2.3)
 
 | 대상 | 부류 | 삭제 조건 (Unship Trigger) |
 |---|---|---|
-| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층, 트리 모델, 규칙, selftest), feature `gallery`와 `gallery-observe`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs`, `af-desk-tools`의 `tests/gallery_gate.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`·`rules.rs`의 호출 한 줄·`tests/gallery_gate.rs`도 함께 지운다 |
+| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층, 트리 모델, 규칙, selftest, 좌표 비교 `coords.rs`, 시트 v1 `sheet.rs`), feature `gallery`와 `gallery-observe`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs`, `af-desk-tools`의 `tests/gallery_gate.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`·`rules.rs`의 호출 한 줄·`tests/gallery_gate.rs`도 함께 지운다 |
 | `src/gallery/unregistered-sources.txt` | 임시 | 모든 그리는 파일이 등록되면 비우고 지운다(G4) |
 
 삭제 시험: `src/gallery/`, feature 줄, `main.rs`의 `cfg(feature = "gallery")` 두 곳, `tools/gallery/`의 패치 파일을 지운 사본에서 `cargo build --locked`가 통과해야 한다. G1 PR과 G2 PR에서 실행했다.
@@ -107,5 +116,5 @@
 
 ## 5. 남은 일
 
-- G3~G7: 기준 커밋 대조, 나머지 화면 등록과 창 단계, 픽셀 비교, macOS CI, 겹치는 손 assert 삭제(설계 §7.1).
+- G4~G7: 나머지 화면 등록과 창 단계, 픽셀 비교와 승인 기록, macOS CI, 겹치는 손 assert 삭제(설계 §7.1).
 - G6: 새 그리는 파일의 미등록 검사(`--gallery static`)를 ubuntu CI에 붙인다(§2.3).

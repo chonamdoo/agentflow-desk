@@ -2,6 +2,7 @@
 
 pub mod agy;
 pub mod agy_model_discovery;
+pub mod agy_usage_probe;
 pub mod claude;
 pub mod codex;
 pub mod drivers;

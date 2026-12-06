@@ -2123,15 +2123,15 @@ fn normalize_dynamic_timestamps(value: &mut Value, fixed_ts: &str) {
 
 #[tokio::test]
 async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
-    let snapshot_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../experiments/pi-codemode-harness/fixtures/afdesk-ro-contract.json");
+    let snapshot_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/afdesk-ro-contract.json");
     let raw = fs::read_to_string(&snapshot_path).expect("read shared contract snapshot");
     let snapshot: Value = serde_json::from_str(&raw).expect("parse shared contract snapshot");
 
     let live_defs = Value::Array(readonly_brief_tool_definitions());
     assert_eq!(
         snapshot["tools"], live_defs,
-        "TS contract snapshot tools must exactly match Rust readonly_brief_tool_definitions()"
+        "golden snapshot tools must exactly match Rust readonly_brief_tool_definitions()"
     );
 
     let fixture = FixtureEnv::setup("contract-parity", 0, None);

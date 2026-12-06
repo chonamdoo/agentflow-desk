@@ -121,7 +121,7 @@ print_next_steps() {
 Next steps (EV-3 / §7.4 quarantine -> adopt -> boot-hold -> resume):
 1. Boot the target instance with restored data volume ${vol_label}.
    - Because the restored EBS volume has a new NVMe SERIAL, afdesk-boot-guard.service enters quarantine:
-     /data mounted read-only, server/runner/timer stopped, Tailscale Serve reset, 0 workers.
+     /data mounted read-only, server/timer stopped, Tailscale Serve reset, 0 workers.
 2. Verify read-only ledger integrity against baseline (cmp / sha256sum) before any write.
 3. Operator retires the original instance and revokes its GitHub token and Tailscale node.
 4. On the restored VM (as afdesk):
