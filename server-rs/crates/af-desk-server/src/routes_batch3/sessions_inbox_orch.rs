@@ -620,6 +620,9 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            if action == "switch-account" && *method == Method::POST {
+                return Some(handle_session_switch_account(ctx, sid).await);
+            }
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
@@ -950,6 +953,102 @@ pub async fn handle(
     }
 
     None
+}
+
+async fn handle_session_switch_account(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !body.is_object() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object",
+        );
+    }
+    let account_id = match body.get("accountId").or_else(|| body.get("account_id")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_account_id",
+                "accountId must be a non-empty string",
+            );
+        }
+    };
+    let auto_switch_on_limit = match body.get("autoSwitchOnLimit") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings_patch",
+                "autoSwitchOnLimit must be a boolean",
+            );
+        }
+    };
+    let retry_prompt = match body.get("retryPrompt").or_else(|| body.get("lastPrompt")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "retryPrompt must be a string",
+            );
+        }
+    };
+    let input = crate::account_failover::ManualSwitchInput {
+        account_id,
+        auto_switch_on_limit,
+        backup_account_ids: body.get("backupAccountIds").cloned(),
+        model: body.get("model").cloned(),
+        effort: body.get("effort").cloned(),
+    };
+    let data_dir = ctx.data_dir.to_path_buf();
+    let sid_db = sid.clone();
+    let outcome = match run_db(ctx.db, move |db| {
+        crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    let turn = if let Some(prompt) = retry_prompt {
+        match dispatch_session_turn_action(
+            ctx,
+            sid,
+            "messages".to_string(),
+            json!({ "text": prompt }),
+        )
+        .await
+        {
+            Ok(val) => Some(val),
+            Err(err) => return session_turn_error_response(ctx, err, &b1),
+        }
+    } else {
+        None
+    };
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "session": outcome.session,
+            "switchedFromAccountId": outcome.switched_from_account_id,
+            "accountId": outcome.account_id,
+            "autoSwitchOnLimit": outcome.auto_switch_on_limit,
+            "turn": turn,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 async fn handle_queue(

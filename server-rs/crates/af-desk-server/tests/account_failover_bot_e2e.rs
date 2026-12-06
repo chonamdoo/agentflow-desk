@@ -821,3 +821,75 @@ async fn subagent_task_respects_same_provider_opt_in_gate() {
             && ev.payload["to"]["accountId"] == "acc-c2"
     }));
 }
+
+#[tokio::test]
+async fn proactive_cross_provider_then_same_provider_api_key_exhaustion_emits_all_exhausted() {
+    let fx = ChildFixture::start("proactive-same-ep", &[]).await;
+    let logs = fx.sub("cli-logs");
+    let bin = fx.sub("bin");
+    let l = logs.display();
+    fs::write(
+        fx.sub("data").join("secrets.json"),
+        r#"{"claude_api_key":"sk-ant-test"}"#,
+    )
+    .unwrap();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf 'claude\\n' >> \"{l}/claude.log\"\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n"
+        ),
+    );
+    write_exec(
+        &bin.join("codex"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf 'codex\\n' >> \"{l}/codex.log\"\necho \"HTTP 429 Too Many Requests · resets 2099-01-01T00:00:00Z\" >&2\nexit 1\n"
+        ),
+    );
+    fx.create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    fx.create_account("acc-x1", "codex", "codex-1", false).await;
+    let (st_api, body_api) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-c-api",
+                "providerKind": "claude",
+                "label": "claude-api",
+                "authMode": "api_key",
+                "vaultSecretRef": "vault:claude_api_key"
+            })),
+        )
+        .await;
+    assert_eq!(st_api, StatusCode::CREATED, "{body_api}");
+    fx.patch_settings(json!({"providers":{"disabled":["agy"]}}))
+        .await;
+    DeskDb::open(&fx.sub("data").join("agentflow.db"), None)
+        .expect("db")
+        .upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
+            account_id: "acc-c1".to_string(),
+            provider: "claude".to_string(),
+            window_id: "account".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+            observed_at: None,
+            session_id: None,
+        })
+        .expect("seed limit");
+
+    fx.create_bot("bot-pro-ep", "claude", "acc-c1").await;
+    let second = fx
+        .send_bot("bot-pro-ep", "proactive codex then claude api", 2)
+        .await;
+    assert!(last_content(&second).contains("실행 실패"), "{second}");
+    assert_eq!(fx.hits(&["claude.log", "codex.log"]), vec![1, 1]);
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["targetId"] == "bot-pro-ep"
+            && ev.payload["reason"] == "all_exhausted"
+            && ev.payload["from"]["provider"] == "claude"
+            && ev.payload["from"]["accountId"] == "acc-c1"
+            && ev.payload["to"].is_null()
+    }));
+}

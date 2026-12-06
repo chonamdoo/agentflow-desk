@@ -4981,7 +4981,9 @@ async fn run_pass_with_failover_and_evidence(
         else {
             continue;
         };
-        if backup_cli.provider == primary_cli.provider {
+        if normalize_provider_id(&backup_cli.provider.to_ascii_lowercase())
+            == normalize_provider_id(&event_from_ep.0.to_ascii_lowercase())
+        {
             tried_same_provider = true;
         }
         let failover_turn_id = format_failover_turn_id(req.turn_id, attempt_idx);
