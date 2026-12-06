@@ -1,3 +1,4 @@
+pub mod af_boundaries;
 pub mod anti_slop;
 pub mod ts_tok;
 
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Violation;
+use crate::repo_guards::af_boundaries::scan_af_boundaries_in_repo;
 use crate::repo_guards::anti_slop::{find_unreferenced_internal_exports, scan_anti_slop_source};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,10 +23,17 @@ pub enum RepoGuardRule {
     NoSilentCatch,
     NoStubOkTrue,
     NoUnreferencedInternalExport,
+    NoAfOutsideInvoker,
+    NoRoleInputOutsideWake,
+    NoDirectAfLedgerWrite,
+    NoAfImportFromQa,
+    NoFocusedTest,
+    NoUnreasonedTestSkip,
+    NoLowValueComments,
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 16] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -34,6 +43,13 @@ impl RepoGuardRule {
         Self::NoSilentCatch,
         Self::NoStubOkTrue,
         Self::NoUnreferencedInternalExport,
+        Self::NoAfOutsideInvoker,
+        Self::NoRoleInputOutsideWake,
+        Self::NoDirectAfLedgerWrite,
+        Self::NoAfImportFromQa,
+        Self::NoFocusedTest,
+        Self::NoUnreasonedTestSkip,
+        Self::NoLowValueComments,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -47,6 +63,13 @@ impl RepoGuardRule {
             Self::NoSilentCatch => "no-silent-catch",
             Self::NoStubOkTrue => "no-stub-ok-true",
             Self::NoUnreferencedInternalExport => "no-unreferenced-internal-export",
+            Self::NoAfOutsideInvoker => "no-af-outside-invoker",
+            Self::NoRoleInputOutsideWake => "no-role-input-outside-wake",
+            Self::NoDirectAfLedgerWrite => "no-direct-af-ledger-write",
+            Self::NoAfImportFromQa => "no-af-import-from-qa",
+            Self::NoFocusedTest => "no-focused-test",
+            Self::NoUnreasonedTestSkip => "no-unreasoned-test-skip",
+            Self::NoLowValueComments => "no-low-value-comments",
         }
     }
 }
@@ -188,10 +211,17 @@ pub fn check_repo_guards(
             violations,
         );
     }
+
+    scan_af_boundaries_in_repo(
+        &config.repo_root,
+        config.staged_only.then_some(&staged_set),
+        &config.rules,
+        violations,
+    )?;
     Ok(())
 }
 
-fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .current_dir(repo_root)
         .args(["-c", "core.quotepath=false"])
@@ -240,6 +270,15 @@ fn list_git_paths(repo_root: &Path, args: &[&str]) -> Result<Vec<String>, String
 }
 
 fn walk_dir(dir: &Path, rel_base: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
+    walk_dir_skipping(dir, rel_base, SKIP_DIRS, out)
+}
+
+pub(crate) fn walk_dir_skipping(
+    dir: &Path,
+    rel_base: &Path,
+    skip_dirs: &[&str],
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -251,8 +290,8 @@ fn walk_dir(dir: &Path, rel_base: &Path, out: &mut Vec<(PathBuf, String)>) -> Re
             .file_type()
             .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
         if ftype.is_dir() {
-            if !SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()) {
-                walk_dir(&path, rel_base, out)?;
+            if !skip_dirs.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                walk_dir_skipping(&path, rel_base, skip_dirs, out)?;
             }
         } else if ftype.is_file() {
             let rel = path
@@ -266,7 +305,7 @@ fn walk_dir(dir: &Path, rel_base: &Path, out: &mut Vec<(PathBuf, String)>) -> Re
     Ok(())
 }
 
-fn read_source_lossy(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_source_lossy(path: &Path) -> Result<Option<String>, String> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
