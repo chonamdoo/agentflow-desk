@@ -1909,6 +1909,7 @@ struct BotCliTurn {
     readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
+    project_read_dir: Option<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
 }
 
@@ -2306,11 +2307,18 @@ impl BotCliTurn {
         } else {
             None
         };
+        let project_read_dir = if spec.is_bound_project {
+            spec.project_read_dir
+                .filter(|read_dir| is_outside_project_read_dir(spec.cwd, read_dir))
+                .map(Path::to_path_buf)
+        } else {
+            None
+        };
         let shared_instructions = resolve_bot_shared_instructions(
             &runtime.data_dir,
             spec.cwd,
             spec.is_bound_project,
-            spec.project_read_dir,
+            project_read_dir.as_deref(),
         );
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
         let write_mode = BotWriteMode::from_bot(spec.bot);
@@ -2339,6 +2347,7 @@ impl BotCliTurn {
             readonly_mcp_budget: spec.readonly_mcp_budget,
             attachments: spec.attachments,
             extra_readable_dirs: spec.extra_readable_dirs,
+            project_read_dir,
             file_sink: spec.file_sink,
         })
     }
@@ -2500,6 +2509,38 @@ impl BotCliTurn {
             },
         )
         .await
+    }
+
+    fn resolve_launch_inputs<'a>(
+        &'a self,
+        effective_permission: ResolvedPermission,
+        staged_ro_attachments: Option<&'a crate::workspace_isolation::StagedReadOnlyAttachments>,
+        owned_launch_extra_dirs: &'a mut Vec<PathBuf>,
+    ) -> (
+        &'a [crate::chat_attachments::SavedChatAttachment],
+        &'a [PathBuf],
+    ) {
+        if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
+            match staged_ro_attachments {
+                Some(staged) => (staged.attachments(), staged.readable_dirs()),
+                None => (&[], &[]),
+            }
+        } else if let Some(read_dir) = self
+            .project_read_dir
+            .as_ref()
+            .filter(|dir| is_outside_project_read_dir(&self.cli.cwd, dir))
+        {
+            *owned_launch_extra_dirs = self.extra_readable_dirs.clone();
+            if !owned_launch_extra_dirs
+                .iter()
+                .any(|existing| paths_refer_to_same_dir(existing, read_dir))
+            {
+                owned_launch_extra_dirs.push(read_dir.clone());
+            }
+            (&self.attachments, owned_launch_extra_dirs.as_slice())
+        } else {
+            (&self.attachments, &self.extra_readable_dirs)
+        }
     }
 
     fn build_usage_target(
@@ -2702,17 +2743,12 @@ impl BotCliTurn {
         } else {
             None
         };
-        let (launch_attachments, launch_extra_dirs): (
-            &[crate::chat_attachments::SavedChatAttachment],
-            &[PathBuf],
-        ) = if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
-            match staged_ro_attachments.as_ref() {
-                Some(staged) => (staged.attachments(), staged.readable_dirs()),
-                None => (&[], &[]),
-            }
-        } else {
-            (&self.attachments, &self.extra_readable_dirs)
-        };
+        let mut owned_launch_extra_dirs = Vec::new();
+        let (launch_attachments, launch_extra_dirs) = self.resolve_launch_inputs(
+            effective_permission,
+            staged_ro_attachments.as_ref(),
+            &mut owned_launch_extra_dirs,
+        );
         let (exec_transport, readonly_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let session =
@@ -4659,6 +4695,14 @@ fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn is_outside_project_read_dir(cwd: &Path, read_dir: &Path) -> bool {
+    !paths_refer_to_same_dir(cwd, read_dir)
+        && !af_desk_db::worktree_path_covers_cwd(
+            &read_dir.to_string_lossy(),
+            &cwd.to_string_lossy(),
+        )
+}
+
 fn resolve_bot_shared_instructions(
     data_dir: &Path,
     cwd: &Path,
@@ -4669,7 +4713,7 @@ fn resolve_bot_shared_instructions(
         return EffectiveInstructions::load(data_dir, None);
     }
     let effective_project_dir = project_read_dir.unwrap_or(cwd);
-    if !paths_refer_to_same_dir(cwd, effective_project_dir) {
+    if is_outside_project_read_dir(cwd, effective_project_dir) {
         EffectiveInstructions::load_for_project_outside_checkout(
             data_dir,
             Some(effective_project_dir),
@@ -4701,18 +4745,6 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
         && !dirs.contains(&dir)
     {
         dirs.push(dir);
-    }
-    if let BotChatOrigin::Session {
-        cwd,
-        project_read_dir: Some(read_dir),
-        ..
-    } = &turn.origin
-        && !paths_refer_to_same_dir(cwd, read_dir)
-        && !dirs
-            .iter()
-            .any(|existing| paths_refer_to_same_dir(existing, read_dir))
-    {
-        dirs.push(read_dir.clone());
     }
     dirs
 }
@@ -9538,5 +9570,127 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         );
         let output = run_fake_cursor(&body).await.expect("turn succeeds");
         assert_eq!(output.parsed.text, "cursor final");
+    }
+
+    #[tokio::test]
+    async fn bot_cli_turn_never_stages_worktree_subdir_or_project_read_dir_as_attachments() {
+        let root = std::env::temp_dir().join(format!("bot-subdir-read-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let wt_dir = root.join("wt");
+        let wt_sub = wt_dir.join("packages/sub");
+        let leader_dir = root.join("leader");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(&wt_sub).expect("wt sub");
+        std::fs::create_dir_all(&leader_dir).expect("leader dir");
+        std::fs::write(wt_dir.join(".env"), "SECRET_DOTENV_TOKEN=1\n").expect("env");
+        std::fs::write(wt_dir.join("AGENTS.md"), "AGENTS_SENTINEL_RULE\n").expect("agents");
+        std::fs::write(wt_dir.join("CLAUDE.md"), "CLAUDE_SENTINEL_RULE\n").expect("claude");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"));
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "SubdirBot",
+                "role": "worker",
+                "agentHarness": "claude",
+                "writeMode": "workspace_write",
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::new(Batch3State::default()),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: data_dir.clone(),
+        };
+
+        let (_, subdir_turn) = prepare_bot_chat_turn(
+            &db,
+            &bot_id,
+            &json!({ "content": "inspect subdir" }),
+            BotChatOrigin::Session {
+                session_id: "s-worker-sub".to_string(),
+                project_id: Some("p-1".to_string()),
+                thread_id: "t-1".to_string(),
+                turn_id: "tr-1".to_string(),
+                cwd: wt_sub.clone(),
+                project_read_dir: Some(wt_dir.clone()),
+                is_bound_project: true,
+                session_permission: ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                    false,
+                ),
+                plan_mode: false,
+                context: None,
+                parent_invocation_id: "inv-1".to_string(),
+            },
+        )
+        .expect("prepare subdir turn");
+        let subdir_turn = subdir_turn.expect("subdir turn");
+        assert!(
+            turn_extra_readable_dirs(&runtime, &subdir_turn).is_empty(),
+            "turn_extra_readable_dirs must never include project_read_dir"
+        );
+        let subdir_cli = BotCliTurn::resolve_without_context(&runtime, &subdir_turn)
+            .await
+            .expect("resolve subdir cli");
+        assert!(subdir_cli.extra_readable_dirs.is_empty());
+        assert_eq!(subdir_cli.project_read_dir, None);
+        let subdir_shared = subdir_cli.shared_instructions.as_deref().unwrap_or("");
+        assert!(!subdir_shared.contains("AGENTS_SENTINEL_RULE"));
+        assert!(!subdir_shared.contains("CLAUDE_SENTINEL_RULE"));
+
+        let (_, pm_turn) = prepare_bot_chat_turn(
+            &db,
+            &bot_id,
+            &json!({ "content": "inspect repo" }),
+            BotChatOrigin::Session {
+                session_id: "s-pm".to_string(),
+                project_id: Some("p-1".to_string()),
+                thread_id: "t-2".to_string(),
+                turn_id: "tr-2".to_string(),
+                cwd: leader_dir.clone(),
+                project_read_dir: Some(wt_dir.clone()),
+                is_bound_project: true,
+                session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+                plan_mode: false,
+                context: None,
+                parent_invocation_id: "inv-2".to_string(),
+            },
+        )
+        .expect("prepare pm turn");
+        let pm_turn = pm_turn.expect("pm turn");
+        assert!(
+            turn_extra_readable_dirs(&runtime, &pm_turn).is_empty(),
+            "PM project_read_dir must stay separate from attachment extra_readable_dirs"
+        );
+        let pm_cli = BotCliTurn::resolve_without_context(&runtime, &pm_turn)
+            .await
+            .expect("resolve pm cli");
+        assert!(pm_cli.extra_readable_dirs.is_empty());
+        assert_eq!(pm_cli.project_read_dir.as_deref(), Some(wt_dir.as_path()));
+        let mut owned_dirs = Vec::new();
+        let (_, ro_launch_dirs) = pm_cli.resolve_launch_inputs(
+            ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+            None,
+            &mut owned_dirs,
+        );
+        assert_eq!(ro_launch_dirs, std::slice::from_ref(&wt_dir));
+        let mut owned_ws_dirs = Vec::new();
+        let (_, ws_launch_dirs) = pm_cli.resolve_launch_inputs(
+            ResolvedPermission::for_bot_turn(
+                ToolProfile::WriteWorker,
+                BotWriteMode::WorkspaceWrite,
+                BotTurnContext::Direct,
+            ),
+            None,
+            &mut owned_ws_dirs,
+        );
+        assert!(ws_launch_dirs.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

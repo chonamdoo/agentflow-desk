@@ -997,3 +997,157 @@ else:
     assert_git_clean(&h.repo_dir);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn real_server_worker_worktree_subdir_bot_mention_does_not_stage_repo_root_or_duplicate_instructions()
+ {
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+log_dir = "__LOG_DIR__"
+count_file = os.path.join(log_dir, "count")
+idx = 1
+if os.path.exists(count_file):
+    idx = int(open(count_file).read().strip()) + 1
+open(count_file, "w").write(str(idx))
+argv = sys.argv[1:]
+add_dirs = []
+i = 0
+while i < len(argv):
+    if argv[i] == "--add-dir" and i + 1 < len(argv):
+        d = argv[i + 1]
+        entries = sorted(os.listdir(d)) if os.path.isdir(d) else []
+        add_dirs.append({"dir": d, "entries": entries})
+        i += 2
+    else:
+        i += 1
+payload = {"pwd": os.getcwd(), "argv": argv, "addDirs": add_dirs}
+with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
+    json.dump(payload, f)
+print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-worker-{idx}"}))
+print(json.dumps({"type": "assistant", "message": {"id": f"m{idx}", "content": [{"type": "text", "text": "worker bot ok"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude-worker-{idx}", "result": "worker bot ok"}))
+"#;
+
+    let h = TestHarness::start("worker-subdir-bot", "fake-claude.py", script).await;
+    let wt_dir = h.root.join("wt-worker");
+    let wt_out = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "worker-subdir-bot",
+            wt_dir.to_str().expect("wt utf8"),
+            "HEAD",
+        ])
+        .current_dir(&h.repo_dir)
+        .output()
+        .expect("git worktree add");
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    let wt_sub = wt_dir.join("packages/sub");
+    fs::create_dir_all(&wt_sub).expect("mkdir packages/sub");
+    fs::write(wt_sub.join("mod.rs"), "pub fn sub() -> u32 { 1 }\n").expect("write mod.rs");
+    fs::write(wt_dir.join(".env"), "SECRET_DOTENV_TOKEN=do_not_stage\n").expect("write .env");
+
+    let (st, proj_resp) = h
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "SubdirWorkerProj", "path": h.repo_dir.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, bot_resp) = h
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "displayName": "WorkerSubdirBot",
+                "role": "worker",
+                "agentHarness": "claude",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "worker",
+                "provider": "claude",
+                "worktreePath": wt_dir.display().to_string(),
+                "cwd": wt_sub.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let (st, msg) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "@WorkerSubdirBot inspect mod.rs" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg}");
+    let detail = h.wait_idle(&sid, 1).await;
+    assert_eq!(detail["turns"][0]["status"], "completed");
+
+    let call1: Value = serde_json::from_str(
+        &fs::read_to_string(h.log_dir.join("call-1.json")).expect("read call-1"),
+    )
+    .expect("json call-1");
+    assert_eq!(
+        fs::canonicalize(call1["pwd"].as_str().expect("pwd1")).expect("canon pwd1"),
+        fs::canonicalize(&wt_sub).expect("canon wt_sub")
+    );
+    let add_dirs = call1["addDirs"].as_array().expect("addDirs");
+    assert!(
+        add_dirs.is_empty(),
+        "worktree-subdir worker @bot without attachments must not receive staged repo-root --add-dir: {add_dirs:?}"
+    );
+    let argv1: Vec<String> = call1["argv"]
+        .as_array()
+        .expect("argv1")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert!(
+        !argv1.iter().any(|arg| arg.contains("afdesk-turn-att-")),
+        "worktree-subdir worker @bot must not stage /tmp/afdesk-turn-att-*: {argv1:?}"
+    );
+    let allowed_tools = argv1
+        .windows(2)
+        .find(|w| w[0] == "--allowedTools")
+        .map(|w| w[1].as_str())
+        .expect("workspace_write @bot must emit --allowedTools");
+    assert!(
+        allowed_tools.contains("Edit(") && allowed_tools.contains("packages/sub"),
+        "expected BotWorkspaceWrite Edit rule scoped to packages/sub: {allowed_tools}"
+    );
+    let sys1 = argv1
+        .windows(2)
+        .find(|w| w[0] == "--append-system-prompt")
+        .map(|w| w[1].as_str())
+        .expect("append-system-prompt");
+    assert!(
+        !sys1.contains("AGENTS_SENTINEL_RULE") && !sys1.contains("CLAUDE_SENTINEL_RULE"),
+        "worktree-subdir worker @bot must not duplicate outside-checkout AGENTS.md/CLAUDE.md: {sys1}"
+    );
+
+    assert_git_clean(&h.repo_dir);
+    h.finish().await;
+}

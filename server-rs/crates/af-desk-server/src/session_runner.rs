@@ -4924,20 +4924,20 @@ async fn run_session_bot_handoff(
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
-    let cwd = PathBuf::from(
-        resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
-            .await
-            .map_err(|(code, message)| CliTurnError::new(code, message))?,
-    );
-    let project_read_dir = if is_bound_project {
-        Some(PathBuf::from(
-            resolve_session_read_workspace_dir(&runtime.db, &runtime.data_dir, turn.session)
-                .await
-                .map_err(|(code, message)| CliTurnError::new(code, message))?,
-        ))
-    } else {
-        None
-    };
+    let cwd_str = resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
+        .await
+        .map_err(|(code, message)| CliTurnError::new(code, message))?;
+    let cwd = PathBuf::from(&cwd_str);
+    let project_read_dir =
+        if is_bound_project && turn.session.role.trim().eq_ignore_ascii_case("pm") {
+            let read_dir =
+                resolve_session_read_workspace_dir(&runtime.db, &runtime.data_dir, turn.session)
+                    .await
+                    .map_err(|(code, message)| CliTurnError::new(code, message))?;
+            (!worktree_path_covers_cwd(&read_dir, &cwd_str)).then(|| PathBuf::from(read_dir))
+        } else {
+            None
+        };
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
