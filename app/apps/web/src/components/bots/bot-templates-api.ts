@@ -8,6 +8,7 @@ import {
   type BringItOverSource,
   type FromALinkPreviewResult,
   type RoutineSafeDryRunResult,
+  RoutineSafeDryRunResultSchema,
   type WorkBoardBucket,
   type WorkBoardSnapshot,
 } from "@codeden/contracts";
@@ -367,9 +368,20 @@ export async function runBotRoutineSafeDryRun(
 ): Promise<RoutineSafeDryRunResult> {
   const res = await fetch(
     `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`,
-    { method: "POST", credentials: "include" },
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: true }),
+    },
   );
-  return readJsonPayload<RoutineSafeDryRunResult>(res);
+  const payload = await readJsonPayload<unknown>(res);
+  try {
+    return RoutineSafeDryRunResultSchema.parse(payload);
+  } catch (err) {
+    console.error("[bot-templates-api] routine dry-run schema mismatch", err);
+    throw new Error("안전 테스트 응답 형식이 올바르지 않습니다.");
+  }
 }
 
 export type RoutineScheduleMode =

@@ -191,15 +191,48 @@ export const BotCreateOptionsSchema = z.strictObject({
 });
 export type BotCreateOptions = z.infer<typeof BotCreateOptionsSchema>;
 
+export const RoutineSafeDryRunQuietHoursSchema = z.strictObject({
+  start: z.string().min(1),
+  end: z.string().min(1),
+  timezone: z.string().min(1).optional(),
+});
+
+export const RoutineSafeDryRunDetailSchema = z.strictObject({
+  result: z.string().max(4_000),
+  valid: z.boolean(),
+  wouldExecute: z.boolean(),
+  sideEffects: z.literal(false),
+  botRunCreated: z.literal(false),
+  providerInvoked: z.literal(false),
+  estopActive: z.boolean(),
+  botArchived: z.boolean(),
+  paused: z.boolean(),
+  activeRunExists: z.boolean(),
+  scheduleMode: z.string().min(1),
+  scheduleSummary: z.string().min(1).max(4_000),
+  cron: z.string().min(1).nullable(),
+  timezone: z.string().min(1),
+  nextRunAtMs: z.number().int().nonnegative().nullable(),
+  nextScheduledSlotMs: z.number().int().nonnegative().nullable(),
+  nextRunLabel: z.string().min(1).nullable(),
+  missedPolicy: z.string().min(1),
+  overlapPolicy: z.string().min(1),
+  quietHours: RoutineSafeDryRunQuietHoursSchema.nullable(),
+  deepDrill: z.boolean(),
+  promptPreview: z.string().max(4_000),
+  warnings: z.array(z.string().min(1)),
+  errors: z.array(z.string().min(1)),
+});
+
 export const RoutineSafeDryRunResultSchema = z.strictObject({
   ok: z.boolean(),
   botId: z.string().min(1),
   routineId: z.string().min(1),
-  runId: z.string().min(1),
   routineRemainedPaused: z.boolean(),
   externalWritesAttempted: z.literal(0),
   state: z.enum(["DONE", "NEEDS_YOU", "FAILED", "ESTOPPED"]),
   summary: z.string().max(4_000),
+  dryRun: RoutineSafeDryRunDetailSchema,
 });
 export type RoutineSafeDryRunResult = z.infer<typeof RoutineSafeDryRunResultSchema>;
 
