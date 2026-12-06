@@ -44,6 +44,10 @@ const HOTPATH_KEYS: [&str; 12] = [
 pub struct BenchOptions {
     pub iterations: usize,
     pub timeout: Duration,
+    pub strict_vs_js: bool,
+    pub repo_root: Option<PathBuf>,
+    pub allow_missing_bun: bool,
+    pub allow_missing_node: bool,
 }
 
 impl BenchOptions {
@@ -51,6 +55,10 @@ impl BenchOptions {
         Self {
             iterations,
             timeout: DEFAULT_RUNTIME_TIMEOUT,
+            strict_vs_js: false,
+            repo_root: None,
+            allow_missing_bun: false,
+            allow_missing_node: false,
         }
     }
 }
@@ -232,6 +240,201 @@ fn run_command_with_timeout(
         },
         None => CommandOutcome::TimedOut,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsRuntime {
+    Bun,
+    Node,
+}
+
+impl JsRuntime {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+            Self::Node => "node",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JsRuntimeBench {
+    startup_ms: f64,
+    sha256_ms: f64,
+}
+
+impl JsRuntimeBench {
+    fn to_json(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("startup_ms".to_string(), JsonValue::f64(self.startup_ms));
+        map.insert("sha256_ms".to_string(), JsonValue::f64(self.sha256_ms));
+        JsonValue::Object(map)
+    }
+}
+
+fn find_evidence_sha256_ts(repo_root: Option<&Path>) -> ExecResult<PathBuf> {
+    let rel = Path::new("app/packages/contracts/src/evidence-sha256.ts");
+    if let Some(root) = repo_root {
+        let candidate = root.join(rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(ExecError::invalid_args(format!(
+            "missing evidence-sha256.ts at {}",
+            candidate.display()
+        )));
+    }
+    let mut bases = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        bases.push(parent.to_path_buf());
+    }
+    for base in bases {
+        let mut cur = Some(base.as_path());
+        while let Some(dir) = cur {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            cur = dir.parent();
+        }
+    }
+    Err(ExecError::invalid_args(
+        "could not locate app/packages/contracts/src/evidence-sha256.ts; pass --repo-root",
+    ))
+}
+
+fn parse_js_sha256_output(stdout: &[u8], expected_digest: &str, runtime: &str) -> ExecResult<f64> {
+    let text = String::from_utf8_lossy(stdout);
+    let last_line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| ExecError::io(format!("{runtime} sha256 bench produced empty output")))?;
+    let parsed = crate::json::parse(last_line.trim())?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| ExecError::io(format!("{runtime} sha256 output is not a JSON object")))?;
+    let digest = obj
+        .get("digest")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ExecError::io(format!("{runtime} sha256 output missing digest")))?;
+    if digest != expected_digest {
+        return Err(ExecError::io(format!(
+            "{runtime} sha256 digest mismatch: expected {expected_digest}, got {digest}"
+        )));
+    }
+    let ms = match obj.get("total_ms") {
+        Some(JsonValue::Number(raw)) => raw.parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|v| v.is_finite() && *v >= 0.0)
+    .ok_or_else(|| ExecError::io(format!("{runtime} sha256 output missing valid total_ms")))?;
+    Ok(ms)
+}
+
+fn measure_js_runtime(
+    runtime: JsRuntime,
+    evidence_ts: &Path,
+    iterations: usize,
+    expected_digest: &str,
+    sanitized_env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> ExecResult<Option<JsRuntimeBench>> {
+    let prog = runtime.program();
+    match run_command_with_timeout(prog, &["--version"], sanitized_env, timeout) {
+        CommandOutcome::Missing => return Ok(None),
+        CommandOutcome::Completed { status, stdout } if status.success() && !stdout.is_empty() => {}
+        CommandOutcome::TimedOut => {
+            return Err(ExecError::io(format!("{prog} --version timed out")));
+        }
+        _ => {
+            return Err(ExecError::io(format!("{prog} --version failed")));
+        }
+    }
+
+    let startup_ms = measure_program_startup_ms(prog, &["--version"], sanitized_env, timeout)
+        .ok_or_else(|| ExecError::io(format!("failed to measure {prog} --version startup")))?;
+
+    let script = concat!(
+        "const { pathToFileURL } = await import(\"node:url\");",
+        "const { sha256HexUtf8 } = await import(pathToFileURL(process.env.AF_BENCH_TS_PATH).href);",
+        "const iters = Number(process.env.AF_BENCH_ITERS);",
+        "const payload = \"a\".repeat(4096);",
+        "let last = \"\";",
+        "for (let w = 0; w < 5; w++) last = sha256HexUtf8(payload);",
+        "const t0 = performance.now();",
+        "for (let i = 0; i < iters; i++) last = sha256HexUtf8(payload);",
+        "const ms = performance.now() - t0;",
+        "console.log(JSON.stringify({ total_ms: ms, digest: last }));",
+    );
+
+    let args: &[&str] = match runtime {
+        JsRuntime::Bun => &["-e", script],
+        JsRuntime::Node => &["--input-type=module", "-e", script],
+    };
+
+    let mut child_env = sanitized_env.clone();
+    child_env.insert(
+        "AF_BENCH_TS_PATH".to_string(),
+        evidence_ts.display().to_string(),
+    );
+    child_env.insert("AF_BENCH_ITERS".to_string(), iterations.to_string());
+
+    let mut samples = [0.0f64; 3];
+    for slot in &mut samples {
+        match run_command_with_timeout(prog, args, &child_env, timeout) {
+            CommandOutcome::Completed { status, stdout } if status.success() => {
+                *slot = parse_js_sha256_output(&stdout, expected_digest, prog)?;
+            }
+            CommandOutcome::TimedOut => {
+                return Err(ExecError::io(format!(
+                    "{prog} evidence-sha256 bench timed out"
+                )));
+            }
+            _ => {
+                return Err(ExecError::io(format!(
+                    "{prog} evidence-sha256 bench failed"
+                )));
+            }
+        }
+    }
+
+    Ok(Some(JsRuntimeBench {
+        startup_ms,
+        sha256_ms: median3_f64(samples[0], samples[1], samples[2]),
+    }))
+}
+
+fn check_rust_strictly_faster(
+    runtime: &str,
+    rust_sha256_ms: f64,
+    rust_startup_ms: Option<f64>,
+    js: &JsRuntimeBench,
+) -> Result<(), String> {
+    if rust_sha256_ms >= js.sha256_ms {
+        return Err(format!(
+            "rust sha256 ({rust_sha256_ms:.4} ms) is not strictly faster than {runtime} ({:.4} ms)",
+            js.sha256_ms
+        ));
+    }
+    let Some(rust_start) = rust_startup_ms else {
+        return Err(format!(
+            "missing sibling af-provider-exec binary to verify rust startup_ms < {runtime} ({:.4} ms)",
+            js.startup_ms
+        ));
+    };
+    if rust_start >= js.startup_ms {
+        return Err(format!(
+            "rust startup ({rust_start:.4} ms) is not strictly faster than {runtime} ({:.4} ms)",
+            js.startup_ms
+        ));
+    }
+    Ok(())
 }
 
 fn median3_f64(mut a: f64, mut b: f64, mut c: f64) -> f64 {
@@ -565,6 +768,78 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
         JsonValue::usize(options.iterations),
     );
     result.insert("rust".to_string(), JsonValue::Object(rust_map));
+
+    if options.strict_vs_js {
+        let evidence_ts = find_evidence_sha256_ts(options.repo_root.as_deref())?;
+        let payload = vec![b'a'; 4096];
+        let expected_digest = sha256::digest_hex(&payload);
+        let rust_sha256_ms = rust_timings
+            .get("sha256")
+            .map(|t| t.total_ms)
+            .ok_or_else(|| ExecError::io("missing rust sha256 timing"))?;
+
+        let mut comparison = BTreeMap::new();
+        let mut compared_any = false;
+        let runtimes = [
+            (JsRuntime::Bun, "bun", options.allow_missing_bun),
+            (JsRuntime::Node, "node", options.allow_missing_node),
+        ];
+
+        for (rt, label, allow_missing) in runtimes {
+            let measured = measure_js_runtime(
+                rt,
+                &evidence_ts,
+                options.iterations,
+                &expected_digest,
+                &sanitized_env,
+                options.timeout,
+            )?;
+            let Some(js_bench) = measured else {
+                if allow_missing {
+                    let mut skipped = BTreeMap::new();
+                    skipped.insert("status".to_string(), JsonValue::string("skipped_missing"));
+                    comparison.insert(label.to_string(), JsonValue::Object(skipped));
+                    eprintln!("af-provider-exec-bench: {label} not installed (allowed locally)");
+                    continue;
+                }
+                return Err(ExecError::io(format!(
+                    "required runtime '{label}' not found for --strict-vs-js"
+                )));
+            };
+
+            compared_any = true;
+            if let Err(reason) =
+                check_rust_strictly_faster(label, rust_sha256_ms, rust_startup_ms, &js_bench)
+            {
+                return Err(ExecError::new("bench_regression", reason, 1));
+            }
+            let rust_start = rust_startup_ms.unwrap_or(0.0);
+            let sha_speedup = js_bench.sha256_ms / rust_sha256_ms.max(1e-9);
+            let start_speedup = js_bench.startup_ms / rust_start.max(1e-9);
+            eprintln!(
+                "af-provider-exec-bench: rust vs {label}: sha256 {rust_sha256_ms:.4}ms < {:.4}ms ({sha_speedup:.2}x), startup {rust_start:.4}ms < {:.4}ms ({start_speedup:.2}x)",
+                js_bench.sha256_ms, js_bench.startup_ms
+            );
+
+            let mut cmp_entry = BTreeMap::new();
+            cmp_entry.insert("status".to_string(), JsonValue::string("pass"));
+            cmp_entry.insert("sha256_speedup_x".to_string(), JsonValue::f64(sha_speedup));
+            cmp_entry.insert(
+                "startup_speedup_x".to_string(),
+                JsonValue::f64(start_speedup),
+            );
+            comparison.insert(label.to_string(), JsonValue::Object(cmp_entry));
+            result.insert(label.to_string(), js_bench.to_json());
+        }
+
+        if !compared_any {
+            return Err(ExecError::io(
+                "no JS runtime (bun or node) available for --strict-vs-js",
+            ));
+        }
+        result.insert("comparison".to_string(), JsonValue::Object(comparison));
+    }
+
     Ok(JsonValue::Object(result))
 }
 
@@ -709,5 +984,30 @@ mod tests {
         fs::write(&sibling_path, b"bin").expect("write sibling");
         assert_eq!(resolve_cli_exe(&bench_path), Some(sibling_path.clone()));
         assert_eq!(resolve_cli_exe(&sibling_path), Some(sibling_path));
+    }
+
+    #[test]
+    fn strict_comparison_rejects_equal_or_slower_rust() {
+        let js = JsRuntimeBench {
+            startup_ms: 4.0,
+            sha256_ms: 20.0,
+        };
+        assert!(check_rust_strictly_faster("bun", 10.0, Some(2.0), &js).is_ok());
+        assert!(check_rust_strictly_faster("bun", 20.0, Some(2.0), &js).is_err());
+        assert!(check_rust_strictly_faster("bun", 25.0, Some(2.0), &js).is_err());
+        assert!(check_rust_strictly_faster("node", 10.0, Some(4.0), &js).is_err());
+        assert!(check_rust_strictly_faster("node", 10.0, Some(5.0), &js).is_err());
+        assert!(check_rust_strictly_faster("node", 10.0, None, &js).is_err());
+    }
+
+    #[test]
+    fn parses_js_sha256_output_and_verifies_digest() {
+        let expected = sha256::digest_hex(&vec![b'a'; 4096]);
+        let ok_line = format!(r#"{{"total_ms":42.5,"digest":"{expected}"}}"#);
+        let ms = parse_js_sha256_output(ok_line.as_bytes(), &expected, "node").expect("valid");
+        assert!((ms - 42.5).abs() < 1e-6);
+        let bad_digest = r#"{"total_ms":42.5,"digest":"0000"}"#;
+        assert!(parse_js_sha256_output(bad_digest.as_bytes(), &expected, "node").is_err());
+        assert!(parse_js_sha256_output(b"", &expected, "node").is_err());
     }
 }

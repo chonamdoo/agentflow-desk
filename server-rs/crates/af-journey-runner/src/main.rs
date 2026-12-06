@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use af_journey_runner::bench_server::{ServerBenchConfig, run_server_bench};
 use af_journey_runner::fake_cli::run_fake_cli_main;
 use af_journey_runner::runner::{run_journey_t0, serve_for_l2};
 use af_journey_runner::sandbox::{find_repo_root, resolve_default_paths};
@@ -22,6 +23,8 @@ struct CliOpts {
     mig: Option<PathBuf>,
     serve_l2: bool,
     exit_stdin: bool,
+    cold_runs: usize,
+    warm_requests: usize,
 }
 
 fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
@@ -37,6 +40,8 @@ fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str
 fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     let mut o = CliOpts {
         tier: "fake".into(),
+        cold_runs: 5,
+        warm_requests: 50,
         ..CliOpts::default()
     };
     let (mut pos, mut i) = (Vec::new(), 0);
@@ -58,6 +63,18 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             "--exit-with-stdin" if cmd == "run" => {
                 o.exit_stdin = true;
                 i += 1;
+            }
+            "--cold-runs" if cmd == "bench-server" => {
+                let raw = flag_val(args, &mut i, "--cold-runs")?;
+                o.cold_runs = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cold-runs: {raw}"))?;
+            }
+            "--warm-requests" if cmd == "bench-server" => {
+                let raw = flag_val(args, &mut i, "--warm-requests")?;
+                o.warm_requests = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --warm-requests: {raw}"))?;
             }
             other if other.starts_with('-') => return Err(format!("unexpected argument: {other}")),
             other => {
@@ -177,6 +194,21 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
             println!("{out}");
             Ok(())
         }
+        "bench-server" => {
+            let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
+            let cfg = ServerBenchConfig {
+                server_bin: paths.server_bin,
+                migrations_dir: Some(paths.migrations_dir),
+                cold_runs: o.cold_runs,
+                warm_requests: o.warm_requests,
+            };
+            let report = run_server_bench(&cfg).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         _ => Err(format!("unknown command: {cmd}")),
     }
 }
@@ -184,17 +216,20 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("Usage: af-journey-runner <run|self-test|validate> [args...]");
+        eprintln!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");
         return ExitCode::from(2);
     };
     if cmd == "fake-cli" {
         return ExitCode::from(u8::try_from(run_fake_cli_main(rest)).unwrap_or(1));
     }
     if matches!(cmd.as_str(), "-h" | "--help") {
-        println!("Usage: af-journey-runner <run|self-test|validate> [args...]");
+        println!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");
         return ExitCode::SUCCESS;
     }
-    if !matches!(cmd.as_str(), "self-test" | "validate" | "run") {
+    if !matches!(
+        cmd.as_str(),
+        "self-test" | "validate" | "run" | "bench-server"
+    ) {
         eprintln!("ERROR: unknown command: {cmd}");
         return ExitCode::from(1);
     }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bench_server;
 pub mod fake_cli;
 pub mod local_sites;
 pub mod runner;

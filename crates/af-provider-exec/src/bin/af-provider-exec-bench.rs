@@ -20,7 +20,7 @@ fn main() -> ExitCode {
 }
 
 fn usage_summary() -> &'static str {
-    "usage: af-provider-exec-bench [bench] [--iterations <N>]"
+    "usage: af-provider-exec-bench [bench] [--iterations <N>] [--strict-vs-js] [--repo-root <dir>] [--allow-missing-bun] [--allow-missing-node]"
 }
 
 fn next_flag_value(args: &[String], index: &mut usize, flag: &str) -> ExecResult<String> {
@@ -52,6 +52,19 @@ fn dispatch(args: &[String]) -> ExecResult<String> {
                 options.iterations = raw.parse::<usize>().map_err(|_| {
                     ExecError::invalid_args(format!("invalid --iterations '{raw}'"))
                 })?;
+            }
+            "--strict-vs-js" => {
+                options.strict_vs_js = true;
+            }
+            "--repo-root" => {
+                let raw = next_flag_value(bench_args, &mut index, "--repo-root")?;
+                options.repo_root = Some(std::path::PathBuf::from(raw));
+            }
+            "--allow-missing-bun" => {
+                options.allow_missing_bun = true;
+            }
+            "--allow-missing-node" => {
+                options.allow_missing_node = true;
             }
             flag => {
                 return Err(ExecError::invalid_args(format!(
