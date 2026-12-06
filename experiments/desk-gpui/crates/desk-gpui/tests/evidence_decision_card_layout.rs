@@ -197,9 +197,8 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
                 .flex_wrap()
                 .child(neutral_chip(p, chip)),
         );
-        let vote_chip = format_triangulation_source_label(
-            "provider:공백없는아주긴한국어프로바이더이름이칩폭을넘지않는지점검",
-        );
+        let vote_chip =
+            format_triangulation_source_label("provider:very_long_provider_slug_name_0123456789");
         chk.run(
             &format!("{theme:?}@283/tri-source-chip-spaceless-cjk"),
             283.0,
@@ -223,7 +222,7 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
             r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}},{{"source":"provider:codex","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}}],"evidenceCheck":{{"verified":[{long_ref_a}],"failed":[]}}}}}}"#
         ));
         let tri_split: CardEvidence = de(&format!(
-            r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}},{{"source":"provider:공백없는아주긴한국어프로바이더이름테스트","optionId":"opt-2","reason":{t},"evidenceRefs":[{long_ref_b}]}}],"evidenceCheck":{{"verified":[{long_ref_a}],"failed":[{long_ref_b}]}}}}}}"#
+            r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}},{{"source":"provider:very_long_provider_slug_name_0123456789","optionId":"opt-2","reason":{t},"evidenceRefs":[{long_ref_b}]}}],"evidenceCheck":{{"verified":[{long_ref_a}],"failed":[{long_ref_b}]}}}}}}"#
         ));
         let tri_abstain: CardEvidence = de(&format!(
             r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"triangulation":{{"mode":"auto","independence":"same_provider","outcome":"abstain","votes":[{{"source":"proposer","optionId":"opt-1","reason":{t},"evidenceRefs":[{long_ref_a}]}}]}}}}"#

@@ -348,6 +348,7 @@ fn dc2_triangulation_canonical_wire_mode_off_proposer_rule_and_split_diff() {
         split_view.independence_label.as_deref(),
         Some("같은 프로바이더 확인")
     );
+    assert_eq!(split_view.votes.len(), 2);
     assert_eq!(split_view.split_option_ids, vec!["opt-1", "opt-2"]);
     assert_eq!(split_view.votes[1].source_label, "재질의 확인");
     assert!(!split_view.votes[0].evidence_refs[0].is_diff);
@@ -409,10 +410,67 @@ fn dc2_triangulation_canonical_wire_mode_off_proposer_rule_and_split_diff() {
     }
 
     let bad_ind_ev: CardEvidence = de(&format!(
-        r#"{{{rec_json},"triangulation":{{"mode":"auto","independence":" same_provider ","outcome":"agree","votes":[{{"source":"proposer","optionId":"opt-1"}}]}}}}"#
+        r#"{{{rec_json},"triangulation":{{"mode":"auto","independence":" same_provider ","outcome":"agree","votes":[{{"source":"proposer","optionId":"opt-1"}},{{"source":"provider:codex","optionId":"opt-1"}}]}}}}"#
     ));
     let bad_ind_view = build_triangulation_view(&bad_ind_ev, &labels).expect("bad ind view");
     assert_eq!(bad_ind_view.independence_label, None);
+
+    for invalid_vote_tri in [
+        r#"{"mode":"auto","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"provider:codex","optionId":"opt-2"}]}"#,
+        r#"{"mode":"auto","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"provider:codex","optionId":"opt-1"}]}"#,
+        r#"{"mode":"auto","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"provider:codex","optionId":"opt-ghost"}]}"#,
+        r#"{"mode":"auto","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1"},{"source":"proposer","optionId":"opt-2"}]}"#,
+    ] {
+        let ev: CardEvidence = de(&format!(
+            r#"{{{rec_json},"triangulation":{invalid_vote_tri}}}"#
+        ));
+        assert!(
+            build_triangulation_view(&ev, &labels).is_none(),
+            "reject invalid votes {invalid_vote_tri}"
+        );
+    }
+
+    let ghost_proposer_only: CardEvidence = de(
+        r#"{"triangulation":{"mode":"auto","outcome":"abstain","votes":[{"source":"proposer","optionId":"opt-ghost"}]}}"#,
+    );
+    assert!(build_triangulation_view(&ghost_proposer_only, &labels).is_none());
+
+    let third_and_empty_split: CardEvidence = de(&format!(
+        r#"{{{rec_json},"triangulation":{{"mode":"auto","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","evidenceRefs":["file:src/shared.rs:1"]}},{{"source":"provider:codex","optionId":"opt-2","evidenceRefs":["file:src/shared.rs:1"]}},{{"source":"provider:agy","optionId":"opt-1","evidenceRefs":["file:src/extra.rs:9"]}},{{"source":"","optionId":"","reason":"","evidenceRefs":[]}}]}}}}"#
+    ));
+    let stable_split = build_triangulation_view(&third_and_empty_split, &labels).expect("stable");
+    assert_eq!(stable_split.votes.len(), 2);
+    assert!(
+        stable_split
+            .votes
+            .iter()
+            .flat_map(|v| &v.evidence_refs)
+            .all(|r| !r.is_diff)
+    );
+
+    let room_non_renderable_tri: RoomOwnerCard = de(
+        r#"{"cardId":"c-nrt","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"n","status":"pending","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidenceJson":"{\"triangulation\":{\"mode\":\"auto\",\"outcome\":\"agree\",\"votes\":[{\"source\":\"proposer\",\"optionId\":\"opt-1\"}]}}"}"#,
+    );
+    let nrt_opt: RoomActionProposalOption =
+        de(r#"{"optionId":"opt-1","actionKind":"save_research_artifact","label":"저장"}"#);
+    let nrt_ctx = RoomDecisionEvidenceContext::from_card(
+        &room_non_renderable_tri,
+        &[(RoomActionKind::SaveResearchArtifact, nrt_opt)],
+    );
+    assert_eq!(nrt_ctx.state, S::MissingEvidence);
+
+    let bad_rec_only: CardEvidence = de(
+        r#"{"recommendation":{"optionId":"opt-missing","reason":"없는 옵션","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}"#,
+    );
+    assert!(!genui_choice_has_evidence(
+        &opts_only,
+        GenUiDecisionEvidenceRef {
+            evidence: &bad_rec_only,
+            block_claims: &OptionClaims::default(),
+        },
+    ));
 
     let no_proposer_rec = CardEvidence::default();
     assert!(!can_trigger_manual_triangulation(&no_proposer_rec, &labels));
@@ -447,6 +505,18 @@ fn dc2_triangulation_canonical_wire_mode_off_proposer_rule_and_split_diff() {
         "PROVIDER:codex",
         "provider:   ",
         "\u{200B}",
+        "제안자",
+        "재질의 확인",
+        "확신",
+        "정답",
+        "검증됨 ✓",
+        "provider:확신",
+        "provider:정답",
+        "provider:검증됨",
+        "provider:ActionDescriptor",
+        "provider:a b",
+        "provider:\u{202E}codex",
+        "arbitrary-text",
     ] {
         assert_eq!(
             format_triangulation_source_label(spoof),
@@ -455,7 +525,7 @@ fn dc2_triangulation_canonical_wire_mode_off_proposer_rule_and_split_diff() {
         );
     }
     assert!(
-        format_triangulation_source_label("provider:아주긴공백없는한국어프로바이더이름")
+        format_triangulation_source_label("provider:very_long_provider_slug_0123456789")
             .ends_with("… 확인")
     );
 

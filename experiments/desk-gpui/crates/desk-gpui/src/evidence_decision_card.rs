@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use desk_protocol::decision_evidence::{
-    EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, TRIANGULATION_BUTTON_LABEL,
-    TriangulationMode, TriangulationOutcome, validate_file_line_path, validate_readonly_web_url,
+    EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, MAX_TRIANGULATION_CHECK_REFS,
+    MAX_TRIANGULATION_EVIDENCE_REFS, MAX_TRIANGULATION_VOTES, TRIANGULATION_BUTTON_LABEL,
+    TriangulationMode, TriangulationOutcome, canonical_triangulation_source,
+    validate_file_line_path, validate_readonly_web_url,
 };
 use desk_protocol::{
     CardEvidence, EvidenceClaim, EvidenceItem, GenUiOption, OptionClaims, Recommendation,
@@ -37,7 +39,6 @@ pub const TRIANGULATION_IN_FLIGHT_KO: &str = "교차 확인 중…";
 
 const MAX_SOURCE_CHIP_OPTION_CHARS: usize = 18;
 const MAX_UNKNOWN_KIND_CHIP_CHARS: usize = 24;
-const MAX_VOTE_SOURCE_CHARS: usize = 16;
 const MAX_VOTE_PROVIDER_CHARS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +125,7 @@ impl RoomDecisionEvidenceContext {
         options: &[(RoomActionKind, RoomActionProposalOption)],
     ) -> Self {
         let raw_state = card.evidence_state();
-        let state = if raw_state == RoomCardEvidenceState::MissingEvidence
+        let mut state = if raw_state == RoomCardEvidenceState::MissingEvidence
             && !has_valid_evidence_object(card)
         {
             RoomCardEvidenceState::Legacy
@@ -152,6 +153,25 @@ impl RoomDecisionEvidenceContext {
         } else {
             CardEvidence::default()
         };
+        if state == RoomCardEvidenceState::Present {
+            let has_claims = option_claims.iter().any(|(key, claims)| {
+                labels.contains_key(key) && claims_have_renderable_items(claims)
+            });
+            let has_rec = valid_recommended_option_id(&evidence, &labels).is_some();
+            let has_unverified = evidence
+                .unverified
+                .iter()
+                .any(|item| format_unverified_row(item, &labels).is_some())
+                || evidence.unverified_overflow > 0;
+            let has_tri = build_triangulation_view(&evidence, &labels).is_some();
+            if !has_claims && !has_rec && !has_unverified && !has_tri {
+                state = if has_valid_evidence_object(card) {
+                    RoomCardEvidenceState::MissingEvidence
+                } else {
+                    RoomCardEvidenceState::Legacy
+                };
+            }
+        }
         Self {
             state,
             labels,
@@ -388,28 +408,15 @@ pub fn format_unverified_overflow(overflow: u32) -> Option<String> {
 }
 
 pub fn format_triangulation_source_label(raw: &str) -> String {
-    if raw == "proposer" {
-        return TRIANGULATION_SOURCE_PROPOSER_KO.into();
+    match canonical_triangulation_source(raw) {
+        Some("proposer") => TRIANGULATION_SOURCE_PROPOSER_KO.into(),
+        Some("paraphrase") => TRIANGULATION_SOURCE_PARAPHRASE_KO.into(),
+        Some(valid) => match valid.strip_prefix("provider:") {
+            Some(id) => format!("{} 확인", trunc(id, MAX_VOTE_PROVIDER_CHARS)),
+            None => TRIANGULATION_SOURCE_FALLBACK_KO.into(),
+        },
+        None => TRIANGULATION_SOURCE_FALLBACK_KO.into(),
     }
-    if raw == "paraphrase" {
-        return TRIANGULATION_SOURCE_PARAPHRASE_KO.into();
-    }
-    if let Some(rest) = raw.strip_prefix("provider:") {
-        let p = sanitize_single_line_text(rest);
-        if p.is_empty() {
-            return TRIANGULATION_SOURCE_FALLBACK_KO.into();
-        }
-        return format!("{} 확인", trunc(&p, MAX_VOTE_PROVIDER_CHARS));
-    }
-    let cleaned = sanitize_single_line_text(raw);
-    if cleaned.is_empty()
-        || cleaned.eq_ignore_ascii_case("proposer")
-        || cleaned.eq_ignore_ascii_case("paraphrase")
-        || cleaned.to_ascii_lowercase().starts_with("provider:")
-    {
-        return TRIANGULATION_SOURCE_FALLBACK_KO.into();
-    }
-    trunc(&cleaned, MAX_VOTE_SOURCE_CHARS)
 }
 
 pub fn format_evidence_check_summary(verified: usize, failed: usize) -> Option<String> {
@@ -421,10 +428,13 @@ pub fn format_evidence_check_summary(verified: usize, failed: usize) -> Option<S
     }
 }
 
-fn dedup_clean_refs(items: &[String]) -> Vec<String> {
+fn dedup_clean_refs(items: &[String], max_items: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in items {
+        if out.len() >= max_items {
+            break;
+        }
         let clean = sanitize_single_line_text(raw);
         if !clean.is_empty() && seen.insert(clean.clone()) {
             out.push(clean);
@@ -446,25 +456,60 @@ pub fn build_triangulation_view(
     }
     let outcome = tri.parsed_outcome()?;
     let has_proposer_rec = valid_recommended_option_id(evidence, labels).is_some();
-    let has_proposer_vote = tri.votes.iter().any(|v| v.source == "proposer");
+
+    let mut filtered = Vec::with_capacity(MAX_TRIANGULATION_VOTES);
+    let mut has_proposer_vote = false;
+    let mut has_verifier_vote = false;
+    for vote in &tri.votes {
+        if filtered.len() >= MAX_TRIANGULATION_VOTES {
+            break;
+        }
+        let opt_id = sanitize_single_line_text(&vote.option_id);
+        if opt_id.is_empty() || !labels.contains_key(&opt_id) {
+            continue;
+        }
+        if vote.source == "proposer" {
+            if has_proposer_vote {
+                continue;
+            }
+            has_proposer_vote = true;
+        } else {
+            if has_verifier_vote {
+                continue;
+            }
+            has_verifier_vote = true;
+        }
+        let reason = sanitize_single_line_text(&vote.reason);
+        let refs = dedup_clean_refs(&vote.evidence_refs, MAX_TRIANGULATION_EVIDENCE_REFS);
+        filtered.push((vote, opt_id, reason, refs));
+    }
+
     if !has_proposer_rec && !has_proposer_vote {
         return None;
     }
+    match outcome {
+        TriangulationOutcome::Agree => {
+            if filtered.len() != MAX_TRIANGULATION_VOTES || filtered[0].1 != filtered[1].1 {
+                return None;
+            }
+        }
+        TriangulationOutcome::Split => {
+            if filtered.len() != MAX_TRIANGULATION_VOTES || filtered[0].1 == filtered[1].1 {
+                return None;
+            }
+        }
+        TriangulationOutcome::Abstain => {}
+    }
 
-    let cleaned_ref_lists: Vec<Vec<String>> = tri
-        .votes
+    let ref_sets: Vec<HashSet<&str>> = filtered
         .iter()
-        .map(|v| dedup_clean_refs(&v.evidence_refs))
-        .collect();
-    let ref_sets: Vec<HashSet<&str>> = cleaned_ref_lists
-        .iter()
-        .map(|list| list.iter().map(String::as_str).collect())
+        .map(|(_, _, _, list)| list.iter().map(String::as_str).collect())
         .collect();
     let diff_refs: HashSet<String> =
-        if outcome == TriangulationOutcome::Split && ref_sets.len() >= 2 {
-            cleaned_ref_lists
+        if outcome == TriangulationOutcome::Split && ref_sets.len() == MAX_TRIANGULATION_VOTES {
+            filtered
                 .iter()
-                .flatten()
+                .flat_map(|(_, _, _, list)| list.iter())
                 .filter(|r| ref_sets.iter().any(|s| !s.contains(r.as_str())))
                 .cloned()
                 .collect()
@@ -472,24 +517,11 @@ pub fn build_triangulation_view(
             HashSet::new()
         };
 
-    let mut votes = Vec::new();
+    let mut votes = Vec::with_capacity(filtered.len());
     let mut split_option_ids = Vec::new();
-    for (vote, refs) in tri.votes.iter().zip(cleaned_ref_lists) {
-        let opt_id = sanitize_single_line_text(&vote.option_id);
-        let option_label = if opt_id.is_empty() {
-            String::new()
-        } else {
-            label_for(labels, opt_id.clone())
-        };
-        let reason = sanitize_single_line_text(&vote.reason);
-        if vote.source.is_empty() && opt_id.is_empty() && reason.is_empty() && refs.is_empty() {
-            continue;
-        }
-        if outcome == TriangulationOutcome::Split
-            && !opt_id.is_empty()
-            && labels.contains_key(&opt_id)
-            && !split_option_ids.contains(&opt_id)
-        {
+    for (vote, opt_id, reason, refs) in filtered {
+        let option_label = label_for(labels, opt_id.clone());
+        if outcome == TriangulationOutcome::Split && !split_option_ids.contains(&opt_id) {
             split_option_ids.push(opt_id.clone());
         }
         let evidence_refs = refs
@@ -508,8 +540,9 @@ pub fn build_triangulation_view(
         });
     }
 
-    let verified_refs = dedup_clean_refs(&tri.evidence_check.verified);
-    let failed_refs = dedup_clean_refs(&tri.evidence_check.failed);
+    let verified_refs =
+        dedup_clean_refs(&tri.evidence_check.verified, MAX_TRIANGULATION_CHECK_REFS);
+    let failed_refs = dedup_clean_refs(&tri.evidence_check.failed, MAX_TRIANGULATION_CHECK_REFS);
     let evidence_check_summary =
         format_evidence_check_summary(verified_refs.len(), failed_refs.len());
 
@@ -547,7 +580,10 @@ pub fn can_trigger_manual_triangulation(
             if tri.parsed_mode() == Some(TriangulationMode::Off) {
                 return false;
             }
-            !tri.is_renderable() || tri.parsed_outcome() == Some(TriangulationOutcome::Abstain)
+            match build_triangulation_view(evidence, labels) {
+                None => true,
+                Some(view) => view.outcome == TriangulationOutcome::Abstain,
+            }
         }
     }
 }
@@ -563,19 +599,31 @@ pub fn build_genui_option_labels(options: &[GenUiOption]) -> HashMap<String, Str
     map
 }
 
+fn claims_have_renderable_items(claims: &OptionClaims) -> bool {
+    !format_claims(&claims.impact).is_empty()
+        || !format_claims(&claims.pros).is_empty()
+        || !format_claims(&claims.cons).is_empty()
+}
+
 pub fn genui_choice_has_evidence(
     options: &[GenUiOption],
     ev: GenUiDecisionEvidenceRef<'_>,
 ) -> bool {
     let labels = build_genui_option_labels(options);
-    ev.evidence.recommendation.is_some()
-        || !ev.evidence.unverified.is_empty()
+    valid_recommended_option_id(ev.evidence, &labels).is_some()
+        || ev
+            .evidence
+            .unverified
+            .iter()
+            .any(|item| format_unverified_row(item, &labels).is_some())
         || ev.evidence.unverified_overflow > 0
         || build_triangulation_view(ev.evidence, &labels).is_some()
-        || !ev.block_claims.is_empty()
-        || options
-            .iter()
-            .any(|o| !o.impact.is_empty() || !o.pros.is_empty() || !o.cons.is_empty())
+        || claims_have_renderable_items(ev.block_claims)
+        || options.iter().any(|o| {
+            !format_claims(&o.impact).is_empty()
+                || !format_claims(&o.pros).is_empty()
+                || !format_claims(&o.cons).is_empty()
+        })
 }
 
 pub fn genui_form_has_evidence(ev: GenUiDecisionEvidenceRef<'_>) -> bool {

@@ -177,7 +177,7 @@ fn room_tri_long(fx: &mut FixtureCx) -> GalleryView {
         jstr(&long_ko(MAX_CLAIM_TEXT_CHARS)),
     );
     let ev = format!(
-        r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{},"line":120}}]}},"triangulation":{{"mode":"auto","independence":"cross_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{v1},"evidenceRefs":[{r1}]}},{{"source":"provider:아주긴공백없는한국어프로바이더이름테스트","optionId":"opt-2","reason":{v2},"evidenceRefs":[{r2}]}}],"evidenceCheck":{{"verified":[{r1}],"failed":[{r2}]}}}}}}"#,
+        r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{},"line":120}}]}},"triangulation":{{"mode":"auto","independence":"cross_provider","outcome":"split","votes":[{{"source":"proposer","optionId":"opt-1","reason":{v1},"evidenceRefs":[{r1}]}},{{"source":"provider:very_long_provider_slug_name_0123456789","optionId":"opt-2","reason":{v2},"evidenceRefs":[{r2}]}}],"evidenceCheck":{{"verified":[{r1}],"failed":[{r2}]}}}}}}"#,
         jstr(&p),
     );
     room_v(

@@ -829,7 +829,15 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
         evidence: &decision_evidence,
         block_claims: &block_claims,
     };
-    render_resolved_genui_view(&block.block_id, scope_key, resolved, evidence_ref, ctx)
+    let is_open = is_open_choice_block(&block.status);
+    render_resolved_genui_view(
+        &block.block_id,
+        scope_key,
+        is_open,
+        resolved,
+        evidence_ref,
+        ctx,
+    )
 }
 
 pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
@@ -859,6 +867,7 @@ pub fn should_collapse_outer_frame(resolved: &GenUiResolvedView) -> bool {
 fn render_resolved_genui_view(
     block_id: &str,
     scope_key: &str,
+    is_open: bool,
     resolved: GenUiResolvedView,
     evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
@@ -900,6 +909,7 @@ fn render_resolved_genui_view(
             &title,
             subtitle.as_deref(),
             &options,
+            is_open,
             evidence,
             ctx,
         ),
@@ -1241,11 +1251,31 @@ fn render_form_body(
     )
 }
 
+fn is_open_choice_block(status: &str) -> bool {
+    status.trim().eq_ignore_ascii_case("open")
+}
+
+fn choice_list_shows_manual_triangulation(
+    is_open: bool,
+    evidence: &desk_protocol::CardEvidence,
+    labels: &HashMap<String, String>,
+    ctx: &GenUiRenderContext<'_>,
+) -> bool {
+    is_open
+        && (ctx.triangulating
+            || (ctx.on_triangulate.is_some() && can_trigger_manual_triangulation(evidence, labels)))
+}
+
+fn apply_choice_option_col_min_width(col: Div) -> Div {
+    col.min_w(px(space::S9U)).max_w_full()
+}
+
 fn render_choice_list_body(
     block_id: &str,
     title: &str,
     subtitle: Option<&str>,
     options: &[GenUiOption],
+    is_open: bool,
     evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
@@ -1329,7 +1359,7 @@ fn render_choice_list_body(
                             .child(option.subtitle.clone()),
                     );
                 }
-                col
+                apply_choice_option_col_min_width(col)
             });
 
         let opt_key = sanitize_single_line_text(&option.id);
@@ -1376,10 +1406,7 @@ fn render_choice_list_body(
         {
             container = container.child(unverified_el);
         }
-        if ctx.triangulating
-            || (ctx.on_triangulate.is_some()
-                && can_trigger_manual_triangulation(evidence.evidence, &option_labels))
-        {
+        if choice_list_shows_manual_triangulation(is_open, evidence.evidence, &option_labels, ctx) {
             let trigger = ctx.on_triangulate.clone().map(|cb| {
                 let id_owned = block_id.to_string();
                 Arc::new(move || cb(id_owned.clone())) as Arc<dyn Fn() + Send + Sync>
@@ -4221,5 +4248,61 @@ mod tests {
             resolve_genui_table_column_count(&wide_headerless),
             MAX_GENUI_TABLE_COLUMNS
         );
+    }
+
+    #[test]
+    fn choice_list_triangulation_respects_open_status_and_option_min_width() {
+        let open_block: GenUiBlock = serde_json::from_str(
+            r#"{"blockId":"blk-open","kind":"choice_list","status":"open","title":"선택","content":{"options":[{"id":"a","title":"안 A","subtitle":"설명"},{"id":"b","title":"안 B"}],"recommendation":{"optionId":"a","reason":"근거","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}}"#,
+        )
+        .expect("open block");
+        let settled_block: GenUiBlock = serde_json::from_str(
+            r#"{"blockId":"blk-done","kind":"choice_list","status":"submitted","title":"선택","content":{"options":[{"id":"a","title":"안 A"},{"id":"b","title":"안 B"}],"recommendation":{"optionId":"a","reason":"근거","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}}"#,
+        )
+        .expect("settled block");
+        let opts = open_block.options();
+        let labels = build_genui_option_labels(&opts);
+        let ev = open_block.decision_evidence();
+        let cb = GenUiCallbacks::default();
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        ctx.on_triangulate = Some(Arc::new(|_| {}));
+
+        assert!(choice_list_shows_manual_triangulation(
+            is_open_choice_block(&open_block.status),
+            &ev,
+            &labels,
+            &ctx,
+        ));
+        assert!(choice_list_shows_manual_triangulation(
+            is_open_choice_block(" OPEN "),
+            &ev,
+            &labels,
+            &ctx,
+        ));
+        for non_open in ["submitted", "closed", "streaming", "dismissed", ""] {
+            assert!(
+                !choice_list_shows_manual_triangulation(
+                    is_open_choice_block(non_open),
+                    &ev,
+                    &labels,
+                    &ctx,
+                ),
+                "must suppress manual trigger for `{non_open}`"
+            );
+            ctx.triangulating = true;
+            assert!(!choice_list_shows_manual_triangulation(
+                is_open_choice_block(non_open),
+                &ev,
+                &labels,
+                &ctx,
+            ));
+            ctx.triangulating = false;
+        }
+        let _ = render_genui_block(&open_block, &ctx);
+        let _ = render_genui_block(&settled_block, &ctx);
+
+        let mut col = apply_choice_option_col_min_width(div().flex_1().min_w_0());
+        assert_eq!(col.style().min_size.width, Some(px(space::S9U).into()));
     }
 }
