@@ -464,6 +464,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
     public let projects: [ProjectDTO]?
     public let sessions: [SessionDTO]?
     public let af: AfStateDTO?
+    public let settings: DeskSettingsDTO?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {
@@ -2065,5 +2066,40 @@ public struct BotChatMessagesResponseDTO: Decodable, Sendable {
         let primary = try container.decodeIfPresent([BotChatMessageDTO].self, forKey: .messages)
         let fallback = try container.decodeIfPresent([BotChatMessageDTO].self, forKey: .items)
         self.messages = primary ?? fallback ?? []
+    }
+}
+
+public struct ProviderAccountFailoverPolicyDTO: Codable, Sendable {
+    public let autoSwitchOnLimit: Bool?
+    public let backupAccountIds: [String]?
+}
+
+public struct ProvidersSettingsDTO: Codable, Sendable {
+    public let accountFailover: [String: ProviderAccountFailoverPolicyDTO]?
+}
+
+public struct DeskSettingsDTO: Codable, Sendable {
+    public let providers: ProvidersSettingsDTO?
+}
+
+public struct ProviderAccountDetailDTO: Decodable, Sendable {
+    public let id, providerKind, label, authMode, archivedAt: String?
+    public let enabled: Bool?
+    public let priority: Int?
+}
+
+public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {
+    public let id: String?
+    public let account: ProviderAccountDetailDTO?
+}
+
+public struct ProviderAccountsResponseDTO: Decodable, Sendable {
+    public let accounts: [ProviderAccountEnvelopeDTO]?
+}
+
+public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {
+    public let providers: ProvidersSettingsDTO
+    public init(provider: String, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) {
+        self.providers = ProvidersSettingsDTO(accountFailover: [provider: ProviderAccountFailoverPolicyDTO(autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)])
     }
 }

@@ -88,9 +88,11 @@ import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
 import com.agentflow.mobile.core.network.dto.BotSkillHealthSummaryDto
 import com.agentflow.mobile.core.network.dto.CreateOncallReproPlanRequestDto
+import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.HillClimbRunsResponseDto
 import com.agentflow.mobile.core.network.dto.OncallReproPlanEnvelopeDto
 import com.agentflow.mobile.core.network.dto.OncallReproRunsResponseDto
+import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
 import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
@@ -584,4 +586,15 @@ interface AgentFlowApiService {
     suspend fun getHillClimbRuns(
         @Query("limit") limit: Int = 50,
     ): Response<HillClimbRunsResponseDto>
+
+    @GET("/api/settings")
+    suspend fun getSettings(): Response<DeskSettingsDto>
+
+    @PATCH("/api/settings")
+    suspend fun patchSettings(
+        @Body body: JsonObject,
+    ): Response<DeskSettingsDto>
+
+    @GET("/api/provider-accounts")
+    suspend fun getProviderAccounts(): Response<ProviderAccountsResponseDto>
 }

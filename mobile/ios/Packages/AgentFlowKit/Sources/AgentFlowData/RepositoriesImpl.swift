@@ -1534,4 +1534,13 @@ public extension Container {
     var deskProgressStreamClient: Factory<any DeskProgressStreamingClient> {
         self { self.deskRealtimeClient() }.singleton
     }
+
+    var accountFailoverRepository: Factory<any AccountFailoverRepository> {
+        self {
+            LiveAccountFailoverRepository(
+                apiClient: self.apiClient(),
+                profileStore: self.remoteProfileStore()
+            )
+        }.singleton
+    }
 }

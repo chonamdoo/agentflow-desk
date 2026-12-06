@@ -470,6 +470,39 @@ sealed interface DeskRealtimeEvent {
         val reason: String,
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent
+
+    @Immutable
+    data class ProviderFailover(
+        val scope: String,
+        val reason: String,
+        val fromProvider: String,
+        val fromAccountLabel: String?,
+        val toProvider: String?,
+        val toAccountLabel: String?,
+        val resetsAt: String?,
+        val targetId: String,
+        val projectId: String?,
+        val title: String?,
+        val body: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class ProviderLimitReached(
+        val sessionId: String,
+        val projectId: String?,
+        val provider: String,
+        val model: String?,
+        val accountId: String?,
+        val accountLabel: String?,
+        val resetsAt: String?,
+        val allBackupsLimited: Boolean,
+        val recommendedBackupAccountId: String?,
+        val recommendedBackupAccountLabel: String?,
+        val message: String,
+        val lastPrompt: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
 }
 
 fun formatProviderModelBadge(provider: String?, model: String?): String? {

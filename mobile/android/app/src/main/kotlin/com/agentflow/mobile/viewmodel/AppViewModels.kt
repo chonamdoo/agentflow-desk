@@ -3,7 +3,13 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
+import com.agentflow.mobile.core.model.AccountFailoverProjection
+import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.AccountFailoverSnapshot
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.domain.repository.AccountFailoverRepository
+import kotlinx.coroutines.flow.update
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -2196,11 +2202,27 @@ class SettingsViewModel @Inject constructor(
     private val devicePrefs: DevicePrefs,
     private val hostRepository: HostConnectionRepository,
     private val notifier: OngoingStatusNotifier,
+    private val accountFailoverRepository: AccountFailoverRepository,
+    private val deskRealtime: DeskRealtimeRepository,
 ) : ViewModel() {
     val prefs: StateFlow<DevicePrefsState> = devicePrefs.state
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    private val mutableAccountFailover = MutableStateFlow(AccountFailoverUiState())
+    val accountFailover: StateFlow<AccountFailoverUiState> = mutableAccountFailover.asStateFlow()
+
+    private val mutableFailoverToast = MutableStateFlow<DeskRealtimeEvent.ProviderFailover?>(null)
+    val activeFailoverToast: StateFlow<DeskRealtimeEvent.ProviderFailover?> = mutableFailoverToast.asStateFlow()
+
+    private val mutableLimitNotice = MutableStateFlow<DeskRealtimeEvent.ProviderLimitReached?>(null)
+    val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
+
+    private var failoverSnapshot = AccountFailoverSnapshot()
+    private var savingProviders = emptySet<AccountFailoverProvider>()
+    private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
+    private var realtimeJob: Job? = null
 
     fun setNotifications(value: Boolean) {
         devicePrefs.setNotifications(value)
@@ -2217,6 +2239,89 @@ class SettingsViewModel @Inject constructor(
                 .onSuccess { notifier.clear(); effectChannel.trySend("이 기기의 연결을 끊었습니다") }
                 .onFailure { effectChannel.trySend(it.message ?: "연결을 끊지 못했습니다") }
         }
+    }
+
+    fun syncRealtime(connected: Boolean) {
+        realtimeJob?.cancel()
+        if (!connected) { mutableFailoverToast.value = null; mutableLimitNotice.value = null; return }
+        realtimeJob = viewModelScope.launch {
+            deskRealtime.observeEvents().collect { event ->
+                when (event) {
+                    is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
+                    is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun dismissFailoverToast() { mutableFailoverToast.value = null }
+    fun dismissLimitNotice() { mutableLimitNotice.value = null }
+
+    fun loadAccountFailover() {
+        mutableAccountFailover.update { it.copy(isLoading = true, errorMessage = null) }
+        viewModelScope.launch {
+            accountFailoverRepository.load()
+                .onSuccess { failoverSnapshot = it; providerErrors = emptyMap(); publishFailoverState(false, null) }
+                .onFailure { publishFailoverState(false, it.message ?: "프로바이더 계정 설정을 불러오지 못했습니다") }
+        }
+    }
+
+    fun setAutoSwitchOnLimit(provider: AccountFailoverProvider, enabled: Boolean) = patchProvider(provider, enabled, null)
+
+    fun moveBackupAccount(provider: AccountFailoverProvider, accountId: String, delta: Int) {
+        val ids = currentBackupIds(provider)
+        val idx = ids.indexOf(accountId)
+        val target = idx + delta
+        if (idx < 0 || target !in ids.indices) return
+        patchProvider(provider, null, ids.toMutableList().apply { removeAt(idx); add(target, accountId) })
+    }
+
+    fun addBackupAccount(provider: AccountFailoverProvider, accountId: String) {
+        val ids = currentBackupIds(provider)
+        if (accountId !in ids) patchProvider(provider, null, ids + accountId)
+    }
+
+    fun removeBackupAccount(provider: AccountFailoverProvider, accountId: String) {
+        val ids = currentBackupIds(provider)
+        if (accountId in ids) patchProvider(provider, null, ids.filterNot { it == accountId })
+    }
+
+    fun enableAutoSwitchFromLimitNotice(rawProvider: String) {
+        mutableLimitNotice.value = null
+        AccountFailoverProvider.fromWire(rawProvider)?.let { setAutoSwitchOnLimit(it, true) }
+    }
+
+    private fun currentBackupIds(provider: AccountFailoverProvider): List<String> =
+        failoverSnapshot.policies[provider]?.backupAccountIds
+            ?: mutableAccountFailover.value.slices.firstOrNull { it.provider == provider }?.backupAccounts?.map { it.id }.orEmpty()
+
+    private fun patchProvider(provider: AccountFailoverProvider, autoSwitchOnLimit: Boolean?, backupAccountIds: List<String>?) {
+        if (provider in savingProviders) return
+        savingProviders = savingProviders + provider
+        providerErrors = providerErrors - provider
+        publishFailoverState(false, null)
+        viewModelScope.launch {
+            accountFailoverRepository.patchPolicy(provider, autoSwitchOnLimit, backupAccountIds)
+                .onSuccess { updated ->
+                    failoverSnapshot = failoverSnapshot.copy(policies = updated)
+                    savingProviders = savingProviders - provider
+                    providerErrors = providerErrors - provider
+                    publishFailoverState(false, null)
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "설정을 저장하지 못했습니다"
+                    savingProviders = savingProviders - provider
+                    providerErrors = providerErrors + (provider to msg)
+                    publishFailoverState(false, null)
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
+    private fun publishFailoverState(isLoading: Boolean, errorMessage: String?) {
+        val slices = AccountFailoverProjection.buildSlices(failoverSnapshot, savingProviders, providerErrors)
+        mutableAccountFailover.update { it.copy(isLoading = isLoading, errorMessage = errorMessage, slices = slices) }
     }
 }
 

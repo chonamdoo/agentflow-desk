@@ -154,6 +154,20 @@ public struct RootView: View {
                         onResume: { stores.hostMode.send(.resume) },
                         onOpenDetail: { router.push(.hostModeResume) }
                     )
+                    if let toast = stores.accountFailover.state.activeFailoverToast {
+                        FailoverToastBannerView(
+                            event: toast,
+                            onOpenSettings: {
+                                stores.accountFailover.send(.dismissFailoverToast)
+                                router.push(.settings)
+                            },
+                            onDismiss: {
+                                stores.accountFailover.send(.dismissFailoverToast)
+                            }
+                        )
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.vertical, AgentFlowSpace.u2)
+                    }
                 }
             }
         }
@@ -203,6 +217,38 @@ public struct RootView: View {
                 stores.orchestrator.send(.load)
             }
         }
+        .task(id: stores.connection.state.activeProfile?.id) {
+            guard stores.connection.state.activeProfile != nil else { return }
+            for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
+                stores.accountFailover.send(.receivedRealtime(event))
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { stores.accountFailover.state.activeLimitNotice != nil },
+                set: { presented in
+                    if !presented {
+                        stores.accountFailover.send(.dismissLimitNotice)
+                    }
+                }
+            )
+        ) {
+            if let notice = stores.accountFailover.state.activeLimitNotice {
+                LimitReachedNoticeSheet(
+                    notice: notice,
+                    onEnableAutoSwitch: {
+                        stores.accountFailover.send(.enableAutoSwitchFromLimitNotice(rawProvider: notice.provider))
+                    },
+                    onOpenSettings: {
+                        stores.accountFailover.send(.dismissLimitNotice)
+                        router.push(.settings)
+                    },
+                    onDismiss: {
+                        stores.accountFailover.send(.dismissLimitNotice)
+                    }
+                )
+            }
+        }
         .task(id: scenePhase == .active && stores.shouldPoll) {
             guard scenePhase == .active, stores.shouldPoll else { return }
             while !Task.isCancelled {
@@ -237,6 +283,7 @@ public struct RootView: View {
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
+            || stores.accountFailover.state.activeFailoverToast != nil
     }
 
     private func open(_ card: BoardCard) {
@@ -515,6 +562,7 @@ public struct RootView: View {
         case .settings:
             SettingsView(
                 connection: stores.connection,
+                accountFailover: stores.accountFailover,
                 mcpInstalls: stores.bots.state.mcpInstalls,
                 connectors: stores.bots.state.connectors,
                 connectorsError: stores.bots.state.connectorsError,

@@ -23,6 +23,7 @@ public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
 public typealias HealthStudioStore = MviStore<HealthStudioState, HealthStudioIntent, HealthStudioEffect>
 public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
+public typealias AccountFailoverStore = MviStore<AccountFailoverState, AccountFailoverIntent, AccountFailoverEffect>
 
 @MainActor
 public final class AppStores {
@@ -42,6 +43,7 @@ public final class AppStores {
     public let hostMode: HostModeStore
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
+    public let accountFailover: AccountFailoverStore
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -130,6 +132,7 @@ public final class AppStores {
         let hostModeRepo = container.hostModeRepository()
         let qaRepo = container.qaRepository()
         let healthStudioRepo = container.healthStudioRepository()
+        let accountFailoverRepo = container.accountFailoverRepository()
         let signer = container.biometricSigner()
         let roomRealtimeClient = container.roomRealtimeClient()
         self.roomRealtimeClient = roomRealtimeClient
@@ -865,6 +868,36 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractHealthRefusal(error)
                         dispatch(.hillClimbFailed(code: code, message: message, generation: generation))
+                    }
+                }
+            }
+        }
+
+        self.accountFailover = AccountFailoverStore(
+            initialState: AccountFailoverState(),
+            reducer: AccountFailoverReducer()
+        ) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchAll:
+                    do {
+                        let snapshot = try await accountFailoverRepo.load()
+                        dispatch(.loaded(snapshot))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(Self.errorMessage(error)))
+                    }
+                case .patchPolicy(let provider, let autoSwitchOnLimit, let backupAccountIds):
+                    do {
+                        let policies = try await accountFailoverRepo.patchPolicy(
+                            provider: provider,
+                            autoSwitchOnLimit: autoSwitchOnLimit,
+                            backupAccountIds: backupAccountIds
+                        )
+                        dispatch(.patchSucceeded(provider: provider, policies: policies))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.patchFailed(provider: provider, message: Self.errorMessage(error)))
                     }
                 }
             }
