@@ -6,14 +6,13 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::common::{
-    ErrorList, MAX_NESTING_DEPTH, MAX_VALIDATION_ERRORS, arr_of, cmp_utf16, encode_canonical_ref,
-    is_canonical_ref, is_owned_artifact_path, is_safe_agent_id, is_safe_relative_path, is_text,
-    is_valid_fingerprint, is_visible_text, json_integer_f64, read_file_within_limit,
-    safe_quote_opt, safe_quote_str, str_of,
+    ErrorList, MAX_COLLECTION_ITEMS, MAX_NESTING_DEPTH, MAX_VALIDATION_ERRORS, arr_of, cmp_utf16,
+    encode_canonical_ref, is_canonical_ref, is_owned_artifact_path, is_safe_agent_id,
+    is_safe_relative_path, is_text, is_valid_fingerprint, is_visible_text, js_prim,
+    json_integer_f64, read_file_within_limit, safe_quote_opt, safe_quote_str, str_of,
 };
 
 pub const MAX_UNITS: usize = 10_000;
-pub const MAX_COLLECTION_ITEMS: usize = 1_000;
 pub const MAX_OBJECT_FIELDS: usize = 1_000;
 pub const MAX_PREFLIGHT_VALUES: usize = 500_000;
 const MAX_COVERAGE_ID_LENGTH: usize = 65_536;
@@ -395,26 +394,6 @@ fn validate_path_ownership(unit: &Map<String, Value>, s: &mut Scope<'_>) {
                 format!(".local_checks: owned path {q} is absent from aggregate reviewed_paths");
             s.err(m);
         }
-    }
-}
-
-#[derive(Eq, PartialEq, Hash)]
-enum JsPrim<'a> {
-    Null,
-    Bool(bool),
-    Num(u64),
-    Str(&'a str),
-}
-
-fn js_prim(v: &Value) -> Option<JsPrim<'_>> {
-    match v {
-        Value::Null => Some(JsPrim::Null),
-        Value::Bool(b) => Some(JsPrim::Bool(*b)),
-        Value::Number(n) => n
-            .as_f64()
-            .map(|f| JsPrim::Num(if f == 0.0 { 0 } else { f.to_bits() })),
-        Value::String(s) => Some(JsPrim::Str(s)),
-        Value::Array(_) | Value::Object(_) => None,
     }
 }
 
