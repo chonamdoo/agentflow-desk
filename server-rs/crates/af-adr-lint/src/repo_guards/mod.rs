@@ -35,10 +35,12 @@ pub enum RepoGuardRule {
     NoServerRsToDeskGpuiDep,
     BotWallsCargoDeps,
     BotWallsRustCdpInjection,
+    BotWallsWebDeps,
+    BotWallsWebStealthScript,
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -58,6 +60,8 @@ impl RepoGuardRule {
         Self::NoServerRsToDeskGpuiDep,
         Self::BotWallsCargoDeps,
         Self::BotWallsRustCdpInjection,
+        Self::BotWallsWebDeps,
+        Self::BotWallsWebStealthScript,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -81,6 +85,8 @@ impl RepoGuardRule {
             Self::NoServerRsToDeskGpuiDep => "no-server-rs-to-desk-gpui-dep",
             Self::BotWallsCargoDeps => "bot-walls-cargo-deps",
             Self::BotWallsRustCdpInjection => "bot-walls-rust-cdp-injection",
+            Self::BotWallsWebDeps => "bot-walls-web-deps",
+            Self::BotWallsWebStealthScript => "bot-walls-web-stealth-script",
         }
     }
 }
