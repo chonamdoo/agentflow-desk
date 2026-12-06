@@ -1209,7 +1209,7 @@ pub async fn spawn_server_with_factory_ports_and_db_inbox(
     spawn_server_inner(
         config,
         None,
-        af_skills_sync::TrustAnchors::compiled(),
+        default_trust_anchors(),
         SpawnServerExtras {
             af_attach_config: None,
             factory_override: Some((ports, loop_config, true)),
