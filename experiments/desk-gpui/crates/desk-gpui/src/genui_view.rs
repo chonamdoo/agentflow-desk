@@ -6,9 +6,9 @@ use desk_protocol::genui::{
     GenUiBreakdown, is_privacy_rejected_genui_kind, serialize_form_values_json,
 };
 use desk_protocol::{
-    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem,
-    GenUiStepCall, GenUiTable, GenUiToggleItem, RoomActionKind, RoomActionProposalOption,
-    RoomOwnerCard, RoomOwnerCardStatus, is_block_left_out_of_transcript, is_forbidden_genui_kind,
+    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
+    GenUiTable, GenUiToggleItem, RoomActionKind, RoomActionProposalOption, RoomOwnerCard,
+    RoomOwnerCardStatus, is_block_left_out_of_transcript, is_forbidden_genui_kind,
     is_forbidden_submit_label, is_forbidden_title,
 };
 use gpui::{
@@ -17,8 +17,8 @@ use gpui::{
 };
 
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, primary_action_style, radius, space, status_pill,
-    type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, genui, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 use crate::ui_components::render_secondary_button;
 
@@ -268,7 +268,12 @@ impl BreakdownCacheStore {
         self.entries.entry(key).or_default().insert(item_key, value);
     }
 
-    fn set_snapshot(&mut self, scope_key: String, block_id: String, snapshot: HashMap<String, f64>) {
+    fn set_snapshot(
+        &mut self,
+        scope_key: String,
+        block_id: String,
+        snapshot: HashMap<String, f64>,
+    ) {
         let key = (scope_key, block_id);
         self.touch_key(&key);
         self.entries.insert(key, snapshot);
@@ -404,7 +409,10 @@ fn extract_numeric_snapshot(numeric_payload: &serde_json::Value) -> HashMap<Stri
     snapshot
 }
 
-fn resolve_breakdown_scope_key<'a>(block: &'a GenUiBlock, ctx: &'a GenUiRenderContext<'a>) -> &'a str {
+fn resolve_breakdown_scope_key<'a>(
+    block: &'a GenUiBlock,
+    ctx: &'a GenUiRenderContext<'a>,
+) -> &'a str {
     ctx.scope_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -941,9 +949,7 @@ pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBl
                 || map
                     .get("components")
                     .is_some_and(serde_json::Value::is_array)
-                || map
-                    .get("messages")
-                    .is_some_and(serde_json::Value::is_array);
+                || map.get("messages").is_some_and(serde_json::Value::is_array);
             if !has_kind && !has_component_type && !has_a2ui {
                 return None;
             }
@@ -1053,10 +1059,10 @@ fn render_form_body(
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg4))
                     .child(label_text),
             );
@@ -1078,20 +1084,20 @@ fn render_form_body(
             div()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .child(label_row)
                 .child(
                     div()
-                        .min_h(px(34.0))
-                        .px_3()
-                        .py_1p5()
+                        .min_h(px(genui::FORM_FIELD_MIN_HEIGHT_PX))
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
                         .flex()
                         .items_center()
-                        .rounded_md()
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_sm()
+                        .text_size(px(type_scale::BODY))
                         .text_color(if has_value {
                             rgb(palette.fg)
                         } else {
@@ -1102,8 +1108,8 @@ fn render_form_body(
         );
     }
 
-    let can_submit = !submitted
-        && (ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some());
+    let can_submit =
+        !submitted && (ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some());
     let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
     let mut submit_btn = div()
         .px_3()
@@ -1386,16 +1392,17 @@ pub fn render_genui_table_inner_observed(
     }
 
     for (row_idx, row) in table.rows.iter().enumerate() {
-        let mut row_el = div()
-            .w_full()
-            .min_w(px(min_table_w))
-            .flex()
-            .flex_row()
-            .bg(if row_idx % 2 == 1 {
-                rgb(palette.s1)
-            } else {
-                rgb(palette.sunk)
-            });
+        let mut row_el =
+            div()
+                .w_full()
+                .min_w(px(min_table_w))
+                .flex()
+                .flex_row()
+                .bg(if row_idx % 2 == 1 {
+                    rgb(palette.s1)
+                } else {
+                    rgb(palette.sunk)
+                });
         if row_idx + 1 < table.rows.len() {
             row_el = row_el.border_b_1().border_color(rgba(palette.line));
         }
@@ -1504,7 +1511,8 @@ fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div 
             );
             continue;
         }
-        if let Some(heading) = trimmed.strip_prefix("### ")
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
             .or_else(|| trimmed.strip_prefix("## "))
             .or_else(|| trimmed.strip_prefix("# "))
         {
@@ -1518,7 +1526,10 @@ fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div 
             );
             continue;
         }
-        if let Some(bullet) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        if let Some(bullet) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
             box_el = box_el.child(
                 div()
                     .flex()
@@ -1527,7 +1538,12 @@ fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div 
                     .text_size(px(type_scale::UI))
                     .line_height(px(type_scale::LH_BODY))
                     .text_color(rgb(palette.fg2))
-                    .child(div().flex_shrink_0().text_color(rgb(palette.fg4)).child("•"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(palette.fg4))
+                            .child("•"),
+                    )
                     .child(div().flex_1().min_w_0().child(bullet.trim().to_string())),
             );
             continue;
@@ -2271,8 +2287,7 @@ pub struct RoomActionProposalClick {
 }
 
 /// Callback invoked only on explicit user click of an actionable room `action_proposal` option.
-pub type RoomActionProposalClickHandler =
-    Arc<dyn Fn(RoomActionProposalClick) + Send + Sync>;
+pub type RoomActionProposalClickHandler = Arc<dyn Fn(RoomActionProposalClick) + Send + Sync>;
 
 /// Deterministic UI lifecycle state of a host-owned room `action_proposal` card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2400,7 +2415,9 @@ pub fn format_expired_proposal_rerequest_prompt(bot_name: &str, title: &str) -> 
     let base = if trimmed_title.is_empty() {
         "이전 제안의 유효 시간이 지났습니다. 같은 작업을 다시 제안해 주세요.".to_string()
     } else {
-        format!("이전 제안({trimmed_title})의 유효 시간이 지났습니다. 같은 작업을 다시 제안해 주세요.")
+        format!(
+            "이전 제안({trimmed_title})의 유효 시간이 지났습니다. 같은 작업을 다시 제안해 주세요."
+        )
     };
     if trimmed_bot.is_empty() {
         base
@@ -2451,7 +2468,7 @@ fn render_room_action_proposal_card_inner(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(
             div()
                 .w_full()
@@ -2462,7 +2479,7 @@ fn render_room_action_proposal_card_inner(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(160.0))
+                        .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
                         .max_w_full()
                         .text_size(px(type_scale::UI))
                         .line_height(px(type_scale::LH_UI))
@@ -2557,24 +2574,23 @@ fn render_room_action_proposal_card_inner(
             let room_id_for_cb = card.room_id.clone();
             let prompt_for_cb = rerequest_prompt;
             let key_for_cb = card_key;
-            let cta_btn = render_secondary_button(
-                ("room-action-rerequest", ctx.card_ix),
-                cta_label,
-                palette,
-            )
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(palette.fg))
-            .on_click(move |_, window, cx| {
-                if let Some(handler) = on_rerequest.as_ref() {
-                    handler(room_id_for_cb.clone(), prompt_for_cb.clone());
-                } else {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(prompt_for_cb.clone()));
-                }
-                if let Ok(mut guard) = expired_rerequest_store().lock() {
-                    guard.insert(key_for_cb.clone());
-                }
-                window.refresh();
-            });
+            let cta_btn =
+                render_secondary_button(("room-action-rerequest", ctx.card_ix), cta_label, palette)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .on_click(move |_, window, cx| {
+                        if let Some(handler) = on_rerequest.as_ref() {
+                            handler(room_id_for_cb.clone(), prompt_for_cb.clone());
+                        } else {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                prompt_for_cb.clone(),
+                            ));
+                        }
+                        if let Ok(mut guard) = expired_rerequest_store().lock() {
+                            guard.insert(key_for_cb.clone());
+                        }
+                        window.refresh();
+                    });
             body = body.child(
                 div()
                     .w_full()
@@ -2615,13 +2631,9 @@ fn render_room_action_proposal_card_inner(
             let options = resolve_room_action_proposal_options(card);
             let is_submitting = state == RoomActionProposalState::Submitting;
             if is_submitting {
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .child(status_pill(palette, "●", "실행 요청 중…", StatusTone::Running)),
-                );
+                body = body.child(div().flex().items_center().gap(px(space::S2U)).child(
+                    status_pill(palette, "●", "실행 요청 중…", StatusTone::Running),
+                ));
             }
             let can_click = ctx.enabled && state.is_actionable() && ctx.on_select.is_some();
             let mut options_col = div().w_full().flex().flex_col().gap(px(6.0));
@@ -3249,7 +3261,8 @@ mod tests {
             assert_eq!(breakdown_series_color(palette, 7), palette.idle);
 
             let callbacks = GenUiCallbacks::default();
-            let mut rendered_bd = render_genui_block_default(&bd_block, "예산 봇", palette, &callbacks);
+            let mut rendered_bd =
+                render_genui_block_default(&bd_block, "예산 봇", palette, &callbacks);
             let outer_style = rendered_bd.style();
             assert!(outer_style.border_widths.top.is_none());
             assert!(outer_style.padding.top.is_none());
@@ -3291,17 +3304,21 @@ mod tests {
         }))
         .unwrap();
 
-        assert!(genui_view_has_own_frame(&resolve_genui_view(&preview_block)));
+        assert!(genui_view_has_own_frame(&resolve_genui_view(
+            &preview_block
+        )));
         assert!(genui_view_has_own_frame(&resolve_genui_view(&table_block)));
 
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             let callbacks = GenUiCallbacks::default();
-            let mut prev_div = render_genui_block_default(&preview_block, "코드 봇", palette, &callbacks);
+            let mut prev_div =
+                render_genui_block_default(&preview_block, "코드 봇", palette, &callbacks);
             assert!(prev_div.style().border_widths.top.is_none());
             assert!(prev_div.style().padding.top.is_none());
 
-            let mut tbl_div = render_genui_block_default(&table_block, "표 봇", palette, &callbacks);
+            let mut tbl_div =
+                render_genui_block_default(&table_block, "표 봇", palette, &callbacks);
             assert!(tbl_div.style().border_widths.top.is_none());
             assert!(tbl_div.style().padding.top.is_none());
         }
@@ -3414,18 +3431,37 @@ mod tests {
     #[test]
     fn breakdown_cache_scopes_by_bot_evicts_bounded_and_preserves_on_submit() {
         let mut store = BreakdownCacheStore::new(2);
-        store.set_item("bot-a".to_string(), "blk-1".to_string(), "x".to_string(), 10.0);
-        store.set_item("bot-b".to_string(), "blk-1".to_string(), "x".to_string(), 25.0);
+        store.set_item(
+            "bot-a".to_string(),
+            "blk-1".to_string(),
+            "x".to_string(),
+            10.0,
+        );
+        store.set_item(
+            "bot-b".to_string(),
+            "blk-1".to_string(),
+            "x".to_string(),
+            25.0,
+        );
         assert_eq!(
-            store.get("bot-a", "blk-1").and_then(|m| m.get("x").copied()),
+            store
+                .get("bot-a", "blk-1")
+                .and_then(|m| m.get("x").copied()),
             Some(10.0)
         );
         assert_eq!(
-            store.get("bot-b", "blk-1").and_then(|m| m.get("x").copied()),
+            store
+                .get("bot-b", "blk-1")
+                .and_then(|m| m.get("x").copied()),
             Some(25.0)
         );
 
-        store.set_item("bot-c".to_string(), "blk-1".to_string(), "x".to_string(), 30.0);
+        store.set_item(
+            "bot-c".to_string(),
+            "blk-1".to_string(),
+            "x".to_string(),
+            30.0,
+        );
         assert!(store.get("bot-a", "blk-1").is_none());
         assert!(store.get("bot-b", "blk-1").is_some());
         assert!(store.get("bot-c", "blk-1").is_some());
@@ -3561,7 +3597,9 @@ mod tests {
         };
         assert!(submitted);
         assert_eq!(
-            submitted_values.as_ref().and_then(|m| m.get("rent").copied()),
+            submitted_values
+                .as_ref()
+                .and_then(|m| m.get("rent").copied()),
             Some(42.0)
         );
         assert_eq!(
@@ -3616,7 +3654,9 @@ mod tests {
             panic!("expected Breakdown");
         };
         assert_eq!(
-            str_submitted_vals.as_ref().and_then(|m| m.get("rent").copied()),
+            str_submitted_vals
+                .as_ref()
+                .and_then(|m| m.get("rent").copied()),
             Some(42.0)
         );
 
@@ -3630,13 +3670,28 @@ mod tests {
     #[test]
     fn breakdown_state_store_keeps_drafts_and_submitted_snapshots_independently_bounded() {
         let mut store = BreakdownStateStore::new(2);
-        store.set_draft_item("bot-1".to_string(), "blk-1".to_string(), "a".to_string(), 11.0);
-        store.set_draft_item("bot-2".to_string(), "blk-1".to_string(), "a".to_string(), 22.0);
+        store.set_draft_item(
+            "bot-1".to_string(),
+            "blk-1".to_string(),
+            "a".to_string(),
+            11.0,
+        );
+        store.set_draft_item(
+            "bot-2".to_string(),
+            "blk-1".to_string(),
+            "a".to_string(),
+            22.0,
+        );
         let mut snap1 = HashMap::new();
         snap1.insert("a".to_string(), 10.0);
         store.set_submitted_snapshot("bot-1".to_string(), "blk-1".to_string(), snap1);
 
-        store.set_draft_item("bot-3".to_string(), "blk-1".to_string(), "a".to_string(), 33.0);
+        store.set_draft_item(
+            "bot-3".to_string(),
+            "blk-1".to_string(),
+            "a".to_string(),
+            33.0,
+        );
         assert!(store.get_draft("bot-1", "blk-1").is_none());
         assert_eq!(
             store
@@ -3738,10 +3793,7 @@ mod tests {
             "이 영역은 에이전트 봇이 제안했습니다 · 직접 눌러야 실행됩니다"
         );
         assert_eq!(
-            format_room_action_settled_summary(
-                Some("continue_with_bot"),
-                Some("bot:bot-research")
-            ),
+            format_room_action_settled_summary(Some("continue_with_bot"), Some("bot:bot-research")),
             "1:1 대화로 이어감"
         );
         assert_eq!(
@@ -3897,10 +3949,7 @@ mod tests {
             let palette = ThemePalette::for_mode(mode);
             let mut inner = render_genui_table_inner_observed(&table, palette, None, None);
             let expected_min = (table.columns.len() as f32) * GENUI_TABLE_CELL_MIN_WIDTH_PX;
-            assert_eq!(
-                inner.style().min_size.width,
-                Some(px(expected_min).into())
-            );
+            assert_eq!(inner.style().min_size.width, Some(px(expected_min).into()));
         }
 
         let jagged = GenUiTable {
