@@ -51,7 +51,6 @@ pub async fn handle(
                     .and_then(Value::as_str)
                     .unwrap_or("subscription_cli");
                 if requested_auth_mode == "api_key"
-                    && api_key.is_some()
                     && let Some(raw_ref) = body
                         .get("vaultSecretRef")
                         .and_then(Value::as_str)
@@ -284,7 +283,19 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
-                    let api_key = extract_non_empty_api_key(&mut body);
+                    let api_key = match take_patch_api_key(&mut body) {
+                        Ok(PatchApiKey::Omitted) => None,
+                        Ok(PatchApiKey::Provided(v)) => Some(v),
+                        Err(msg) => {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request",
+                                msg,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    };
                     if let Some(ref key_value) = api_key {
                         let lookup_id = id.clone();
                         let existing =
@@ -339,7 +350,12 @@ pub async fn handle(
                                     )
                                 }
                                 Err(err) => {
-                                    restore_secret_entry(ctx, &secret_key, previous_secret);
+                                    restore_secret_entry(
+                                        ctx,
+                                        &secret_key,
+                                        key_value,
+                                        previous_secret,
+                                    );
                                     db_error_response(err, &b1)
                                 }
                             });
@@ -357,9 +373,47 @@ pub async fn handle(
                     });
                 }
                 (&Method::DELETE, None) => {
-                    let res = run_db(ctx.db, move |db| db.delete_provider_account(&id)).await;
+                    let res = run_db(ctx.db, move |db| {
+                        let existing = db.get_provider_account(&id)?;
+                        db.delete_provider_account(&id)?;
+                        let secret_key = if existing.get("authMode").and_then(Value::as_str)
+                            == Some("api_key")
+                        {
+                            account_vault_secret_key(&existing)
+                                .filter(|k| is_valid_secret_key(k))
+                                .map(ToString::to_string)
+                        } else {
+                            None
+                        };
+                        let remaining_has_ref = if let Some(ref key) = secret_key {
+                            db.list_provider_accounts()?
+                                .iter()
+                                .any(|acc| account_vault_secret_key(acc) == Some(key.as_str()))
+                        } else {
+                            false
+                        };
+                        Ok(secret_key.filter(|_| !remaining_has_ref))
+                    })
+                    .await;
                     return Some(match res {
-                        Ok(()) => json_response_opts(
+                        Ok(Some(secret_key)) => {
+                            if remove_secret_entry(ctx, &secret_key).is_err() {
+                                return Some(json_error_opts(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "write_failed",
+                                    "Failed to remove secret",
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            }
+                            json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "ok": true }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
+                        Ok(None) => json_response_opts(
                             StatusCode::OK,
                             &json!({ "ok": true }),
                             ctx.csp_host,
@@ -694,6 +748,7 @@ pub async fn handle(
                 let Some(val) = body
                     .get("value")
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                 else {
                     return Some(json_error_opts(
@@ -721,7 +776,15 @@ pub async fn handle(
                 ))
             }
             Method::DELETE => {
-                let _ = remove_secret_entry(ctx, key);
+                if remove_secret_entry(ctx, key).is_err() {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "write_failed",
+                        "Failed to remove secret",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({ "ok": true, "key": key }),
@@ -1109,6 +1172,32 @@ fn is_valid_secret_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+enum PatchApiKey {
+    Omitted,
+    Provided(String),
+}
+
+fn take_patch_api_key(body: &mut Value) -> Result<PatchApiKey, &'static str> {
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(PatchApiKey::Omitted);
+    };
+    let Some(raw) = obj.remove("apiKey") else {
+        return Ok(PatchApiKey::Omitted);
+    };
+    match raw {
+        Value::Null => Ok(PatchApiKey::Omitted),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err("API key cannot be empty")
+            } else {
+                Ok(PatchApiKey::Provided(trimmed.to_string()))
+            }
+        }
+        _ => Err("API key must be a string"),
+    }
+}
+
 fn extract_non_empty_api_key(body: &mut Value) -> Option<String> {
     body.as_object_mut()
         .and_then(|obj| obj.remove("apiKey"))
@@ -1144,19 +1233,44 @@ fn persist_secret_entry_with_previous(
         .secrets_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map(ctx.data_dir);
+    let mut map = read_secrets_map_strict(ctx.data_dir)?;
     let previous = map.insert(key.to_string(), value.to_string());
     write_secrets_map(ctx.data_dir, &map)?;
     Ok((map, previous))
 }
 
-fn restore_secret_entry(ctx: &Batch2Context<'_>, key: &str, previous: Option<String>) {
-    let _guard = ctx
-        .state
-        .secrets_lock
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map(ctx.data_dir);
+fn restore_secret_entry(
+    ctx: &Batch2Context<'_>,
+    key: &str,
+    expected_current: &str,
+    previous: Option<String>,
+) {
+    restore_secret_entry_with_lock(
+        &ctx.state.secrets_lock,
+        ctx.data_dir,
+        key,
+        expected_current,
+        previous,
+    );
+}
+
+fn restore_secret_entry_with_lock(
+    lock: &std::sync::Mutex<()>,
+    data_dir: &Path,
+    key: &str,
+    expected_current: &str,
+    previous: Option<String>,
+) {
+    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+    let Ok(mut map) = read_secrets_map_strict(data_dir) else {
+        return;
+    };
+    if map.get(key).map(String::as_str) != Some(expected_current) {
+        return;
+    }
+    if previous.as_deref() == Some(expected_current) {
+        return;
+    }
     match previous {
         Some(prev) => {
             map.insert(key.to_string(), prev);
@@ -1165,7 +1279,7 @@ fn restore_secret_entry(ctx: &Batch2Context<'_>, key: &str, previous: Option<Str
             map.remove(key);
         }
     }
-    let _ = write_secrets_map(ctx.data_dir, &map);
+    let _ = write_secrets_map(data_dir, &map);
 }
 
 fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
@@ -1174,17 +1288,24 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
         .secrets_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_secrets_map(ctx.data_dir);
-    map.remove(key);
+    let mut map = read_secrets_map_strict(ctx.data_dir)?;
+    if map.remove(key).is_none() {
+        return Ok(());
+    }
     write_secrets_map(ctx.data_dir, &map)
 }
 
-fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
+fn read_secrets_map_strict(data_dir: &Path) -> Result<BTreeMap<String, String>, ()> {
     let file = data_dir.join("secrets.json");
-    let Ok(raw) = fs::read_to_string(file) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str::<BTreeMap<String, String>>(&raw).unwrap_or_default()
+    match fs::read_to_string(&file) {
+        Ok(raw) => serde_json::from_str::<BTreeMap<String, String>>(&raw).map_err(|_| ()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err(()),
+    }
+}
+
+fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
+    read_secrets_map_strict(data_dir).unwrap_or_default()
 }
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
@@ -1354,5 +1475,74 @@ mod tests {
             "archivedAt": null,
         });
         assert!(super::eligible_quota_subscription(&agy_acc).is_none());
+    }
+
+    #[test]
+    fn restore_secret_entry_cas_guards_concurrent_rotation() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-desk-cas-restore-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let lock = std::sync::Mutex::new(());
+
+        let mut initial = std::collections::BTreeMap::new();
+        initial.insert("k1".to_string(), "sk-concurrent".to_string());
+        super::write_secrets_map(&dir, &initial).expect("write initial");
+
+        super::restore_secret_entry_with_lock(
+            &lock,
+            &dir,
+            "k1",
+            "sk-new-failed",
+            Some("sk-old".to_string()),
+        );
+        let after_mismatch = super::read_secrets_map_strict(&dir).expect("read after mismatch");
+        assert_eq!(
+            after_mismatch.get("k1").map(String::as_str),
+            Some("sk-concurrent")
+        );
+
+        let mut matching = std::collections::BTreeMap::new();
+        matching.insert("k1".to_string(), "sk-new-failed".to_string());
+        super::write_secrets_map(&dir, &matching).expect("write matching");
+
+        super::restore_secret_entry_with_lock(
+            &lock,
+            &dir,
+            "k1",
+            "sk-new-failed",
+            Some("sk-old".to_string()),
+        );
+        let after_match = super::read_secrets_map_strict(&dir).expect("read after match");
+        assert_eq!(after_match.get("k1").map(String::as_str), Some("sk-old"));
+
+        super::restore_secret_entry_with_lock(&lock, &dir, "k1", "sk-old", None);
+        let after_remove = super::read_secrets_map_strict(&dir).expect("read after remove");
+        assert!(!after_remove.contains_key("k1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_secrets_map_strict_fails_closed_on_malformed_or_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-desk-strict-secrets-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        assert_eq!(super::read_secrets_map_strict(&dir), Ok(Default::default()));
+
+        std::fs::write(dir.join("secrets.json"), "{broken").expect("write malformed");
+        assert!(super::read_secrets_map_strict(&dir).is_err());
+
+        std::fs::remove_file(dir.join("secrets.json")).expect("rm malformed");
+        std::fs::create_dir_all(dir.join("secrets.json")).expect("mkdir blocking");
+        assert!(super::read_secrets_map_strict(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

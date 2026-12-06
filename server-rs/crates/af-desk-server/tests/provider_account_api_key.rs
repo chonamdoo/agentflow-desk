@@ -440,3 +440,524 @@ async fn post_provider_account_api_key_rejects_invalid_vault_secret_ref() {
 
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn post_provider_account_api_key_rejects_invalid_vault_secret_ref_without_api_key() {
+    let srv = TestServer::start("invalid-ref-no-key", |_| {}).await;
+
+    for bad_ref in ["vault:../escape", "vault:"] {
+        let (status, resp) = srv
+            .send(
+                "POST",
+                "/api/provider-accounts",
+                Some(&json!({
+                    "providerKind": "claude",
+                    "label": "Invalid Vault Ref No Key",
+                    "authMode": "api_key",
+                    "vaultSecretRef": bad_ref,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad_ref={bad_ref}: {resp}");
+        assert_eq!(resp["error"]["code"], "invalid_secret_key");
+    }
+
+    assert!(!srv.data_dir.join("secrets.json").exists());
+    let (list_status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert!(listed["accounts"].as_array().expect("accounts").is_empty());
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn put_secret_and_patch_api_key_reject_whitespace_only_values() {
+    let srv = TestServer::start("whitespace-reject", |_| {}).await;
+
+    for bad_val in ["   ", "\t\n ", ""] {
+        let (st, resp) = srv
+            .send(
+                "PUT",
+                "/api/secrets/ws_secret_key",
+                Some(&json!({ "value": bad_val })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "resp={resp}");
+        assert_eq!(resp["error"]["code"], "invalid_request");
+    }
+    assert!(!srv.data_dir.join("secrets.json").exists());
+
+    let (ok_put_st, _) = srv
+        .send(
+            "PUT",
+            "/api/secrets/ws_secret_key",
+            Some(&json!({ "value": "  sk-trimmed-secret-007  " })),
+        )
+        .await;
+    assert_eq!(ok_put_st, StatusCode::OK);
+
+    let (create_st, _) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "acc-ws-patch",
+                "providerKind": "claude",
+                "label": "Original Label",
+                "authMode": "api_key",
+                "apiKey": "sk-valid-007",
+            })),
+        )
+        .await;
+    assert_eq!(create_st, StatusCode::CREATED);
+
+    for bad_key in ["   ", "\n\t", ""] {
+        let (st, resp) = srv
+            .send(
+                "PATCH",
+                "/api/provider-accounts/acc-ws-patch",
+                Some(&json!({
+                    "apiKey": bad_key,
+                    "label": "Should Not Rename",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "resp={resp}");
+        assert_eq!(resp["error"]["code"], "invalid_request");
+    }
+
+    let (list_st, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_st, StatusCode::OK);
+    let accounts = listed["accounts"].as_array().expect("accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["account"]["label"], "Original Label");
+
+    let raw_secrets =
+        fs::read_to_string(srv.data_dir.join("secrets.json")).expect("read secrets.json");
+    let map: BTreeMap<String, String> = serde_json::from_str(&raw_secrets).expect("parse secrets");
+    assert_eq!(
+        map.get("ws_secret_key").map(String::as_str),
+        Some("sk-trimmed-secret-007")
+    );
+    assert_eq!(
+        map.get("provider_account_acc-ws-patch").map(String::as_str),
+        Some("sk-valid-007")
+    );
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn delete_provider_account_cleans_orphan_secret_respects_shared_refs_and_skips_absent() {
+    let srv = TestServer::start("delete-cleanup", |_| {}).await;
+    let secrets_path = srv.data_dir.join("secrets.json");
+
+    let (st_no_secret, _) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "acc-no-secret",
+                "providerKind": "claude",
+                "label": "No Secret Yet",
+                "authMode": "api_key",
+            })),
+        )
+        .await;
+    assert_eq!(st_no_secret, StatusCode::CREATED);
+    let (del_no_secret, _) = srv
+        .send("DELETE", "/api/provider-accounts/acc-no-secret", None)
+        .await;
+    assert_eq!(del_no_secret, StatusCode::OK);
+    assert!(!secrets_path.exists());
+
+    let (st_unrelated, _) = srv
+        .send(
+            "PUT",
+            "/api/secrets/unrelated_keep",
+            Some(&json!({ "value": "sk-unrelated-keep" })),
+        )
+        .await;
+    assert_eq!(st_unrelated, StatusCode::OK);
+
+    #[cfg(unix)]
+    let inode_before_absent_delete = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&secrets_path).expect("meta").ino()
+    };
+
+    let (st_missing_key, _) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "acc-missing-key",
+                "providerKind": "claude",
+                "label": "Missing Key",
+                "authMode": "api_key",
+            })),
+        )
+        .await;
+    assert_eq!(st_missing_key, StatusCode::CREATED);
+    let (del_missing_key, _) = srv
+        .send("DELETE", "/api/provider-accounts/acc-missing-key", None)
+        .await;
+    assert_eq!(del_missing_key, StatusCode::OK);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode_after_absent_delete = fs::metadata(&secrets_path).expect("meta").ino();
+        assert_eq!(inode_after_absent_delete, inode_before_absent_delete);
+    }
+
+    for id in ["acc-shared-a", "acc-shared-b"] {
+        let (st, _) = srv
+            .send(
+                "POST",
+                "/api/provider-accounts",
+                Some(&json!({
+                    "id": id,
+                    "providerKind": "claude",
+                    "label": id,
+                    "authMode": "api_key",
+                    "vaultSecretRef": "vault:shared_ref_key",
+                    "apiKey": "sk-shared-008",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let (del_a, _) = srv
+        .send("DELETE", "/api/provider-accounts/acc-shared-a", None)
+        .await;
+    assert_eq!(del_a, StatusCode::OK);
+    let map_after_a: BTreeMap<String, String> =
+        serde_json::from_str(&fs::read_to_string(&secrets_path).expect("read")).expect("parse");
+    assert_eq!(
+        map_after_a.get("shared_ref_key").map(String::as_str),
+        Some("sk-shared-008")
+    );
+
+    let (del_b, _) = srv
+        .send("DELETE", "/api/provider-accounts/acc-shared-b", None)
+        .await;
+    assert_eq!(del_b, StatusCode::OK);
+    let map_after_b: BTreeMap<String, String> =
+        serde_json::from_str(&fs::read_to_string(&secrets_path).expect("read")).expect("parse");
+    assert!(!map_after_b.contains_key("shared_ref_key"));
+    assert_eq!(
+        map_after_b.get("unrelated_keep").map(String::as_str),
+        Some("sk-unrelated-keep")
+    );
+
+    srv.shutdown();
+}
+
+async fn setup_open_channel_bound_api_key_account(
+    srv: &TestServer,
+    account_id: &str,
+    api_key: Option<&str>,
+) {
+    let mut acc_payload = json!({
+        "id": account_id,
+        "providerKind": "codex",
+        "label": "Open Channel Bound API Key",
+        "authMode": "api_key",
+    });
+    if let Some(key) = api_key {
+        acc_payload["apiKey"] = json!(key);
+    }
+    let (st_acc, body_acc) = srv
+        .send("POST", "/api/provider-accounts", Some(&acc_payload))
+        .await;
+    assert_eq!(st_acc, StatusCode::CREATED, "acc={body_acc}");
+
+    let conn_id = format!("conn-{account_id}");
+    let (st_conn, body_conn) = srv
+        .send(
+            "POST",
+            "/api/connectors",
+            Some(&json!({ "id": conn_id, "kind": "slack", "label": "Slack" })),
+        )
+        .await;
+    assert_eq!(st_conn, StatusCode::CREATED, "conn={body_conn}");
+
+    let binding_id = format!("bind-{account_id}");
+    let vault_ref = format!("vault:provider_account_{account_id}");
+    let (st_bind, body_bind) = srv
+        .send(
+            "PUT",
+            &format!("/api/bots/provider-bindings/{binding_id}"),
+            Some(&json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": vault_ref,
+                "accountId": account_id,
+            })),
+        )
+        .await;
+    assert_eq!(st_bind, StatusCode::OK, "bind={body_bind}");
+
+    let bot_id = format!("bot-{account_id}");
+    let (st_bot, body_bot) = srv
+        .send(
+            "POST",
+            "/api/bots",
+            Some(&json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "bindingId": binding_id,
+                "agentHarness": "codex",
+                "accountId": account_id,
+                "subagentConfig": { "mode": "off" },
+            })),
+        )
+        .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "bot={body_bot}");
+
+    let (st_cb, body_cb) = srv
+        .send(
+            "PUT",
+            &format!("/api/connectors/bots/{bot_id}/bindings/{conn_id}"),
+            Some(&json!({ "mode": "owner_chat", "ownerOnlyChat": false })),
+        )
+        .await;
+    assert_eq!(st_cb, StatusCode::OK, "channel binding={body_cb}");
+}
+
+#[tokio::test]
+async fn delete_provider_account_failed_delete_preserves_secret() {
+    let srv = TestServer::start("failed-delete-preserve", |_| {}).await;
+    let bound_key = "sk-test-g16-bound-preserve-009";
+    let (st_acc, body_acc) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "acc-bound-del",
+                "providerKind": "codex",
+                "label": "Open Channel Bound API Key",
+                "authMode": "api_key",
+                "apiKey": bound_key,
+            })),
+        )
+        .await;
+    assert_eq!(st_acc, StatusCode::CREATED, "acc={body_acc}");
+
+    let (st_conn, body_conn) = srv
+        .send(
+            "POST",
+            "/api/connectors",
+            Some(&json!({ "id": "conn-del-test", "kind": "slack", "label": "Slack" })),
+        )
+        .await;
+    assert_eq!(st_conn, StatusCode::CREATED, "conn={body_conn}");
+
+    let (st_bot, body_bot) = srv
+        .send(
+            "POST",
+            "/api/bots",
+            Some(&json!({
+                "botId": "bot-bound-del",
+                "slug": "bot-bound-del",
+                "displayName": "bot-bound-del",
+                "agentHarness": "codex",
+                "accountId": "acc-bound-del",
+                "subagentConfig": { "mode": "off" },
+            })),
+        )
+        .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "bot={body_bot}");
+
+    let (st_cb, body_cb) = srv
+        .send(
+            "PUT",
+            "/api/connectors/bots/bot-bound-del/bindings/conn-del-test",
+            Some(&json!({ "mode": "owner_chat", "ownerOnlyChat": false })),
+        )
+        .await;
+    assert_eq!(st_cb, StatusCode::OK, "channel binding={body_cb}");
+
+    let (del_st, del_body) = srv
+        .send("DELETE", "/api/provider-accounts/acc-bound-del", None)
+        .await;
+    assert_eq!(del_st, StatusCode::FORBIDDEN, "del={del_body}");
+    assert_eq!(
+        del_body["error"]["code"],
+        "subscription_owner_only_required"
+    );
+
+    let raw_secrets =
+        fs::read_to_string(srv.data_dir.join("secrets.json")).expect("read secrets.json");
+    let map: BTreeMap<String, String> = serde_json::from_str(&raw_secrets).expect("parse secrets");
+    assert_eq!(
+        map.get("provider_account_acc-bound-del")
+            .map(String::as_str),
+        Some(bound_key)
+    );
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn patch_provider_account_db_failure_rolls_back_secret_in_store() {
+    let srv = TestServer::start("patch-db-fail-rollback", |_| {}).await;
+    let orig_key = "sk-test-g16-orig-bound-010";
+    setup_open_channel_bound_api_key_account(&srv, "acc-bound-patch", Some(orig_key)).await;
+
+    let rotated_key = "sk-test-g16-rotated-rollback-010";
+    let (patch_st, patch_body) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/acc-bound-patch",
+            Some(&json!({
+                "enabled": false,
+                "apiKey": rotated_key,
+            })),
+        )
+        .await;
+    assert_eq!(patch_st, StatusCode::FORBIDDEN, "patch={patch_body}");
+    assert_eq!(
+        patch_body["error"]["code"],
+        "subscription_owner_only_required"
+    );
+    assert!(!patch_body.to_string().contains(rotated_key));
+
+    let secrets_path = srv.data_dir.join("secrets.json");
+    let map_after: BTreeMap<String, String> =
+        serde_json::from_str(&fs::read_to_string(&secrets_path).expect("read")).expect("parse");
+    assert_eq!(
+        map_after
+            .get("provider_account_acc-bound-patch")
+            .map(String::as_str),
+        Some(orig_key)
+    );
+
+    setup_open_channel_bound_api_key_account(&srv, "acc-bound-empty", None).await;
+    let added_key = "sk-test-g16-added-rollback-010";
+    let (patch_empty_st, patch_empty_body) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/acc-bound-empty",
+            Some(&json!({
+                "enabled": false,
+                "apiKey": added_key,
+            })),
+        )
+        .await;
+    assert_eq!(
+        patch_empty_st,
+        StatusCode::FORBIDDEN,
+        "patch_empty={patch_empty_body}"
+    );
+    assert_eq!(
+        patch_empty_body["error"]["code"],
+        "subscription_owner_only_required"
+    );
+
+    let map_after_empty: BTreeMap<String, String> =
+        serde_json::from_str(&fs::read_to_string(&secrets_path).expect("read")).expect("parse");
+    assert!(!map_after_empty.contains_key("provider_account_acc-bound-empty"));
+    assert_eq!(
+        map_after_empty
+            .get("provider_account_acc-bound-patch")
+            .map(String::as_str),
+        Some(orig_key)
+    );
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn malformed_secrets_json_fails_closed_without_overwriting_and_rolls_back_db() {
+    let srv = TestServer::start("malformed-secrets", |_| {}).await;
+    let (create_st, _) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "acc-existing-before-corrupt",
+                "providerKind": "claude",
+                "label": "Existing Account",
+                "authMode": "api_key",
+            })),
+        )
+        .await;
+    assert_eq!(create_st, StatusCode::CREATED);
+
+    let secrets_path = srv.data_dir.join("secrets.json");
+    let malformed_bytes = br#"{"existing_other_key":"sk-keep-me-intact", malformed"#;
+    fs::write(&secrets_path, malformed_bytes).expect("write malformed secrets.json");
+
+    let new_secret = "sk-test-g16-malformed-post-011";
+    let (post_st, post_body) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "acc-should-rollback",
+                "providerKind": "claude",
+                "label": "Should Rollback",
+                "authMode": "api_key",
+                "apiKey": new_secret,
+            })),
+        )
+        .await;
+    assert_eq!(post_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(post_body["error"]["code"], "write_failed");
+    assert!(!post_body.to_string().contains(new_secret));
+    assert_eq!(fs::read(&secrets_path).expect("read"), malformed_bytes);
+
+    let (list_st, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_st, StatusCode::OK);
+    let accounts = listed["accounts"].as_array().expect("accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["id"], "acc-existing-before-corrupt");
+
+    let patch_secret = "sk-test-g16-malformed-patch-011";
+    let (patch_st, patch_body) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/acc-existing-before-corrupt",
+            Some(&json!({
+                "label": "Should Not Apply",
+                "apiKey": patch_secret,
+            })),
+        )
+        .await;
+    assert_eq!(patch_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(patch_body["error"]["code"], "write_failed");
+    assert!(!patch_body.to_string().contains(patch_secret));
+    assert_eq!(fs::read(&secrets_path).expect("read"), malformed_bytes);
+
+    let (list_st_2, listed_2) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_st_2, StatusCode::OK);
+    assert_eq!(
+        listed_2["accounts"][0]["account"]["label"],
+        "Existing Account"
+    );
+
+    let (put_st, put_body) = srv
+        .send(
+            "PUT",
+            "/api/secrets/another_key",
+            Some(&json!({ "value": "sk-test-g16-malformed-put-011" })),
+        )
+        .await;
+    assert_eq!(put_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(put_body["error"]["code"], "write_failed");
+    assert_eq!(fs::read(&secrets_path).expect("read"), malformed_bytes);
+
+    let (del_st, del_body) = srv
+        .send("DELETE", "/api/secrets/existing_other_key", None)
+        .await;
+    assert_eq!(del_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(del_body["error"]["code"], "write_failed");
+    assert_eq!(fs::read(&secrets_path).expect("read"), malformed_bytes);
+
+    srv.shutdown();
+}
