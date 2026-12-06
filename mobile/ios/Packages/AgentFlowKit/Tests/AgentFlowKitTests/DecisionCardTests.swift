@@ -373,4 +373,127 @@ final class DecisionCardTests: XCTestCase {
         XCTAssertEqual(formRecBlock.decisionEvidence.unverified.first?.code, "option_mismatch")
         XCTAssertEqual(DecisionCardPresentation(block: formRecBlock).unverifiedItems.first?.codeNote, "(추천 대상 옵션 없음)")
     }
+
+    func testHostileParityFixesForTriangulationContainerFormOptionsAndLineEnd() throws {
+        let modeOffCard = try decodeRoomCard(#"""
+        {"cardId":"c-off","kind":"action_proposal","roomId":"room-1","reason":"off","status":"pending",
+         "optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]",
+         "evidenceJson":{"triangulation":{"mode":"off","independence":"cross_provider","outcome":"agree","votes":[{"source":"proposer","optionId":"opt-1","reason":"동의"}]}}}
+        """#)
+        XCTAssertEqual(modeOffCard.evidenceState, .legacy)
+        XCTAssertNil(DecisionCardPresentation(roomCard: modeOffCard).triangulation)
+
+        let modeAutoUpperCard = try decodeRoomCard(#"""
+        {"cardId":"c-upper","kind":"action_proposal","roomId":"room-1","reason":"upper","status":"pending",
+         "optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]",
+         "evidenceJson":{"triangulation":{"mode":"AUTO","independence":"same_provider","outcome":"agree","votes":[]}}}
+        """#)
+        XCTAssertEqual(modeAutoUpperCard.evidenceState, .legacy)
+        XCTAssertNil(DecisionCardPresentation(roomCard: modeAutoUpperCard).triangulation)
+
+        let directOffTri = DecisionCardTriangulation(mode: .off, independence: .crossProvider, outcome: .agree)
+        let normDirectOff = DecisionEvidenceValidator.normalizeStoredDecision(
+            optionEntries: [],
+            blockClaims: DecisionOptionClaims(),
+            rawEvidence: DecisionCardEvidence(triangulation: directOffTri)
+        )
+        XCTAssertNil(normDirectOff.evidence.triangulation)
+
+        let spoofVoteCard = try decodeRoomCard(#"""
+        {"cardId":"c-spoof-vote","kind":"action_proposal","roomId":"room-1","reason":"spoof","status":"pending",
+         "optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"보류\"}]",
+         "evidenceJson":{"triangulation":{"mode":"manual","independence":"same_provider","outcome":"split","votes":[
+           {"source":"proposer\u202e","optionId":"opt-1","reason":"사유 1","evidenceRefs":["src/a.rs:1"]},
+           {"source":" provider:bot","optionId":"opt-2","reason":"사유 2","evidenceRefs":["src/b.rs:2"]}
+         ],"evidenceCheck":{"verified":[],"failed":[]}}}}
+        """#)
+        let spoofPres = DecisionCardPresentation(roomCard: spoofVoteCard)
+        XCTAssertEqual(spoofPres.triangulation?.outcomeLabel, "갈림")
+        XCTAssertFalse(spoofPres.triangulation?.votes.contains(where: { $0.sourceLabel == "제안자" }) == true)
+        XCTAssertFalse(spoofPres.triangulation?.votes.contains(where: { $0.sourceLabel == "bot 확인" }) == true)
+        XCTAssertNotEqual(DecisionTriangulationVote(source: "proposer\u{202E}", optionId: "opt-1").sourceLabelKo, "제안자")
+        XCTAssertNotEqual(DecisionTriangulationVote(source: " provider:bot", optionId: "opt-2").sourceLabelKo, "bot 확인")
+
+        let contentPayloadJson = #"""
+        {"blockId":"blk-prec-1","kind":"choice_list","title":"중첩 우선순위",
+         "triangulation":{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[]},
+         "recommendation":{"optionId":"a","reason":"외부 밀수 추천","evidence":[{"kind":"file_line","path":"src/outer.rs","line":1}]},
+         "unverified":[{"text":"외부 밀수 미확인","origin":"host"}],
+         "options":[{"id":"a","title":"외부 옵션","pros":[{"text":"외부 밀수 장점","evidence":[{"kind":"file_line","path":"src/outer.rs","line":2}]}]}],
+         "content":{"payload":{"options":[{"id":"a","title":"중첩 페이로드 옵션","cons":[{"text":"중첩 근거 없는 단점"}]}]}}}
+        """#
+        let contentPayloadBlock = try XCTUnwrap(GenUiActivityMapper.block(
+            from: AgUiActivityItem(id: "genui:blk-prec-1", activityType: "genui", content: try decodeObj(contentPayloadJson), timestamp: 1),
+            agentName: "봇"
+        ))
+        XCTAssertEqual(contentPayloadBlock.options.map(\.id), ["a"])
+        XCTAssertEqual(contentPayloadBlock.options.map(\.title), ["중첩 페이로드 옵션"])
+        XCTAssertNil(contentPayloadBlock.decisionEvidence.triangulation)
+        XCTAssertNil(contentPayloadBlock.decisionEvidence.recommendation)
+        XCTAssertEqual(contentPayloadBlock.decisionEvidence.unverified.map(\.text), ["중첩 근거 없는 단점"])
+        XCTAssertEqual(contentPayloadBlock.decisionEvidence.unverified.map(\.code), ["no_evidence"])
+
+        let contentOnlyJson = #"""
+        {"blockId":"blk-prec-2","kind":"choice_list","title":"콘텐츠 우선순위",
+         "triangulation":{"mode":"auto","outcome":"agree","votes":[]},
+         "options":[{"id":"a","title":"외부 옵션"}],
+         "content":{"options":[{"id":"a","title":"콘텐츠 옵션","pros":[{"text":"콘텐츠 근거 없는 장점"}]}]}}
+        """#
+        let contentOnlyBlock = try XCTUnwrap(GenUiActivityMapper.block(
+            from: AgUiActivityItem(id: "genui:blk-prec-2", activityType: "genui", content: try decodeObj(contentOnlyJson), timestamp: 1),
+            agentName: "봇"
+        ))
+        XCTAssertEqual(contentOnlyBlock.options.map(\.title), ["콘텐츠 옵션"])
+        XCTAssertNil(contentOnlyBlock.decisionEvidence.triangulation)
+        XCTAssertEqual(contentOnlyBlock.decisionEvidence.unverified.map(\.text), ["콘텐츠 근거 없는 장점"])
+
+        let contentFallbackJson = #"""
+        {"blockId":"blk-prec-4","kind":"choice_list","title":"콘텐츠 빈 옵션 폴백",
+         "content":{"options":[],"payload":{"options":[{"id":"opt-a","title":"중첩 폴백 옵션","pros":[{"text":"중첩 폴백 장점","evidence":[{"kind":"file_line","path":"src/b.rs","line":8}]}]}]}}}
+        """#
+        let contentFallbackBlock = try XCTUnwrap(GenUiActivityMapper.block(
+            from: AgUiActivityItem(id: "genui:blk-prec-4", activityType: "genui", content: try decodeObj(contentFallbackJson), timestamp: 1),
+            agentName: "봇"
+        ))
+        XCTAssertEqual(contentFallbackBlock.options.map(\.id), ["opt-a"])
+        XCTAssertEqual(contentFallbackBlock.options.map(\.title), ["중첩 폴백 옵션"])
+        XCTAssertEqual(contentFallbackBlock.options.first?.claims.pros.map(\.text), ["중첩 폴백 장점"])
+
+        let formSmuggledPayloadJson = #"""
+        {"blockId":"blk-form-2","kind":"form","title":"밀수 옵션 폼",
+         "payload":{"fields":[{"id":"f1","label":"항목"}],
+                    "options":[{"id":"opt-1","title":"밀수 옵션"}],
+                    "recommendation":{"optionId":"opt-1","reason":"밀수 옵션 추천","evidence":[{"kind":"file_line","path":"src/form.rs","line":5}]}}}
+        """#
+        let formSmuggledPayloadBlock = try XCTUnwrap(GenUiActivityMapper.block(
+            from: AgUiActivityItem(id: "genui:blk-form-2", activityType: "genui", content: try decodeObj(formSmuggledPayloadJson), timestamp: 1),
+            agentName: "봇"
+        ))
+        XCTAssertTrue(formSmuggledPayloadBlock.options.isEmpty)
+        XCTAssertNil(formSmuggledPayloadBlock.decisionEvidence.recommendation)
+        XCTAssertEqual(formSmuggledPayloadBlock.decisionEvidence.unverified.first?.code, "option_mismatch")
+
+        let formOuterSmuggledJson = #"""
+        {"blockId":"blk-form-3","kind":"form","title":"외부 밀수 옵션 폼",
+         "options":[{"id":"smuggled","title":"외부 밀수"}],
+         "payload":{"fields":[{"id":"f1","label":"항목"}],
+                    "impact":[{"text":"폼 실제 영향","evidence":[{"kind":"file_line","path":"src/form.rs","line":9}]}]}}
+        """#
+        let formOuterSmuggledBlock = try XCTUnwrap(GenUiActivityMapper.block(
+            from: AgUiActivityItem(id: "genui:blk-form-3", activityType: "genui", content: try decodeObj(formOuterSmuggledJson), timestamp: 1),
+            agentName: "봇"
+        ))
+        XCTAssertTrue(formOuterSmuggledBlock.options.isEmpty)
+        XCTAssertEqual(formOuterSmuggledBlock.blockClaims.impact.map(\.text), ["폼 실제 영향"])
+        XCTAssertTrue(formOuterSmuggledBlock.decisionEvidence.unverified.isEmpty)
+
+        let lineEndCard = try decodeRoomCard(#"""
+        {"cardId":"c-line-end","kind":"action_proposal","roomId":"room-1","reason":"lineEnd","status":"pending",
+         "optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\",\"impact\":[{\"text\":\"유효한 범위\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":10,\"lineEnd\":20}]},{\"text\":\"단일 라인\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":10,\"lineEnd\":null}]},{\"text\":\"문자열 끝줄\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":10,\"lineEnd\":\"bad\"}]},{\"text\":\"소수 끝줄\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":10,\"lineEnd\":12.5}]}]}]",
+         "evidenceJson":"{}"}
+        """#)
+        XCTAssertEqual(lineEndCard.options[0].claims.impact.map(\.text), ["유효한 범위", "단일 라인"])
+        XCTAssertEqual(lineEndCard.decisionEvidence.unverified.map(\.text), ["문자열 끝줄", "소수 끝줄"])
+        XCTAssertEqual(lineEndCard.decisionEvidence.unverified.map(\.code), ["invalid_evidence", "invalid_evidence"])
+    }
 }

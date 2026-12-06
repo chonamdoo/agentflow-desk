@@ -137,13 +137,13 @@ public struct DecisionTriangulationVote: Codable, Sendable, Equatable, Hashable 
         self.source = source; self.optionId = optionId; self.reason = reason; self.evidenceRefs = evidenceRefs
     }
     public var sourceLabelKo: String {
-        let cleaned = DecisionEvidenceValidator.cleanText(source, preserveNewlines: false)
-        if cleaned == "proposer" { return "제안자" }
-        if cleaned == "paraphrase" { return "재질문 확인" }
-        if cleaned.hasPrefix("provider:") {
-            let p = DecisionEvidenceValidator.cleanText(String(cleaned.dropFirst("provider:".count)), preserveNewlines: false)
+        if source == "proposer" { return "제안자" }
+        if source == "paraphrase" { return "재질문 확인" }
+        if source.hasPrefix("provider:") {
+            let p = DecisionEvidenceValidator.cleanText(String(source.dropFirst("provider:".count)), preserveNewlines: false)
             return p.isEmpty ? "다른 프로바이더" : "\(p) 확인"
         }
+        let cleaned = DecisionEvidenceValidator.cleanText(source, preserveNewlines: false)
         return cleaned.isEmpty ? DecisionCardCopy.triangulationSectionLabel : cleaned
     }
 }
@@ -391,8 +391,37 @@ public enum DecisionEvidenceValidator {
         }
         return (outOptions, outBlock, DecisionCardEvidence(
             recommendation: recommendation, unverified: unverified,
-            unverifiedOverflow: overflow, triangulation: rawEvidence.triangulation
+            unverifiedOverflow: overflow, triangulation: rawEvidence.triangulation.flatMap(sanitizeTriangulation)
         ))
+    }
+
+    private static func sanitizeTriangulation(_ raw: DecisionCardTriangulation) -> DecisionCardTriangulation? {
+        if raw.mode == .off { return nil }
+        let sanitizedVotes = raw.votes.compactMap { vote -> DecisionTriangulationVote? in
+            let src: String
+            if vote.source == "proposer" || vote.source == "paraphrase" {
+                src = vote.source
+            } else if vote.source.hasPrefix("provider:") {
+                let suffix = cleanText(String(vote.source.dropFirst("provider:".count)), preserveNewlines: false)
+                src = suffix.isEmpty ? "" : "provider:\(suffix)"
+            } else {
+                let cleaned = cleanText(vote.source, preserveNewlines: false)
+                src = (cleaned == "proposer" || cleaned == "paraphrase" || cleaned.hasPrefix("provider:")) ? "" : cleaned
+            }
+            let optId = cleanText(vote.optionId, preserveNewlines: false)
+            let reason = cleanText(vote.reason, preserveNewlines: false)
+            let refs = vote.evidenceRefs.map { cleanText($0, preserveNewlines: false) }.filter { !$0.isEmpty }
+            if src.isEmpty && optId.isEmpty && reason.isEmpty && refs.isEmpty { return nil }
+            return DecisionTriangulationVote(source: src, optionId: optId, reason: reason, evidenceRefs: refs)
+        }
+        let check = DecisionTriangulationEvidenceCheck(
+            verified: raw.evidenceCheck.verified.map { cleanText($0, preserveNewlines: false) }.filter { !$0.isEmpty },
+            failed: raw.evidenceCheck.failed.map { cleanText($0, preserveNewlines: false) }.filter { !$0.isEmpty }
+        )
+        return DecisionCardTriangulation(
+            mode: raw.mode, independence: raw.independence, votes: sanitizedVotes,
+            outcome: raw.outcome, evidenceCheck: check
+        )
     }
 
     private static func filterClaims(
@@ -536,7 +565,9 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
             let cleanOptId = DecisionEvidenceValidator.cleanText($0.optionId, preserveNewlines: false)
             return RecommendationDisplay(optionId: cleanOptId, optionLabel: optionLabelsById[cleanOptId] ?? cleanOptId, reason: $0.reason, evidence: $0.evidence)
         }
-        self.triangulation = evidence.triangulation.map { TriangulationDisplay(triangulation: $0, optionLabelsById: optionLabelsById) }
+        self.triangulation = evidence.triangulation.flatMap {
+            $0.mode == .off ? nil : TriangulationDisplay(triangulation: $0, optionLabelsById: optionLabelsById)
+        }
         self.blockClaims = blockClaims; self.optionClaimsById = optionClaimsById
         self.unverifiedItems = evidence.unverified.map { UnverifiedDisplay(item: $0, optionLabelsById: optionLabelsById) }
         self.unverifiedOverflowText = evidence.unverifiedOverflow > 0 ? DecisionCardCopy.overflowLabel(evidence.unverifiedOverflow) : nil
