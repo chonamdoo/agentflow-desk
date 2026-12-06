@@ -7,12 +7,17 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_adr_lint::Violation;
+use af_adr_lint::lexer::{Language, lex_source};
 use af_adr_lint::repo_guards::af_boundaries::{
     scan_af_boundaries, scan_af_boundaries_source, scan_diff_low_value_comments, scan_test_hygiene,
 };
 use af_adr_lint::repo_guards::anti_slop::{
     find_unreferenced_internal_exports, scan_anti_slop_source,
 };
+use af_adr_lint::repo_guards::bot_walls::{
+    scan_cargo_lock_for_bot_walls, scan_cargo_toml_for_bot_walls, scan_rust_source_for_bot_walls,
+};
+use af_adr_lint::repo_guards::ts_tok::{for_each_js_import_spec, tokenize_js};
 use af_adr_lint::repo_guards::{
     RepoGuardConfig, RepoGuardRule as R, RepoGuardRules, check_repo_guards,
 };
@@ -914,4 +919,282 @@ fn repo_guards_block_server_rs_to_desk_gpui_deps_across_sections_and_cli() {
             String::from_utf8_lossy(&manifest_fail.stderr)
         );
     }
+}
+
+#[test]
+fn bot_walls_surface1_blocks_cargo_toml_and_cargo_lock_across_sections_and_aliases() {
+    let bad_toml = concat!(
+        "[package]\nname = \"probe\"\n",
+        "[dependencies]\n",
+        "chromiumoxide-stealth = \"0.1\"\n",
+        "alias_pkg = { package = \"2captcha\", version = \"0.1\" }\n",
+        "git_dep = { git = \"https://github.com/org/capsolver-rs.git#main\" }\n",
+        "path_dep = { path = \"../vendor/nodriver/\" }\n",
+        "[dev_dependencies]\n",
+        "tq = { package = '''ja3-spoof''', version = \"0.1\" }\n",
+        "[build_dependencies]\n",
+        "bd = { package = \"\"\"\ncloakbrowser\"\"\", version = \"0.1\" }\n",
+        "[target.'cfg(unix)'.dependencies]\n",
+        "u = { package = \"\\u0032captcha\", version = \"0.1\" }\n",
+        "[replace]\n",
+        "\"patchright:0.1.0\" = { path = \"../patchright\" }\n",
+    );
+    let mut v = Vec::new();
+    scan_cargo_toml_for_bot_walls(bad_toml, "server-rs/crates/probe/Cargo.toml", &mut v);
+    assert!(has(&v, R::BotWallsCargoDeps));
+    assert!(
+        v.len() >= 8,
+        "expected >=8 Cargo.toml violations, got {v:?}"
+    );
+
+    let ok_toml = "[package]\nname = \"clean\"\n[dependencies]\nserde = \"1\"\n";
+    let mut ok_v = Vec::new();
+    scan_cargo_toml_for_bot_walls(ok_toml, "server-rs/crates/clean/Cargo.toml", &mut ok_v);
+    assert!(ok_v.is_empty(), "{ok_v:?}");
+
+    let bad_lock = concat!(
+        "[[package]]\nname = \"camoufox\"\nversion = \"0.1.0\"\n",
+        "[[package]]\nname = \"helper\"\nsource = \"git+https://github.com/org/turnstile-solver.git#abc\"\n",
+    );
+    let mut lv = Vec::new();
+    scan_cargo_lock_for_bot_walls(bad_lock, "server-rs/Cargo.lock", &mut lv);
+    assert_eq!(lv.len(), 2, "{lv:?}");
+    assert!(has(&lv, R::BotWallsCargoDeps));
+}
+
+#[test]
+fn bot_walls_surface2_blocks_rust_cdp_js_switches_concat_escapes_and_imports() {
+    let bad_rs = concat!(
+        "use chromiumoxide_stealth::Client;\n",
+        "pub(crate) use ::{two_captcha::Solver};\n",
+        "extern crate nodriver;\n",
+        "pub fn inject() {\n",
+        "    let _a = \"Object.defineProperty(navigator, 'webdriver', { get: () => false })\";\n",
+        "    let _b = concat!(\"Reflect.set(nav\", \"igator, 'webdriver', false)\");\n",
+        "    let _c = \"--disable-blink-features=AutomationControlled\";\n",
+        "    let _d = concat!(\"--disable-blink-features=Automation\", \"Controlled\");\n",
+        "    let _e = \"excludeSwitches\";\n",
+        "    let _f = \"enable-automation\";\n",
+        "    let _g = \"\\x6eavigator.\\u{77}ebdriver = false\";\n",
+        "    let _h = \"Page.addScriptToEvaluateOnNewDocument\";\n",
+        "    let _i = \"HTMLCanvasElement.prototype.toDataURL = () => 'x'\";\n",
+        "}\n",
+        "#[cfg(test)]\nmod tests {\n",
+        "    use two_captcha::Solver;\n",
+        "    fn t() { let _x = \"AutomationControlled\"; let _y = \"navigator.webdriver = false\"; }\n",
+        "}\n",
+    );
+    let mut v = Vec::new();
+    scan_rust_source_for_bot_walls(
+        bad_rs,
+        "server-rs/crates/af-desk-server/src/qa_browser/cdp.rs",
+        &mut v,
+    );
+    assert!(has(&v, R::BotWallsRustCdpInjection));
+    assert!(
+        v.iter().all(|x| x.line <= 14),
+        "cfg(test) must be exempt: {v:?}"
+    );
+    assert!(v.len() >= 10, "expected >=10 Rust violations, got {v:?}");
+
+    let clean_rs = concat!(
+        "pub async fn evaluate(cdp: &Cdp, expr: &str) {\n",
+        "    let _ = cdp.command(\"Runtime.evaluate\", json!({\"expression\": expr}));\n",
+        "    let _ = \"enable-automation\";\n",
+        "}\n",
+    );
+    let mut clean_v = Vec::new();
+    scan_rust_source_for_bot_walls(
+        clean_rs,
+        "server-rs/crates/af-desk-server/src/qa_browser/cdp.rs",
+        &mut clean_v,
+    );
+    assert!(
+        clean_v.is_empty(),
+        "clean CDP inspect must pass: {clean_v:?}"
+    );
+
+    let mut self_v = Vec::new();
+    scan_rust_source_for_bot_walls(
+        bad_rs,
+        "server-rs/crates/af-adr-lint/src/repo_guards/bot_walls.rs",
+        &mut self_v,
+    );
+    assert!(self_v.is_empty());
+}
+
+#[test]
+fn bot_walls_surface2_r2_regression_prefilter_escapes_imports_asi_and_templates() {
+    let r2_cases = [
+        (
+            "screen_prefilter",
+            "pub fn f() -> &'static str { \"Object.defineProperty(screen, 'width', { value: 1920 })\" }\n",
+        ),
+        (
+            "globalthis_concat",
+            "pub fn f() -> &'static str { \"globalThis['nav' + 'igator']['web' + 'driver'] = false\" }\n",
+        ),
+        (
+            "object_bracket",
+            "pub fn f() -> &'static str { \"Object['define' + 'Property'](navigator, 'webdriver', { value: false })\" }\n",
+        ),
+        (
+            "plus_concat",
+            "pub fn f() -> &'static str { \"'--disable-blink-features=Automation' + 'Controlled'\" }\n",
+        ),
+        (
+            "rust_continuation",
+            "pub fn f() -> &'static str { \"--disable-blink-features=Automation\\\n    Controlled\" }\n",
+        ),
+        (
+            "c_str_with_r_hash",
+            "pub fn f() -> &'static std::ffi::CStr { c\"r# \\x6eavigator.\\u{7_7}ebdriver = false\" }\n",
+        ),
+        (
+            "concat_ws",
+            "pub fn f() -> &'static str { concat ! (\"nav\", \"igator.webdriver = false\") }\n",
+        ),
+        (
+            "multiline_use",
+            "use {\n    serde::Serialize,\n    two_captcha::Solver,\n};\npub fn f() {}\n",
+        ),
+        ("tight_use_brace", "use{nodriver::Client};\npub fn f() {}\n"),
+        (
+            "raw_ident_use",
+            "use r#patchright::Browser;\npub fn f() {}\n",
+        ),
+        (
+            "asi_alias",
+            "pub fn f() -> &'static str { \"const nav = window.navigator\\nObject.defineProperty(nav, 'webdriver', { value: false })\" }\n",
+        ),
+        (
+            "ts_type_multi_decl",
+            "pub fn f() -> &'static str { \"const a = 1, nav: Navigator = window.navigator; nav.webdriver = false\" }\n",
+        ),
+        (
+            "delete_asi_and_and",
+            "pub fn f() -> &'static str { \"delete navigator.webdriver\\nconsole.log(1)\" }\n",
+        ),
+        (
+            "delete_binop",
+            "pub fn f() -> &'static str { \"delete navigator.webdriver && true\" }\n",
+        ),
+        (
+            "shorthand_define_props",
+            "pub fn f() -> &'static str { \"Object.defineProperties(navigator, { webdriver })\" }\n",
+        ),
+        (
+            "proto_define_getter",
+            "pub fn f() -> &'static str { \"Object.getPrototypeOf(navigator).__defineGetter__('webdriver', () => false)\" }\n",
+        ),
+        (
+            "bracket_define_getter",
+            "pub fn f() -> &'static str { \"navigator['__defineGetter__']('webdriver', () => false)\" }\n",
+        ),
+        (
+            "js_hex_unicode_escape",
+            "pub fn f() -> &'static str { \"Object.defineProperty(navigator, '\\\\x77ebdriver', { value: false })\" }\n",
+        ),
+        (
+            "js_tpl_interp",
+            "pub fn f() -> &'static str { \"`(() => { ${'Object.defineProperty(navigator, \\\"webdriver\\\", { value: false })'} })()`\" }\n",
+        ),
+        (
+            "js_tpl_trailing",
+            "pub fn f() -> &'static str { \"`Object.defineProperty(navigator, ${rest})`\" }\n",
+        ),
+    ];
+    for (name, src) in r2_cases {
+        let mut hits = Vec::new();
+        scan_rust_source_for_bot_walls(
+            src,
+            "server-rs/crates/af-desk-server/src/qa_browser/cdp.rs",
+            &mut hits,
+        );
+        assert!(
+            has(&hits, R::BotWallsRustCdpInjection),
+            "regression case {name} was missed: {src}"
+        );
+    }
+
+    let js_src =
+        "import('2cap' + 'tcha', { with: { type: 'json' } });\nrequire('\\x32captcha', opts);\n";
+    let lex = lex_source(Language::TsJs { is_jsx: false }, js_src);
+    let toks = tokenize_js(&lex);
+    let mut specs = Vec::new();
+    for_each_js_import_spec(&toks, &lex.normalized_source, |_, s| {
+        specs.push(s.to_string())
+    });
+    assert_eq!(specs, vec!["2captcha", "2captcha"]);
+}
+
+#[test]
+fn bot_walls_enforced_by_repo_guards_base_staged_and_rule_disabling() {
+    let repo = TempRepo::new("bot-walls-e2e");
+    repo.git(&["init", "-b", "main"]);
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/demo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    );
+    repo.write(
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[lints]\nworkspace = true\n",
+    );
+    repo.write("crates/demo/src/lib.rs", "pub fn ok() -> bool { true }\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    let root = repo.path().to_str().expect("utf8");
+    let clean = run_cli(&[
+        "--repo-root",
+        root,
+        "--check-repo-guards",
+        "--repo-guards-base",
+        "main",
+    ]);
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+
+    repo.write(
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[lints]\nworkspace = true\n[dependencies]\n2captcha = \"0.1\"\n",
+    );
+    repo.write(
+        "crates/demo/src/lib.rs",
+        "pub fn s() -> &'static str { \"Object.defineProperty(navigator, 'webdriver', {get:()=>false})\" }\n",
+    );
+
+    let mut all_v = Vec::new();
+    let cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "main".to_string(), false);
+    check_repo_guards(&cfg, &mut all_v).expect("check_repo_guards");
+    for rule in [R::BotWallsCargoDeps, R::BotWallsRustCdpInjection] {
+        assert!(has(&all_v, rule), "missing {rule:?}: {all_v:?}");
+        let mut dis = cfg.clone();
+        dis.rules = RepoGuardRules::all().without(rule);
+        let mut dv = Vec::new();
+        check_repo_guards(&dis, &mut dv).expect("disabled");
+        assert!(!has(&dv, rule), "{rule:?} still fired when disabled");
+    }
+
+    let base_only = run_cli(&["--repo-root", root, "--base", "main"]);
+    assert_eq!(base_only.status.code(), Some(1));
+    let base_err = String::from_utf8_lossy(&base_only.stderr);
+    assert!(
+        base_err.contains("bot-walls-cargo-deps")
+            && base_err.contains("bot-walls-rust-cdp-injection"),
+        "{base_err}"
+    );
+
+    repo.git(&["add", "crates/demo/src/lib.rs"]);
+    let staged_only = run_cli(&["--repo-root", root, "--staged"]);
+    assert_eq!(staged_only.status.code(), Some(1));
+    let staged_err = String::from_utf8_lossy(&staged_only.stderr);
+    assert!(
+        staged_err.contains("bot-walls-rust-cdp-injection")
+            && !staged_err.contains("bot-walls-cargo-deps"),
+        "{staged_err}"
+    );
 }

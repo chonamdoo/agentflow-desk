@@ -43,6 +43,10 @@ pub fn check_file_diff(
         .and_then(|n| n.to_str())
         .unwrap_or("");
 
+    if let Some(src) = content {
+        crate::repo_guards::bot_walls::scan_changed_file_for_bot_walls(path, src, violations);
+    }
+
     if file_name == "Cargo.toml" {
         if let Some(src) = content {
             check_cargo_toml_diff(path, src, &added_lines, violations);
