@@ -1350,180 +1350,188 @@ async fn handle_workbench(
                 ctx.skip_csp,
             ))
         }
-        (&Method::POST, "git/commit") => {
-            let body = match ctx.parse_json() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let Some(message) = body
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Commit message is required",
-                ));
-            };
-            let paths: Vec<String> = body
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for p in &paths {
-                if !is_safe_repo_rel_path(p) {
-                    return Some(ctx.err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        "Invalid repository path",
-                    ));
-                }
-            }
-            if !paths.is_empty() {
-                let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
-                add_args.push("add");
-                add_args.push("--");
-                for p in &paths {
-                    add_args.push(p.as_str());
-                }
-                match run_git(&workdir, &add_args).await {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        return Some(ctx.err(
-                            StatusCode::CONFLICT,
-                            "git_commit_failed",
-                            &String::from_utf8_lossy(&o.stderr),
-                        ));
-                    }
-                    Err(msg) => {
-                        return Some(ctx.err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "git_commit_failed",
-                            &msg,
-                        ));
-                    }
-                }
-            } else if body.get("stageAll").and_then(Value::as_bool) != Some(false) {
-                match run_git(&workdir, &["add", "-A"]).await {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        return Some(ctx.err(
-                            StatusCode::CONFLICT,
-                            "git_commit_failed",
-                            &String::from_utf8_lossy(&o.stderr),
-                        ));
-                    }
-                    Err(msg) => {
-                        return Some(ctx.err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "git_commit_failed",
-                            &msg,
-                        ));
-                    }
-                }
-            }
-            match run_git(&workdir, &["commit", "-m", message]).await {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => {
-                    let msg = String::from_utf8_lossy(&o.stderr);
-                    let detail = if msg.trim().is_empty() {
-                        String::from_utf8_lossy(&o.stdout).into_owned()
-                    } else {
-                        msg.into_owned()
-                    };
-                    return Some(ctx.err(StatusCode::CONFLICT, "git_commit_failed", &detail));
-                }
-                Err(msg) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "git_commit_failed",
-                        &msg,
-                    ));
-                }
-            }
-            let sha = run_git(&workdir, &["rev-parse", "HEAD"])
-                .await
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "sha": sha, "commitSha": sha, "message": message }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ))
-        }
-        (&Method::POST, "git/push") => {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let remote = body
-                .get("remote")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("origin");
-            if !is_safe_git_ref(remote) {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_git_ref",
-                    "Invalid remote name",
-                ));
-            }
-            let branch = body
-                .get("branch")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(b) = branch
-                && !is_safe_git_ref(b)
-            {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_git_ref",
-                    "Invalid branch name",
-                ));
-            }
-            let force_with_lease = body
-                .get("forceWithLease")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut args = vec!["push"];
-            if force_with_lease {
-                args.push("--force-with-lease");
-            }
-            args.push(remote);
-            if let Some(b) = branch {
-                args.push(b);
-            }
-            match run_git(&workdir, &args).await {
-                Ok(o) if o.status.success() => Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "remote": remote, "branch": branch }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )),
-                Ok(o) => Some(ctx.err(
-                    StatusCode::BAD_GATEWAY,
-                    "git_push_failed",
-                    &String::from_utf8_lossy(&o.stderr),
-                )),
-                Err(msg) => {
-                    Some(ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", &msg))
-                }
-            }
-        }
+        (&Method::POST, "git/commit") => Some(workbench_git_commit(ctx, &workdir).await),
+        (&Method::POST, "git/push") => Some(workbench_git_push(ctx, &workdir).await),
         _ => None,
     }
+}
+
+async fn run_with_workspace_write_lease<T, F, Fut>(workdir: &Path, action: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let _lease = crate::workspace_isolation::acquire_workspace_write_lease(workdir).await;
+    action().await
+}
+
+async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(message) = body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Commit message is required",
+        );
+    };
+    let paths: Vec<String> = body
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for p in &paths {
+        if !is_safe_repo_rel_path(p) {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Invalid repository path",
+            );
+        }
+    }
+    let stage_all = body.get("stageAll").and_then(Value::as_bool) != Some(false);
+
+    run_with_workspace_write_lease(workdir, || async move {
+        if !paths.is_empty() {
+            let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
+            add_args.push("add");
+            add_args.push("--");
+            for p in &paths {
+                add_args.push(p.as_str());
+            }
+            match run_git(workdir, &add_args).await {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "git_commit_failed",
+                        &String::from_utf8_lossy(&o.stderr),
+                    );
+                }
+                Err(msg) => {
+                    return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", &msg);
+                }
+            }
+        } else if stage_all {
+            match run_git(workdir, &["add", "-A"]).await {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "git_commit_failed",
+                        &String::from_utf8_lossy(&o.stderr),
+                    );
+                }
+                Err(msg) => {
+                    return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", &msg);
+                }
+            }
+        }
+        match run_git(workdir, &["commit", "-m", message]).await {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr);
+                let detail = if msg.trim().is_empty() {
+                    String::from_utf8_lossy(&o.stdout).into_owned()
+                } else {
+                    msg.into_owned()
+                };
+                return ctx.err(StatusCode::CONFLICT, "git_commit_failed", &detail);
+            }
+            Err(msg) => {
+                return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", &msg);
+            }
+        }
+        let sha = run_git(workdir, &["rev-parse", "HEAD"])
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true, "sha": sha, "commitSha": sha, "message": message }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        )
+    })
+    .await
+}
+
+async fn workbench_git_push(ctx: &Batch3Context<'_>, workdir: &Path) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let remote = body
+        .get("remote")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("origin");
+    if !is_safe_git_ref(remote) {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_git_ref",
+            "Invalid remote name",
+        );
+    }
+    let branch = body
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(b) = branch
+        && !is_safe_git_ref(b)
+    {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_git_ref",
+            "Invalid branch name",
+        );
+    }
+    let force_with_lease = body
+        .get("forceWithLease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut args = vec!["push"];
+    if force_with_lease {
+        args.push("--force-with-lease");
+    }
+    args.push(remote);
+    if let Some(b) = branch {
+        args.push(b);
+    }
+
+    run_with_workspace_write_lease(workdir, || async move {
+        match run_git(workdir, &args).await {
+            Ok(o) if o.status.success() => json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true, "remote": remote, "branch": branch }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Ok(o) => ctx.err(
+                StatusCode::BAD_GATEWAY,
+                "git_push_failed",
+                &String::from_utf8_lossy(&o.stderr),
+            ),
+            Err(msg) => ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", &msg),
+        }
+    })
+    .await
 }
 
 const MAX_QA_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
