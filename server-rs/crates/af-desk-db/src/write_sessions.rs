@@ -312,6 +312,20 @@ impl ChatTurnModel {
         };
         let preserve_account_flag: i64 =
             i64::from(self.preserve_account_if_same_provider && self.account_id.is_none());
+        let prev_identity: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT provider, account_id FROM sessions WHERE id = ?1 LIMIT 1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let identity_changed = prev_identity.is_some_and(|(prev_provider, prev_account)| {
+            if preserve_account_flag == 1 && prev_provider == self.provider {
+                false
+            } else {
+                prev_provider != self.provider || prev_account != self.account_id
+            }
+        });
         conn.execute(
             "UPDATE sessions SET
                 resume_token = CASE
@@ -340,6 +354,15 @@ impl ChatTurnModel {
                 preserve_account_flag
             ],
         )?;
+        if identity_changed {
+            let reseed_key = format!("session_account_reseed:{session_id}");
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![reseed_key, now],
+            )?;
+        }
         Ok(())
     }
 }
@@ -1012,9 +1035,15 @@ impl DeskDb {
                 if clear_resume {
                     let anchor_key = format!("session_resume_anchor:{sid}");
                     let account_key = format!("session_resume_account:{sid}");
+                    let reseed_key = format!("session_account_reseed:{sid}");
                     tx.execute(
                         "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
                         params![anchor_key, account_key],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![reseed_key, now],
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
@@ -2124,6 +2153,10 @@ impl DeskDb {
                      WHERE id = ?1",
                     params![sid, effective_resume, now],
                 )?;
+                if identity_matches {
+                    let reseed_key = format!("session_account_reseed:{sid}");
+                    tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&reseed_key])?;
+                }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -2163,6 +2196,7 @@ impl DeskDb {
                 )?;
                 Ok(json!({
                     "ok": true,
+                    "identityMatches": identity_matches,
                     "seq": seq,
                     "sessionId": sid,
                     "threadId": tid,
@@ -2605,6 +2639,39 @@ impl DeskDb {
                 let trimmed = acct.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             }))
+        })
+    }
+
+    pub fn has_active_session_turn(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let active: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
+                [session_id],
+                |row| row.get(0),
+            )?;
+            Ok(active)
+        })
+    }
+
+    pub fn has_session_account_reseed(&self, session_id: &str) -> Result<bool, DbError> {
+        let key = format!("session_account_reseed:{session_id}");
+        self.with_conn(|conn| {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1 AND value = '1')",
+                [&key],
+                |row| row.get(0),
+            )?;
+            Ok(exists)
+        })
+    }
+
+    pub fn clear_session_account_reseed(&self, session_id: &str) -> Result<(), DbError> {
+        let key = format!("session_account_reseed:{session_id}");
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&key])?;
+                Ok(())
+            })
         })
     }
 
@@ -4309,5 +4376,145 @@ mod tests {
         );
         assert_eq!(attachments[0]["source"]["type"], "artifact");
         assert_eq!(attachments[0]["source"]["artifactId"], "art-queued-1");
+    }
+
+    #[test]
+    fn account_reseed_flag_tracks_account_changes_and_clears_explicitly() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "cwd": "/tmp/ws"
+            }))
+            .expect("create session");
+        assert!(!db.has_session_account_reseed(&session.id).unwrap());
+
+        db.update_session(&session.id, &json!({ "title": "only title" }))
+            .unwrap();
+        assert!(!db.has_session_account_reseed(&session.id).unwrap());
+
+        db.update_session(&session.id, &json!({ "accountId": "acc-c2" }))
+            .unwrap();
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+
+        db.clear_session_account_reseed(&session.id).unwrap();
+        assert!(!db.has_session_account_reseed(&session.id).unwrap());
+
+        let _turn = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "hello" }))
+            .unwrap();
+        let preserve_same = super::ChatTurnModel {
+            provider: "claude".to_string(),
+            model: "sonnet".to_string(),
+            account_id: None,
+            effort: None,
+            clear_effort: false,
+            subscription_only: true,
+            preserve_account_if_same_provider: true,
+        };
+        db.with_conn(|conn| {
+            preserve_same.apply(conn, &session.id)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!db.has_session_account_reseed(&session.id).unwrap());
+
+        let explicit_change = super::ChatTurnModel {
+            account_id: Some("acc-c3".to_string()),
+            preserve_account_if_same_provider: false,
+            ..preserve_same
+        };
+        db.with_conn(|conn| {
+            explicit_change.apply(conn, &session.id)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+    }
+
+    #[test]
+    fn complete_session_turn_clears_reseed_only_when_identity_matches_and_not_skipped() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "cwd": "/tmp/ws"
+            }))
+            .expect("create session");
+        db.update_session(&session.id, &json!({ "accountId": "acc-c2" }))
+            .unwrap();
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+
+        let turn1 = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t1" }))
+            .unwrap();
+        let tid = turn1["threadId"].as_str().unwrap().to_string();
+        let t1_id = turn1["turnId"].as_str().unwrap().to_string();
+        db.append_session_turn_message(&session.id, "interrupt", &json!({}))
+            .unwrap();
+        let skipped = db
+            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
+                session_id: &session.id,
+                thread_id: &tid,
+                turn_id: &t1_id,
+                assistant_text: "late",
+                resume_token: Some("tok-c2"),
+                file_evidence: None,
+                expected_provider: Some("claude"),
+                expected_account_id: Some(Some("acc-c2")),
+            })
+            .unwrap();
+        assert_eq!(skipped["ok"], false);
+        assert_eq!(skipped["skipped"], true);
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+
+        let turn2 = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t2" }))
+            .unwrap();
+        let t2_id = turn2["turnId"].as_str().unwrap().to_string();
+        db.update_session(&session.id, &json!({ "accountId": "acc-c3" }))
+            .unwrap();
+        let mismatched = db
+            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
+                session_id: &session.id,
+                thread_id: &tid,
+                turn_id: &t2_id,
+                assistant_text: "stale",
+                resume_token: Some("tok-c2"),
+                file_evidence: None,
+                expected_provider: Some("claude"),
+                expected_account_id: Some(Some("acc-c2")),
+            })
+            .unwrap();
+        assert_eq!(mismatched["ok"], true);
+        assert_eq!(mismatched["identityMatches"], false);
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+        assert_eq!(db.get_session(&session.id).unwrap().resume_token, None);
+
+        let turn3 = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t3" }))
+            .unwrap();
+        let t3_id = turn3["turnId"].as_str().unwrap().to_string();
+        let matched = db
+            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
+                session_id: &session.id,
+                thread_id: &tid,
+                turn_id: &t3_id,
+                assistant_text: "ok",
+                resume_token: Some("tok-c3"),
+                file_evidence: None,
+                expected_provider: Some("claude"),
+                expected_account_id: Some(Some("acc-c3")),
+            })
+            .unwrap();
+        assert_eq!(matched["ok"], true);
+        assert_eq!(matched["identityMatches"], true);
+        assert!(!db.has_session_account_reseed(&session.id).unwrap());
+        assert_eq!(
+            db.get_session(&session.id).unwrap().resume_token.as_deref(),
+            Some("tok-c3")
+        );
     }
 }

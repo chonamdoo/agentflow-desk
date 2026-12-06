@@ -620,6 +620,9 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            if action == "switch-account" && *method == Method::POST {
+                return Some(handle_session_switch_account(ctx, sid).await);
+            }
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
@@ -950,6 +953,173 @@ pub async fn handle(
     }
 
     None
+}
+
+async fn handle_session_switch_account(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !body.is_object() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object",
+        );
+    }
+    let account_id = match body.get("accountId").or_else(|| body.get("account_id")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_account_id",
+                "accountId must be a non-empty string",
+            );
+        }
+    };
+    let auto_switch_on_limit = match body.get("autoSwitchOnLimit") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings_patch",
+                "autoSwitchOnLimit must be a boolean",
+            );
+        }
+    };
+    let retry_prompt = match body.get("retryPrompt").or_else(|| body.get("lastPrompt")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "retryPrompt must be a string",
+            );
+        }
+    };
+    let model = match body.get("model") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => Some(Value::String(s.clone())),
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_model",
+                "model must be a string or null",
+            );
+        }
+    };
+    let lock = ctx.state.session_lock(&sid);
+    let lock_guard = lock.lock().await;
+    if ctx
+        .state
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains_key(&sid))
+    {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "turn_running",
+            "A turn is already active",
+        );
+    }
+    let effort = if body.get("effort").is_some() || body.get("model").is_some() {
+        let sid_pre = sid.clone();
+        let current = match run_db(ctx.db, move |db| db.get_session(&sid_pre)).await {
+            Ok(s) => s,
+            Err(err) => return db_error_response(err, &b1),
+        };
+        let eff_provider = normalize_session_provider_id(&current.provider)
+            .unwrap_or_else(|| current.provider.clone());
+        let eff_model = match model.as_ref() {
+            Some(Value::Null) => None,
+            Some(Value::String(raw_m)) => Some(raw_m.trim())
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string),
+            _ => current.model.clone(),
+        };
+        match body.get("effort") {
+            Some(v) if v.is_null() => Some(Value::Null),
+            Some(_) => {
+                match ctx.validate_default_turn_effort(&body, &eff_provider, eff_model.as_deref()) {
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(n)) => {
+                        Some(Value::String(n))
+                    }
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Clear) => Some(Value::Null),
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Unchanged) => None,
+                    Err(err) => return db_error_response(err, &b1),
+                }
+            }
+            None if current.effort.as_deref().is_some_and(|e| {
+                ctx.validate_default_turn_effort(
+                    &json!({ "effort": e }),
+                    &eff_provider,
+                    eff_model.as_deref(),
+                )
+                .is_err()
+            }) =>
+            {
+                Some(Value::Null)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let input = crate::account_failover::ManualSwitchInput {
+        account_id,
+        auto_switch_on_limit,
+        backup_account_ids: body.get("backupAccountIds").cloned(),
+        model,
+        effort,
+    };
+    let data_dir = ctx.data_dir.to_path_buf();
+    let sid_db = sid.clone();
+    let outcome = match run_db(ctx.db, move |db| {
+        crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    drop(lock_guard);
+    let turn = if let Some(prompt) = retry_prompt {
+        match dispatch_session_turn_action(
+            ctx,
+            sid,
+            "messages".to_string(),
+            json!({ "text": prompt }),
+        )
+        .await
+        {
+            Ok(val) => Some(val),
+            Err(err) => return session_turn_error_response(ctx, err, &b1),
+        }
+    } else {
+        None
+    };
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "session": outcome.session,
+            "switchedFromAccountId": outcome.switched_from_account_id,
+            "accountId": outcome.account_id,
+            "autoSwitchOnLimit": outcome.auto_switch_on_limit,
+            "turn": turn,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 async fn handle_queue(

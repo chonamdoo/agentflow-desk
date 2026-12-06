@@ -1,7 +1,14 @@
-use af_desk_db::settings::{AccountFailoverSettingsData, normalize_provider_id};
-use af_desk_db::{DeskDb, RateLimitWindowRecord, RecordRateLimitWindowInput};
+use std::path::Path;
+
+use af_desk_db::settings::{
+    ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
+    ProviderAccountFailoverPolicy, normalize_provider_id, read_account_failover_settings_from_dir,
+};
+use af_desk_db::{
+    DbError, DeskDb, RateLimitWindowRecord, RecordRateLimitWindowInput, SessionRecord,
+};
 use chrono::DateTime;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const ACCOUNT_LIMIT_FALLBACK_TTL_MS: i64 = 15 * 60 * 1_000;
@@ -152,6 +159,20 @@ pub fn set_account_rate_limit(
     });
 }
 
+pub fn record_account_rate_limit(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+    resets_at: Option<&str>,
+    session_id: Option<&str>,
+) {
+    set_account_rate_limit(db, provider, account_id, resets_at, true, session_id);
+}
+
+pub fn clear_account_rate_limit(db: &DeskDb, provider: &str, account_id: Option<&str>) {
+    set_account_rate_limit(db, provider, account_id, None, false, None);
+}
+
 pub fn extract_reset_hint(resets_at: Option<&str>, message: &str) -> Option<String> {
     non_empty(resets_at)
         .or_else(|| {
@@ -258,6 +279,467 @@ fn same_account_ref(from: Option<&str>, cand: Option<&str>, eff: Option<&str>) -
         (Some(a), Some(b), _) => a == b,
         (None, None, _) => true,
         (Some(a), None, e) | (None, Some(a), e) => e == Some(a),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupAccountCandidate {
+    pub id: String,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupSelectionOutcome {
+    Selected(BackupAccountCandidate),
+    AllBackupsLimited {
+        attempted_account_ids: Vec<String>,
+        earliest_resets_at: Option<String>,
+    },
+    OptInDisabled,
+    ClassBDisabled,
+    NoBackupsConfigured,
+    NoEligibleBackups,
+}
+
+pub struct BackupSelectionRequest<'a> {
+    pub provider: &'a str,
+    pub settings: &'a AccountFailoverSettingsData,
+    pub accounts: &'a [Value],
+    pub windows: &'a [RateLimitWindowRecord],
+    pub current_account_id: Option<&'a str>,
+    pub attempted_account_ids: &'a [String],
+    pub now_ms: i64,
+    pub class_b_disabled: bool,
+}
+
+pub struct SessionFailoverPlan {
+    pub selection: BackupSelectionOutcome,
+    pub current_label: Option<String>,
+    pub recommended: Option<BackupAccountCandidate>,
+}
+
+pub struct ManualSwitchInput {
+    pub account_id: Option<String>,
+    pub auto_switch_on_limit: Option<bool>,
+    pub backup_account_ids: Option<Value>,
+    pub model: Option<Value>,
+    pub effort: Option<Value>,
+}
+
+pub struct ManualSwitchOutcome {
+    pub session: SessionRecord,
+    pub switched_from_account_id: Option<String>,
+    pub account_id: String,
+    pub auto_switch_on_limit: bool,
+}
+
+pub fn select_next_backup_account(req: &BackupSelectionRequest<'_>) -> BackupSelectionOutcome {
+    let norm = norm_provider(req.provider);
+    let Some(policy) = req.settings.policy_for(&norm) else {
+        return BackupSelectionOutcome::OptInDisabled;
+    };
+    if !policy.auto_switch_on_limit {
+        return BackupSelectionOutcome::OptInDisabled;
+    }
+    if req.class_b_disabled {
+        return BackupSelectionOutcome::ClassBDisabled;
+    }
+    if policy.backup_account_ids.is_empty() {
+        return BackupSelectionOutcome::NoBackupsConfigured;
+    }
+    let current = non_empty(req.current_account_id);
+    let mut attempted = req.attempted_account_ids.to_vec();
+    if let Some(cur) = current
+        && !attempted.iter().any(|a| a == cur)
+    {
+        attempted.push(cur.to_string());
+    }
+    let mut saw_limited = false;
+    let mut earliest: Option<(i64, String)> = None;
+    let mut fallback: Option<String> = None;
+    for backup_id in &policy.backup_account_ids {
+        let Some(cand) = find_eligible_subscription_account(req.accounts, &norm, backup_id) else {
+            continue;
+        };
+        let tried = current == Some(backup_id.as_str()) || attempted.iter().any(|a| a == backup_id);
+        let limited =
+            !tried && is_account_rate_limited(req.windows, &norm, Some(backup_id), req.now_ms);
+        if tried || limited {
+            saw_limited = true;
+            if limited {
+                attempted.push(backup_id.clone());
+            }
+            merge_earliest_reset(
+                active_limit_resets_at(req.windows, &norm, Some(backup_id), req.now_ms),
+                &mut earliest,
+                &mut fallback,
+            );
+            continue;
+        }
+        return BackupSelectionOutcome::Selected(cand);
+    }
+    if saw_limited {
+        for id in &attempted {
+            merge_earliest_reset(
+                active_limit_resets_at(req.windows, &norm, Some(id), req.now_ms),
+                &mut earliest,
+                &mut fallback,
+            );
+        }
+        if current.is_none() {
+            merge_earliest_reset(
+                active_limit_resets_at(req.windows, &norm, None, req.now_ms),
+                &mut earliest,
+                &mut fallback,
+            );
+        }
+        BackupSelectionOutcome::AllBackupsLimited {
+            attempted_account_ids: attempted,
+            earliest_resets_at: earliest.map(|(_, s)| s).or(fallback),
+        }
+    } else {
+        BackupSelectionOutcome::NoEligibleBackups
+    }
+}
+
+pub fn recommend_manual_backup_account(
+    req: &BackupSelectionRequest<'_>,
+) -> Option<BackupAccountCandidate> {
+    if req.class_b_disabled {
+        return None;
+    }
+    let norm = norm_provider(req.provider);
+    let current = non_empty(req.current_account_id);
+    let ok = |id: &str| {
+        current != Some(id)
+            && !req.attempted_account_ids.iter().any(|a| a == id)
+            && !is_account_rate_limited(req.windows, &norm, Some(id), req.now_ms)
+    };
+    if let Some(policy) = req.settings.policy_for(&norm)
+        && !policy.backup_account_ids.is_empty()
+    {
+        for backup_id in &policy.backup_account_ids {
+            if ok(backup_id)
+                && let Some(c) = find_eligible_subscription_account(req.accounts, &norm, backup_id)
+            {
+                return Some(c);
+            }
+        }
+        return None;
+    }
+    req.accounts
+        .iter()
+        .filter_map(|acc| subscription_account_candidate(acc, &norm))
+        .find(|c| ok(&c.id))
+}
+
+pub fn plan_session_failover_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    provider: &str,
+    failed_account_id: Option<&str>,
+    resets_at: Option<&str>,
+    session_id: &str,
+    attempted: &[String],
+) -> SessionFailoverPlan {
+    record_account_rate_limit(db, provider, failed_account_id, resets_at, Some(session_id));
+    let accounts = db.list_provider_accounts().unwrap_or_default();
+    let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+    let settings = read_account_failover_settings_from_dir(data_dir);
+    let class_b_disabled = is_class_b_account_failover_disabled();
+    let current_label = lookup_account_label(&accounts, failed_account_id);
+    let req = BackupSelectionRequest {
+        provider,
+        settings: &settings,
+        accounts: &accounts,
+        windows: &windows,
+        current_account_id: failed_account_id,
+        attempted_account_ids: attempted,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        class_b_disabled,
+    };
+    let selection = select_next_backup_account(&req);
+    let recommended = (!matches!(selection, BackupSelectionOutcome::AllBackupsLimited { .. }))
+        .then(|| recommend_manual_backup_account(&req))
+        .flatten();
+    SessionFailoverPlan {
+        selection,
+        current_label,
+        recommended,
+    }
+}
+
+fn validate_manual_backup_account_ids(
+    raw: &Value,
+    accounts: &[Value],
+    norm: &str,
+) -> Result<Vec<String>, DbError> {
+    let bad = |msg: String| DbError::InvalidInput {
+        code: "invalid_settings_patch",
+        message: msg,
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| bad(format!("{norm}.backupAccountIds must be array")))?;
+    if arr.len() > ACCOUNT_FAILOVER_MAX_BACKUPS
+        || arr
+            .iter()
+            .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(bad(format!(
+            "{norm}.backupAccountIds must have <= {ACCOUNT_FAILOVER_MAX_BACKUPS} non-empty strings"
+        )));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for id in arr.iter().filter_map(|v| v.as_str().map(str::trim)) {
+        if find_eligible_subscription_account(accounts, norm, id).is_none() {
+            return Err(bad(format!(
+                "Backup account '{id}' is not an eligible subscription_cli '{norm}' account"
+            )));
+        }
+        if !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn apply_manual_session_switch_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    input: ManualSwitchInput,
+) -> Result<ManualSwitchOutcome, DbError> {
+    apply_manual_session_switch_on_db_with_class_b(
+        db,
+        data_dir,
+        session_id,
+        input,
+        is_class_b_account_failover_disabled(),
+    )
+}
+
+fn apply_manual_session_switch_on_db_with_class_b(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    input: ManualSwitchInput,
+    class_b_disabled: bool,
+) -> Result<ManualSwitchOutcome, DbError> {
+    let current = db.get_session(session_id)?;
+    if db.has_active_session_turn(session_id)? {
+        return Err(DbError::Conflict {
+            code: "turn_running",
+            message: "A turn is already active".to_string(),
+        });
+    }
+    let norm = norm_provider(current.provider.trim());
+    let (accounts, windows, failover_cfg) = (
+        db.list_provider_accounts()?,
+        db.usage_limits().map(|r| r.windows).unwrap_or_default(),
+        read_account_failover_settings_from_dir(data_dir),
+    );
+    if (input.auto_switch_on_limit.is_some() || input.backup_account_ids.is_some())
+        && !ACCOUNT_FAILOVER_PROVIDERS.contains(&norm.as_str())
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: format!("Unsupported provider '{norm}' for accountFailover"),
+        });
+    }
+    for (val, code, label) in [
+        (&input.model, "invalid_model", "model"),
+        (&input.effort, "invalid_effort", "effort"),
+    ] {
+        if val
+            .as_ref()
+            .is_some_and(|v| !matches!(v, Value::Null | Value::String(_)))
+        {
+            return Err(DbError::InvalidInput {
+                code,
+                message: format!("{label} must be a string or null"),
+            });
+        }
+    }
+    let validated_backups = input
+        .backup_account_ids
+        .as_ref()
+        .map(|raw| validate_manual_backup_account_ids(raw, &accounts, &norm))
+        .transpose()?;
+    let existing = failover_cfg.policy_for(&norm);
+    let effective_opt_in = input
+        .auto_switch_on_limit
+        .unwrap_or_else(|| existing.is_some_and(|p| p.auto_switch_on_limit));
+    let effective_backups = validated_backups.clone().unwrap_or_else(|| {
+        existing
+            .map(|p| p.backup_account_ids.clone())
+            .unwrap_or_default()
+    });
+    let mut effective_settings = failover_cfg.clone();
+    let policy = ProviderAccountFailoverPolicy {
+        auto_switch_on_limit: effective_opt_in,
+        backup_account_ids: effective_backups.clone(),
+    };
+    match crate::providers::SupportedProvider::from_id(&norm) {
+        Ok(crate::providers::SupportedProvider::Claude) => effective_settings.claude = policy,
+        Ok(crate::providers::SupportedProvider::Codex) => effective_settings.codex = policy,
+        Ok(crate::providers::SupportedProvider::Agy) => effective_settings.agy = policy,
+        _ => {}
+    }
+    let target_account_id = match input.account_id {
+        Some(ref requested) => {
+            if find_eligible_subscription_account(&accounts, &norm, requested).is_none()
+                || (!effective_backups.is_empty()
+                    && !effective_backups.iter().any(|id| id == requested))
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_account_id",
+                    message: format!(
+                        "Account '{requested}' is not an eligible allowed '{norm}' account"
+                    ),
+                });
+            }
+            requested.clone()
+        }
+        None => match select_next_backup_account(&BackupSelectionRequest {
+            provider: &norm,
+            settings: &effective_settings,
+            accounts: &accounts,
+            windows: &windows,
+            current_account_id: current.account_id.as_deref(),
+            attempted_account_ids: &[],
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            class_b_disabled,
+        }) {
+            BackupSelectionOutcome::Selected(c) => c.id,
+            _ => {
+                return Err(DbError::Conflict {
+                    code: "no_backup_account_available",
+                    message: format!("No eligible backup account available for '{norm}'"),
+                });
+            }
+        },
+    };
+    let mut patch = Map::from_iter([(
+        "accountId".to_string(),
+        Value::String(target_account_id.clone()),
+    )]);
+    if let Some(m) = input.model {
+        patch.insert("model".to_string(), m);
+    }
+    if let Some(e) = input.effort {
+        patch.insert("effort".to_string(), e);
+    }
+    let (session, _) = db.update_session(session_id, &Value::Object(patch))?;
+    if input.auto_switch_on_limit.is_some() || validated_backups.is_some() {
+        let mut entry = Map::new();
+        if let Some(enable_auto) = input.auto_switch_on_limit {
+            entry.insert("autoSwitchOnLimit".to_string(), Value::Bool(enable_auto));
+        }
+        if let Some(backups) = validated_backups {
+            entry.insert("backupAccountIds".to_string(), json!(backups));
+        }
+        db.patch_settings_json(
+            data_dir,
+            &json!({ "providers": { "accountFailover": { norm.clone(): Value::Object(entry) } } }),
+        )?;
+    }
+    let auto_switch_on_limit =
+        read_account_failover_settings_from_dir(data_dir).is_auto_switch_enabled(&norm);
+    Ok(ManualSwitchOutcome {
+        session,
+        switched_from_account_id: current.account_id,
+        account_id: target_account_id,
+        auto_switch_on_limit,
+    })
+}
+
+pub fn lookup_account_label(accounts: &[Value], account_id: Option<&str>) -> Option<String> {
+    let target = non_empty(account_id)?;
+    accounts.iter().find_map(|acc| {
+        (acc.get("id").and_then(Value::as_str) == Some(target))
+            .then(|| trimmed_str(acc, "label"))
+            .flatten()
+    })
+}
+
+fn active_limit_resets_at(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    now_ms: i64,
+) -> Option<String> {
+    let norm = norm_provider(provider);
+    let target = normalized_window_account_id(&norm, account_id);
+    let mut best: Option<(i64, String)> = None;
+    let mut fallback: Option<String> = None;
+    for w in windows {
+        if norm_provider(&w.provider) == norm
+            && w.account_id == target
+            && is_window_unexpired_limited(w, now_ms)
+        {
+            merge_earliest_reset(
+                non_empty(w.resets_at.as_deref()).map(str::to_string),
+                &mut best,
+                &mut fallback,
+            );
+        }
+    }
+    best.map(|(_, s)| s).or(fallback)
+}
+
+fn trimmed_str(obj: &Value, key: &str) -> Option<String> {
+    non_empty(obj.get(key).and_then(Value::as_str)).map(ToString::to_string)
+}
+
+fn subscription_account_candidate(
+    acc: &Value,
+    norm_provider: &str,
+) -> Option<BackupAccountCandidate> {
+    if acc.get("enabled").and_then(Value::as_bool) != Some(true)
+        || !acc.get("archivedAt").is_none_or(Value::is_null)
+        || acc.get("authMode").and_then(Value::as_str) != Some("subscription_cli")
+    {
+        return None;
+    }
+    let kind = acc.get("providerKind").and_then(Value::as_str)?;
+    if crate::account_failover::norm_provider(kind.trim()) != norm_provider {
+        return None;
+    }
+    let id = trimmed_str(acc, "id")?;
+    Some(BackupAccountCandidate {
+        id,
+        label: trimmed_str(acc, "label"),
+    })
+}
+
+fn find_eligible_subscription_account(
+    accounts: &[Value],
+    norm_provider: &str,
+    account_id: &str,
+) -> Option<BackupAccountCandidate> {
+    accounts.iter().find_map(|acc| {
+        (acc.get("id").and_then(Value::as_str) == Some(account_id))
+            .then(|| subscription_account_candidate(acc, norm_provider))
+            .flatten()
+    })
+}
+
+fn merge_earliest_reset(
+    candidate: Option<String>,
+    best_rfc3339: &mut Option<(i64, String)>,
+    fallback_text: &mut Option<String>,
+) {
+    let Some(raw) = candidate else {
+        return;
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
+        let ts = dt.timestamp_millis();
+        if best_rfc3339.as_ref().is_none_or(|(cur, _)| ts < *cur) {
+            *best_rfc3339 = Some((ts, raw));
+        }
+    } else if fallback_text.is_none() {
+        *fallback_text = Some(raw);
     }
 }
 
@@ -603,5 +1085,358 @@ mod tests {
                 .unwrap()
                 .contains("2099-01-01T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn select_next_and_recommend_manual_backup_respect_opt_in_limits_and_class_b() {
+        let accounts = vec![
+            json!({"id":"acc-c1","providerKind":"claude","label":"c1","enabled":true,"authMode":"subscription_cli"}),
+            json!({"id":"acc-c2","providerKind":"claude","label":"c2","enabled":true,"authMode":"subscription_cli"}),
+            json!({"id":"acc-c3","providerKind":"claude","label":"c3","enabled":true,"authMode":"subscription_cli"}),
+            json!({"id":"acc-key","providerKind":"claude","label":"ckey","enabled":true,"authMode":"api_key"}),
+        ];
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let windows = vec![mk_window(
+            "claude",
+            "acc-c2",
+            "5h",
+            "limited",
+            Some("2026-12-06T13:00:00Z"),
+            "2026-12-06T11:55:00Z",
+            false,
+        )];
+
+        let off_settings = AccountFailoverSettingsData::default();
+        let off_req = BackupSelectionRequest {
+            provider: "claude",
+            settings: &off_settings,
+            accounts: &accounts,
+            windows: &windows,
+            current_account_id: Some("acc-c1"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        };
+        assert_eq!(
+            select_next_backup_account(&off_req),
+            BackupSelectionOutcome::OptInDisabled
+        );
+        assert_eq!(
+            recommend_manual_backup_account(&off_req).map(|c| c.id),
+            Some("acc-c3".to_string())
+        );
+
+        let on_settings = AccountFailoverSettingsData {
+            claude: ProviderAccountFailoverPolicy {
+                auto_switch_on_limit: true,
+                backup_account_ids: vec!["acc-c2".to_string(), "acc-c3".to_string()],
+            },
+            ..AccountFailoverSettingsData::default()
+        };
+        let on_req = BackupSelectionRequest {
+            settings: &on_settings,
+            ..off_req
+        };
+        assert_eq!(
+            select_next_backup_account(&on_req),
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "acc-c3".to_string(),
+                label: Some("c3".to_string()),
+            })
+        );
+
+        let exhausted_req = BackupSelectionRequest {
+            attempted_account_ids: &["acc-c1".to_string(), "acc-c3".to_string()],
+            ..on_req
+        };
+        assert_eq!(
+            select_next_backup_account(&exhausted_req),
+            BackupSelectionOutcome::AllBackupsLimited {
+                attempted_account_ids: vec![
+                    "acc-c1".to_string(),
+                    "acc-c3".to_string(),
+                    "acc-c2".to_string(),
+                ],
+                earliest_resets_at: Some("2026-12-06T13:00:00Z".to_string()),
+            }
+        );
+
+        let class_b_off_req = BackupSelectionRequest {
+            class_b_disabled: true,
+            ..on_req
+        };
+        assert_eq!(
+            select_next_backup_account(&class_b_off_req),
+            BackupSelectionOutcome::ClassBDisabled
+        );
+        assert_eq!(recommend_manual_backup_account(&class_b_off_req), None);
+    }
+
+    #[test]
+    fn replay_manual_allowlist_and_untargeted_gate() {
+        let dir = std::env::temp_dir().join(format!("af-fo-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+        for (id, label, auth) in [
+            ("acc-c1", "c1", "subscription_cli"),
+            ("acc-c2", "c2", "subscription_cli"),
+            ("acc-c3", "c3", "subscription_cli"),
+            ("acc-key", "ckey", "api_key"),
+        ] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": label,
+                "enabled": true,
+                "authMode": auth,
+                "profileIsolation": if auth == "api_key" { "host_default" } else { "isolated_dir" },
+                "profileDir": if auth == "api_key" { Value::Null } else { json!(format!("profiles/{id}")) },
+                "vaultSecretRef": if auth == "api_key" { json!("vault:claude_api_key") } else { Value::Null }
+            }))
+            .unwrap();
+        }
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "cwd": "/tmp/ws"
+            }))
+            .unwrap();
+
+        let accounts = db.list_provider_accounts().unwrap();
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let windows = vec![
+            mk_window(
+                "claude",
+                "acc-c1",
+                "5h",
+                "limited",
+                Some("2026-12-06T12:15:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+            mk_window(
+                "claude",
+                "acc-c2",
+                "5h",
+                "limited",
+                Some("2026-12-06T13:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+        ];
+        let listed_off = AccountFailoverSettingsData {
+            claude: ProviderAccountFailoverPolicy {
+                auto_switch_on_limit: false,
+                backup_account_ids: vec!["acc-c2".to_string()],
+            },
+            ..AccountFailoverSettingsData::default()
+        };
+        let rec = recommend_manual_backup_account(&BackupSelectionRequest {
+            provider: "claude",
+            settings: &listed_off,
+            accounts: &accounts,
+            windows: &windows,
+            current_account_id: Some("acc-c1"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        });
+        assert_eq!(rec, None);
+
+        let listed_on = AccountFailoverSettingsData {
+            claude: ProviderAccountFailoverPolicy {
+                auto_switch_on_limit: true,
+                backup_account_ids: vec!["acc-c2".to_string()],
+            },
+            ..AccountFailoverSettingsData::default()
+        };
+        assert_eq!(
+            select_next_backup_account(&BackupSelectionRequest {
+                provider: "claude",
+                settings: &listed_on,
+                accounts: &accounts,
+                windows: &windows,
+                current_account_id: Some("acc-c2"),
+                attempted_account_ids: &["acc-c1".to_string()],
+                now_ms,
+                class_b_disabled: false,
+            }),
+            BackupSelectionOutcome::AllBackupsLimited {
+                attempted_account_ids: vec!["acc-c1".to_string(), "acc-c2".to_string()],
+                earliest_resets_at: Some("2026-12-06T12:15:00Z".to_string()),
+            }
+        );
+
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": { "autoSwitchOnLimit": false, "backupAccountIds": ["acc-c2"] }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: Some("acc-c3".to_string()),
+                    auto_switch_on_limit: None,
+                    backup_account_ids: None,
+                    model: None,
+                    effort: None,
+                },
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: None,
+                    auto_switch_on_limit: None,
+                    backup_account_ids: None,
+                    model: None,
+                    effort: None,
+                },
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: None,
+                    auto_switch_on_limit: Some(true),
+                    backup_account_ids: None,
+                    model: None,
+                    effort: None,
+                },
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: Some("acc-key".to_string()),
+                    auto_switch_on_limit: None,
+                    backup_account_ids: Some(json!(["acc-key"])),
+                    model: None,
+                    effort: None,
+                },
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: Some("acc-c2".to_string()),
+                    auto_switch_on_limit: None,
+                    backup_account_ids: Some(json!(["acc-key"])),
+                    model: None,
+                    effort: None,
+                },
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: Some("acc-c2".to_string()),
+                    auto_switch_on_limit: None,
+                    backup_account_ids: None,
+                    model: Some(json!(123)),
+                    effort: None,
+                },
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            read_account_failover_settings_from_dir(&dir)
+                .claude
+                .backup_account_ids,
+            vec!["acc-c2".to_string()]
+        );
+
+        let ok_omitted_opt = apply_manual_session_switch_on_db_with_class_b(
+            &db,
+            &dir,
+            &session.id,
+            ManualSwitchInput {
+                account_id: Some("acc-c2".to_string()),
+                auto_switch_on_limit: None,
+                backup_account_ids: Some(json!(["acc-c2", "acc-c1"])),
+                model: None,
+                effort: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok_omitted_opt.account_id, "acc-c2");
+        assert!(!ok_omitted_opt.auto_switch_on_limit);
+        let after_cfg = read_account_failover_settings_from_dir(&dir).claude;
+        assert_eq!(
+            after_cfg.backup_account_ids,
+            vec!["acc-c2".to_string(), "acc-c1".to_string()]
+        );
+
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": { "autoSwitchOnLimit": true, "backupAccountIds": [] }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(
+            apply_manual_session_switch_on_db_with_class_b(
+                &db,
+                &dir,
+                &session.id,
+                ManualSwitchInput {
+                    account_id: None,
+                    auto_switch_on_limit: None,
+                    backup_account_ids: None,
+                    model: None,
+                    effort: None,
+                },
+                false,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
