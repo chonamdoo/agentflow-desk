@@ -12,19 +12,25 @@ use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::factory::af_port::AfInvokerPort;
+use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::loop_task::{
     DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, FactoryLoopConfig, FactoryPorts,
     FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
 };
 use af_desk_server::factory::ports::{
-    AfCallRecord, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry, BoardSnapshot,
-    DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, IssueSnapshot, IssueState,
-    PortError, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
+    AfCallRecord, AfPort, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry,
+    BoardSnapshot, DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, GithubPort,
+    IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState, PublishOutcome,
+    RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
-use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_factory_ports};
+use af_desk_server::server::{
+    RunningServer, spawn_server, spawn_server_with_factory_ports,
+    spawn_server_with_factory_ports_and_db_inbox,
+};
 use af_factory_core::{
-    AbortCause, HeldPreviousStage, HeldReason, ItemEvent, ItemStage, ItemState, LoopPhase, PrRef,
+    AbortCause, CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, FactoryLimits,
+    HeldPreviousStage, HeldReason, InboxKind, ItemEvent, ItemStage, ItemState, LoopPhase, PrRef,
     StageData, StopReason, Timestamp, TrustKind, VerifySubstage, WaitingKind, WorkType,
 };
 use http_body_util::{BodyExt, Full};
@@ -1038,6 +1044,18 @@ fn s6_loop_cfg() -> FactoryLoopConfig {
     }
 }
 
+struct BuildEnvOpts<'a> {
+    label: &'a str,
+    root: PathBuf,
+    gh_port: Arc<dyn GithubPort>,
+    gh_fake: Arc<FakeGithub>,
+    af_fake: Arc<FakeAf>,
+    ports: FactoryPorts,
+    clock: Arc<FakeClock>,
+    limits: Value,
+    use_db_inbox: bool,
+}
+
 struct BuildEnv {
     root: PathBuf,
     srv: RunningServer,
@@ -1062,35 +1080,85 @@ impl BuildEnv {
         limits: Value,
     ) -> Self {
         let root = unique_temp_dir(label);
-        let repo_dir = root.join("repo");
-        fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
-        let token = format!("factory-s6-{label}-token-0123456789");
-        let (gh, clock) = (
-            Arc::new(FakeGithub::new("maintainer")),
-            Arc::new(FakeClock::new(1_764_892_800)),
-        );
+        let gh = Arc::new(FakeGithub::new("maintainer"));
+        let clock = Arc::new(FakeClock::new(1_764_892_800));
         let ports = FactoryPorts {
             github: gh.clone(),
             af: af_port,
             clock: clock.clone(),
             inbox: Arc::new(FakeInbox::new()),
         };
-        let srv = spawn_server_with_factory_ports(
-            test_config(&root, &token, HostMode::Normal),
-            ports,
-            s6_loop_cfg(),
-        )
-        .await
-        .expect("spawn");
-        let pid = setup_factory_project(&srv, &token, &repo_dir, limits).await;
-        Self {
+        let opts = BuildEnvOpts {
+            label,
             root,
+            gh_port: gh.clone(),
+            gh_fake: gh,
+            af_fake,
+            ports,
+            clock,
+            limits,
+            use_db_inbox: false,
+        };
+        Self::with_opts(opts).await
+    }
+
+    async fn new_with_db_inbox(label: &str, limits: Value) -> Self {
+        let root = unique_temp_dir(label);
+        let gh = Arc::new(FakeGithub::new("maintainer"));
+        let af = Arc::new(FakeAf::new());
+        let clock = Arc::new(FakeClock::new(1_764_892_800));
+        let ports = FactoryPorts {
+            github: gh.clone(),
+            af: af.clone(),
+            clock: clock.clone(),
+            inbox: Arc::new(FakeInbox::new()),
+        };
+        let opts = BuildEnvOpts {
+            label,
+            root,
+            gh_port: gh.clone(),
+            gh_fake: gh,
+            af_fake: af,
+            ports,
+            clock,
+            limits,
+            use_db_inbox: true,
+        };
+        Self::with_opts(opts).await
+    }
+
+    async fn with_opts(opts: BuildEnvOpts<'_>) -> Self {
+        let repo_dir = opts.root.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+        let token = format!("factory-s6-{}-token-0123456789", opts.label);
+        let srv = if opts.use_db_inbox {
+            spawn_server_with_factory_ports_and_db_inbox(
+                test_config(&opts.root, &token, HostMode::Normal),
+                opts.gh_port,
+                opts.ports.af,
+                opts.ports.clock,
+                s6_loop_cfg(),
+            )
+            .await
+            .expect("spawn db inbox")
+        } else {
+            spawn_server_with_factory_ports(
+                test_config(&opts.root, &token, HostMode::Normal),
+                opts.ports,
+                s6_loop_cfg(),
+            )
+            .await
+            .expect("spawn")
+        };
+        let pid = setup_factory_project(&srv, &token, &repo_dir, opts.limits).await;
+        Self {
+            root: opts.root,
             srv,
             pid,
             token,
-            gh,
-            af: af_fake,
-            clock,
+            gh: opts.gh_fake,
+            af: opts.af_fake,
+            clock: opts.clock,
             repo: RepoRef::parse("acme/demo").expect("repo"),
         }
     }
@@ -2176,6 +2244,877 @@ async fn vision_protected_paths_real_git_diff_and_http_vision_put_e2e() {
     assert_eq!(held_items.len(), 1);
     assert_eq!(held_items[0]["id"], "item-831");
     assert_eq!(held_items[0]["item"]["data"]["reason"], "protected_path");
+
+    env.finish().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn green_ci() -> CiSnapshot {
+    CiSnapshot {
+        checks: vec![CiCheckRun {
+            name: "ci".to_string(),
+            conclusion: CiCheckConclusion::Success,
+        }],
+    }
+}
+
+fn open_pr_snapshot(num: u64, sha: &str, checks: CiSnapshot) -> PrSnapshot {
+    PrSnapshot {
+        number: num,
+        url: format!("https://github.com/acme/demo/pull/{num}"),
+        state: PrState::Open,
+        head_sha: sha.to_string(),
+        mergeable: PrMergeable::Mergeable,
+        checks,
+    }
+}
+
+fn multi_line_patch(path: &str, added_lines: usize) -> String {
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{added_lines} @@\n"
+    );
+    for idx in 0..added_lines {
+        out.push_str(&format!("+pub fn f_{idx}() {{}}\n"));
+    }
+    out
+}
+
+async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
+    let (st, body) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/inbox?status={status}&projectId={}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "GET /api/inbox -> {body}");
+    body.as_array().expect("inbox items").clone()
+}
+
+#[tokio::test]
+async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
+    use std::process::Command as StdCommand;
+
+    let root = unique_temp_dir("ready-t1");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let git = |args: &[&str]| -> String {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_file = |rel: &str, body: &str, msg: &str| {
+        let p = repo_dir.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, body).expect("write");
+        git(&["add", rel]);
+        git(&["commit", "-m", msg]);
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Factory T1"]);
+    git(&["config", "user.email", "t1@example.invalid"]);
+    commit_file("src/lib.rs", "pub fn base() {}\n", "init");
+    git(&["checkout", "-b", "feat-t1"]);
+    commit_file("src/feature.rs", "pub fn feat() -> i32 { 42 }\n", "feat");
+    let feat_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let af_home = root.join("af-home");
+    fs::create_dir_all(&af_home).expect("af home");
+    let af_stage_file = root.join("af-stage");
+    fs::write(&af_stage_file, "empty").expect("stage");
+    let af_bin = root.join("fake-af.sh");
+    let af_script = format!(
+        r#"#!/bin/sh
+STAGE=$(cat "{stage}")
+case "$1" in
+  host)
+    printf '0190a1b2-c3d4-7e5f-8a9b-0000000000aa\n'
+    ;;
+  status)
+    if [ "${{2-}}" = "--board" ]; then
+      if [ "$STAGE" = "live" ]; then
+        printf '{{"schema":"af-board/1","runs":[{{"run":"run-t1","origin":"issue:101","desired":"live","waiting":{{"kind":"none"}},"card_state":"IDLE"}}],"requests":[],"prs":[]}}\n'
+      elif [ "$STAGE" = "done" ]; then
+        printf '{{"schema":"af-board/1","runs":[{{"run":"run-t1","origin":"issue:101","desired":"done","waiting":{{"kind":"none"}},"card_state":"DONE"}}],"requests":[],"prs":[]}}\n'
+      elif [ "$STAGE" = "published" ]; then
+        printf '{{"schema":"af-board/1","runs":[{{"run":"run-t1","origin":"issue:101","desired":"done","waiting":{{"kind":"none"}},"card_state":"DONE"}}],"requests":[],"prs":[{{"run":"run-t1","sha":"{sha}","url":"https://github.com/acme/demo/pull/101","number":101,"merged":false}}]}}\n'
+      else
+        printf '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}\n'
+      fi
+    else
+      printf '{{"summary":{{"schema":1,"run":"run-t1","outcome":"done","run_done_event_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sha":"{sha}"}}}}\n'
+    fi
+    ;;
+  start)
+    printf 'live' > "{stage}"
+    printf '{{"run":"run-t1"}}\n'
+    ;;
+  publish)
+    printf 'published' > "{stage}"
+    printf '{{"url":"https://github.com/acme/demo/pull/101","number":101,"sha":"{sha}"}}\n'
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"#,
+        stage = af_stage_file.display(),
+        sha = feat_sha
+    );
+    fs::write(&af_bin, af_script).expect("write af");
+    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod af");
+    fs::write(
+        af_home.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+    )
+    .expect("tools lock");
+
+    let gh_pr_file = root.join("gh-pr-state");
+    fs::write(&gh_pr_file, "open_pending").expect("gh pr");
+    let gh_bin = root.join("fake-gh.sh");
+    let gh_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  echo '{{"login":"maintainer"}}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"maintainer"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  echo '{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"maintainer"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  STATE=$(cat "{pr_state}")
+  if [ "$STATE" = "open_pending" ]; then
+    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"OPEN","headRefOid":"{sha}","mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","status":"IN_PROGRESS","conclusion":null}}]}}'
+  elif [ "$STATE" = "open_green" ]; then
+    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"OPEN","headRefOid":"{sha}","mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
+  else
+    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"MERGED","headRefOid":"{sha}","mergeable":"UNKNOWN","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
+  fi
+  exit 0
+fi
+exit 1
+"#,
+        pr_state = gh_pr_file.display(),
+        sha = feat_sha
+    );
+    fs::write(&gh_bin, gh_script).expect("write gh");
+    fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).expect("chmod gh");
+
+    let gh_port: Arc<dyn GithubPort> = Arc::new(GhCli::with_bin(gh_bin));
+    let af_port: Arc<dyn AfPort> =
+        Arc::new(AfInvokerPort::new(af_home).with_state_root(root.join("af-state")));
+    let clock = Arc::new(FakeClock::new(1_764_892_800));
+    let ports = FactoryPorts {
+        github: gh_port.clone(),
+        af: af_port,
+        clock: clock.clone(),
+        inbox: Arc::new(FakeInbox::new()),
+    };
+    let env = BuildEnv::with_opts(BuildEnvOpts {
+        label: "ready-t1",
+        root: root.clone(),
+        gh_port,
+        gh_fake: Arc::new(FakeGithub::new("maintainer")),
+        af_fake: Arc::new(FakeAf::new()),
+        ports,
+        clock,
+        limits: json!({ "dailyBudgetUsd": 20.0 }),
+        use_db_inbox: true,
+    })
+    .await;
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.intaken_queued, 1);
+    assert_eq!(p1.builds_started, 1);
+    assert_eq!(env.item(101).state.stage(), ItemStage::Building);
+
+    fs::write(&af_stage_file, "done").expect("set done");
+    let p2 = env.pass().await;
+    assert_eq!(p2.runs_completed, 1);
+    assert_eq!(p2.published_prs, 1);
+    assert!(matches!(
+        env.item(101).state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            ..
+        }
+    ));
+
+    let p3 = env.pass().await;
+    assert_eq!(p3.gates_evaluated, 1);
+    assert_gates_passed(&env.item(101));
+    let item_id = env.item(101).id;
+    let reports = env
+        .db()
+        .list_factory_review_gate_reports(&env.pid, &item_id)
+        .expect("reports");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["headSha"], feat_sha);
+    assert_eq!(reports[0]["report"]["gateReport"]["passed"], true);
+    assert!(reports[0]["report"]["manifest"].is_object());
+    assert!(
+        !reports[0]["manifestSha256"]
+            .as_str()
+            .expect("sha")
+            .is_empty()
+    );
+
+    fs::write(&gh_pr_file, "open_green").expect("set green");
+    let p4 = env.pass().await;
+    assert_eq!(p4.ready_items, 1);
+    assert_eq!(p4.inbox_raised, 1);
+    assert_eq!(env.item(101).state.stage(), ItemStage::Ready);
+
+    let open_inbox = get_inbox(&env, "open").await;
+    assert_eq!(open_inbox.len(), 1);
+    assert_eq!(open_inbox[0]["kind"], "pr_review");
+    assert_eq!(open_inbox[0]["notify"], "needs_you");
+    assert_eq!(open_inbox[0]["projectId"], env.pid);
+    assert_eq!(open_inbox[0]["itemId"], item_id);
+    assert_eq!(open_inbox[0]["attempts"], 1);
+    assert!(open_inbox[0]["issue"].is_null());
+    assert_eq!(
+        open_inbox[0]["pr"],
+        json!({
+            "number": 101,
+            "url": "https://github.com/acme/demo/pull/101",
+            "state": "open",
+            "title": "#101 Fix S7 gate wiring",
+        })
+    );
+    assert_eq!(
+        open_inbox[0]["resolution"]["factoryInboxKind"],
+        json!({ "kind": "ready_to_merge" })
+    );
+    assert!(
+        open_inbox[0]["title"]
+            .as_str()
+            .expect("title")
+            .contains("병합 대기")
+    );
+
+    let p4_repeat = env.pass().await;
+    assert_eq!(p4_repeat.inbox_raised, 0);
+    let open_inbox_repeat = get_inbox(&env, "open").await;
+    assert_eq!(open_inbox_repeat.len(), 1);
+    assert_eq!(open_inbox_repeat[0]["attempts"], 1);
+    assert_eq!(open_inbox_repeat[0]["pr"], open_inbox[0]["pr"]);
+
+    fs::write(&gh_pr_file, "merged").expect("set merged");
+    let p5 = env.pass().await;
+    assert_eq!(p5.cleanup_events, 1);
+    assert_eq!(p5.inbox_resolved, 1);
+    assert_eq!(env.item(101).state.stage(), ItemStage::Merged);
+    assert!(get_inbox(&env, "open").await.is_empty());
+    let resolved_inbox = get_inbox(&env, "resolved").await;
+    assert_eq!(resolved_inbox.len(), 1);
+    assert_eq!(resolved_inbox[0]["itemId"], item_id);
+
+    env.finish().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ready_t9_diff_size_protected_paths_and_incomplete_diff_hold_with_inbox() {
+    let env = BuildEnv::new_with_db_inbox("ready-t9", json!({ "dailyBudgetUsd": 20.0 })).await;
+    assert_eq!(
+        put_vision(
+            &env,
+            "# Goals\n- Gate verification\n\n# Protected Paths\n- secrets/**\n"
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let over_lines_sha = "1".repeat(40);
+    seed_gates_item(&env, 911, &over_lines_sha);
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &over_lines_sha,
+        Ok(multi_line_patch(
+            "src/big.rs",
+            usize::try_from(FactoryLimits::default().max_reviewable_lines + 1).expect("usize"),
+        )),
+    );
+
+    let over_files_sha = "2".repeat(40);
+    seed_gates_item(&env, 912, &over_files_sha);
+    let mut many_files = String::new();
+    for idx in 0..=FactoryLimits::default().max_reviewable_files {
+        many_files.push_str(&single_file_patch(&format!("src/m_{idx}.rs")));
+    }
+    env.af
+        .set_diff(&env.pid, "main", &over_files_sha, Ok(many_files));
+
+    let lockfile_ok_sha = "3".repeat(40);
+    seed_gates_item(&env, 913, &lockfile_ok_sha);
+    let lock_plus_small = format!(
+        "{}{}",
+        multi_line_patch("Cargo.lock", 1200),
+        single_file_patch("src/small.rs")
+    );
+    env.af
+        .set_diff(&env.pid, "main", &lockfile_ok_sha, Ok(lock_plus_small));
+    env.gh.upsert_pr(
+        &env.repo,
+        open_pr_snapshot(913, &lockfile_ok_sha, green_ci()),
+    );
+
+    let prot_and_big_sha = "4".repeat(40);
+    seed_gates_item(&env, 914, &prot_and_big_sha);
+    let prot_plus_big = format!(
+        "{}{}",
+        single_file_patch(".github/workflows/ci.yml"),
+        multi_line_patch("src/huge.rs", 1200)
+    );
+    env.af
+        .set_diff(&env.pid, "main", &prot_and_big_sha, Ok(prot_plus_big));
+
+    let vision_prot_sha = "5".repeat(40);
+    seed_gates_item(&env, 915, &vision_prot_sha);
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &vision_prot_sha,
+        Ok(single_file_patch("secrets/api.key")),
+    );
+
+    let trunc_sha = "6".repeat(40);
+    seed_gates_item(&env, 916, &trunc_sha);
+    let truncated_patch = "diff --git a/src/cut.rs b/src/cut.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/cut.rs\n@@ -0,0 +1,5 @@\n+pub fn only_one() {}\n";
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &trunc_sha,
+        Ok(truncated_patch.to_string()),
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.gates_evaluated, 6);
+
+    assert!(matches!(
+        env.item(911).state.data,
+        StageData::Held {
+            reason: HeldReason::TooLarge,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(912).state.data,
+        StageData::Held {
+            reason: HeldReason::TooLarge,
+            ..
+        }
+    ));
+    assert_gates_passed(&env.item(913));
+    assert_held_protected(&env.item(914), ".github/workflows/ci.yml");
+    assert_held_protected(&env.item(915), "secrets/api.key");
+    assert!(matches!(
+        env.item(916).state.data,
+        StageData::Held {
+            reason: HeldReason::DiffIncomplete,
+            ..
+        }
+    ));
+
+    let p2 = env.pass().await;
+    assert_eq!(p2.ready_items, 1);
+    assert_eq!(env.item(913).state.stage(), ItemStage::Ready);
+
+    let open_inbox = get_inbox(&env, "open").await;
+    assert_eq!(open_inbox.len(), 6);
+    assert!(open_inbox.iter().any(|it| {
+        it["itemId"] == "item-913"
+            && it["kind"] == "pr_review"
+            && it["projectId"] == env.pid
+            && it["issue"].is_null()
+            && it["attempts"] == 1
+            && it["pr"]
+                == json!({
+                    "number": 913,
+                    "url": "https://github.com/acme/demo/pull/913",
+                    "state": "open",
+                    "title": "#913 Seeded #913",
+                })
+            && it["title"].as_str().unwrap_or("").contains("병합 대기")
+    }));
+    for (num, held_id) in [
+        (911_u64, "item-911"),
+        (912, "item-912"),
+        (914, "item-914"),
+        (915, "item-915"),
+        (916, "item-916"),
+    ] {
+        assert!(
+            open_inbox.iter().any(|it| it["itemId"] == held_id
+                && it["kind"] == "conflict"
+                && it["projectId"] == env.pid
+                && it["issue"].is_null()
+                && it["attempts"] == 1
+                && it["pr"]
+                    == json!({
+                        "number": num,
+                        "url": format!("https://github.com/acme/demo/pull/{num}"),
+                        "state": "open",
+                        "title": format!("#{num} Seeded #{num}"),
+                    })
+                && it["resolution"]["factoryInboxKind"].is_object()),
+            "missing conflict inbox for {held_id}"
+        );
+    }
+    let p3 = env.pass().await;
+    assert_eq!(p3.gates_evaluated, 0);
+    assert_eq!(p3.inbox_raised, 0);
+    let open_repeat = get_inbox(&env, "open").await;
+    assert_eq!(open_repeat.len(), 6);
+    assert!(open_repeat.iter().all(|it| it["attempts"] == 1));
+    let prot_reports = env
+        .db()
+        .list_factory_review_gate_reports(&env.pid, "item-914")
+        .expect("reports 914");
+    assert_eq!(prot_reports.len(), 1);
+    assert_eq!(prot_reports[0]["report"]["gateReport"]["passed"], false);
+    assert!(prot_reports[0]["report"]["manifest"].is_object());
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn ready_t10_head_drift_returns_to_verifying_gates_and_resolves_ready_inbox() {
+    let env = BuildEnv::new_with_db_inbox("ready-t10", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let sha_old = "a".repeat(40);
+    let sha_new = "b".repeat(40);
+    let sha_ci_old = "c".repeat(40);
+    let sha_ci_new = "d".repeat(40);
+
+    env.seed(
+        921,
+        StageData::Ready {
+            run: "run-921".to_string(),
+            done_sha: sha_old.clone(),
+            pr: pr_ref(921, &sha_old),
+            head_sha: sha_old.clone(),
+        },
+        "req-921",
+    );
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(921, &sha_old, green_ci()));
+
+    env.seed(
+        922,
+        StageData::Verifying {
+            substage: VerifySubstage::Ci,
+            run: "run-922".to_string(),
+            done_sha: sha_ci_old.clone(),
+            pr: Some(pr_ref(922, &sha_ci_old)),
+            gates: Some(af_factory_core::GateReport {
+                passed: true,
+                head_sha: sha_ci_old.clone(),
+                reviewable_lines: 2,
+                reviewable_files: 1,
+                protected_paths: vec![],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: None,
+            }),
+            ci_wait_since: Some(1_764_892_800),
+        },
+        "req-922",
+    );
+    env.gh.upsert_pr(
+        &env.repo,
+        open_pr_snapshot(922, &sha_ci_old, CiSnapshot::default()),
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.inbox_raised, 1);
+    let open_before = get_inbox(&env, "open").await;
+    assert_eq!(open_before.len(), 1);
+    assert_eq!(open_before[0]["itemId"], "item-921");
+    assert_eq!(
+        env.db()
+            .get_open_factory_inbox_kind(&env.pid, "item-921")
+            .expect("kind"),
+        Some(InboxKind::ReadyToMerge)
+    );
+
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(921, &sha_new, green_ci()));
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(922, &sha_ci_new, green_ci()));
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &sha_new,
+        Ok(single_file_patch("src/rebased_921.rs")),
+    );
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &sha_ci_new,
+        Ok(single_file_patch("src/rebased_922.rs")),
+    );
+
+    let p2 = env.pass().await;
+    assert_eq!(p2.head_moves, 2);
+    assert_eq!(p2.inbox_resolved, 1);
+    assert!(matches!(
+        &env.item(921).state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            pr: Some(pr),
+            gates: None,
+            ..
+        } if pr.head_sha == sha_new
+    ));
+    assert!(matches!(
+        &env.item(922).state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            pr: Some(pr),
+            gates: None,
+            ..
+        } if pr.head_sha == sha_ci_new
+    ));
+    assert!(get_inbox(&env, "open").await.is_empty());
+    assert_eq!(
+        env.db()
+            .get_open_factory_inbox_kind(&env.pid, "item-921")
+            .expect("resolved"),
+        None
+    );
+
+    let p3 = env.pass().await;
+    assert_eq!(p3.gates_evaluated, 2);
+    assert_gates_passed(&env.item(921));
+    assert_gates_passed(&env.item(922));
+    assert_eq!(
+        env.db()
+            .list_factory_review_gate_reports(&env.pid, "item-921")
+            .expect("reports 921")
+            .len(),
+        1
+    );
+
+    let p4 = env.pass().await;
+    assert_eq!(p4.ready_items, 2);
+    assert_eq!(p4.inbox_raised, 2);
+    assert_eq!(env.item(921).state.stage(), ItemStage::Ready);
+    assert_eq!(env.item(922).state.stage(), ItemStage::Ready);
+    let open_after = get_inbox(&env, "open").await;
+    assert_eq!(open_after.len(), 2);
+    let row_921 = open_after
+        .iter()
+        .find(|it| it["itemId"] == "item-921")
+        .expect("re-opened 921");
+    assert_eq!(row_921["attempts"], 2);
+    assert!(
+        row_921["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("병합 대기")
+    );
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr_slot() {
+    let env = BuildEnv::new_with_db_inbox(
+        "ready-verifying-merged",
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrent": 1 }),
+    )
+    .await;
+    let sha_gates = "e".repeat(40);
+    let sha_ci = "f".repeat(40);
+    seed_gates_item(&env, 931, &sha_gates);
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(931, "maintainer", "Gates open", 1_764_892_810),
+    );
+    env.gh.upsert_pr(
+        &env.repo,
+        PrSnapshot {
+            number: 931,
+            url: "https://github.com/acme/demo/pull/931".to_string(),
+            state: PrState::Merged,
+            head_sha: sha_gates,
+            mergeable: PrMergeable::Mergeable,
+            checks: green_ci(),
+        },
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.cleanup_events, 1);
+    assert_eq!(env.item(931).state.stage(), ItemStage::Merged);
+
+    env.seed(
+        932,
+        StageData::Verifying {
+            substage: VerifySubstage::Ci,
+            run: "run-932".to_string(),
+            done_sha: sha_ci.clone(),
+            pr: Some(pr_ref(932, &sha_ci)),
+            gates: Some(af_factory_core::GateReport {
+                passed: true,
+                head_sha: sha_ci.clone(),
+                reviewable_lines: 2,
+                reviewable_files: 1,
+                protected_paths: vec![],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: None,
+            }),
+            ci_wait_since: Some(1_764_892_800),
+        },
+        "req-932",
+    );
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(932, "maintainer", "CI open", 1_764_892_815),
+    );
+    env.gh.upsert_pr(
+        &env.repo,
+        PrSnapshot {
+            number: 932,
+            url: "https://github.com/acme/demo/pull/932".to_string(),
+            state: PrState::Merged,
+            head_sha: sha_ci,
+            mergeable: PrMergeable::Mergeable,
+            checks: green_ci(),
+        },
+    );
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(933, "maintainer", "Queued next", 1_764_892_820),
+    );
+    env.set_runs(vec![]);
+
+    let p2 = env.pass().await;
+    assert_eq!(p2.cleanup_events, 1);
+    assert_eq!(p2.builds_started, 1);
+    assert_eq!(env.item(932).state.stage(), ItemStage::Merged);
+    assert_eq!(env.item(933).state.stage(), ItemStage::Building);
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn ready_t11_missing_local_head_holds_diff_incomplete_and_real_head_raises_typed_pr_inbox() {
+    use std::process::Command as StdCommand;
+
+    let root = unique_temp_dir("ready-t11");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let git = |args: &[&str]| -> String {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_file = |rel: &str, body: &str, msg: &str| {
+        let p = repo_dir.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, body).expect("write");
+        git(&["add", rel]);
+        git(&["commit", "-m", msg]);
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Factory T11"]);
+    git(&["config", "user.email", "t11@example.invalid"]);
+    commit_file("src/lib.rs", "pub fn base() {}\n", "init");
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://invalid.invalid/no-fetch.git",
+    ]);
+    git(&["checkout", "-b", "feat-t11"]);
+    commit_file("src/ok.rs", "pub fn ok() -> i32 { 7 }\n", "ok");
+    let existing_sha = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let af_home = root.join("af-home");
+    fs::create_dir_all(&af_home).expect("af home");
+    let af_bin = root.join("fake-af.sh");
+    let af_script = r#"#!/bin/sh
+case "$1" in
+  host)
+    printf '0190a1b2-c3d4-7e5f-8a9b-0000000000ab\n'
+    ;;
+  status)
+    if [ "${2-}" = "--board" ]; then
+      printf '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}\n'
+    else
+      exit 1
+    fi
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"#;
+    fs::write(&af_bin, af_script).expect("write af");
+    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod af");
+    fs::write(
+        af_home.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+    )
+    .expect("tools lock");
+
+    let gh_fake = Arc::new(FakeGithub::new("maintainer"));
+    let af_port: Arc<dyn AfPort> =
+        Arc::new(AfInvokerPort::new(af_home).with_state_root(root.join("af-state")));
+    let clock = Arc::new(FakeClock::new(1_764_892_800));
+    let ports = FactoryPorts {
+        github: gh_fake.clone(),
+        af: af_port,
+        clock: clock.clone(),
+        inbox: Arc::new(FakeInbox::new()),
+    };
+    let env = BuildEnv::with_opts(BuildEnvOpts {
+        label: "ready-t11",
+        root: root.clone(),
+        gh_port: gh_fake.clone(),
+        gh_fake,
+        af_fake: Arc::new(FakeAf::new()),
+        ports,
+        clock,
+        limits: json!({ "dailyBudgetUsd": 20.0 }),
+        use_db_inbox: true,
+    })
+    .await;
+
+    let missing_sha = "deadbeef".repeat(5);
+    seed_gates_item(&env, 941, &missing_sha);
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(941, &missing_sha, green_ci()));
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.gates_evaluated, 1);
+    assert_eq!(p1.inbox_raised, 1);
+    assert!(matches!(
+        env.item(941).state.data,
+        StageData::Held {
+            reason: HeldReason::DiffIncomplete,
+            ..
+        }
+    ));
+    let reports_941 = env
+        .db()
+        .list_factory_review_gate_reports(&env.pid, "item-941")
+        .expect("reports 941");
+    assert_eq!(reports_941.len(), 1);
+    assert_eq!(reports_941[0]["headSha"], missing_sha);
+    assert_eq!(reports_941[0]["report"]["gateReport"]["passed"], false);
+    assert_eq!(
+        reports_941[0]["report"]["gateReport"]["diff_integrity"],
+        "truncated"
+    );
+    assert_eq!(
+        reports_941[0]["report"]["gateReport"]["failure_reason"],
+        "diff_incomplete"
+    );
+
+    let open_1 = get_inbox(&env, "open").await;
+    assert_eq!(open_1.len(), 1);
+    assert_eq!(open_1[0]["itemId"], "item-941");
+    assert_eq!(open_1[0]["kind"], "conflict");
+    assert_eq!(open_1[0]["projectId"], env.pid);
+    assert!(open_1[0]["issue"].is_null());
+    assert_eq!(open_1[0]["attempts"], 1);
+    assert_eq!(
+        open_1[0]["pr"],
+        json!({
+            "number": 941,
+            "url": "https://github.com/acme/demo/pull/941",
+            "state": "open",
+            "title": "#941 Seeded #941",
+        })
+    );
+    assert_eq!(
+        open_1[0]["resolution"]["factoryInboxKind"],
+        json!({ "kind": "held", "reason": "diff_incomplete" })
+    );
+    let body_941 = open_1[0]["body"].as_str().expect("body");
+    assert!(body_941.contains("로컬") && body_941.contains("fetch"));
+    assert!(body_941.contains("PR #941"));
+
+    let p2 = env.pass().await;
+    assert_eq!(p2.gates_evaluated, 0);
+    assert_eq!(p2.inbox_raised, 0);
+    let open_2 = get_inbox(&env, "open").await;
+    assert_eq!(open_2.len(), 1);
+    assert_eq!(open_2[0]["attempts"], 1);
+
+    seed_gates_item(&env, 942, &existing_sha);
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(942, &existing_sha, green_ci()));
+
+    let p3 = env.pass().await;
+    assert_eq!(p3.gates_evaluated, 1);
+    assert_gates_passed(&env.item(942));
+
+    let p4 = env.pass().await;
+    assert_eq!(p4.ready_items, 1);
+    assert_eq!(p4.inbox_raised, 1);
+    assert_eq!(env.item(942).state.stage(), ItemStage::Ready);
+
+    let open_3 = get_inbox(&env, "open").await;
+    assert_eq!(open_3.len(), 2);
+    let row_942 = open_3
+        .iter()
+        .find(|it| it["itemId"] == "item-942")
+        .expect("942 inbox");
+    assert_eq!(row_942["kind"], "pr_review");
+    assert_eq!(row_942["projectId"], env.pid);
+    assert!(row_942["issue"].is_null());
+    assert_eq!(row_942["attempts"], 1);
+    assert_eq!(
+        row_942["pr"],
+        json!({
+            "number": 942,
+            "url": "https://github.com/acme/demo/pull/942",
+            "state": "open",
+            "title": "#942 Seeded #942",
+        })
+    );
+
+    let p5 = env.pass().await;
+    assert_eq!(p5.inbox_raised, 0);
+    let open_4 = get_inbox(&env, "open").await;
+    assert_eq!(open_4.len(), 2);
+    let row_942_repeat = open_4
+        .iter()
+        .find(|it| it["itemId"] == "item-942")
+        .expect("942 repeat");
+    assert_eq!(row_942_repeat["attempts"], 1);
 
     env.finish().await;
     let _ = fs::remove_dir_all(&root);

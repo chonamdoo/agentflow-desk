@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-pub use af_review_gate::manifest::DiffIntegrity;
+pub use af_review_gate::manifest::{DiffIntegrity, ReviewManifest};
 use af_review_gate::manifest::{ItemDisposition, ManifestBuildInput, build_manifest};
 pub use af_review_gate::policy::GatePolicy;
 use serde::{Deserialize, Serialize};
@@ -183,6 +183,10 @@ pub struct GateEvalInput<'a> {
 }
 
 pub fn evaluate_gates(input: &GateEvalInput<'_>) -> GateReport {
+    evaluate_gates_with_manifest(input).0
+}
+
+pub fn evaluate_gates_with_manifest(input: &GateEvalInput<'_>) -> (GateReport, ReviewManifest) {
     let protected_policy = build_protected_path_policy(input.vision_path, input.limits);
     evaluate_gates_with_policy(input, &protected_policy)
 }
@@ -191,6 +195,13 @@ pub fn evaluate_gates_with_vision(
     input: &GateEvalInput<'_>,
     vision_markdown: Option<&str>,
 ) -> Result<GateReport, VisionProtectedPathError> {
+    Ok(evaluate_gates_with_vision_and_manifest(input, vision_markdown)?.0)
+}
+
+pub fn evaluate_gates_with_vision_and_manifest(
+    input: &GateEvalInput<'_>,
+    vision_markdown: Option<&str>,
+) -> Result<(GateReport, ReviewManifest), VisionProtectedPathError> {
     let protected_policy =
         build_protected_path_policy_with_vision(input.vision_path, vision_markdown, input.limits)?;
     Ok(evaluate_gates_with_policy(input, &protected_policy))
@@ -199,7 +210,7 @@ pub fn evaluate_gates_with_vision(
 fn evaluate_gates_with_policy(
     input: &GateEvalInput<'_>,
     protected_policy: &GatePolicy,
-) -> GateReport {
+) -> (GateReport, ReviewManifest) {
     let manifest = build_manifest(&ManifestBuildInput {
         base_sha: input.base_sha,
         head_sha: input.head_sha,
@@ -247,7 +258,7 @@ fn evaluate_gates_with_policy(
         None
     };
 
-    GateReport {
+    let report = GateReport {
         passed: failure_reason.is_none(),
         head_sha: input.head_sha.to_string(),
         reviewable_lines,
@@ -255,7 +266,8 @@ fn evaluate_gates_with_policy(
         protected_paths,
         diff_integrity: manifest.integrity,
         failure_reason,
-    }
+    };
+    (report, manifest)
 }
 
 pub fn evaluate_ci(
