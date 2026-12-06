@@ -11,7 +11,7 @@ use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
     BoardRunCheck, FactoryLimits, ItemEvent, LimitValidationError, WorkType,
-    validate_limits_for_mode,
+    merge_protected_paths_into_limits, parse_vision_protected_paths, validate_limits_for_mode,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::config::HostMode;
-use crate::factory::vision::{read_project_vision, write_project_vision};
+use crate::factory::vision::{
+    VisionPolicyError, read_project_vision, resolve_project_effective_limits, write_project_vision,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -74,6 +76,14 @@ fn extract_vision_text(body: &Value) -> Option<&str> {
 
 fn vision_error_response(
     err: vision::VisionError,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let (status, code) = err.http_status_and_code();
+    ctx.err(status, code, &err.to_string())
+}
+
+fn vision_policy_error_response(
+    err: VisionPolicyError,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let (status, code) = err.http_status_and_code();
@@ -372,9 +382,15 @@ async fn handle_project_autonomy_put(
         Err(err) => return db_error_response(err, &b1),
     };
 
-    if requires_autonomous_gate {
-        match read_project_vision(Path::new(&project.path), &project.vision_path) {
-            Ok(doc) if doc.exists && !doc.vision.trim().is_empty() => {}
+    let vision_protected_paths = if requires_autonomous_gate {
+        match resolve_project_effective_limits(
+            Path::new(&project.path),
+            &project.vision_path,
+            &FactoryLimits::default(),
+        ) {
+            Ok(resolved) if resolved.vision_exists && resolved.vision_non_empty => {
+                resolved.vision_protected_paths
+            }
             Ok(_) => {
                 return ctx.err(
                     StatusCode::CONFLICT,
@@ -382,11 +398,13 @@ async fn handle_project_autonomy_put(
                     "A non-empty VISION.md document is required before enabling software_factory or dark_factory mode",
                 );
             }
-            Err(err) => return vision_error_response(err, ctx),
+            Err(err) => return vision_policy_error_response(err, ctx),
         }
-    }
+    } else {
+        Vec::new()
+    };
 
-    let effective_limits =
+    let base_limits =
         match resolve_effective_limits(limits.as_ref(), project.factory_limits.as_ref()) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -397,6 +415,7 @@ async fn handle_project_autonomy_put(
                 );
             }
         };
+    let effective_limits = merge_protected_paths_into_limits(&base_limits, &vision_protected_paths);
     let core_mode = loop_task::parse_autonomy_mode(mode);
     if requires_autonomous_gate
         && let Err(err) = validate_limits_for_mode(core_mode, &effective_limits)
@@ -754,6 +773,9 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
             );
         }
     };
+    if let Err(err) = parse_vision_protected_paths(content) {
+        return vision_policy_error_response(VisionPolicyError::InvalidProtectedPaths(err), ctx);
+    }
     let pid_lookup = project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
         Ok(proj) => proj,

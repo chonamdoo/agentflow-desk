@@ -2,11 +2,15 @@ use af_factory_core::checks::GateEvalInput;
 use af_factory_core::{
     AutonomyMode, BoardRunCheck, CiCheckConclusion, CiCheckRun, CiSnapshot, CiStatus, EventRecord,
     FactoryLimits, GateReport, HeldReason, IssueRef, ItemCostRecord, ItemEvent, ItemStage,
-    LimitValidationError, LocalDay, LoopPhase, LoopState, MergedCommit, Observations, PauseReason,
-    PrRef, REVERT_WINDOW_SECONDS, Rejected, RevertCommit, RunEndOutcome, WorkType, admit_issue,
-    classify_by_labels, compute_metrics, counts_as_consecutive_failure, evaluate_ci,
-    evaluate_gates, is_issue_eligible_for_intake, is_protected_path, is_transient_start_code,
-    is_trusted_author, next, parse_reverted_sha_from_commit_message, plan, shas_match,
+    LimitValidationError, LocalDay, LoopPhase, LoopState, MAX_PROTECTED_GLOB_LEN,
+    MAX_PROTECTED_GLOB_SEGMENTS, MAX_PROTECTED_GLOB_WILDCARDS, MAX_VISION_MARKDOWN_BYTES,
+    MAX_VISION_PROTECTED_PATHS, MergedCommit, Observations, PauseReason, PrRef,
+    REVERT_WINDOW_SECONDS, Rejected, RevertCommit, RunEndOutcome, VisionProtectedPathError,
+    WorkType, admit_issue, check_protected_paths, classify_by_labels, compute_metrics,
+    counts_as_consecutive_failure, evaluate_ci, evaluate_gates, evaluate_gates_with_vision,
+    is_issue_eligible_for_intake, is_protected_path, is_protected_path_with_vision,
+    is_transient_start_code, is_trusted_author, merge_vision_protected_paths, next,
+    parse_reverted_sha_from_commit_message, parse_vision_protected_paths, plan, shas_match,
     sort_queued_items, validate_limits_for_mode,
 };
 use af_review_gate::manifest::DiffIntegrity;
@@ -752,4 +756,219 @@ fn revert_sha_matching_handles_abbreviated_vs_full_and_rejects_short_prefixes() 
     let summary = compute_metrics(&[], &merged, &reverts, &[]);
     assert_eq!(summary.merged_count, 3);
     assert_eq!(summary.reverted_within_14d_count, 2);
+}
+
+#[test]
+fn vision_protected_paths_parser_handles_korean_english_fences_annotations_and_stops_at_next_heading()
+ {
+    let markdown = "\
+# 목표
+- 일반 기능 개발
+
+```markdown
+# Protected Paths
+- decoy-in-example-fence/**
+```
+
+<!--
+# 수정 금지 경로
+- decoy-in-html-comment/**
+-->
+
+# 수정 금지 경로
+아래 경로는 공장 자동 수정에서 보호됩니다.
+- auth/** # 인증 모듈
+- `billing/**` — 결제 핵심 경로
+* `payments/*.rs` (결제 스크립트)
++ ./secrets/ <!-- inline comment -->
+-
+- ``
+- # comment bullet
+- <!-- only comment -->
+```gitignore
+# inside fence comment
+crypto/** # hash utilities
+- tokens/**
+```
+---
+
+# 품질 기준
+- not-protected/**
+
+## Protected Paths ##
+- `infra/keys/**`: production keys
+~~~
+ops/deploy/**
+~~~
+
+# Unprotected Paths
+- should-not-match/**
+
+# Non-Protected
+- also-not-match/**
+
+## 보호 영역
+- legal/** - 법무 검토 필수
+- `auth/**`
+";
+
+    let parsed = parse_vision_protected_paths(markdown).expect("parse valid vision markdown");
+    assert_eq!(
+        parsed,
+        vec![
+            "auth/**",
+            "billing/**",
+            "payments/*.rs",
+            "secrets/**",
+            "crypto/**",
+            "tokens/**",
+            "infra/keys/**",
+            "ops/deploy/**",
+            "legal/**",
+        ]
+    );
+
+    let subheading_ko = "## 수정 금지 경로\n- `core/auth/**`\n## 다음 절\n- `src/**`\n";
+    assert_eq!(
+        parse_vision_protected_paths(subheading_ko).expect("ko subheading"),
+        vec!["core/auth/**"]
+    );
+
+    let subheading_en = "## Protected areas\n- `server-rs/**`\n- auth/*\n";
+    assert_eq!(
+        parse_vision_protected_paths(subheading_en).expect("en subheading"),
+        vec!["server-rs/**", "auth/*"]
+    );
+}
+
+#[test]
+fn vision_protected_paths_parser_fails_closed_on_malformed_and_dos_patterns() {
+    for (doc, label) in [
+        ("# 수정 금지 경로\n- ../outside/**\n", "parent_traversal"),
+        (
+            "# Protected Paths\n- auth/../secret.rs\n",
+            "inner_traversal",
+        ),
+        ("# Protected Paths\n- /etc/passwd\n", "abs_unix"),
+        ("# Protected Paths\n- C:\\auth\\**\n", "abs_win"),
+        ("# Protected Paths\n- !auth/public.rs\n", "negation"),
+        ("# Protected Paths\n- {auth,billing}/**\n", "brace"),
+        ("# Protected Paths\n- auth/[a-z]*.rs\n", "bracket_range"),
+        ("# Protected Paths\n- auth/[unclosed\n", "bracket_unclosed"),
+        ("# Protected Paths\n- auth\0login.rs\n", "nul_byte"),
+    ] {
+        let err = parse_vision_protected_paths(doc).expect_err(label);
+        assert!(
+            matches!(err, VisionProtectedPathError::MalformedPattern { .. }),
+            "{label}: {err:?}"
+        );
+    }
+    assert!(matches!(
+        parse_vision_protected_paths("# 수정 금지 경로\n- `auth/**\n"),
+        Err(VisionProtectedPathError::UnclosedBacktick { line: 2 })
+    ));
+    assert!(matches!(
+        parse_vision_protected_paths(&format!(
+            "# Protected Paths\n- {}\n",
+            "a".repeat(MAX_PROTECTED_GLOB_LEN + 1)
+        )),
+        Err(VisionProtectedPathError::PatternTooLong { line: 2, .. })
+    ));
+    assert!(matches!(
+        parse_vision_protected_paths(&format!(
+            "# Protected Paths\n- {}\n",
+            vec!["a"; MAX_PROTECTED_GLOB_SEGMENTS + 1].join("/")
+        )),
+        Err(VisionProtectedPathError::TooManySegments { line: 2, .. })
+    ));
+    assert!(matches!(
+        parse_vision_protected_paths(&format!(
+            "# Protected Paths\n- {}\n",
+            "?".repeat(MAX_PROTECTED_GLOB_WILDCARDS + 1)
+        )),
+        Err(VisionProtectedPathError::TooManyWildcards { line: 2, .. })
+    ));
+    let too_many_rules = std::iter::once("# Protected Paths\n".to_string())
+        .chain((0..=MAX_VISION_PROTECTED_PATHS).map(|i| format!("- dir_{i}/**\n")))
+        .collect::<String>();
+    assert!(matches!(
+        parse_vision_protected_paths(&too_many_rules),
+        Err(VisionProtectedPathError::TooManyPatterns { .. })
+    ));
+    assert!(matches!(
+        parse_vision_protected_paths(&"a".repeat(MAX_VISION_MARKDOWN_BYTES + 1)),
+        Err(VisionProtectedPathError::InputTooLarge { .. })
+    ));
+}
+
+#[test]
+fn vision_protected_paths_merge_with_defaults_and_limits_in_gate_evaluation() {
+    let base_limits = FactoryLimits {
+        daily_budget_usd: Some(25.0),
+        protected_paths: vec!["infra/prod/**".to_string()],
+        ..FactoryLimits::default()
+    };
+    let vision_ko = "# 목표\n- 안전\n\n# 수정 금지 경로\n- auth/**\n- `billing/`\n";
+    let merged = merge_vision_protected_paths(&base_limits, vision_ko).expect("merge");
+    assert_eq!(
+        merged.protected_paths,
+        vec!["infra/prod/**", "auth/**", "billing/**"]
+    );
+
+    for (path, expected) in [
+        ("auth/login.rs", true),
+        ("billing/sub/charge.rs", true),
+        (".github/workflows/ci.yml", true),
+        ("infra/prod/deploy.yaml", true),
+        ("src/ok.rs", false),
+    ] {
+        let hit = is_protected_path_with_vision(
+            path,
+            Some(".agent-flow/VISION.md"),
+            Some(vision_ko),
+            &base_limits,
+        )
+        .expect("check path");
+        assert_eq!(hit, expected, "path={path}");
+    }
+
+    let auth_diff = make_single_file_diff("auth/login.rs", 3);
+    assert_eq!(
+        check_protected_paths(
+            &auth_diff,
+            Some(".agent-flow/VISION.md"),
+            Some(vision_ko),
+            &base_limits,
+        )
+        .expect("check diff"),
+        vec!["auth/login.rs"]
+    );
+
+    let policy = GatePolicy::default();
+    let eval = |head: &str, diff: &str| {
+        evaluate_gates_with_vision(
+            &GateEvalInput {
+                base_sha: "base",
+                head_sha: head,
+                diff_text: diff,
+                expected_paths: None,
+                diff_truncated: false,
+                vision_path: Some(".agent-flow/VISION.md"),
+                limits: &base_limits,
+                gate_policy: &policy,
+            },
+            Some(vision_ko),
+        )
+        .expect("eval")
+    };
+
+    let blocked = eval("head-auth", &auth_diff);
+    assert!(!blocked.passed);
+    assert_eq!(blocked.failure_reason, Some(HeldReason::ProtectedPath));
+    assert_eq!(blocked.protected_paths, vec!["auth/login.rs"]);
+
+    let ok_diff = make_single_file_diff("src/ok.rs", 3);
+    let allowed = eval("head-ok", &ok_diff);
+    assert!(allowed.passed);
+    assert!(allowed.protected_paths.is_empty());
 }

@@ -1,10 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use af_review_gate::manifest::{
-    DiffIntegrity, ItemDisposition, ManifestBuildInput, build_manifest,
-};
-use af_review_gate::policy::GatePolicy;
+pub use af_review_gate::manifest::DiffIntegrity;
+use af_review_gate::manifest::{ItemDisposition, ManifestBuildInput, build_manifest};
+pub use af_review_gate::policy::GatePolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::events::CiStatus;
@@ -12,6 +11,7 @@ use crate::limits::{DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits
 use crate::state::{
     GateReport, HeldReason, IssueRef, ItemState, StageData, Timestamp, TrustKind, WorkType,
 };
+use crate::vision::{VisionProtectedPathError, parse_vision_protected_paths};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,24 +82,30 @@ pub fn classify_by_labels(labels: &[String]) -> Option<WorkType> {
     None
 }
 
-pub fn build_protected_path_policy(
+fn build_policy_from_globs(
     vision_path: Option<&str>,
     limits: &FactoryLimits,
+    extra_globs: &[String],
 ) -> GatePolicy {
-    let mut policy_paths: Vec<String> = DEFAULT_PROTECTED_PATHS
-        .iter()
-        .map(|glob| (*glob).to_string())
-        .collect();
-    if let Some(vision) = vision_path
-        && !vision.trim().is_empty()
-    {
-        policy_paths.push(vision.trim().to_string());
-    }
-    for extra in &limits.protected_paths {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
+    let mut policy_paths = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
             policy_paths.push(trimmed.to_string());
         }
+    };
+    for glob in DEFAULT_PROTECTED_PATHS {
+        push(glob);
+    }
+    if let Some(vision) = vision_path {
+        push(vision);
+    }
+    for extra in &limits.protected_paths {
+        push(extra);
+    }
+    for glob in extra_globs {
+        push(glob);
     }
     GatePolicy {
         policy_paths,
@@ -107,9 +113,62 @@ pub fn build_protected_path_policy(
     }
 }
 
+pub fn build_protected_path_policy(
+    vision_path: Option<&str>,
+    limits: &FactoryLimits,
+) -> GatePolicy {
+    build_policy_from_globs(vision_path, limits, &[])
+}
+
+pub fn build_protected_path_policy_with_vision(
+    vision_path: Option<&str>,
+    vision_markdown: Option<&str>,
+    limits: &FactoryLimits,
+) -> Result<GatePolicy, VisionProtectedPathError> {
+    let extra = match vision_markdown {
+        Some(markdown) => parse_vision_protected_paths(markdown)?,
+        None => Vec::new(),
+    };
+    Ok(build_policy_from_globs(vision_path, limits, &extra))
+}
+
 pub fn is_protected_path(path: &str, vision_path: Option<&str>, limits: &FactoryLimits) -> bool {
-    let policy = build_protected_path_policy(vision_path, limits);
-    policy.is_policy_path(path)
+    build_protected_path_policy(vision_path, limits).is_policy_path(path)
+}
+
+pub fn is_protected_path_with_vision(
+    path: &str,
+    vision_path: Option<&str>,
+    vision_markdown: Option<&str>,
+    limits: &FactoryLimits,
+) -> Result<bool, VisionProtectedPathError> {
+    Ok(
+        build_protected_path_policy_with_vision(vision_path, vision_markdown, limits)?
+            .is_policy_path(path),
+    )
+}
+
+pub fn check_protected_paths(
+    diff_text: &str,
+    vision_path: Option<&str>,
+    vision_markdown: Option<&str>,
+    limits: &FactoryLimits,
+) -> Result<Vec<String>, VisionProtectedPathError> {
+    let default_policy = GatePolicy::default();
+    let report = evaluate_gates_with_vision(
+        &GateEvalInput {
+            base_sha: "base",
+            head_sha: "head",
+            diff_text,
+            expected_paths: None,
+            diff_truncated: false,
+            vision_path,
+            limits,
+            gate_policy: &default_policy,
+        },
+        vision_markdown,
+    )?;
+    Ok(report.protected_paths)
 }
 
 pub struct GateEvalInput<'a> {
@@ -124,6 +183,23 @@ pub struct GateEvalInput<'a> {
 }
 
 pub fn evaluate_gates(input: &GateEvalInput<'_>) -> GateReport {
+    let protected_policy = build_protected_path_policy(input.vision_path, input.limits);
+    evaluate_gates_with_policy(input, &protected_policy)
+}
+
+pub fn evaluate_gates_with_vision(
+    input: &GateEvalInput<'_>,
+    vision_markdown: Option<&str>,
+) -> Result<GateReport, VisionProtectedPathError> {
+    let protected_policy =
+        build_protected_path_policy_with_vision(input.vision_path, vision_markdown, input.limits)?;
+    Ok(evaluate_gates_with_policy(input, &protected_policy))
+}
+
+fn evaluate_gates_with_policy(
+    input: &GateEvalInput<'_>,
+    protected_policy: &GatePolicy,
+) -> GateReport {
     let manifest = build_manifest(&ManifestBuildInput {
         base_sha: input.base_sha,
         head_sha: input.head_sha,
@@ -136,7 +212,6 @@ pub fn evaluate_gates(input: &GateEvalInput<'_>) -> GateReport {
         policy_sha256: None,
     });
 
-    let protected_policy = build_protected_path_policy(input.vision_path, input.limits);
     let mut protected_set = BTreeSet::new();
     let mut reviewable_lines = 0u32;
     let mut reviewable_files = 0u32;

@@ -3,6 +3,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::write::new_uuid;
+use af_factory_core::checks::GateEvalInput;
+use af_factory_core::{
+    FactoryLimits, GatePolicy, GateReport, VisionProtectedPathError, evaluate_gates,
+    merge_protected_paths_into_limits, parse_vision_protected_paths,
+};
 use http::StatusCode;
 use thiserror::Error;
 
@@ -285,7 +290,9 @@ fn read_verified_file(path: &Path) -> Result<String, VisionError> {
         )));
     }
     let file = open_read_no_follow(path)?;
-    let fd_meta = file.metadata().map_err(|err| VisionError::Io(err.to_string()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| VisionError::Io(err.to_string()))?;
     if !fd_meta.is_file() {
         return Err(VisionError::InvalidPath(format!(
             "Vision target is not a regular file: {}",
@@ -498,6 +505,103 @@ pub fn write_project_vision(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum VisionPolicyError {
+    #[error(transparent)]
+    Vision(#[from] VisionError),
+    #[error("Invalid Vision protected path rule: {0}")]
+    InvalidProtectedPaths(#[from] VisionProtectedPathError),
+}
+
+impl VisionPolicyError {
+    pub fn http_status_and_code(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::Vision(err) => err.http_status_and_code(),
+            Self::InvalidProtectedPaths(_) => {
+                (StatusCode::BAD_REQUEST, "invalid_vision_protected_paths")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedProjectLimits {
+    pub vision_path: String,
+    pub vision_exists: bool,
+    pub vision_non_empty: bool,
+    pub vision_protected_paths: Vec<String>,
+    pub effective_limits: FactoryLimits,
+}
+
+pub fn resolve_project_effective_limits(
+    project_root: &Path,
+    configured_vision_path: &str,
+    base_limits: &FactoryLimits,
+) -> Result<ResolvedProjectLimits, VisionPolicyError> {
+    let doc = read_project_vision(project_root, configured_vision_path)?;
+    let vision_non_empty = !doc.vision.trim().is_empty();
+    let vision_protected_paths = parse_vision_protected_paths(&doc.vision)?;
+    let effective_limits = merge_protected_paths_into_limits(base_limits, &vision_protected_paths);
+    Ok(ResolvedProjectLimits {
+        vision_path: doc.path,
+        vision_exists: doc.exists,
+        vision_non_empty,
+        vision_protected_paths,
+        effective_limits,
+    })
+}
+
+pub struct ProjectDiffGateInput<'a> {
+    pub project_root: &'a Path,
+    pub configured_vision_path: &'a str,
+    pub base_limits: &'a FactoryLimits,
+    pub base_sha: &'a str,
+    pub head_sha: &'a str,
+    pub diff_text: &'a str,
+    pub expected_paths: Option<&'a [String]>,
+    pub diff_truncated: bool,
+}
+
+pub fn evaluate_project_diff_gates(
+    input: &ProjectDiffGateInput<'_>,
+) -> Result<GateReport, VisionPolicyError> {
+    let resolved = resolve_project_effective_limits(
+        input.project_root,
+        input.configured_vision_path,
+        input.base_limits,
+    )?;
+    let gate_policy = GatePolicy::default();
+    Ok(evaluate_gates(&GateEvalInput {
+        base_sha: input.base_sha,
+        head_sha: input.head_sha,
+        diff_text: input.diff_text,
+        expected_paths: input.expected_paths,
+        diff_truncated: input.diff_truncated,
+        vision_path: Some(&resolved.vision_path),
+        limits: &resolved.effective_limits,
+        gate_policy: &gate_policy,
+    }))
+}
+
+pub fn check_project_protected_paths(
+    project_root: &Path,
+    configured_vision_path: &str,
+    base_limits: &FactoryLimits,
+    diff_text: &str,
+) -> Result<Vec<String>, VisionPolicyError> {
+    let report = evaluate_project_diff_gates(&ProjectDiffGateInput {
+        project_root,
+        configured_vision_path,
+        base_limits,
+        base_sha: "base",
+        head_sha: "head",
+        diff_text,
+        expected_paths: None,
+        diff_truncated: false,
+    })?;
+    Ok(report.protected_paths)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -563,11 +667,22 @@ mod tests {
 
     #[test]
     fn rejects_traversal_absolute_and_non_vision_override_paths() {
-        for bad in ["../VISION.md", "/etc/passwd", "a/../../outside.md", "foo\0bar"] {
+        for bad in [
+            "../VISION.md",
+            "/etc/passwd",
+            "a/../../outside.md",
+            "foo\0bar",
+        ] {
             let err = validate_relative_vision_path(bad).expect_err("must reject");
             assert!(matches!(err, VisionError::InvalidPath(_)), "path={bad}");
         }
-        for disallowed in [".git/config", "package.json", ".envrc", "README.md", ".agent-flow/other.md"] {
+        for disallowed in [
+            ".git/config",
+            "package.json",
+            ".envrc",
+            "README.md",
+            ".agent-flow/other.md",
+        ] {
             let err = validate_allowed_vision_override_path(disallowed)
                 .expect_err("non-vision override must be rejected");
             assert!(
@@ -624,7 +739,10 @@ mod tests {
         let err_put = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, "overwrite")
             .expect_err("writing through symlinked root vision must fail");
         assert!(matches!(err_put, VisionError::SymlinkRejected(_)));
-        assert_eq!(fs::read_to_string(&secret).expect("secret intact"), "SECRET");
+        assert_eq!(
+            fs::read_to_string(&secret).expect("secret intact"),
+            "SECRET"
+        );
 
         fs::remove_file(root.join("VISION.md")).expect("remove symlink");
         symlink(&outside, root.join(".agent-flow")).expect("symlink .agent-flow dir");
@@ -636,6 +754,88 @@ mod tests {
             .expect_err("writing into symlinked parent dir must fail");
         assert!(matches!(err_dir_put, VisionError::SymlinkRejected(_)));
 
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn resolves_and_enforces_vision_protected_paths_merged_with_defaults_and_limits() {
+        let root = unique_dir("protected-merge");
+        fs::create_dir_all(root.join(".agent-flow")).expect("mkdir .agent-flow");
+        fs::write(
+            root.join(".agent-flow/VISION.md"),
+            "# 목표\n- 안전\n\n# 수정 금지 경로\n- auth/**\n\n## Protected Paths\n- `billing/**`\n",
+        )
+        .expect("write vision");
+        let base_limits = FactoryLimits {
+            daily_budget_usd: Some(25.0),
+            protected_paths: vec!["infra/prod/**".to_string()],
+            ..FactoryLimits::default()
+        };
+        let resolved =
+            resolve_project_effective_limits(&root, DEFAULT_VISION_REL_PATH, &base_limits)
+                .expect("resolve");
+        assert!(resolved.vision_exists && resolved.vision_non_empty);
+        assert_eq!(resolved.vision_path, ".agent-flow/VISION.md");
+        assert_eq!(
+            resolved.vision_protected_paths,
+            vec!["auth/**", "billing/**"]
+        );
+        assert_eq!(
+            resolved.effective_limits.protected_paths,
+            vec!["infra/prod/**", "auth/**", "billing/**"]
+        );
+        let check = |p: &str| {
+            let diff = format!(
+                "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,1 @@\n+x\n"
+            );
+            check_project_protected_paths(&root, DEFAULT_VISION_REL_PATH, &base_limits, &diff)
+        };
+        for must_block in [
+            "auth/login.rs",
+            "billing/charge.rs",
+            "infra/prod/deploy.yml",
+            ".github/workflows/ci.yml",
+            "LICENSE",
+        ] {
+            assert_eq!(check(must_block).expect("blocked"), vec![must_block]);
+        }
+        assert!(check("src/ok.rs").expect("allowed").is_empty());
+        fs::write(
+            root.join(".agent-flow/VISION.md"),
+            "# 수정 금지 경로\n- ../escape/**\n",
+        )
+        .expect("write malformed");
+        let err = check("src/ok.rs").expect_err("malformed must fail closed");
+        assert!(matches!(err, VisionPolicyError::InvalidProtectedPaths(_)));
+        assert_eq!(
+            err.http_status_and_code(),
+            (StatusCode::BAD_REQUEST, "invalid_vision_protected_paths")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_project_effective_limits_fails_closed_on_symlinked_vision() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_dir("protected-symlink");
+        let outside = unique_dir("protected-outside");
+        let outside_file = outside.join("leaked.md");
+        fs::write(&outside_file, "# Protected Paths\n- leaked/**\n").expect("write outside");
+        fs::create_dir_all(root.join(".agent-flow")).expect("mkdir .agent-flow");
+        symlink(&outside_file, root.join(".agent-flow/VISION.md")).expect("symlink vision");
+        let err = resolve_project_effective_limits(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            &FactoryLimits::default(),
+        )
+        .expect_err("symlinked vision must fail closed");
+        assert!(matches!(
+            err,
+            VisionPolicyError::Vision(VisionError::SymlinkRejected(_))
+        ));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
     }
