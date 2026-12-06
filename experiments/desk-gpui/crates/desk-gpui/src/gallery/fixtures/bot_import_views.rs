@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use desk_protocol::{
-    BotTemplateCategory, BotTemplateListing, ForcedInstallDefaults, ImportBundleFile,
-    InstallIntentPreview, InstallPackPreviewPayload,
+    BotTemplateCategory, BotTemplateListing, ImportBundleFile, InstallIntentPreview,
 };
 use gpui::{AppContext, IntoElement};
 
@@ -91,24 +90,12 @@ fn import_preview(fx: &mut FixtureCx) -> GalleryView {
             source_label: "github.com/example/bots".into(),
             policy_epoch: 1,
             blockers: Vec::new(),
-            install_preview: InstallIntentPreview {
-                intent_id: "intent-1".into(),
-                format: "pack".into(),
-                pack: Some(InstallPackPreviewPayload {
-                    pack_id: "audit-pack".into(),
-                    pack_version: 1,
-                    title: "보안 감사 봇 팩".into(),
-                    summary: "읽기 전용 기본값으로 가져옵니다.".into(),
-                    ..Default::default()
-                }),
-                forced: Some(ForcedInstallDefaults {
-                    autonomy_level: 0,
-                    routines_paused: true,
-                    scripts_inert: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            install_preview: serde_json::from_value::<InstallIntentPreview>(serde_json::json!({
+                "intentId": "intent-1",
+                "format": "pack",
+                "pack": {"packId": "audit-pack", "packVersion": 1, "title": "보안 감사 봇 팩", "summary": "읽기 전용 기본값으로 가져옵니다."},
+                "forced": {"autonomyLevel": 0, "routinesPaused": true, "scriptsInert": true}
+            })).unwrap(),
             files: vec![ImportBundleFile {
                 rel_path: "BOT.md".into(),
                 content_utf8: Some("# Audit Bot".into()),

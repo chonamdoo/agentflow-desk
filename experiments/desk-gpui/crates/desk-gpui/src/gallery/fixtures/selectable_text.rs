@@ -40,17 +40,9 @@ fn build_view(
             focus.clone(),
             theme,
         );
-        let chips = div()
-            .flex()
-            .items_center()
-            .gap(px(space::S2U))
-            .child(render_copy_chip(
-                "copy-chip-idle",
-                false,
-                palette,
-                |_, _| {},
-            ))
-            .child(render_copy_chip("copy-chip-done", true, palette, |_, _| {}));
+        let chips = div().flex().items_center().gap(px(space::S2U)).children(
+            (0..6usize).map(|i| render_copy_chip(("copy-chip", i), i % 2 == 1, palette, |_, _| {})),
+        );
         let cards_col = div()
             .flex_1()
             .min_w_0()
@@ -68,19 +60,6 @@ fn build_view(
                         theme,
                     ))
                     .child(chips),
-            )
-            .child(
-                card_panel(palette, "요약 미리보기")
-                    .child(SelectableText::new(
-                        make_block_id(1, 0, 2),
-                        StyledText::new("핵심 변경 요약과 후속 확인 항목을 함께 표시합니다."),
-                        selection.clone(),
-                        focus.clone(),
-                        theme,
-                    ))
-                    .child(div().flex().items_center().gap(px(space::S2U)).child(
-                        render_copy_chip("copy-chip-summary", false, palette, |_, _| {}),
-                    )),
             );
         let mut root = div()
             .size_full()

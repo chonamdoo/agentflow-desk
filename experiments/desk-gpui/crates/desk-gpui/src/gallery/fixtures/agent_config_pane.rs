@@ -1,7 +1,4 @@
-use desk_protocol::{
-    AgentConfigFileContent, AgentConfigFileDescriptor, AgentHookItem, AgentMcpServerItem,
-    AgentSkillItem,
-};
+use desk_protocol::{AgentConfigFileContent, AgentConfigFileDescriptor};
 use gpui::{AppContext, IntoElement};
 
 use super::{gallery_entries, sv};
@@ -77,43 +74,17 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         p.active_tab = AgentConfigTab::Mcp;
         p.set_snapshot_data(
             AgentConfigSnapshotData {
-                files: vec![sample_file("~/.claude", "CLAUDE.md", "claude")],
-                mcp_servers: vec![
-                    AgentMcpServerItem {
-                        name: "github-mcp".into(),
-                        provider: "claude".into(),
-                        scope: "user".into(),
-                        transport: "stdio".into(),
-                        command: "npx".into(),
-                        args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
-                        enabled: true,
-                        ..Default::default()
-                    },
-                    AgentMcpServerItem {
-                        name: "docs-mcp".into(),
-                        provider: "codex".into(),
-                        scope: "project".into(),
-                        transport: "http".into(),
-                        url: "http://127.0.0.1:4100/mcp".into(),
-                        enabled: true,
-                        ..Default::default()
-                    },
-                ],
-                hooks: vec![AgentHookItem {
-                    provider: "claude".into(),
-                    scope: "user".into(),
-                    event: "PreToolUse".into(),
-                    matcher: Some("Bash".into()),
-                    command: Some("af-guard".into()),
-                    enabled: Some(true),
-                    ..Default::default()
-                }],
-                skills: vec![AgentSkillItem {
-                    name: "code-review".into(),
-                    provider: "claude".into(),
-                    enabled: Some(true),
-                    ..Default::default()
-                }],
+                files: vec![sample_file("claude", "CLAUDE.md", "claude")],
+                mcp_servers: serde_json::from_value(serde_json::json!([
+                    {"name": "github-mcp", "provider": "claude", "scope": "user", "transport": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "enabled": true},
+                    {"name": "docs-mcp", "provider": "codex", "scope": "project", "transport": "http", "url": "http://127.0.0.1:4100/mcp", "enabled": true}
+                ])).unwrap(),
+                hooks: serde_json::from_value(serde_json::json!([
+                    {"provider": "claude", "scope": "user", "event": "PreToolUse", "matcher": "Bash", "command": "af-guard", "enabled": true}
+                ])).unwrap(),
+                skills: serde_json::from_value(serde_json::json!([
+                    {"name": "code-review", "provider": "claude", "enabled": true}
+                ])).unwrap(),
                 ..Default::default()
             },
             cx,

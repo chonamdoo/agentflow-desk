@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCompositionDisposition, AfCompositionItem, AfCompositionListResponse, AfCompositionSource,
-    AfStartRefusalDiagnostic, AfStartRunOutcome,
+    AfStartRefusalDiagnostic, AfStartRunOutcome, ProviderCapabilitiesDto, ProviderDescriptorDto,
+    ProviderRegistry,
 };
 use gpui::{AppContext, IntoElement};
 
@@ -18,12 +19,46 @@ const SOURCES: &[&str] = &["features/workflows/af_start_modal.rs"];
 const LONG_REFUSAL_ERR: &str = "https://ci.internal.example.com/projects/platform-core/af/compositions/release-gate-v2.yaml 검증에 실패했습니다. 실행 전 구성 파일을 확인해 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
-    "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "시작하기"]), None;
+    "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "Claude Sonnet 4.5", "시작하기"]), None;
     "loading", Empty, loading, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정"]), None;
-    "dense", Dense, dense, || sv(&["새 작업 시작", "custom-release (이 저장소) · Claude · Claude Sonnet 4.5", "이 실행에서 직접 변경됨"]), None;
+    "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨"]), None;
     "blocked", Blocked, blocked, || sv(&["새 작업 시작", "실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["새 작업 시작", "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요.", LONG_REFUSAL_ERR]), None;
 );
+
+pub(super) fn sample_registry() -> ProviderRegistry {
+    let make = |id: &str, name: &str| ProviderDescriptorDto {
+        id: id.into(),
+        display_name: name.into(),
+        enabled: true,
+        capabilities: ProviderCapabilitiesDto {
+            reasoning_effort: true,
+            af_coding_delegation: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    ProviderRegistry::new(vec![make("claude", "Claude"), make("codex", "Codex")])
+}
+
+pub(super) fn sample_providers() -> Vec<PickerProvider> {
+    vec![PickerProvider {
+        id: "claude".into(),
+        display_name: "Claude".into(),
+        supports_effort: true,
+        models: vec![PickerModelOption {
+            id: "claude-sonnet-4-5".into(),
+            label: "Claude Sonnet 4.5".into(),
+            resolved_id: Some("claude-sonnet-4-5".into()),
+            is_default: true,
+            efforts: vec!["medium".into(), "high".into()],
+            default_effort: Some("medium".into()),
+            description: Some("균형 잡힌 코딩 모델".into()),
+        }],
+        discovery_status: Some("live".into()),
+        discovery_error: None,
+    }]
+}
 
 fn callbacks() -> AfStartModalCallbacks {
     AfStartModalCallbacks {
@@ -43,16 +78,11 @@ fn flow_item(
     source: AfCompositionSource,
 ) -> AfCompositionItem {
     serde_json::from_value(serde_json::json!({
-        "id": id,
-        "selector": id,
-        "source": source,
+        "id": id, "selector": id, "source": source,
         "readOnly": matches!(source, AfCompositionSource::Builtin),
         "cloneable": matches!(source, AfCompositionSource::Builtin),
-        "label": label,
-        "summary": summary,
-        "disposition": AfCompositionDisposition::Pr,
-        "valid": true,
-        "fuelBound": 12
+        "label": label, "summary": summary,
+        "disposition": AfCompositionDisposition::Pr, "valid": true, "fuelBound": 12
     }))
     .unwrap()
 }
@@ -81,31 +111,9 @@ fn sample_list(customs: Vec<AfCompositionItem>) -> AfCompositionListResponse {
     }
 }
 
-fn sample_providers() -> Vec<PickerProvider> {
-    vec![PickerProvider {
-        id: "claude".into(),
-        display_name: "Claude".into(),
-        supports_effort: true,
-        models: vec![PickerModelOption {
-            id: "claude-sonnet-4-5".into(),
-            label: "Claude Sonnet 4.5".into(),
-            resolved_id: Some("claude-sonnet-4-5".into()),
-            is_default: true,
-            efforts: vec!["medium".into(), "high".into()],
-            default_effort: Some("medium".into()),
-            description: Some("균형 잡힌 코딩 모델".into()),
-        }],
-        discovery_status: Some("live".into()),
-        discovery_error: None,
-    }]
-}
-
 fn typical(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, |m| {
-        m.state
-            .reset_for_project("proj-af".into(), "데모 저장소".into(), "claude".into());
+    modal_view(fx, "데모 저장소", |m| {
         m.state.apply_compositions(sample_list(Vec::new()));
-        m.state.set_picker_providers(sample_providers());
         m.state
             .title_composer
             .replace_text_in_range(None, "목록 필터 개선");
@@ -116,17 +124,13 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn loading(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, |m| {
-        m.state
-            .reset_for_project("proj-af".into(), "데모 저장소".into(), "claude".into());
+    modal_view(fx, "데모 저장소", |m| {
         m.state.loading_compositions = true;
     })
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, |m| {
-        m.state
-            .reset_for_project("proj-af".into(), "데모 저장소".into(), "claude".into());
+    modal_view(fx, "데모 저장소", |m| {
         m.state.apply_compositions(sample_list(vec![
             flow_item(
                 "custom-release",
@@ -141,34 +145,27 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
                 AfCompositionSource::Custom,
             ),
         ]));
-        m.state.set_picker_providers(sample_providers());
-        m.state.sync_workflow_defaults(
-            [(
-                "custom-release".into(),
-                AfWorkflowModelDefault {
-                    provider: Some("claude".into()),
-                    model: Some("claude-sonnet-4-5".into()),
-                    effort: Some("high".into()),
-                    steps: Default::default(),
-                },
-            )]
-            .into(),
-        );
+        let def = AfWorkflowModelDefault {
+            provider: Some("claude".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            effort: Some("high".into()),
+            steps: Default::default(),
+        };
+        m.state
+            .sync_workflow_defaults([("custom-release".into(), def)].into());
         m.state.select_composition("custom-release".into());
         m.state
             .select_provider(AfStartProviderChoice::Provider("claude".into()));
+        m.state.select_model(Some("claude-sonnet-4-5".into()));
+        m.state.select_effort(Some("high".into()));
     })
 }
 
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, |m| {
-        m.state
-            .reset_for_project("proj-af".into(), "데모 저장소".into(), "claude".into());
+    modal_view(fx, "데모 저장소", |m| {
         m.state.apply_compositions(sample_list(Vec::new()));
         let diag: AfStartRefusalDiagnostic = serde_json::from_value(serde_json::json!({
-            "code": "kit_too_old",
-            "exitCode": 2,
-            "message": "kit update required"
+            "code": "kit_too_old", "exitCode": 2, "message": "kit update required"
         }))
         .unwrap();
         m.state.apply_start_result(Ok(AfStartRunOutcome::Refused {
@@ -183,9 +180,7 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn long_text(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, |m| {
-        m.state
-            .reset_for_project("proj-af".into(), "매우긴저장소이름".into(), "claude".into());
+    modal_view(fx, "매우긴저장소이름", |m| {
         m.state.apply_compositions(sample_list(Vec::new()));
         m.state.apply_start_result(Err(LONG_REFUSAL_ERR.into()));
         m.state.diagnostics_open = true;
@@ -194,12 +189,19 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
 
 fn modal_view(
     fx: &mut FixtureCx,
+    project_name: &str,
     configure: impl FnOnce(&mut AfStartTaskModal) + 'static,
 ) -> GalleryView {
     let theme = fx.theme;
+    let project_name = project_name.to_string();
     let modal = fx.app.new(|cx| {
         let mut modal = AfStartTaskModal::new(cx, callbacks());
         modal.theme_mode = theme;
+        modal.state.set_registry(sample_registry());
+        modal
+            .state
+            .reset_for_project("proj-af".into(), project_name, "claude".into());
+        modal.state.set_picker_providers(sample_providers());
         configure(&mut modal);
         modal
     });

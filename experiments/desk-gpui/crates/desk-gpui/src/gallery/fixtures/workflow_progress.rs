@@ -1,5 +1,5 @@
 use desk_protocol::{FactorySettings, SelfImprovementSettings, Snapshot};
-use gpui::{IntoElement, ParentElement, Styled, div, px, rgb};
+use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
 use serde_json::json;
 
 use super::{gallery_entries, sv};
@@ -7,7 +7,7 @@ use crate::features::workflows::workflow_progress::{
     FactoryObservation, ObservedItem, WorkflowRecords, detail, summary, with_drawer,
 };
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
-use crate::theme::{ThemePalette, space};
+use crate::theme::{ThemeMode, ThemePalette, space};
 use crate::ui_components::factory_stop::StopState;
 
 const SOURCES: &[&str] = &["features/workflows/workflow_progress.rs"];
@@ -44,14 +44,16 @@ fn make_records(
     snap.into()
 }
 
-fn render_progress(
-    fx: &mut FixtureCx,
+struct WorkflowProgressPreview {
+    theme: ThemeMode,
     records: WorkflowRecords,
     factory: FactoryObservation,
     stop: StopState,
-) -> GalleryView {
-    let palette = ThemePalette::for_mode(fx.theme);
-    Box::new(move || {
+}
+
+impl Render for WorkflowProgressPreview {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
         let factory_settings = FactorySettings {
             enabled: true,
             ..Default::default()
@@ -60,7 +62,8 @@ fn render_progress(
             enabled: false,
             ..Default::default()
         };
-        let progress = records
+        let progress = self
+            .records
             .for_conversation("sess-1", Some("proj-1"))
             .unwrap_or_else(|| panic!("missing workflow progress"));
         let center = div()
@@ -82,19 +85,35 @@ fn render_progress(
             &progress,
             Some(&factory_settings),
             Some(&si_settings),
-            stop,
-            &factory,
+            self.stop,
+            &self.factory,
             palette,
             |_, _, _| {},
         );
+        let width = (f32::from(window.viewport_size().width) - crate::SIDEBAR_WIDTH_PX).max(0.0);
         div()
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(with_drawer(center, panel, 960.0))
-            .into_any_element()
-    })
+            .child(with_drawer(center, panel, width))
+    }
+}
+
+fn render_progress(
+    fx: &mut FixtureCx,
+    records: WorkflowRecords,
+    factory: FactoryObservation,
+    stop: StopState,
+) -> GalleryView {
+    let theme = fx.theme;
+    let entity = fx.app.new(|_| WorkflowProgressPreview {
+        theme,
+        records,
+        factory,
+        stop,
+    });
+    Box::new(move || entity.clone().into_any_element())
 }
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
