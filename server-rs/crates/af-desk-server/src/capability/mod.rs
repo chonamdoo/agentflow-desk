@@ -145,6 +145,18 @@ fn oncall_repro(_: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn automations_power_gate_for_os(is_macos: bool) -> State {
+    if is_macos {
+        State::Available
+    } else {
+        State::Unavailable(Reason::UnsupportedPlatform)
+    }
+}
+
+fn automations_power_gate(_: &ProbeCtx<'_>) -> State {
+    automations_power_gate_for_os(cfg!(target_os = "macos"))
+}
+
 fn computer_control(probe: &ProbeCtx<'_>) -> State {
     if !cfg!(target_os = "macos") {
         return State::Unavailable(Reason::UnsupportedPlatform);
@@ -472,5 +484,24 @@ mod tests {
         let locale: UiLanguage =
             serde_json::from_value(defaults["locale"].clone()).expect("decode locale");
         assert_eq!(locale, UiLanguage::Ko);
+    }
+
+    #[test]
+    fn automations_power_gate_probe_matches_platform_support() {
+        assert_eq!(automations_power_gate_for_os(true), State::Available);
+        assert_eq!(
+            automations_power_gate_for_os(false),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        assert_eq!(
+            reason_status(Reason::UnsupportedPlatform),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        let expected = if cfg!(target_os = "macos") {
+            State::Available
+        } else {
+            State::Unavailable(Reason::UnsupportedPlatform)
+        };
+        assert_eq!(automations_power_gate(&ProbeCtx::default()), expected);
     }
 }

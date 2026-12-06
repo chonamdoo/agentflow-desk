@@ -3730,6 +3730,77 @@ impl DeskDb {
         })
     }
 
+    pub fn retract_pending_bot_chat_turn(
+        &self,
+        conversation_id: &str,
+        user_seq: i64,
+        assistant_message_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let pending: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT bot_id, seq FROM bot_chat_messages
+                         WHERE message_id = ?1
+                           AND conversation_id = ?2
+                           AND role = 'assistant'
+                           AND phase = 'pending'",
+                        params![assistant_message_id, conversation_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((bot_id, assistant_seq)) = pending else {
+                    return Ok(false);
+                };
+                if assistant_seq <= user_seq {
+                    return Ok(false);
+                }
+                let user_message_id: Option<String> = tx
+                    .query_row(
+                        "SELECT message_id FROM bot_chat_messages
+                         WHERE conversation_id = ?1
+                           AND bot_id = ?2
+                           AND seq = ?3
+                           AND role = 'user'",
+                        params![conversation_id, bot_id, user_seq],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "DELETE FROM tool_output_blobs
+                     WHERE owner_kind = 'bot_chat_message' AND owner_id = ?1",
+                    [assistant_message_id],
+                )?;
+                let deleted_assistant = tx.execute(
+                    "DELETE FROM bot_chat_messages
+                     WHERE message_id = ?1
+                       AND conversation_id = ?2
+                       AND role = 'assistant'
+                       AND phase = 'pending'",
+                    params![assistant_message_id, conversation_id],
+                )?;
+                if deleted_assistant == 0 {
+                    return Ok(false);
+                }
+                if let Some(uid) = user_message_id {
+                    tx.execute(
+                        "DELETE FROM tool_output_blobs
+                         WHERE owner_kind = 'bot_chat_message' AND owner_id = ?1",
+                        [&uid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM bot_chat_messages
+                         WHERE message_id = ?1
+                           AND conversation_id = ?2
+                           AND role = 'user'",
+                        params![uid, conversation_id],
+                    )?;
+                }
+                Ok(true)
+            })
+        })
+    }
+
     pub fn reconcile_orphaned_bot_messages_on_boot(&self) -> Result<usize, DbError> {
         self.with_conn(|conn| with_write_tx(conn, reconcile_open_bot_messages_on_conn))
     }
@@ -8757,6 +8828,90 @@ mod bot_name_dedup_tests {
                 ..
             }
         ));
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn retract_pending_bot_chat_turn_removes_pending_pair_and_preserves_non_pending_rows() {
+        let dir = std::env::temp_dir().join(format!("retract-pending-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = crate::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Retract Test Bot",
+                "role": "assistant"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let pending_turn = db
+            .upsert_bot_chat_turn_with_initial_content(
+                &bot_id,
+                &json!({ "conversationId": "conv-retract", "content": "pending prompt" }),
+                Some("생각 중…"),
+            )
+            .expect("upsert pending turn");
+        let user_seq = pending_turn["userMessage"]["seq"]
+            .as_i64()
+            .expect("user seq");
+        let assistant_id = pending_turn["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("assistant id")
+            .to_string();
+
+        assert!(
+            db.retract_pending_bot_chat_turn("conv-retract", user_seq, &assistant_id)
+                .expect("retract pending turn")
+        );
+        assert!(
+            db.list_bot_chat_messages(&bot_id, Some("conv-retract"))
+                .expect("list messages")
+                .is_empty()
+        );
+        assert!(
+            !db.retract_pending_bot_chat_turn("conv-retract", user_seq, &assistant_id)
+                .expect("retract second time is no-op")
+        );
+
+        for phase in [
+            BotMessagePhase::Pass1,
+            BotMessagePhase::Pass2,
+            BotMessagePhase::Done,
+            BotMessagePhase::Failed,
+        ] {
+            let conv_id = format!("conv-{}", phase.as_str());
+            let turn = db
+                .upsert_bot_chat_turn_with_initial_content(
+                    &bot_id,
+                    &json!({ "conversationId": conv_id, "content": "keep me" }),
+                    Some("working"),
+                )
+                .expect("upsert turn");
+            let u_seq = turn["userMessage"]["seq"].as_i64().expect("user seq");
+            let a_id = turn["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("assistant id")
+                .to_string();
+            db.update_bot_chat_message_content_with_phase(&a_id, "committed content", phase)
+                .expect("advance phase");
+
+            assert!(
+                !db.retract_pending_bot_chat_turn(&conv_id, u_seq, &a_id)
+                    .expect("non-pending retract must return false"),
+                "phase {} must not be retracted",
+                phase.as_str()
+            );
+            let msgs = db
+                .list_bot_chat_messages(&bot_id, Some(&conv_id))
+                .expect("list messages");
+            assert_eq!(msgs.len(), 2, "phase {} must preserve pair", phase.as_str());
+            assert_eq!(msgs[1]["phase"], phase.as_str());
+            assert_eq!(msgs[1]["content"], "committed content");
+        }
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");

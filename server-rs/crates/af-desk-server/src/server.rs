@@ -161,6 +161,7 @@ pub struct ServerState {
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
+    pub power_gate: Arc<crate::power_gate::PowerGate>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -518,6 +519,13 @@ impl ServerState {
         };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
+        let power_gate = Arc::new(crate::power_gate::PowerGate::new());
+        batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
+        batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
+        if config.legacy_upstream.is_none() {
+            power_gate.refresh().await;
+            power_gate.spawn_poller(shutdown_tx.subscribe());
+        }
         batch3_state.set_shutdown_rx(Some(shutdown_tx.subscribe()));
         if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
             batch3_state.set_local_mcp_endpoint(Some(resolve_local_mcp_endpoint(
@@ -651,6 +659,7 @@ impl ServerState {
                     Arc::clone(&batch3_state),
                     Arc::clone(&batch4_state),
                     dir.clone(),
+                    Arc::clone(&power_gate),
                     shutdown_tx.subscribe(),
                 );
             }
@@ -712,6 +721,7 @@ impl ServerState {
             skills_sync,
             af_attach: None,
             factory_supervisor: None,
+            power_gate,
             qa_browser,
             executed_startup_steps,
             shutdown_tx,
@@ -951,6 +961,66 @@ impl RunningServer {
 
     pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
         &self.state.computer_use
+    }
+
+    pub fn power_gate(&self) -> &Arc<crate::power_gate::PowerGate> {
+        &self.state.power_gate
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_power_provider(
+        &self,
+        provider: Option<Arc<dyn crate::power_gate::PowerStateProvider>>,
+    ) {
+        self.state.power_gate.set_test_provider(provider);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn test_bot_chat_runtime(&self) -> Option<crate::bot_chat_runner::BotChatRuntime> {
+        Some(crate::bot_chat_runner::BotChatRuntime {
+            db: Arc::clone(self.state.db.as_ref()?),
+            state: Arc::clone(&self.state.batch3_state),
+            realtime: Arc::clone(&self.state.batch4_state),
+            data_dir: self.state.data_dir.as_ref()?.clone(),
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn run_test_routine_scheduler_tick(
+        &self,
+        scheduler_state: &mut crate::schedule::RoutineSchedulerState,
+        tick_now: i64,
+    ) {
+        if let Some(runtime) = self.test_bot_chat_runtime() {
+            let shutdown_rx = self.state.shutdown_tx.subscribe();
+            crate::schedule::run_routine_scheduler_tick(
+                &runtime,
+                &self.state.power_gate,
+                scheduler_state,
+                tick_now,
+                &shutdown_rx,
+            )
+            .await;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn dispatch_test_gated_routine_run(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        prompt: Option<String>,
+        gate: crate::power_gate::BeforeDeliveryGate,
+    ) -> Result<serde_json::Value, af_desk_db::DbError> {
+        let runtime = self.test_bot_chat_runtime().expect("runtime");
+        crate::schedule::dispatch_bot_routine_run_inner(
+            runtime,
+            bot_id.to_string(),
+            routine_id.to_string(),
+            prompt,
+            Some(gate),
+        )
+        .await
     }
 
     pub fn mobile_session_count(&self) -> u32 {
