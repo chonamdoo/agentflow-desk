@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::accept_async;
@@ -343,6 +345,106 @@ async fn startup_sweeps_profiles_and_shutdown_closes_live_sessions() {
     );
 }
 
+async fn socks5_connect_ipv4(proxy: SocketAddr, ip: [u8; 4], port: u16) -> (TcpStream, u8) {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let [high, low] = port.to_be_bytes();
+    let [a, b, c, d] = ip;
+    stream
+        .write_all(&[5, 1, 0, 1, a, b, c, d, high, low])
+        .await
+        .unwrap();
+    let mut reply = [0; 10];
+    stream.read_exact(&mut reply).await.unwrap();
+    (stream, reply[1])
+}
+
+async fn socks5_connect_domain(proxy: SocketAddr, host: &str, port: u16) -> (TcpStream, u8) {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let host_bytes = host.as_bytes();
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[5, 1, 0, 3, u8::try_from(host_bytes.len()).unwrap()]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut reply = [0; 10];
+    stream.read_exact(&mut reply).await.unwrap();
+    (stream, reply[1])
+}
+
+#[tokio::test]
+async fn qa_browser_proxy_blocks_main_server_and_ssh_attach_ports() {
+    let fixture = Fixture::start_with_headless(true).await;
+    let main_port = fixture.server.port();
+    assert!(main_port > 0);
+    let attach_port = fixture
+        .server
+        .ssh_attach_port()
+        .expect("ssh_attach_port active");
+    assert!(attach_port > 0);
+    assert_ne!(main_port, attach_port);
+
+    let created = fixture
+        .post(
+            SESSIONS,
+            json!({"preset": null, "url": null, "projectId": null}),
+        )
+        .await
+        .json_at(StatusCode::CREATED);
+    let id = created["session"]["sessionId"].as_str().unwrap();
+    let proxy_raw = fs::read_to_string(fixture.profiles().join(id).join("TestProxyAddr")).unwrap();
+    let proxy_addr: SocketAddr = proxy_raw.trim().parse().unwrap();
+
+    assert_eq!(
+        socks5_connect_ipv4(proxy_addr, [127, 0, 0, 1], main_port)
+            .await
+            .1,
+        2
+    );
+    assert_eq!(
+        socks5_connect_domain(proxy_addr, "localhost", main_port)
+            .await
+            .1,
+        2
+    );
+    assert_eq!(
+        socks5_connect_ipv4(proxy_addr, [127, 0, 0, 1], attach_port)
+            .await
+            .1,
+        2
+    );
+    assert_eq!(
+        socks5_connect_domain(proxy_addr, "localhost", attach_port)
+            .await
+            .1,
+        2
+    );
+
+    let dev_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dev_port = dev_listener.local_addr().unwrap().port();
+    let (mut dev_stream, dev_status) =
+        socks5_connect_ipv4(proxy_addr, [127, 0, 0, 1], dev_port).await;
+    assert_eq!(dev_status, 0);
+    let (mut accepted, _) = dev_listener.accept().await.unwrap();
+    accepted.write_all(b"ok").await.unwrap();
+    let mut buf = [0; 2];
+    dev_stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ok");
+
+    let closed = fixture
+        .request(Method::DELETE, &format!("{SESSIONS}/{id}"), None, true)
+        .await;
+    assert_eq!(closed.status, StatusCode::OK);
+    fixture.shutdown().await;
+}
+
 struct Fixture {
     dir: PathBuf,
     server: RunningServer,
@@ -352,6 +454,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_headless(false).await
+    }
+
+    async fn start_with_headless(headless_host: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("qa-browser-test-{}", Uuid::new_v4()));
         let profiles = dir.join("qa-browser-profiles");
         let stale = profiles.join(Uuid::new_v4().to_string());
@@ -373,10 +479,11 @@ for arg in "$@"; do
     case "$arg" in
         --user-data-dir=*) profile="${{arg#*=}}" ;;
         --headless=new) headless=yes ;;
-        --proxy-server=socks5://127.0.0.1:*) proxy=yes ;;
+        --proxy-server=socks5://127.0.0.1:*) proxy="${{arg#--proxy-server=socks5://}}" ;;
     esac
 done
 test -n "$profile" && test -n "$headless" && test -n "$proxy" || exit 1
+printf '%s\n' "$proxy" > "$profile/TestProxyAddr"
 printf '%s\n' '{port}' '/devtools/browser/fixture' > "$profile/DevToolsActivePort"
 exec /bin/sleep 120
 "#
@@ -388,11 +495,11 @@ exec /bin/sleep 120
             Config {
                 host: "127.0.0.1".into(),
                 port: 0,
-        attach_port: None,
+                attach_port: None,
                 token: TOKEN.into(),
                 version: "test".into(),
                 host_mode: HostMode::Normal,
-                headless_host: false,
+                headless_host,
                 instance_id: "fixture".into(),
                 legacy_upstream: None,
                 shadow_log: None,

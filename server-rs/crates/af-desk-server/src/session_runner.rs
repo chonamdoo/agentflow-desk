@@ -515,7 +515,7 @@ fn format_registered_projects(projects: &[(String, String)]) -> String {
 }
 
 const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
-     When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image/HTML references so AgentFlow displays them inline and in its right-side preview panel.";
+     When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image references so AgentFlow displays them inline and in its right-side image preview panel on desktop.";
 
 const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
 
@@ -7362,8 +7362,9 @@ mod tests {
                 prompt.contains("external orchestrators (such as Orca, OpenBot, CodeDen, or Ego)")
             );
             assert!(prompt.contains("AgentFlow's built-in QA browser panel"));
-            assert!(prompt.contains("markdown image/HTML references"));
-            assert!(prompt.contains("right-side preview panel"));
+            assert!(prompt.contains("markdown image references"));
+            assert!(prompt.contains("right-side image preview panel on desktop"));
+            assert!(!prompt.contains("image/HTML references"));
             assert!(prompt.contains(
                 r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
             ));
