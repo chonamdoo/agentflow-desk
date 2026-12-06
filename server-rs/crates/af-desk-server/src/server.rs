@@ -32,7 +32,8 @@ use crate::auth::{
     has_valid_cds_bearer_for_host, is_loopback_ip, joined_host_header, resolve_pathname,
 };
 use crate::body_limit::{
-    ATTACHMENT_API_BODY_LIMIT_BYTES, is_qa_artifact_upload_route, resolve_api_body_limit,
+    ATTACHMENT_API_BODY_LIMIT_BYTES, MCP_BODY_LIMIT_BYTES, is_mcp_path,
+    is_qa_artifact_upload_route, resolve_api_body_limit,
 };
 use crate::boot_hold::{
     StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path,
@@ -2305,6 +2306,18 @@ fn ws_capability_rejected_response(resp: Response<BoxBody>, is_head: bool) -> Re
     with_close_header(crate::auth::enforce_cors_credentials_guard(resp))
 }
 
+fn resolve_max_body_bytes(method: &Method, auth_parts: &AuthParts, has_upstream: bool) -> usize {
+    if is_mcp_path(&auth_parts.decoded_path) {
+        MCP_BODY_LIMIT_BYTES
+    } else if auth_parts.proxy_only && has_upstream {
+        ATTACHMENT_API_BODY_LIMIT_BYTES
+    } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/") {
+        resolve_api_body_limit(method, &auth_parts.resolved_path)
+    } else {
+        ATTACHMENT_API_BODY_LIMIT_BYTES
+    }
+}
+
 fn dispatch_service_request(
     req: Request<Incoming>,
     req_id: u64,
@@ -2379,13 +2392,8 @@ fn dispatch_service_request(
             ctx,
         ));
     }
-    let max_body_bytes = if auth_parts.proxy_only && ctx.state.upstream.is_some() {
-        ATTACHMENT_API_BODY_LIMIT_BYTES
-    } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/") {
-        resolve_api_body_limit(&parts.method, &auth_parts.resolved_path)
-    } else {
-        ATTACHMENT_API_BODY_LIMIT_BYTES
-    };
+    let max_body_bytes =
+        resolve_max_body_bytes(&parts.method, &auth_parts, ctx.state.upstream.is_some());
     let cl_over = parse_content_length_header(&parts.headers).is_some_and(|cl| cl > max_body_bytes)
         || body
             .size_hint()
@@ -2558,13 +2566,8 @@ async fn handle_http_request(
         }
     };
 
-    let max_body_bytes = if auth_parts.proxy_only && state.upstream.is_some() {
-        ATTACHMENT_API_BODY_LIMIT_BYTES
-    } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/") {
-        resolve_api_body_limit(&parts.method, &auth_parts.resolved_path)
-    } else {
-        ATTACHMENT_API_BODY_LIMIT_BYTES
-    };
+    let max_body_bytes =
+        resolve_max_body_bytes(&parts.method, &auth_parts, state.upstream.is_some());
 
     let is_qa_artifact_put = !auth_parts.proxy_only
         && is_qa_artifact_upload_route(&parts.method, &auth_parts.resolved_path);

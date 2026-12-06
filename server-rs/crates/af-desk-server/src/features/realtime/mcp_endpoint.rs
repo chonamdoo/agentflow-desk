@@ -412,6 +412,15 @@ pub enum McpCaller {
 }
 
 impl McpCaller {
+    pub fn has_full_desk_scope(&self) -> bool {
+        match self {
+            Self::HostInstallToken => true,
+            Self::ScopedToken { role, .. } => {
+                role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("host")
+            }
+        }
+    }
+
     /// Returns `true` when this caller holds a session work-items token restricted to `desk.session.work_items.*`.
     pub fn is_session_work_items_only(&self) -> bool {
         matches!(
@@ -422,12 +431,44 @@ impl McpCaller {
     }
 }
 
+fn is_full_desk_scope_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "desk.snapshot"
+            | "desk.projects.list"
+            | "desk.sessions.list"
+            | "desk.bots.list"
+            | "desk.inbox.list"
+    )
+}
+
+fn require_full_desk_scope(caller: &McpCaller, tool: &str) -> Result<(), DbError> {
+    if caller.has_full_desk_scope() {
+        return Ok(());
+    }
+    Err(DbError::Forbidden {
+        code: "mcp_tool_not_allowed_for_scope",
+        message: format!("Scoped MCP token is not authorized to invoke tool '{tool}'"),
+    })
+}
+
 /// Returns the `tools/list` payload filtered to the tools permitted for `caller`.
 pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
     if caller.is_session_work_items_only() {
         return json!({ "tools": crate::work_items::mcp_work_item_tool_descriptors() });
     }
-    mcp_tools_list_payload()
+    let mut payload = mcp_tools_list_payload();
+    if !caller.has_full_desk_scope()
+        && let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut)
+    {
+        tools.retain(|entry| {
+            entry
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|name| !is_full_desk_scope_tool(name))
+        });
+    }
+    payload
 }
 
 async fn authorize_mcp(ctx: &Batch4HttpContext<'_>) -> Option<McpCaller> {
@@ -451,50 +492,53 @@ async fn resolve_authorized_bot_id(
     require_bot: bool,
     ctx: &Batch4HttpContext<'_>,
 ) -> Result<Option<String>, DbError> {
-    match caller {
-        McpCaller::HostInstallToken => match requested_bot_id {
+    if caller.has_full_desk_scope() {
+        return match requested_bot_id {
             Some(bid) => Ok(Some(bid)),
             None if require_bot => Err(DbError::InvalidInput {
                 code: "missing_bot_id",
                 message: "botId must be a non-empty string".to_string(),
             }),
             None => Ok(None),
-        },
-        McpCaller::ScopedToken { role, session_id } => {
-            if role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("host") {
-                return match requested_bot_id {
-                    Some(bid) => Ok(Some(bid)),
-                    None if require_bot => Err(DbError::InvalidInput {
-                        code: "missing_bot_id",
-                        message: "botId must be a non-empty string".to_string(),
-                    }),
-                    None => Ok(None),
-                };
-            }
-            let sid = session_id.clone();
-            let req_bid = requested_bot_id.clone();
-            run_db(ctx.db, move |db| {
-                let bound_bot = resolve_bound_bot_for_session(db, &sid)?;
-                let Some(bound) = bound_bot else {
-                    return Err(DbError::Forbidden {
-                        code: "mcp_bot_scope_required",
-                        message: "MCP token is not bound to an authorized bot".to_string(),
-                    });
-                };
-                if let Some(requested) = req_bid {
-                    let canonical_req = resolve_canonical_bot_id(db, &requested)?;
-                    if canonical_req != bound {
-                        return Err(DbError::Forbidden {
-                            code: "mcp_bot_scope_mismatch",
-                            message: "MCP token cannot impersonate a different bot".to_string(),
-                        });
-                    }
-                }
-                Ok(Some(bound))
-            })
-            .await
-        }
+        };
     }
+    let McpCaller::ScopedToken { session_id, .. } = caller else {
+        return Err(DbError::Forbidden {
+            code: "mcp_bot_scope_required",
+            message: "MCP token is not bound to an authorized bot".to_string(),
+        });
+    };
+    let sid = session_id.clone();
+    let req_bid = requested_bot_id;
+    run_db(ctx.db, move |db| {
+        let bound_bot = resolve_bound_bot_for_session(db, &sid)?;
+        let Some(bound) = bound_bot else {
+            return Err(DbError::Forbidden {
+                code: "mcp_bot_scope_required",
+                message: "MCP token is not bound to an authorized bot".to_string(),
+            });
+        };
+        if let Some(requested) = req_bid {
+            let canonical_req = match resolve_canonical_bot_id(db, &requested) {
+                Ok(id) => id,
+                Err(DbError::NotFound { .. }) => {
+                    return Err(DbError::Forbidden {
+                        code: "mcp_bot_scope_mismatch",
+                        message: "MCP token cannot impersonate a different bot".to_string(),
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+            if canonical_req != bound {
+                return Err(DbError::Forbidden {
+                    code: "mcp_bot_scope_mismatch",
+                    message: "MCP token cannot impersonate a different bot".to_string(),
+                });
+            }
+        }
+        Ok(Some(bound))
+    })
+    .await
 }
 
 fn resolve_bound_bot_for_session(
@@ -643,12 +687,35 @@ fn resolve_canonical_bot_id(db: &af_desk_db::DeskDb, bot_id: &str) -> Result<Str
         .to_string())
 }
 
-fn require_bot_id(args: &Value) -> Result<String, DbError> {
-    args.get("botId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+fn parse_optional_bot_id(args: &Value) -> Result<Option<String>, DbError> {
+    match args.get("botId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(DbError::InvalidInput {
+                    code: "missing_bot_id",
+                    message: "botId must be a non-empty string".to_string(),
+                })
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(DbError::InvalidInput {
+            code: "missing_bot_id",
+            message: "botId must be a non-empty string".to_string(),
+        }),
+    }
+}
+
+async fn resolve_required_bot_id(
+    caller: &McpCaller,
+    args: &Value,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<String, DbError> {
+    let requested_bot = parse_optional_bot_id(args)?;
+    resolve_authorized_bot_id(caller, requested_bot, true, ctx)
+        .await?
         .ok_or_else(|| DbError::InvalidInput {
             code: "missing_bot_id",
             message: "botId must be a non-empty string".to_string(),
@@ -718,18 +785,7 @@ async fn execute_computer_mcp_tool(
     caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
 ) -> Result<Value, DbError> {
-    let requested_bot = args
-        .get("botId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let bot_id = resolve_authorized_bot_id(caller, requested_bot, true, ctx)
-        .await?
-        .ok_or_else(|| DbError::InvalidInput {
-            code: "missing_bot_id",
-            message: "botId must be a non-empty string".to_string(),
-        })?;
+    let bot_id = resolve_required_bot_id(caller, args, ctx).await?;
     let approval_id = args
         .get("approvalId")
         .and_then(Value::as_str)
@@ -989,7 +1045,11 @@ async fn evaluate_qa_mobile_policy(
     .await
 }
 
-async fn execute_qa_mobile_devices() -> Result<Value, DbError> {
+async fn execute_qa_mobile_devices(
+    caller: &McpCaller,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<Value, DbError> {
+    let _ = resolve_authorized_bot_id(caller, None, false, ctx).await?;
     let raw = mobile::devices().await;
     let devices: Vec<Value> = raw
         .get("devices")
@@ -1299,6 +1359,12 @@ async fn handle_tool_call(
         );
     }
 
+    if is_full_desk_scope_tool(tool)
+        && let Err(err) = require_full_desk_scope(caller, tool)
+    {
+        return db_error_to_jsonrpc(id, err, ctx);
+    }
+
     let args = match params.get("arguments") {
         None | Some(Value::Null) => json!({}),
         Some(v) if v.is_object() => v.clone(),
@@ -1368,19 +1434,19 @@ async fn handle_tool_call(
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.bots.memory.pack" => match (
-            require_bot_id(&args),
-            parse_optional_non_negative_cap(&args),
-        ) {
-            (Ok(bot_id), Ok(token_cap)) => run_db(ctx.db, move |db| {
-                let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
-                db.build_bot_memory_pack(&canonical_bot_id, None, token_cap)
-            })
-            .await
-            .map(McpToolOutput::structured),
-            (Err(err), _) | (_, Err(err)) => Err(err),
+        "desk.bots.memory.pack" => match resolve_required_bot_id(caller, &args, ctx).await {
+            Ok(bot_id) => match parse_optional_non_negative_cap(&args) {
+                Ok(token_cap) => run_db(ctx.db, move |db| {
+                    let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
+                    db.build_bot_memory_pack(&canonical_bot_id, None, token_cap)
+                })
+                .await
+                .map(McpToolOutput::structured),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
         },
-        "desk.bots.skills.list" => match require_bot_id(&args) {
+        "desk.bots.skills.list" => match resolve_required_bot_id(caller, &args, ctx).await {
             Ok(bot_id) => run_db(ctx.db, move |db| {
                 let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
                 let skills = db.list_bot_skills(&canonical_bot_id)?;
@@ -1390,7 +1456,7 @@ async fn handle_tool_call(
             .map(McpToolOutput::structured),
             Err(err) => Err(err),
         },
-        "qa_mobile_devices" => execute_qa_mobile_devices()
+        "qa_mobile_devices" => execute_qa_mobile_devices(caller, ctx)
             .await
             .map(McpToolOutput::structured),
         "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,

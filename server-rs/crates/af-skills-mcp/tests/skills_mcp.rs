@@ -2,7 +2,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use af_skill_bundle::lock::{
     SkillLock, SkillLockEntry, SkillRelease, SkillReleaseBody, SkillReleaseFile,
@@ -16,7 +17,7 @@ use af_skills_mcp::mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION;
 #[cfg(feature = "sep2640-beta")]
 use af_skills_mcp::publish::load_embedded_publish_config;
 use af_skills_mcp::publish::{ClientConfigTarget, parse_cli_args};
-use af_skills_mcp::transport::serve_stdio;
+use af_skills_mcp::transport::{MAX_STDIO_LINE_BYTES, serve_stdio};
 use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
 use serde_json::{Value, json};
 
@@ -243,6 +244,168 @@ fn s1_s2_newline_framing_handles_fragments_batches_and_notifications() {
         .dispatch_request(&json!({"jsonrpc":"2.0","id":null,"method":"ping"}))
         .expect("null id must return error, not be dropped as notification");
     assert_eq!(null_id_resp["error"]["code"], -32600);
+}
+
+struct RepeatingNoNewlineReader {
+    remaining: usize,
+    total_read: Arc<AtomicUsize>,
+}
+
+impl Read for RepeatingNoNewlineReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let take = self.remaining.min(out.len());
+        out[..take].fill(b'a');
+        self.remaining -= take;
+        self.total_read.fetch_add(take, Ordering::SeqCst);
+        Ok(take)
+    }
+}
+
+struct TrackingWriter {
+    buf: Vec<u8>,
+    total_read: Arc<AtomicUsize>,
+    first_write_at_read: Option<usize>,
+}
+
+impl Write for TrackingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if !data.is_empty() && self.first_write_at_read.is_none() {
+            self.first_write_at_read = Some(self.total_read.load(Ordering::SeqCst));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_exact_stdio_ping(target_len: usize, id: u64) -> Vec<u8> {
+    let prefix = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}");
+    let bytes = prefix.as_bytes();
+    assert!(target_len >= bytes.len());
+    let mut out = Vec::with_capacity(target_len);
+    out.extend_from_slice(&bytes[..bytes.len() - 1]);
+    out.resize(target_len - 1, b' ');
+    out.push(b'}');
+    assert_eq!(out.len(), target_len);
+    out
+}
+
+#[test]
+fn stdio_transport_enforces_max_line_cap_without_oom_and_recovers() {
+    let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
+
+    let mut exact_lf = build_exact_stdio_ping(MAX_STDIO_LINE_BYTES, 10);
+    exact_lf.push(b'\n');
+    let mut exact_out = Vec::new();
+    serve_stdio(&wire, Cursor::new(exact_lf), &mut exact_out).expect("exact lf");
+    let exact_resp: Value =
+        serde_json::from_str(std::str::from_utf8(&exact_out).expect("utf8").trim())
+            .expect("exact json");
+    assert_eq!(exact_resp["id"], 10);
+    assert_eq!(exact_resp["result"], json!({}));
+
+    let mut exact_cr_chunk = build_exact_stdio_ping(MAX_STDIO_LINE_BYTES, 11);
+    exact_cr_chunk.push(b'\r');
+    let crlf_reader = FragmentedReader {
+        chunks: vec![exact_cr_chunk, b"\n".to_vec()],
+        idx: 0,
+        offset: 0,
+    };
+    let mut crlf_out = Vec::new();
+    serve_stdio(&wire, crlf_reader, &mut crlf_out).expect("exact crlf");
+    let crlf_resp: Value =
+        serde_json::from_str(std::str::from_utf8(&crlf_out).expect("utf8").trim())
+            .expect("crlf json");
+    assert_eq!(crlf_resp["id"], 11);
+    assert_eq!(crlf_resp["result"], json!({}));
+
+    let mut over_then_valid = vec![b'x'; MAX_STDIO_LINE_BYTES + 1];
+    over_then_valid.push(b'\n');
+    over_then_valid.extend_from_slice(br#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#);
+    over_then_valid.push(b'\n');
+    let mut recovery_out = Vec::new();
+    serve_stdio(&wire, Cursor::new(over_then_valid), &mut recovery_out).expect("recovery");
+    let recovery_text = String::from_utf8(recovery_out).expect("utf8");
+    let recovery_lines: Vec<&str> = recovery_text.lines().collect();
+    assert_eq!(recovery_lines.len(), 2, "out={recovery_text}");
+    let err_line: Value = serde_json::from_str(recovery_lines[0]).expect("err json");
+    assert_eq!(err_line["id"], Value::Null);
+    assert_eq!(err_line["error"]["code"], -32600);
+    assert!(
+        err_line["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&MAX_STDIO_LINE_BYTES.to_string())
+    );
+    let ok_line: Value = serde_json::from_str(recovery_lines[1]).expect("ok json");
+    assert_eq!(ok_line["id"], 42);
+    assert_eq!(ok_line["result"], json!({}));
+
+    let stream_len = MAX_STDIO_LINE_BYTES * 8;
+    let total_read = Arc::new(AtomicUsize::new(0));
+    let unbounded_reader = RepeatingNoNewlineReader {
+        remaining: stream_len,
+        total_read: Arc::clone(&total_read),
+    };
+    let mut writer = TrackingWriter {
+        buf: Vec::new(),
+        total_read: Arc::clone(&total_read),
+        first_write_at_read: None,
+    };
+    serve_stdio(&wire, unbounded_reader, &mut writer).expect("serve unbounded");
+    let first_write = writer
+        .first_write_at_read
+        .expect("oversized line must emit error");
+    assert!(
+        first_write <= MAX_STDIO_LINE_BYTES + 4096,
+        "error must be emitted as soon as cap is crossed (at {first_write} bytes), not after buffering {stream_len} bytes"
+    );
+    let unbounded_text = String::from_utf8(writer.buf).expect("utf8");
+    let unbounded_lines: Vec<&str> = unbounded_text.lines().collect();
+    assert_eq!(unbounded_lines.len(), 1, "out={unbounded_text}");
+    let unbounded_err: Value = serde_json::from_str(unbounded_lines[0]).expect("err json");
+    assert_eq!(unbounded_err["id"], Value::Null);
+    assert_eq!(unbounded_err["error"]["code"], -32600);
+
+    let bin = env!("CARGO_BIN_EXE_desk-skills");
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn desk-skills");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut oversized_proc_line = vec![b'z'; MAX_STDIO_LINE_BYTES + 64];
+        oversized_proc_line.push(b'\n');
+        stdin
+            .write_all(&oversized_proc_line)
+            .expect("write oversized");
+        stdin
+            .write_all(br#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#)
+            .expect("write ping");
+        stdin.write_all(b"\n").expect("write nl");
+    }
+    let out = child.wait_with_output().expect("wait desk-skills");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proc_text = String::from_utf8(out.stdout).expect("proc utf8");
+    let proc_lines: Vec<&str> = proc_text.lines().collect();
+    assert_eq!(proc_lines.len(), 2, "proc_out={proc_text}");
+    let proc_err: Value = serde_json::from_str(proc_lines[0]).expect("proc err");
+    assert_eq!(proc_err["error"]["code"], -32600);
+    let proc_ok: Value = serde_json::from_str(proc_lines[1]).expect("proc ok");
+    assert_eq!(proc_ok["id"], 99);
+    assert_eq!(proc_ok["result"], json!({}));
 }
 
 #[cfg(feature = "sep2640-beta")]
