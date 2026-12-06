@@ -2089,6 +2089,12 @@ impl DeskDb {
         card_id: &str,
         triangulation: &Value,
     ) -> Result<Option<Value>, DbError> {
+        if !triangulation.is_object() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_triangulation_payload",
+                message: "triangulation payload must be a JSON object".to_string(),
+            });
+        }
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -4698,6 +4704,14 @@ mod tests {
         };
         let pid = mk("Pending", ev, now_millis() + 60_000);
         let tri = json!({ "mode": "auto", "independence": "cross_provider", "votes": [], "outcome": "split", "evidenceCheck": { "verified": [], "failed": [] } });
+        assert!(matches!(
+            db.merge_p4_room_owner_card_triangulation("r1", &pid, &json!("bad")),
+            Err(DbError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            db.merge_p4_room_owner_card_triangulation("r1", &pid, &json!([])),
+            Err(DbError::InvalidInput { .. })
+        ));
         let up = db
             .merge_p4_room_owner_card_triangulation("r1", &pid, &tri)
             .expect("m")
@@ -4732,10 +4746,26 @@ mod tests {
                 .expect("p")
                 .is_none()
         );
+        let did = mk("Dismissed", ev, now_millis() + 60_000);
+        let _ = db
+            .settle_p4_room_owner_card("r1", &did, "dismissed", "dismiss", None)
+            .expect("d");
+        assert!(
+            db.merge_p4_room_owner_card_triangulation("r1", &did, &tri)
+                .expect("dis")
+                .is_none()
+        );
         let eid = mk("Expired", "{}", now_millis() - 1_000);
         assert!(
             db.merge_p4_room_owner_card_triangulation("r1", &eid, &tri)
                 .expect("e")
+                .is_none()
+        );
+        let aid = mk("Archived", ev, now_millis() + 60_000);
+        let _ = db.archive_p4_room("r1", &json!({})).expect("archive");
+        assert!(
+            db.merge_p4_room_owner_card_triangulation("r1", &aid, &tri)
+                .expect("arch")
                 .is_none()
         );
         assert_eq!(cnt(), 1);

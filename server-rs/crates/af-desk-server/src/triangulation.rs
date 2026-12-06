@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -127,11 +128,24 @@ pub fn max_active_used_percent(
     windows: &[RateLimitWindowRecord],
     provider: SupportedProvider,
 ) -> Option<f64> {
-    windows
-        .iter()
-        .filter(|w| !w.stale && SupportedProvider::from_id(&w.provider).ok() == Some(provider))
-        .filter_map(|w| w.used_percent.filter(|v| v.is_finite()))
-        .reduce(f64::max)
+    let mut max: Option<f64> = None;
+    for w in windows {
+        let status = w.status.trim().to_ascii_lowercase();
+        let active = !w.stale && !matches!(status.as_str(), "stale" | "expired");
+        if !active || SupportedProvider::from_id(&w.provider).ok() != Some(provider) {
+            continue;
+        }
+        if let Some(v) = w.used_percent {
+            if v.is_infinite() && v.is_sign_positive() {
+                return Some(f64::INFINITY);
+            }
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            max = Some(max.map_or(v, |m| m.max(v)));
+        }
+    }
+    max
 }
 
 pub fn has_high_stakes_action(action_kinds: &[String]) -> bool {
@@ -177,23 +191,30 @@ pub fn plan_triangulation(input: &TriangulationPlanInput<'_>) -> TriangulationPl
     if !input.has_valid_proposer_recommendation {
         return P::Off("no_proposer_recommendation", false);
     }
-    if input.usable_providers.is_empty() {
+    let mut seen_providers = HashSet::new();
+    let unique: Vec<&SubscriptionCandidate> = input
+        .usable_providers
+        .iter()
+        .filter(|c| seen_providers.insert(c.provider))
+        .collect();
+    if unique.is_empty() {
         return P::Off("no_usable_subscription", false);
     }
-    if input.usable_providers.len() == 1 {
-        let c = input.usable_providers[0].clone();
+    let cross_checker = if unique.len() >= 2 {
+        input
+            .proposer_provider
+            .and_then(|proposer| unique.iter().copied().find(|c| c.provider != proposer))
+    } else {
+        None
+    };
+    let Some(checker) = cross_checker.cloned() else {
+        let c = unique[0].clone();
         return if input.requested_manual {
             run("manual", "same_provider", "paraphrase".into(), c)
         } else {
             P::Off("single_subscription_default_off", true)
         };
-    }
-    let checker = input
-        .usable_providers
-        .iter()
-        .find(|c| Some(c.provider) != input.proposer_provider)
-        .unwrap_or(&input.usable_providers[0])
-        .clone();
+    };
     let src = format!("provider:{}", checker.provider.id());
     if input.requested_manual {
         return run("manual", "cross_provider", src, checker);
@@ -202,7 +223,7 @@ pub fn plan_triangulation(input: &TriangulationPlanInput<'_>) -> TriangulationPl
         return P::ManualFallback("non_high_stakes_action");
     }
     match max_active_used_percent(input.rate_limit_windows, checker.provider) {
-        Some(pct) if pct < QUOTA_GUARD_THRESHOLD_PERCENT => {
+        Some(pct) if (0.0..QUOTA_GUARD_THRESHOLD_PERCENT).contains(&pct) => {
             run("auto", "cross_provider", src, checker)
         }
         Some(_) => P::ManualFallback("quota_guard_exceeded"),
@@ -241,9 +262,19 @@ pub fn sanitize_second_vote_input(
     card: &TriangulationCardInput,
     independence: &str,
 ) -> SanitizedSecondVoteInput {
-    let unv_iter = card.evidence.unverified.iter();
-    let unverified = unv_iter
-        .filter(|u| u.field.as_deref() != Some("recommendation"))
+    let is_rec_leak = |u: &UnverifiedItem| {
+        u.field
+            .as_deref()
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("recommendation"))
+            || u.code
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("option_mismatch"))
+    };
+    let unverified = card
+        .evidence
+        .unverified
+        .iter()
+        .filter(|u| !is_rec_leak(u))
         .cloned()
         .collect();
     let allowed_option_ids = card.options.iter().map(|o| o.option_id.clone()).collect();
@@ -260,7 +291,8 @@ pub fn format_evidence_ref(item: &EvidenceItem) -> Option<String> {
     match item.kind.trim() {
         "file_line" => {
             let (p, l) = (item.path.as_deref()?.trim(), item.line?);
-            (!p.is_empty() && l > 0).then(|| canonical_file_ref(p, l, item.line_end))
+            let ok_end = item.line_end.is_none_or(|e| e >= l);
+            (!p.is_empty() && l > 0 && ok_end).then(|| canonical_file_ref(p, l, item.line_end))
         }
         "command_output" => {
             let cmd = bounded_trimmed_text(item.command.as_deref()?, MAX_CMD_REF_CHARS);
@@ -398,10 +430,14 @@ fn check_single_file_line(
     line_end: Option<u32>,
     canonical_root: Option<&Path>,
 ) -> Result<(), &'static str> {
-    let (t, b) = (raw_path.trim(), raw_path.trim().as_bytes());
+    let t = raw_path.trim();
+    let b = t.as_bytes();
     let has_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
     if t.starts_with(['/', '~', '\\']) || t.split(['/', '\\']).any(|s| s == "..") || has_drive {
         return Err("path_escape");
+    }
+    if t.contains('\\') {
+        return Err("invalid_format");
     }
     let valid_path = validate_file_line_path(raw_path).ok_or("invalid_format")?;
     let bad_line = line == 0
@@ -410,23 +446,73 @@ fn check_single_file_line(
     if bad_line {
         return Err("invalid_format");
     }
-    if is_forbidden_relative_path(Path::new(&valid_path)) {
+    let mut segments: Vec<OsString> = Vec::new();
+    for comp in Path::new(&valid_path).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path_escape");
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err("invalid_format");
+    }
+    let norm_rel: PathBuf = segments.iter().collect();
+    if is_forbidden_relative_path(&norm_rel) {
         return Err("forbidden_path");
     }
     let root = canonical_root.ok_or("no_repo_root")?;
-    let target = fs::canonicalize(root.join(&valid_path)).map_err(|_| "not_found")?;
-    let rel = target.strip_prefix(root).map_err(|_| "path_escape")?;
-    if is_forbidden_relative_path(rel) {
-        return Err("forbidden_path");
+    let mut cur = root.to_path_buf();
+    let last_idx = segments.len() - 1;
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|_| "not_found")?;
+        if meta.file_type().is_symlink() {
+            return Err("path_escape");
+        }
+        if idx < last_idx {
+            if !meta.file_type().is_dir() {
+                return Err("not_found");
+            }
+        } else if !meta.file_type().is_file() {
+            return Err("not_found");
+        } else if meta.len() > MAX_EVIDENCE_CHECK_FILE_BYTES {
+            return Err("too_large");
+        }
     }
-    let meta = fs::metadata(&target).map_err(|_| "not_found")?;
-    if !meta.is_file() {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(&cur).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return "path_escape";
+        }
+        let _ = err;
+        "not_found"
+    })?;
+    let meta = file.metadata().map_err(|_| "not_found")?;
+    if meta.file_type().is_symlink() {
+        return Err("path_escape");
+    }
+    if !meta.file_type().is_file() {
         return Err("not_found");
     }
     if meta.len() > MAX_EVIDENCE_CHECK_FILE_BYTES {
         return Err("too_large");
     }
-    let file = File::open(&target).map_err(|_| "not_found")?;
     let mut reader = BufReader::new(file.take(MAX_EVIDENCE_CHECK_FILE_BYTES + 1));
     let (mut actual, mut total, mut buf) = (0usize, 0u64, Vec::new());
     loop {
@@ -452,7 +538,7 @@ fn check_single_file_line(
 
 fn canonical_file_ref(path: &str, line: u32, line_end: Option<u32>) -> String {
     match line_end {
-        Some(end) if end > line => format!("file:{path}:{line}-{end}"),
+        Some(end) if end != line => format!("file:{path}:{line}-{end}"),
         _ => format!("file:{path}:{line}"),
     }
 }
@@ -515,6 +601,22 @@ pub async fn run_triangulation(
         return None;
     };
     let rec = card.evidence.recommendation.as_ref()?;
+    let sanitized = sanitize_second_vote_input(card, independence);
+    let rec_opt_id = rec.option_id.trim();
+    let rec_reason = bounded_trimmed_text(
+        &redact_clean_text(&rec.reason),
+        MAX_RECOMMENDATION_REASON_CHARS,
+    );
+    if rec_opt_id.is_empty()
+        || !sanitized
+            .allowed_option_ids
+            .iter()
+            .any(|id| id == rec_opt_id)
+        || rec_reason.is_empty()
+        || rec.evidence.is_empty()
+    {
+        return None;
+    }
     let p_refs: Vec<String> = rec
         .evidence
         .iter()
@@ -522,11 +624,10 @@ pub async fn run_triangulation(
         .collect();
     let proposer_vote = TriangulationVote {
         source: "proposer".into(),
-        option_id: rec.option_id.clone(),
-        reason: rec.reason.clone(),
+        option_id: rec_opt_id.into(),
+        reason: rec_reason,
         evidence_refs: sanitize_vote_refs(&p_refs),
     };
-    let sanitized = sanitize_second_vote_input(card, independence);
     let (mut votes, mut extra_refs) = (vec![proposer_vote.clone()], Vec::new());
     let outcome = match runner.request_vote(checker, &sanitized).await {
         Ok(raw) => {
@@ -658,6 +759,8 @@ mod tests {
             "recommendation": rec_v,
             "unverified": [
                 { "text": "LEAK_PB", "optionId": "opt-1", "field": "recommendation", "origin": "host" },
+                { "text": "LEAK_CASE", "optionId": "opt-1", "field": " Recommendation ", "origin": "host" },
+                { "text": "LEAK_MISMATCH", "optionId": "opt-9", "origin": "host", "code": " OPTION_MISMATCH " },
                 { "text": "KEEP_C", "optionId": "opt-1", "field": "cons", "origin": "agent" }
             ]
         }))
@@ -716,7 +819,54 @@ mod tests {
         );
         for mcp in [false, true] {
             let t = build_second_vote_prompt(&cap, mcp);
-            assert!(!t.contains("LEAK_ANCHOR") && !t.contains("LEAK_PB") && t.contains("KEEP_C"));
+            assert!(
+                !t.contains("LEAK_ANCHOR")
+                    && !t.contains("LEAK_PB")
+                    && !t.contains("LEAK_CASE")
+                    && !t.contains("LEAK_MISMATCH")
+                    && t.contains("KEEP_C")
+            );
+        }
+
+        let mut padded_rec = sample_card(true);
+        padded_rec
+            .evidence
+            .recommendation
+            .as_mut()
+            .expect("rec")
+            .option_id = " opt-1 ".into();
+        let r_pad = Fake::ok("opt-1", "Matches", &[]);
+        let pad_out = run_triangulation(&padded_rec, &p, &r_pad)
+            .await
+            .expect("pad");
+        assert_eq!(
+            (
+                pad_out.outcome.as_str(),
+                pad_out.votes[0].option_id.as_str()
+            ),
+            ("agree", "opt-1")
+        );
+
+        for mutate in [
+            |c: &mut TriangulationCardInput| {
+                c.evidence.recommendation.as_mut().expect("r").option_id = "opt-99".into();
+            },
+            |c: &mut TriangulationCardInput| {
+                c.evidence.recommendation.as_mut().expect("r").reason = "   ".into();
+            },
+            |c: &mut TriangulationCardInput| {
+                c.evidence
+                    .recommendation
+                    .as_mut()
+                    .expect("r")
+                    .evidence
+                    .clear();
+            },
+        ] {
+            let mut bad_card = sample_card(true);
+            mutate(&mut bad_card);
+            let z = Fake::ok("opt-1", "unused", &[]);
+            assert!(run_triangulation(&bad_card, &p, &z).await.is_none() && z.calls() == 0);
         }
 
         let r2 = Fake::ok("opt-2", "Safer", &[]);
@@ -798,16 +948,73 @@ mod tests {
         let r89 = auto(&two, HI, &[cw(Some(89.0), false)]);
         assert!(matches!(r89, Plan::Run { mode: "auto", .. }));
         let (qg, qm) = ("quota_guard_exceeded", "quota_data_missing");
+        let mut expired = cw(Some(10.0), false);
+        expired.status = "expired".into();
         let q_cases = [
             (vec![cw(Some(90.0), false)], qg),
             (vec![cw(Some(40.0), false), cw(Some(95.0), false)], qg),
+            (
+                vec![cw(Some(20.0), false), cw(Some(f64::INFINITY), false)],
+                qg,
+            ),
             (vec![], qm),
             (vec![cw(Some(10.0), true)], qm),
+            (vec![expired], qm),
             (vec![cw(None, false)], qm),
+            (vec![cw(Some(20.0), false), cw(Some(-1.0), false)], qm),
+            (vec![cw(Some(20.0), false), cw(Some(f64::NAN), false)], qm),
+            (
+                vec![cw(Some(20.0), false), cw(Some(f64::NEG_INFINITY), false)],
+                qm,
+            ),
         ];
         for (w, reason) in q_cases {
             assert_eq!(auto(&two, HI, &w), Plan::ManualFallback(reason));
         }
+
+        let dup_claude = vec![
+            SubscriptionCandidate {
+                account_id: "c1".into(),
+                provider: Prov::Claude,
+                priority: 1,
+                created_at: "2026-01-01".into(),
+                default_model: None,
+            },
+            SubscriptionCandidate {
+                account_id: "c2".into(),
+                provider: Prov::Claude,
+                priority: 2,
+                created_at: "2026-01-02".into(),
+                default_model: None,
+            },
+        ];
+        assert_eq!(
+            auto(&dup_claude, HI, &[win("claude", Some(10.0), false)]),
+            Plan::Off("single_subscription_default_off", true)
+        );
+        assert!(matches!(
+            plan(&dup_claude, HI, &[], (true, false, true)),
+            Plan::Run { mode: "manual", independence: "same_provider", ref source, .. } if source == "paraphrase"
+        ));
+        let no_proposer = |manual| {
+            plan_triangulation(&TriangulationPlanInput {
+                class_b_off: false,
+                has_valid_proposer_recommendation: true,
+                option_action_kinds: &[HI.into()],
+                proposer_provider: None,
+                usable_providers: &two,
+                rate_limit_windows: &[cw(Some(10.0), false)],
+                requested_manual: manual,
+            })
+        };
+        assert_eq!(
+            no_proposer(false),
+            Plan::Off("single_subscription_default_off", true)
+        );
+        assert!(matches!(
+            no_proposer(true),
+            Plan::Run { mode: "manual", independence: "same_provider", ref source, .. } if source == "paraphrase"
+        ));
     }
 
     #[test]
@@ -882,17 +1089,37 @@ mod tests {
             fs::write(p, d).expect("w");
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&out, repo.join("src/esc.rs")).expect("symlink");
+        {
+            std::os::unix::fs::symlink(&out, repo.join("src/esc.rs")).expect("symlink");
+            std::os::unix::fs::symlink(repo.join("src/ok.rs"), repo.join("src/in_repo_link.rs"))
+                .expect("in-repo symlink");
+            std::os::unix::fs::symlink(
+                base.join("does_not_exist.txt"),
+                repo.join("src/dangling.rs"),
+            )
+            .expect("dangling symlink");
+        }
 
+        assert!(format_evidence_ref(&fl("src/ok.rs", 3, Some(1))).is_none());
         let bad_cases = [
             ("src/ok.rs", 99, "line_out_of_range"),
             ("src/big.rs", 1, "too_large"),
             ("../out.txt", 1, "path_escape"),
+            (r"..\out.txt", 1, "path_escape"),
+            (r"src\ok.rs", 1, "invalid_format"),
             ("src/esc.rs", 1, "path_escape"),
+            ("src/in_repo_link.rs", 1, "path_escape"),
+            ("src/dangling.rs", 1, "path_escape"),
             (".git/config", 1, "forbidden_path"),
+            ("./.git/config", 1, "forbidden_path"),
             (".env", 1, "forbidden_path"),
         ];
-        let mut items = vec![fl("src/ok.rs", 1, Some(3))];
+        let mut items = vec![
+            fl("src/ok.rs", 1, Some(3)),
+            fl("./src/ok.rs", 2, None),
+            fl("src/ok.rs", 3, None),
+            fl("src/ok.rs", 3, Some(1)),
+        ];
         items.extend(bad_cases.iter().map(|&(p, l, _)| fl(p, l, None)));
         items.push(EvidenceItem {
             kind: "command_output".into(),
@@ -901,7 +1128,18 @@ mod tests {
             ..Default::default()
         });
         let chk = run_evidence_check(&items, &[], Some(&repo));
-        assert_eq!(chk.verified, vec!["file:src/ok.rs:1-3"]);
+        assert_eq!(
+            chk.verified,
+            vec![
+                "file:src/ok.rs:1-3",
+                "file:./src/ok.rs:2",
+                "file:src/ok.rs:3"
+            ]
+        );
+        assert!(
+            chk.failed
+                .contains(&"file:src/ok.rs:3-1 (invalid_format)".to_string())
+        );
         for (p, l, code) in bad_cases {
             let exp = format!("file:{p}:{l} ({code})");
             assert!(chk.failed.contains(&exp), "missing {exp}");

@@ -274,10 +274,23 @@ impl CardTriangulation {
             return Vec::new();
         }
         let (a, b) = (&self.votes[0].evidence_refs, &self.votes[1].evidence_refs);
-        let la: HashSet<&str> = a.iter().map(String::as_str).collect();
-        let lb: HashSet<&str> = b.iter().map(String::as_str).collect();
+        let la: HashSet<&str> = a
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let lb: HashSet<&str> = b
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         let mut diff = Vec::new();
-        for k in a.iter().chain(b).map(String::as_str) {
+        for k in a
+            .iter()
+            .chain(b)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             if (la.contains(k) ^ lb.contains(k)) && !diff.contains(&k) {
                 diff.push(k);
             }
@@ -2369,8 +2382,8 @@ mod tests {
         let sp: CardTriangulation = serde_json::from_value(json!({
             "mode": "auto", "independence": "cross_provider", "outcome": "split", "future": 1,
             "votes": [
-                { "source": "proposer", "optionId": "opt-1", "reason": "A", "evidenceRefs": ["file:a.rs:1", "file:b.rs:2"] },
-                { "source": "provider:codex", "optionId": "opt-2", "reason": "B", "evidenceRefs": ["file:a.rs:1", "file:c.rs:9"] }
+                { "source": "proposer", "optionId": "opt-1", "reason": "A", "evidenceRefs": [" file:a.rs:1 ", " ", " file:b.rs:2 "] },
+                { "source": "provider:codex", "optionId": "opt-2", "reason": "B", "evidenceRefs": ["file:a.rs:1", "", "file:c.rs:9 "] }
             ],
             "evidenceCheck": { "verified": ["file:a.rs:1"], "failed": [] }
         }))

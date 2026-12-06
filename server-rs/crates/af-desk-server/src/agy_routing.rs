@@ -493,8 +493,13 @@ fn web_fetch_readonly_tool_definition() -> Value {
 
 fn submit_triangulation_vote_tool_definition(option_ids: &[String]) -> Value {
     let mut opt_schema = json!({ "type": "string", "minLength": 1, "description": "Exact optionId from card options." });
-    if !option_ids.is_empty() {
-        opt_schema["enum"] = json!(option_ids);
+    let mut seen_ids = HashSet::new();
+    let unique_ids: Vec<&String> = option_ids
+        .iter()
+        .filter(|id| seen_ids.insert(id.as_str()))
+        .collect();
+    if !unique_ids.is_empty() {
+        opt_schema["enum"] = json!(unique_ids);
     }
     json!({
         "name": SUBMIT_TRIANGULATION_VOTE_TOOL,
@@ -2521,11 +2526,19 @@ mod tests {
         assert!(desc.contains(DECISION_EVIDENCE_GUIDANCE));
         walk_schema(&def["inputSchema"], "inputSchema");
 
-        let tri_def = submit_triangulation_vote_tool_definition(&["opt-1".into(), "opt-2".into()]);
+        let tri_def = submit_triangulation_vote_tool_definition(&[
+            "opt-1".into(),
+            "opt-2".into(),
+            "opt-1".into(),
+        ]);
         assert_eq!(tri_def["name"], SUBMIT_TRIANGULATION_VOTE_TOOL);
         let tri_desc = tri_def["description"].as_str().expect("tri description");
         assert!(!tri_desc.contains("확신") && !tri_desc.contains("정답"));
         walk_schema(&tri_def["inputSchema"], "triangulation.inputSchema");
+        assert_eq!(
+            tri_def["inputSchema"]["properties"]["optionId"]["enum"],
+            json!(["opt-1", "opt-2"])
+        );
         assert_eq!(
             tri_def["inputSchema"]["required"],
             json!(["optionId", "reason", "evidenceRefs"])
