@@ -5,6 +5,7 @@ members = [
     "crates/af-arch-lint",
     "crates/af-review-gate",
     "crates/af-factory-core",
+    "crates/af-factory-eval",
     "crates/af-protocol",
     "crates/af-redact",
     "crates/af-shadow-verifier",

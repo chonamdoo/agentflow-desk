@@ -3862,17 +3862,24 @@ pub(crate) fn resolve_turn_cost_usd(
     resolve_turn_cost_details(input, overrides).0
 }
 
-pub(crate) fn sum_project_effective_cost_since(
+pub(crate) struct ProjectEffectiveCostBreakdown {
+    pub(crate) total_usd: f64,
+    pub(crate) by_work_key: BTreeMap<String, f64>,
+    pub(crate) by_af_run: BTreeMap<String, f64>,
+}
+
+pub(crate) fn sum_project_effective_cost_since_breakdown(
     conn: &Connection,
     data_dir: Option<&Path>,
     project_id: &str,
     since_iso: &str,
-) -> Result<f64, DbError> {
+) -> Result<ProjectEffectiveCostBreakdown, DbError> {
     let overrides = load_price_overrides(data_dir);
     let mut stmt = conn.prepare(
-        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
-         FROM usage_ledger
-         WHERE project_id = ?1 AND ts >= ?2",
+        "SELECT u.provider, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.cache_write_5m_tokens, u.cache_write_1h_tokens, s.work_key, s.af_run
+         FROM usage_ledger u
+         LEFT JOIN sessions s ON s.id = u.session_id
+         WHERE u.project_id = ?1 AND u.ts >= ?2",
     )?;
     let rows = stmt.query_map(params![project_id, since_iso], |r| {
         Ok((
@@ -3886,13 +3893,18 @@ pub(crate) fn sum_project_effective_cost_since(
             r.get::<_, Option<f64>>(7)?,
             r.get::<_, i64>(8)?,
             r.get::<_, i64>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
         ))
     })?;
     let mut total = 0.0f64;
+    let mut by_work_key: BTreeMap<String, f64> = BTreeMap::new();
+    let mut by_af_run: BTreeMap<String, f64> = BTreeMap::new();
     for row in rows {
-        let (provider, model, inp, outp, cr, cw, reas, reported, cw5m, cw1h) = row?;
+        let (provider, model, inp, outp, cr, cw, reas, reported, cw5m, cw1h, work_key, af_run) =
+            row?;
         let inp = uncached_ledger_input(&provider, inp, cw);
-        total += resolve_turn_cost_usd(
+        let turn_cost = resolve_turn_cost_usd(
             &TurnCostInput {
                 provider: &provider,
                 model: &model,
@@ -3907,8 +3919,19 @@ pub(crate) fn sum_project_effective_cost_since(
             },
             &overrides,
         );
+        total += turn_cost;
+        if let Some(wk) = work_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *by_work_key.entry(wk.to_string()).or_insert(0.0) += turn_cost;
+        }
+        if let Some(run_id) = af_run.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *by_af_run.entry(run_id.to_string()).or_insert(0.0) += turn_cost;
+        }
     }
-    Ok((total * 1e9).round() / 1e9)
+    Ok(ProjectEffectiveCostBreakdown {
+        total_usd: (total * 1e9).round() / 1e9,
+        by_work_key,
+        by_af_run,
+    })
 }
 
 fn bundled_prices_json() -> Vec<Value> {

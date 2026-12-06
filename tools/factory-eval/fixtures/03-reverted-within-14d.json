@@ -1,0 +1,96 @@
+{
+  "name": "reverted-within-14d",
+  "events": [
+    {
+      "item_id": "fx-03-item-1",
+      "seq": 1,
+      "event": {
+        "type": "issue_seen",
+        "trusted": true,
+        "work_type": "refactor",
+        "request_id": "fx-req-03"
+      },
+      "at": 1700020000
+    },
+    {
+      "item_id": "fx-03-item-1",
+      "seq": 2,
+      "event": {
+        "type": "start_initiated"
+      },
+      "at": 1700020010
+    },
+    {
+      "item_id": "fx-03-item-1",
+      "seq": 3,
+      "event": {
+        "type": "resume"
+      },
+      "at": 1700020050
+    },
+    {
+      "item_id": "fx-03-item-1",
+      "seq": 4,
+      "event": {
+        "type": "gates_evaluated",
+        "report": {
+          "passed": true,
+          "head_sha": "3333333333333333333333333333333333333333",
+          "reviewable_lines": 210,
+          "reviewable_files": 6,
+          "protected_paths": [],
+          "diff_integrity": "complete",
+          "failure_reason": null,
+          "comment_policy_violations": 0,
+          "comment_policy_summary": []
+        },
+        "at": 1700020300
+      },
+      "at": 1700020300
+    },
+    {
+      "item_id": "fx-03-item-1",
+      "seq": 5,
+      "event": {
+        "type": "ci_observed",
+        "status": "green"
+      },
+      "at": 1700020500
+    },
+    {
+      "item_id": "fx-03-item-1",
+      "seq": 6,
+      "event": {
+        "type": "merged_observed",
+        "sha": "cccc3333dddd4444eeee5555ffff666600001111",
+        "watch_main_ci": false,
+        "at": 1700020700
+      },
+      "at": 1700020700
+    }
+  ],
+  "merged": [
+    {
+      "item_id": "fx-03-item-1",
+      "merge_sha": "cccc3333dddd4444eeee5555ffff666600001111",
+      "merged_at": 1700020700
+    }
+  ],
+  "reverts": [
+    {
+      "reverted_sha": "cccc3333dddd4444",
+      "reverted_at": 1700107100
+    }
+  ],
+  "costs": [
+    {
+      "item_id": "fx-03-item-1",
+      "cost_usd": 3.10
+    }
+  ],
+  "resolved_inbox_items": 0,
+  "hidden_tests": {
+    "passed": 1,
+    "total": 3
+  }
+}

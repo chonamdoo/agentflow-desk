@@ -1,0 +1,83 @@
+{
+  "name": "clean-first-try",
+  "events": [
+    {
+      "item_id": "fx-01-item-1",
+      "seq": 1,
+      "event": {
+        "type": "issue_seen",
+        "trusted": true,
+        "work_type": "bug",
+        "request_id": "fx-req-01"
+      },
+      "at": 1700000000
+    },
+    {
+      "item_id": "fx-01-item-1",
+      "seq": 2,
+      "event": {
+        "type": "start_initiated"
+      },
+      "at": 1700000010
+    },
+    {
+      "item_id": "fx-01-item-1",
+      "seq": 3,
+      "event": {
+        "type": "gates_evaluated",
+        "report": {
+          "passed": true,
+          "head_sha": "1111111111111111111111111111111111111111",
+          "reviewable_lines": 120,
+          "reviewable_files": 4,
+          "protected_paths": [],
+          "diff_integrity": "complete",
+          "failure_reason": null,
+          "comment_policy_violations": 0,
+          "comment_policy_summary": []
+        },
+        "at": 1700000200
+      },
+      "at": 1700000200
+    },
+    {
+      "item_id": "fx-01-item-1",
+      "seq": 4,
+      "event": {
+        "type": "ci_observed",
+        "status": "green"
+      },
+      "at": 1700000300
+    },
+    {
+      "item_id": "fx-01-item-1",
+      "seq": 5,
+      "event": {
+        "type": "merged_observed",
+        "sha": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+        "watch_main_ci": false,
+        "at": 1700000500
+      },
+      "at": 1700000500
+    }
+  ],
+  "merged": [
+    {
+      "item_id": "fx-01-item-1",
+      "merge_sha": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+      "merged_at": 1700000500
+    }
+  ],
+  "reverts": [],
+  "costs": [
+    {
+      "item_id": "fx-01-item-1",
+      "cost_usd": 1.25
+    }
+  ],
+  "resolved_inbox_items": 0,
+  "hidden_tests": {
+    "passed": 4,
+    "total": 4
+  }
+}
