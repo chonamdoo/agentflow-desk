@@ -17,15 +17,13 @@
     "lint:renderer": "node scripts/lint-renderer-memory.mjs",
     "lint:single-core": "node scripts/lint-single-core.mjs",
     "lint:bot-walls": "node scripts/lint-bot-walls.mjs",
-    "bench:bots-memory": "node scripts/bench-bots-memory-scenarios.mjs",
     "format": "biome check --write .",
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "pnpm build && pnpm --filter @codeden/web e2e",
     "desktop:dev": "sh ../experiments/desk-gpui/scripts/launch-real-desk.sh",
     "desktop:build": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
-    "desktop:dist": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
-    "changelog:preview": "node scripts/release/bump-version.mjs patch --dry-run"
+    "desktop:dist": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",

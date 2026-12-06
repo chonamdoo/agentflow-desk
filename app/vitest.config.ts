@@ -31,10 +31,6 @@ for (const name of [
   delete process.env[name];
 }
 
-/**
- * The other runner, server and release-script suites still start git and child processes
- * (clones, fake CLIs), which take seconds on a busy machine: more room than Vitest's 5 s default.
- */
 const SPAWNS_PROCESSES = { testTimeout: 40_000, hookTimeout: 60_000 };
 
 /** The fast suites: `pnpm test`, CI and the release run these. */
