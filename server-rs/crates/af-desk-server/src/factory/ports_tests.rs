@@ -11,7 +11,7 @@ use af_factory_core::{
 use serde_json::{Value, json};
 
 use crate::factory::af_port::{
-    AfInvokerPort, COST_UNCONFIRMED_REASON, classify_abort_result, classify_start_result,
+    AfInvokerPort, COST_USD_MISSING_REASON, classify_abort_result, classify_start_result,
     format_untrusted_issue_task, parse_board_snapshot, parse_cost_snapshot, parse_publish_outcome,
     parse_run_done_summary,
 };
@@ -1236,13 +1236,8 @@ esac
         .cost_since(&project, 1_764_892_800)
         .await
         .expect("cost_since");
-    assert_eq!(
-        cost.total,
-        CostAmount::Unknown {
-            reason: COST_UNCONFIRMED_REASON.to_string(),
-        }
-    );
-    assert_eq!(cost.known_total_usd(), None);
+    assert_eq!(cost.total, CostAmount::Known { usd: 1.75 });
+    assert_eq!(cost.known_total_usd(), Some(1.75));
 
     let argv_text = fs::read_to_string(&argv_log).expect("read argv log");
     assert!(argv_text.contains("[host][id]"));
@@ -1252,7 +1247,7 @@ esac
     assert!(argv_text.contains("[--provider][claude]"));
     assert!(argv_text.contains("[--composition][default]"));
     assert!(argv_text.contains("[abort][--run][run-already-done][--cause][hold]"));
-    assert!(argv_text.contains("[cost][--since][2025-12-05T00:00:00Z]"));
+    assert!(argv_text.contains("[cost][--since][2025-12-05T00:00:00Z][--by][run]"));
     let human_text = fs::read_to_string(&human_log).expect("read human log");
     let human_lines: Vec<&str> = human_text.lines().collect();
     assert!(human_lines.len() >= 12);
@@ -1623,9 +1618,55 @@ fn parsers_fail_closed_on_missing_or_guessed_fields() {
     assert_eq!(
         valid_cost.total,
         CostAmount::Unknown {
-            reason: COST_UNCONFIRMED_REASON.to_string(),
+            reason: COST_USD_MISSING_REASON.to_string(),
         }
     );
+    let zero_neg_cost = parse_cost_snapshot(
+        r#"{"format":"af-cost/1","currency":"USD","by":"run","summary":{"calls":0,"usd":-0.0,"known_usd":-0.0,"usd_missing":0},"calls":[],"groups":[]}"#,
+        100,
+    )
+    .expect("real af cost zero payload with -0.0 parses as Known(0.0)");
+    assert_eq!(zero_neg_cost.total, CostAmount::Known { usd: 0.0 });
+    assert_eq!(zero_neg_cost.known_total_usd(), Some(0.0));
+    let by_run_cost = parse_cost_snapshot(
+        r#"{"format":"af-cost/1","currency":"USD","by":"run","summary":{"calls":3,"usd":4.25,"known_usd":4.25,"usd_missing":0},"calls":[],"groups":[{"key":"run-a","usd":1.5,"known_usd":1.5,"usd_missing":0},{"key":"run-b","usd":2.75,"known_usd":2.75,"usd_missing":0}]}"#,
+        100,
+    )
+    .expect("by-run groups parse");
+    assert_eq!(by_run_cost.known_total_usd(), Some(4.25));
+    assert_eq!(by_run_cost.by_run_usd.get("run-a").copied(), Some(1.5));
+    assert_eq!(by_run_cost.by_run_usd.get("run-b").copied(), Some(2.75));
+    let partial_run_cost = parse_cost_snapshot(
+        r#"{"format":"af-cost/1","currency":"USD","by":"run","summary":{"calls":2,"usd":null,"known_usd":1.5,"usd_missing":1},"calls":[],"groups":[{"key":"run-a","usd":1.5,"known_usd":1.5,"usd_missing":0},{"key":"run-b","usd":null,"known_usd":0.0,"usd_missing":1}]}"#,
+        100,
+    )
+    .expect("partial by-run keeps known run and unknown total");
+    assert_eq!(
+        partial_run_cost.total,
+        CostAmount::Unknown {
+            reason: COST_USD_MISSING_REASON.to_string(),
+        }
+    );
+    assert_eq!(partial_run_cost.by_run_usd.get("run-a").copied(), Some(1.5));
+    assert!(!partial_run_cost.by_run_usd.contains_key("run-b"));
+    assert!(matches!(
+        parse_cost_snapshot(r#"{"format":"af-cost/1","summary":{"calls":1}}"#, 0),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","summary":{"calls":1,"usd":1.0,"usd_missing":1}}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(
+            r#"{"format":"af-cost/1","currency":"EUR","summary":{"usd":1.0}}"#,
+            0
+        ),
+        Err(PortError::ParseError(_))
+    ));
     assert!(matches!(
         parse_cost_snapshot(r#"{"totals":{"usd":1.25}}"#, 0),
         Err(PortError::ParseError(_))

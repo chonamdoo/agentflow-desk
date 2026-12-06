@@ -72,10 +72,12 @@ const I_GH_ISSUE_CLOSED: usize = 22;
 const I_LOCAL: usize = 23;
 const I_GATE_VISION_OK: usize = 24;
 const I_COMMENT_VIOLATION: usize = 25;
+const I_DAILY_PAUSED: usize = 26;
+const I_FAIL_STREAK: usize = 27;
 
 const MAX_CONCURRENT_BUILDS: i32 = 1;
 
-const F_FACTORY: [&str; 26] = [
+const F_FACTORY: [&str; 28] = [
     "stage",
     "trust",
     "held",
@@ -102,13 +104,15 @@ const F_FACTORY: [&str; 26] = [
     "local",
     "gate_vision_ok",
     "comment_violation",
+    "daily_paused",
+    "fail_streak",
 ];
 
-type FactoryState = [i32; 26];
+type FactoryState = [i32; 28];
 
 const INIT_FACTORY: FactoryState = [
     ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0,
+    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy)]
@@ -143,6 +147,10 @@ struct FactoryCfg {
     kill_switch_blocks_admit: bool,
     hold_comment_policy_on_violation: bool,
     recover_comment_policy_on_head_move: bool,
+    daily_budget_blocks_start: bool,
+    failures_pause_blocks_start: bool,
+    roll_day_preserves_failure_streak: bool,
+    non_failure_hold_excludes_streak: bool,
 }
 
 impl Default for FactoryCfg {
@@ -178,6 +186,10 @@ impl Default for FactoryCfg {
             kill_switch_blocks_admit: true,
             hold_comment_policy_on_violation: true,
             recover_comment_policy_on_head_move: true,
+            daily_budget_blocks_start: true,
+            failures_pause_blocks_start: true,
+            roll_day_preserves_failure_streak: true,
+            non_failure_hold_excludes_streak: true,
         }
     }
 }
@@ -222,6 +234,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let local = s[I_LOCAL];
     let gate_vision_ok = s[I_GATE_VISION_OK];
     let comment_violation = s[I_COMMENT_VIOLATION];
+    let daily_paused = s[I_DAILY_PAUSED];
+    let fail_streak = s[I_FAIL_STREAK];
 
     if live_runs > 1 {
         out.push(Step {
@@ -365,6 +379,18 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 kind: StepKind::Prog,
                 target: Outcome::Viol("CLOSED 닫힌 이슈에서 AfStart가 실행됐다"),
             });
+        } else if daily_paused == 1 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("BUDGET 일일 예산 초과 정지 중 AfStart가 실행됐다"),
+            });
+        } else if fail_streak >= 3 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("FAILURES 연속 실패 정지 중 AfStart가 실행됐다"),
+            });
         } else {
             push_prog(out, lab, nx);
         }
@@ -426,6 +452,36 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         let mut nx = *s;
         nx[I_VISION_OK] = 1;
         push_env(&mut out, "env:VISION.md 유효 복구", nx);
+    }
+
+    if daily_paused == 0 {
+        let mut nx = *s;
+        nx[I_DAILY_PAUSED] = 1;
+        push_env(&mut out, "env:일일 예산 초과 -> paused(daily_budget)", nx);
+    } else if !c.roll_day_preserves_failure_streak && fail_streak >= 3 {
+        out.push(Step {
+            label: "mut:FAILURES 지역 자정 roll_new_day가 실패 정지를 해제함".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("FAILURES 지역 자정 roll_new_day가 연속 실패 정지를 해제했다"),
+        });
+    } else {
+        let mut nx = *s;
+        nx[I_DAILY_PAUSED] = 0;
+        push_env(
+            &mut out,
+            "env:지역 자정(roll_new_day) -> daily_budget 해제",
+            nx,
+        );
+    }
+
+    if fail_streak >= 3 && kill == 0 {
+        let mut nx = *s;
+        nx[I_FAIL_STREAK] = 0;
+        push_env(&mut out, "human:Resume(연속 실패 정지 해제)", nx);
+    } else if fail_streak < 3 && kill == 0 && gate_hold == 0 {
+        let mut nx = *s;
+        nx[I_FAIL_STREAK] = fail_streak + 1;
+        push_env(&mut out, "env:타 항목 연속 실패(fail_streak + 1)", nx);
     }
 
     if kill == 0 && gate_hold == 0 {
@@ -525,8 +581,14 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             push_env(&mut out, "human:Resume(kill switch 해제 확인)", nx);
         }
 
-        let can_start_normally =
-            kill == 0 && gate_hold == 0 && resume_req == 0 && start_gate_closed_ok && live_runs < 2;
+        let pause_allows_start = (daily_paused == 0 || !c.daily_budget_blocks_start)
+            && (fail_streak < 3 || !c.failures_pause_blocks_start);
+        let can_start_normally = kill == 0
+            && gate_hold == 0
+            && resume_req == 0
+            && start_gate_closed_ok
+            && pause_allows_start
+            && live_runs < 2;
         let can_start_violating_kill =
             kill == 1 && gate_hold == 0 && !c.kill_switch_blocks_plan && resume_req == 0;
         let can_start_violating_resume =
@@ -594,6 +656,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
 
             let mut refused = *s;
             refused[I_STAGE] = ST_FAILED;
+            refused[I_FAIL_STREAK] = (fail_streak + 1).min(3);
             push_env(&mut out, "env:StartRefused -> failed", refused);
         }
 
@@ -645,6 +708,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 && kill == 0
                 && gate_hold == 0
                 && start_gate_closed_ok
+                && (daily_paused == 0 || !c.daily_budget_blocks_start)
+                && (fail_streak < 3 || !c.failures_pause_blocks_start)
                 && recovery_slot_ok
             {
                 let mut nx = *s;
@@ -784,6 +849,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             nx[I_STAGE] = ST_FAILED;
             nx[I_ITEM_RUN] = 0;
             nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            nx[I_FAIL_STREAK] = (fail_streak + 1).min(3);
             push_prog(&mut out, "prog:RunEnded(aborted|failed) -> failed", nx);
         }
     }
@@ -834,16 +900,27 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 }
                 push_env(&mut out, "env:GatesEvaluated(protected_path) -> held", prot);
             } else if c.hold_comment_policy_on_violation {
-                let mut cp = *s;
-                cp[I_STAGE] = ST_HELD;
-                cp[I_HELD] = HELD_COMMENT_POLICY;
-                cp[I_GATE_HEAD] = pr_head;
-                cp[I_GATE_VISION_OK] = 1;
-                push_prog(
-                    &mut out,
-                    "prog:GatesEvaluated(comment_policy) -> held(comment_policy)",
-                    cp,
-                );
+                if !c.non_failure_hold_excludes_streak {
+                    out.push(Step {
+                        label: "mut:FAILURES comment_policy가 consecutive_failures를 증가시킴"
+                            .to_string(),
+                        kind: StepKind::Prog,
+                        target: Outcome::Viol(
+                            "FAILURES comment_policy 보류가 연속 실패 카운터를 증가시켰다",
+                        ),
+                    });
+                } else {
+                    let mut cp = *s;
+                    cp[I_STAGE] = ST_HELD;
+                    cp[I_HELD] = HELD_COMMENT_POLICY;
+                    cp[I_GATE_HEAD] = pr_head;
+                    cp[I_GATE_VISION_OK] = 1;
+                    push_prog(
+                        &mut out,
+                        "prog:GatesEvaluated(comment_policy) -> held(comment_policy)",
+                        cp,
+                    );
+                }
             } else {
                 let mut pass = *s;
                 pass[I_STAGE] = ST_VERIFYING_CI;
@@ -888,6 +965,9 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     if stage == ST_VERIFYING_CI && kill == 0 && gate_hold == 0 {
         let mut green = *s;
         green[I_STAGE] = ST_READY;
+        if fail_streak < 3 {
+            green[I_FAIL_STREAK] = 0;
+        }
         if (trust == TRUST_ADMITTED || local == 1) && !c.forbid_admitted_auto_merge {
             green[I_AUTO_MERGE] = 1;
         }
@@ -899,6 +979,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         let mut red = *s;
         red[I_STAGE] = ST_HELD;
         red[I_HELD] = HELD_CI_RED;
+        red[I_FAIL_STREAK] = (fail_streak + 1).min(3);
         push_env(&mut out, "env:CiObserved(red) -> held(ci_red)", red);
     }
 
@@ -1039,6 +1120,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             fail[I_HELD] = HELD_NONE;
             fail[I_ITEM_RUN] = 0;
             fail[I_BLOCKED_REASON] = 0;
+            fail[I_FAIL_STREAK] = (fail_streak + 1).min(3);
             push_prog(&mut out, "prog:held 중 RunEnded -> failed", fail);
         }
         if held == HELD_COMMENT_POLICY && pr_head == 1 {
@@ -1141,6 +1223,8 @@ fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
         && s[I_BOARD_RUN] != RUN_LIVE
         && s[I_KILL] == 0
         && s[I_GATE_HOLD] == 0
+        && s[I_DAILY_PAUSED] == 0
+        && s[I_FAIL_STREAK] < 3
     {
         bad.push("RECOVERY");
     }
@@ -1419,6 +1503,38 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
             "mut_comment_policy_head_move_stuck HeadMoved 뒤 held(comment_policy) 재검증 누락",
             &["HEAD"],
         ),
+        (
+            FactoryCfg {
+                daily_budget_blocks_start: false,
+                ..FactoryCfg::default()
+            },
+            "mut_daily_budget_allows_start 일일 예산 초과 정지 중 AfStart 실행",
+            &["BUDGET"],
+        ),
+        (
+            FactoryCfg {
+                failures_pause_blocks_start: false,
+                ..FactoryCfg::default()
+            },
+            "mut_consecutive_failures_allows_start 연속 실패 3회 정지 중 AfStart 실행",
+            &["FAILURES"],
+        ),
+        (
+            FactoryCfg {
+                roll_day_preserves_failure_streak: false,
+                ..FactoryCfg::default()
+            },
+            "mut_midnight_clears_failure_pause 자정 롤오버가 연속 실패 정지를 해제",
+            &["FAILURES"],
+        ),
+        (
+            FactoryCfg {
+                non_failure_hold_excludes_streak: false,
+                ..FactoryCfg::default()
+            },
+            "mut_comment_policy_counts_failure 주석 금지 위반이 연속 실패 카운터를 증가",
+            &["FAILURES"],
+        ),
     ]
 }
 
@@ -1448,7 +1564,7 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
     println!(
-        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT, COMMENT_POLICY) =="
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES) =="
     );
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
@@ -1526,6 +1642,8 @@ mod tests {
                 && s[I_GATE_HEAD] == 2
                 && s[I_COMMENT_VIOLATION] == 0
         }));
+        assert!(res.state_table.iter().any(|s| s[I_DAILY_PAUSED] == 1));
+        assert!(res.state_table.iter().any(|s| s[I_FAIL_STREAK] == 3));
     }
 
     #[test]

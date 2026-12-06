@@ -8,7 +8,7 @@ use af_factory_core::{
     AbortCause, BoardRunCheck, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef,
     LocalDay, PrObs, PrRef, RunDesired, Timestamp, WaitingKind,
 };
-use chrono::{Local, Utc};
+use chrono::{Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -696,6 +696,14 @@ pub trait AfPort: Send + Sync {
 pub trait FactoryClock: Send + Sync {
     fn now(&self) -> Timestamp;
     fn local_day(&self) -> LocalDay;
+    fn local_day_start(&self) -> Timestamp {
+        let day = self.local_day();
+        NaiveDate::parse_from_str(day.as_str(), "%Y-%m-%d")
+            .ok()
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .map(|naive| naive.and_utc().timestamp())
+            .unwrap_or_else(|| self.now())
+    }
 }
 
 pub trait InboxPort: Send + Sync {
@@ -725,6 +733,16 @@ impl FactoryClock for SystemClock {
     fn local_day(&self) -> LocalDay {
         LocalDay::new(Local::now().format("%Y-%m-%d").to_string())
     }
+
+    fn local_day_start(&self) -> Timestamp {
+        let local_now = Local::now();
+        local_now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+            .map(|dt| dt.timestamp())
+            .unwrap_or_else(|| local_now.timestamp())
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -733,7 +751,7 @@ mod fakes {
     use std::sync::Mutex;
 
     use af_factory_core::{AbortCause, CiSnapshot, InboxKind, LocalDay, Timestamp};
-    use chrono::{DateTime, FixedOffset, Utc};
+    use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 
     use super::{
         AbortOutcome, AfPort, BoardSnapshot, CostSnapshot, DoneSha, FactoryClock, GithubPort,
@@ -817,6 +835,29 @@ mod fakes {
                 .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
                 .with_timezone(&offset);
             LocalDay::new(dt.format("%Y-%m-%d").to_string())
+        }
+
+        fn local_day_start(&self) -> Timestamp {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let offset = FixedOffset::east_opt(guard.utc_offset_seconds)
+                .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset is valid"));
+            let date = guard
+                .explicit_day
+                .as_ref()
+                .and_then(|day| NaiveDate::parse_from_str(day.as_str(), "%Y-%m-%d").ok())
+                .unwrap_or_else(|| {
+                    DateTime::<Utc>::from_timestamp(guard.now, 0)
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+                        .with_timezone(&offset)
+                        .date_naive()
+                });
+            date.and_hms_opt(0, 0, 0)
+                .and_then(|naive| offset.from_local_datetime(&naive).earliest())
+                .map(|dt| dt.timestamp())
+                .unwrap_or(guard.now)
         }
     }
 
