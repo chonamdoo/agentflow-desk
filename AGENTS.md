@@ -1,6 +1,6 @@
 # 이 저장소에서 일하는 에이전트를 위한 지침
 
-1. **개발 착수 시 가장 먼저 확인한다.** `design/SPEC/IMPLEMENTER-GUIDE.md` → `design/SPEC/CONTRACTS.md` → 맡은 단계의 `design/SPEC/M<n>.md` → `docs/adr/0001-coding-and-design-principles.md`(10항목·8원칙·주석 금지·레이아웃 실측·`write-for-work`) → `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`(삭제 가능한 하네스 Class A/B 경계) → `docs/adr/0008-design-system-ssot-and-shared-components.md`(SSOT 토큰·외부 경쟁 제품명 0건) → `docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`(대규모 코드베이스 스코핑·CLI 위임·주기적 Unship) → `REVIEW.md`(최대 3라운드). 배경이 필요할 때만 `design/DESIGN.md`를 본다. 커밋 전에는 반드시 변경분만 `sh tools/lint-diff.sh --staged`로 0 위반을 확인한다.
+1. **개발 착수 시 가장 먼저 확인한다.** `design/SPEC/IMPLEMENTER-GUIDE.md` → `design/SPEC/CONTRACTS.md` → 맡은 단계의 `design/SPEC/M<n>.md` → `docs/adr/0001-coding-and-design-principles.md`(10항목·8원칙·주석 금지·레이아웃 실측·`write-for-work`) → `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`(삭제 가능한 하네스 Class A/B 경계) → `docs/adr/0008-design-system-ssot-and-shared-components.md`(SSOT 토큰·외부 경쟁 제품명 0건) → `docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`(대규모 코드베이스 스코핑·CLI 위임·주기적 Unship) → `docs/adr/0029-end-to-end-wiring-gates.md`(UI–서버 배선·계약·설정 효과·릴리스 관문 G1–G5) → `REVIEW.md`(최대 3라운드). 배경이 필요할 때만 `design/DESIGN.md`를 본다. 커밋 전에는 반드시 변경분만 `sh tools/lint-diff.sh --staged`로 0 위반을 확인한다.
 2. **일은 이슈 단위로 한다.** 에픽 이슈의 하위 이슈 하나 = 패키지 하나 = 브랜치 하나 = PR 하나. 하위 이슈 본문의 "수락 명령"과 그 출력을 PR에 붙인다.
 3. **절대 규칙**(전체는 IMPLEMENTER-GUIDE §3에 있다)
    - 상태를 바꾸는 것은 `af` 동사뿐이다. 원장 파일을 직접 고치지 않는다. TypeScript 쪽에 두 번째 코어를 만들지 않는다.
