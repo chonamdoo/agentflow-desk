@@ -213,7 +213,7 @@ pub fn obj_contains(entries: &[(Cow<'_, str>, JsonRef<'_>)], key: &str) -> bool 
     entries.iter().any(|(k, _)| k.as_ref() == key)
 }
 
-fn parse_u64_exact(raw: &str) -> Option<u64> {
+pub fn parse_u64_exact(raw: &str) -> Option<u64> {
     let (neg, val) = parse_json_integer_parts(raw)?;
     if neg || val > u64::MAX as u128 {
         None
@@ -436,6 +436,7 @@ pub fn format_fixed_4(value: f64) -> String {
     out
 }
 
+#[inline]
 pub fn write_escaped_string(text: &str, out: &mut String) {
     out.push('"');
     let bytes = text.as_bytes();
@@ -468,6 +469,133 @@ pub fn write_escaped_string(text: &str, out: &mut String) {
         out.push_str(&text[start..]);
     }
     out.push('"');
+}
+
+pub enum TopFieldValue<'a> {
+    String(Cow<'a, str>),
+    Number(&'a str),
+    Other,
+}
+
+impl<'a> TopFieldValue<'a> {
+    #[inline]
+    pub fn into_str(self) -> Option<Cow<'a, str>> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+pub fn visit_top_object_fields<'a, F>(
+    input: &'a str,
+    non_object_message: &str,
+    mut visit: F,
+) -> ExecResult<()>
+where
+    F: FnMut(&str, TopFieldValue<'a>),
+{
+    let mut parser = Parser::new(input);
+    parser.skip_whitespace();
+    if parser.peek() != Some(b'{') {
+        if parser.peek().is_none() {
+            return Err(ExecError::new(
+                "invalid_json",
+                "unexpected end of json input",
+                2,
+            ));
+        }
+        parser.parse_value(0)?;
+        parser.skip_whitespace();
+        if parser.pos != parser.bytes.len() {
+            return Err(ExecError::new(
+                "invalid_json",
+                error::msg_with_u64(
+                    "unexpected trailing character at byte ",
+                    parser.pos as u64,
+                    "",
+                ),
+                2,
+            ));
+        }
+        return Err(ExecError::new("invalid_json", non_object_message, 2));
+    }
+    parser.pos += 1;
+    parser.skip_whitespace();
+    if parser.peek() != Some(b'}') {
+        loop {
+            parser.skip_whitespace();
+            if parser.peek() != Some(b'"') {
+                return Err(ExecError::new(
+                    "invalid_json",
+                    error::msg_with_u64(
+                        "expected object key string at byte ",
+                        parser.pos as u64,
+                        "",
+                    ),
+                    2,
+                ));
+            }
+            let key = parser.parse_string()?;
+            parser.skip_whitespace();
+            if parser.peek() != Some(b':') {
+                return Err(ExecError::new(
+                    "invalid_json",
+                    error::msg_with_u64("expected ':' after key at byte ", parser.pos as u64, ""),
+                    2,
+                ));
+            }
+            parser.pos += 1;
+            parser.skip_whitespace();
+            let val = match parser.peek() {
+                Some(b'"') => TopFieldValue::String(parser.parse_string()?),
+                Some(b'-' | b'0'..=b'9') => {
+                    let JsonRef::Number(raw) = parser.parse_number()? else {
+                        unreachable!()
+                    };
+                    TopFieldValue::Number(raw)
+                }
+                _ => {
+                    parser.skip_value(1)?;
+                    TopFieldValue::Other
+                }
+            };
+            visit(key.as_ref(), val);
+            parser.skip_whitespace();
+            match parser.peek() {
+                Some(b',') => {
+                    parser.pos += 1;
+                }
+                Some(b'}') => {
+                    parser.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(ExecError::new(
+                        "invalid_json",
+                        error::msg_with_u64("expected ',' or '}' at byte ", parser.pos as u64, ""),
+                        2,
+                    ));
+                }
+            }
+        }
+    } else {
+        parser.pos += 1;
+    }
+    parser.skip_whitespace();
+    if parser.pos != parser.bytes.len() {
+        return Err(ExecError::new(
+            "invalid_json",
+            error::msg_with_u64(
+                "unexpected trailing character at byte ",
+                parser.pos as u64,
+                "",
+            ),
+            2,
+        ));
+    }
+    Ok(())
 }
 
 pub fn parse_borrowed(input: &str) -> ExecResult<JsonRef<'_>> {
@@ -510,18 +638,135 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn skip_whitespace(&mut self) {
-        while self.pos < self.bytes.len() {
-            if matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
+        for (offset, &byte) in self.bytes[self.pos..].iter().enumerate() {
+            if !matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += offset;
+                return;
             }
         }
+        self.pos = self.bytes.len();
     }
 
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn skip_value(&mut self, depth: usize) -> ExecResult<()> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(ExecError::new(
+                "invalid_json",
+                "json nesting depth exceeds limit",
+                2,
+            ));
+        }
+        self.skip_whitespace();
+        let byte = self
+            .peek()
+            .ok_or_else(|| ExecError::new("invalid_json", "unexpected end of json input", 2))?;
+        match byte {
+            b'n' => self.parse_literal(b"null", JsonRef::Null).map(|_| ()),
+            b't' => self.parse_literal(b"true", JsonRef::Bool(true)).map(|_| ()),
+            b'f' => self
+                .parse_literal(b"false", JsonRef::Bool(false))
+                .map(|_| ()),
+            b'"' => self.skip_string(),
+            b'[' => self.skip_array(depth + 1),
+            b'{' => self.skip_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number().map(|_| ()),
+            _ => Err(self.unexpected_byte_err(byte)),
+        }
+    }
+
+    #[inline]
+    fn skip_array(&mut self, depth: usize) -> ExecResult<()> {
+        self.pos += 1;
+        self.skip_whitespace();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_value(depth)?;
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(ExecError::new(
+                        "invalid_json",
+                        error::msg_with_u64("expected ',' or ']' at byte ", self.pos as u64, ""),
+                        2,
+                    ));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn skip_object(&mut self, depth: usize) -> ExecResult<()> {
+        self.pos += 1;
+        self.skip_whitespace();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_whitespace();
+            if self.peek() != Some(b'"') {
+                return Err(ExecError::new(
+                    "invalid_json",
+                    error::msg_with_u64("expected object key string at byte ", self.pos as u64, ""),
+                    2,
+                ));
+            }
+            self.skip_string()?;
+            self.skip_whitespace();
+            if self.peek() != Some(b':') {
+                return Err(ExecError::new(
+                    "invalid_json",
+                    error::msg_with_u64("expected ':' after key at byte ", self.pos as u64, ""),
+                    2,
+                ));
+            }
+            self.pos += 1;
+            self.skip_value(depth)?;
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(ExecError::new(
+                        "invalid_json",
+                        error::msg_with_u64("expected ',' or '}' at byte ", self.pos as u64, ""),
+                        2,
+                    ));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn skip_string(&mut self) -> ExecResult<()> {
+        self.scan_string_impl::<false>().map(|_| ())
+    }
+
+    fn unexpected_byte_err(&self, byte: u8) -> ExecError {
+        let hex = b"0123456789abcdef";
+        let mut msg = String::with_capacity(48);
+        msg.push_str("unexpected byte 0x");
+        msg.push(hex[(byte >> 4) as usize] as char);
+        msg.push(hex[(byte & 0x0f) as usize] as char);
+        msg.push_str(" at offset ");
+        error::push_u64(&mut msg, self.pos as u64);
+        ExecError::new("invalid_json", msg, 2)
     }
 
     fn parse_value(&mut self, depth: usize) -> ExecResult<JsonRef<'a>> {
@@ -544,16 +789,7 @@ impl<'a> Parser<'a> {
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => {
-                let hex = b"0123456789abcdef";
-                let mut msg = String::with_capacity(48);
-                msg.push_str("unexpected byte 0x");
-                msg.push(hex[(byte >> 4) as usize] as char);
-                msg.push(hex[(byte & 0x0f) as usize] as char);
-                msg.push_str(" at offset ");
-                error::push_u64(&mut msg, self.pos as u64);
-                Err(ExecError::new("invalid_json", msg, 2))
-            }
+            _ => Err(self.unexpected_byte_err(byte)),
         }
     }
 
@@ -651,42 +887,33 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn parse_string(&mut self) -> ExecResult<Cow<'a, str>> {
-        self.pos += 1;
-        let mut run_start = self.pos;
-        let mut out: Option<String> = None;
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
+        self.scan_string_impl::<true>()
+    }
+
+    #[inline]
+    fn scan_string_impl<const CAPTURE: bool>(&mut self) -> ExecResult<Cow<'a, str>> {
+        let start = self.pos + 1;
+        for (offset, &byte) in self.bytes[start..].iter().enumerate() {
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                continue;
+            }
+            let idx = start + offset;
             if byte == b'"' {
-                let tail = &self.input[run_start..self.pos];
-                self.pos += 1;
-                return Ok(match out {
-                    Some(mut acc) => {
-                        acc.push_str(tail);
-                        Cow::Owned(acc)
-                    }
-                    None => Cow::Borrowed(tail),
+                self.pos = idx + 1;
+                return Ok(if CAPTURE {
+                    Cow::Borrowed(&self.input[start..idx])
+                } else {
+                    Cow::Borrowed("")
                 });
             }
             if byte < 0x20 {
                 return Err(ExecError::new(
                     "invalid_json",
-                    error::msg_with_u64(
-                        "unescaped control character at byte ",
-                        self.pos as u64,
-                        "",
-                    ),
+                    error::msg_with_u64("unescaped control character at byte ", idx as u64, ""),
                     2,
                 ));
             }
-            if byte == b'\\' {
-                let acc = out.get_or_insert_with(String::new);
-                acc.push_str(&self.input[run_start..self.pos]);
-                self.pos += 1;
-                self.parse_escape(acc)?;
-                run_start = self.pos;
-                continue;
-            }
-            self.pos += 1;
+            return self.scan_escaped_string::<CAPTURE>(start, idx);
         }
         Err(ExecError::new(
             "invalid_json",
@@ -695,20 +922,75 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_escape(&mut self, out: &mut String) -> ExecResult<()> {
+    #[cold]
+    fn scan_escaped_string<const CAPTURE: bool>(
+        &mut self,
+        mut run_start: usize,
+        first_escape: usize,
+    ) -> ExecResult<Cow<'a, str>> {
+        let mut out = if CAPTURE {
+            let mut buf = String::new();
+            buf.push_str(&self.input[run_start..first_escape]);
+            Some(buf)
+        } else {
+            None
+        };
+        self.pos = first_escape + 1;
+        self.parse_escape_into(out.as_mut())?;
+        run_start = self.pos;
+        let mut i = self.pos;
+        while i < self.bytes.len() {
+            let byte = self.bytes[i];
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                i += 1;
+                continue;
+            }
+            if byte == b'"' {
+                self.pos = i + 1;
+                return Ok(match out {
+                    Some(mut acc) => {
+                        acc.push_str(&self.input[run_start..i]);
+                        Cow::Owned(acc)
+                    }
+                    None => Cow::Borrowed(""),
+                });
+            }
+            if byte < 0x20 {
+                return Err(ExecError::new(
+                    "invalid_json",
+                    error::msg_with_u64("unescaped control character at byte ", i as u64, ""),
+                    2,
+                ));
+            }
+            if let Some(acc) = out.as_mut() {
+                acc.push_str(&self.input[run_start..i]);
+            }
+            self.pos = i + 1;
+            self.parse_escape_into(out.as_mut())?;
+            i = self.pos;
+            run_start = i;
+        }
+        Err(ExecError::new(
+            "invalid_json",
+            "unterminated json string",
+            2,
+        ))
+    }
+
+    fn parse_escape_into(&mut self, out: Option<&mut String>) -> ExecResult<()> {
         let escaped = self
             .peek()
             .ok_or_else(|| ExecError::new("invalid_json", "unterminated escape sequence", 2))?;
         self.pos += 1;
-        match escaped {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{08}'),
-            b'f' => out.push('\u{0C}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
+        let ch = match escaped {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{08}',
+            b'f' => '\u{0C}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
             b'u' => {
                 let code_unit = self.parse_hex_u16()?;
                 if (0xD800..=0xDBFF).contains(&code_unit) {
@@ -730,10 +1012,9 @@ impl<'a> Parser<'a> {
                     }
                     let combined =
                         0x10000 + (((code_unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                    let ch = char::from_u32(combined).ok_or_else(|| {
+                    char::from_u32(combined).ok_or_else(|| {
                         ExecError::new("invalid_json", "invalid unicode scalar value", 2)
-                    })?;
-                    out.push(ch);
+                    })?
                 } else if (0xDC00..=0xDFFF).contains(&code_unit) {
                     return Err(ExecError::new(
                         "invalid_json",
@@ -741,10 +1022,9 @@ impl<'a> Parser<'a> {
                         2,
                     ));
                 } else {
-                    let ch = char::from_u32(code_unit as u32).ok_or_else(|| {
+                    char::from_u32(code_unit as u32).ok_or_else(|| {
                         ExecError::new("invalid_json", "invalid unicode escape", 2)
-                    })?;
-                    out.push(ch);
+                    })?
                 }
             }
             _ => {
@@ -758,6 +1038,9 @@ impl<'a> Parser<'a> {
                     2,
                 ));
             }
+        };
+        if let Some(buf) = out {
+            buf.push(ch);
         }
         Ok(())
     }
@@ -787,6 +1070,7 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
+    #[inline]
     fn parse_number(&mut self) -> ExecResult<JsonRef<'a>> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -919,5 +1203,35 @@ mod tests {
         borrowed.write_sorted_to(&mut streamed);
         let owned = parse(raw_obj).expect("owned").to_json_string();
         assert_eq!(streamed, owned);
+    }
+
+    #[test]
+    fn visit_top_object_fields_enforces_depth_and_ctrl_boundaries() {
+        let nested_ok = format!(
+            r#"{{"keep":"abcdefgh\nijklmnop🚀","skip":{}0{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH - 1),
+            "]".repeat(MAX_JSON_DEPTH - 1)
+        );
+        let mut kept = None;
+        visit_top_object_fields(&nested_ok, "must be obj", |k, v| {
+            if k == "keep" {
+                kept = v.into_str().map(|c| c.into_owned());
+            }
+        })
+        .expect("depth 128 in skipped field must succeed");
+        assert_eq!(kept.as_deref(), Some("abcdefgh\nijklmnop🚀"));
+
+        let nested_over = format!(
+            r#"{{"skip":{}0{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(visit_top_object_fields(&nested_over, "must be obj", |_, _| {}).is_err());
+
+        for offset in 0..16 {
+            let prefix = "a".repeat(offset);
+            let ctrl = format!(r#""{prefix}\nraw""#).replace("\\n", "\n");
+            assert!(parse(&ctrl).is_err(), "raw ctrl at offset {offset}");
+        }
     }
 }

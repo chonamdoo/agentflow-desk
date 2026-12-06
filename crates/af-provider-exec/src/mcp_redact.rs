@@ -1,10 +1,13 @@
-use crate::error::{self, ExecError, ExecResult};
-use crate::json::{self, JsonValue};
+use std::borrow::Cow;
+
+use crate::error::{self, ExecResult};
+use crate::json::{self, JsonValue, TopFieldValue};
 use crate::sha256;
 
 pub const MAX_REDACT_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 
+#[inline]
 fn is_hex_16(value: &str) -> bool {
     value.len() == 16
         && value
@@ -12,72 +15,79 @@ fn is_hex_16(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub fn redact_mcp_target_write_json(raw: &str, out: &mut String) -> ExecResult<()> {
-    let parsed = json::parse_borrowed(raw)?;
-    let obj = parsed.as_object().ok_or_else(|| {
-        ExecError::new(
-            "invalid_json",
-            "redact-mcp-target input must be a json object",
-            2,
-        )
-    })?;
-    let mut bytes_val: Option<u64> = None;
-    let mut capability: Option<&str> = None;
-    let mut code: Option<&str> = None;
-    let mut event: Option<&str> = None;
-    let mut status_class: Option<&str> = None;
-    let mut url: Option<&str> = None;
-    let mut raw_target_ref: Option<&str> = None;
-    for (k, v) in obj {
-        match k.as_ref() {
-            "bytes" => {
-                bytes_val = v.as_u64().filter(|&b| b <= MAX_SAFE_JSON_INTEGER);
-            }
-            "capability" => capability = v.as_str(),
-            "code" => code = v.as_str(),
-            "event" => event = v.as_str(),
-            "status_class" => status_class = v.as_str(),
-            "url" => url = v.as_str(),
-            "target_ref" => raw_target_ref = v.as_str(),
-            _ => {}
+#[inline]
+fn write_str_field(out: &mut String, first: &mut bool, key: &str, val: Option<&str>) {
+    if let Some(v) = val {
+        if !*first {
+            out.push(',');
         }
+        *first = false;
+        out.push('"');
+        out.push_str(key);
+        out.push_str(r#"":"#);
+        json::write_escaped_string(v, out);
     }
+}
 
-    let mut hex_buf = [0u8; 64];
-    let target_ref: Option<&str> = match url {
+#[inline]
+pub fn redact_mcp_target_write_json(raw: &str, out: &mut String) -> ExecResult<()> {
+    let mut bytes_val: Option<u64> = None;
+    let mut capability: Option<Cow<'_, str>> = None;
+    let mut code: Option<Cow<'_, str>> = None;
+    let mut event: Option<Cow<'_, str>> = None;
+    let mut status_class: Option<Cow<'_, str>> = None;
+    let mut url: Option<Cow<'_, str>> = None;
+    let mut raw_target_ref: Option<Cow<'_, str>> = None;
+
+    json::visit_top_object_fields(
+        raw,
+        "redact-mcp-target input must be a json object",
+        |key, val| match key {
+            "bytes" => {
+                bytes_val = match val {
+                    TopFieldValue::Number(n) => {
+                        json::parse_u64_exact(n).filter(|&b| b <= MAX_SAFE_JSON_INTEGER)
+                    }
+                    _ => None,
+                };
+            }
+            "capability" => capability = val.into_str(),
+            "code" => code = val.into_str(),
+            "event" => event = val.into_str(),
+            "status_class" => status_class = val.into_str(),
+            "url" => url = val.into_str(),
+            "target_ref" => raw_target_ref = val.into_str(),
+            _ => {}
+        },
+    )?;
+
+    let mut hex_buf = [0u8; 16];
+    let target_ref: Option<&str> = match url.as_deref() {
         Some(url_str) if !url_str.is_empty() => {
-            sha256::digest_hex_into(url_str.as_bytes(), &mut hex_buf);
-            std::str::from_utf8(&hex_buf[..16]).ok()
+            sha256::digest_hex16_into(url_str.as_bytes(), &mut hex_buf);
+            std::str::from_utf8(&hex_buf).ok()
         }
-        _ => raw_target_ref.filter(|s| is_hex_16(s)),
+        _ => raw_target_ref.as_deref().filter(|s| is_hex_16(s)),
     };
 
     out.push('{');
     let mut first = true;
-    let mut push_comma = |buf: &mut String| {
-        if !first {
-            buf.push(',');
-        }
-        first = false;
-    };
     if let Some(b) = bytes_val {
-        push_comma(out);
+        first = false;
         out.push_str(r#""bytes":"#);
         error::push_u64(out, b);
     }
-    for (k, v) in [
-        ("capability", capability),
-        ("code", code),
-        ("event", event),
-        ("status_class", status_class),
-        ("target_ref", target_ref),
-    ] {
-        if let Some(val) = v {
-            push_comma(out);
-            json::write_escaped_string(k, out);
-            out.push(':');
-            json::write_escaped_string(val, out);
+    write_str_field(out, &mut first, "capability", capability.as_deref());
+    write_str_field(out, &mut first, "code", code.as_deref());
+    write_str_field(out, &mut first, "event", event.as_deref());
+    write_str_field(out, &mut first, "status_class", status_class.as_deref());
+    if let Some(tr) = target_ref {
+        if !first {
+            out.push(',');
         }
+        out.push_str(r#""target_ref":""#);
+        out.push_str(tr);
+        out.push('"');
     }
     out.push('}');
     Ok(())
@@ -142,6 +152,35 @@ mod tests {
         assert_eq!(
             obj.get("event").and_then(JsonValue::as_str),
             Some("download")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_nested_inputs_and_preserves_last_wins_and_escapes() {
+        for bad in [
+            "",
+            "[]",
+            "123",
+            r#"{"event":"ok"} trailing"#,
+            r#"{"event":"ok","headers":{"bad":01}}"#,
+            r#"{"event":"ok","nested":[1,2,]}"#,
+            r#"{"event":"ok","bad":"unterminated"#,
+            r#"{"event":"ok","bad":"\uD800"}"#,
+        ] {
+            let err = redact_mcp_target_str(bad).expect_err("malformed json must fail");
+            assert_eq!(err.code, "invalid_json", "input={bad}");
+        }
+
+        let dup = r#"{"bytes":100,"bytes":"bad","event":"a","event":"b\n\"c\""}"#;
+        let obj = redact_mcp_target_str(dup)
+            .expect("dup ok")
+            .as_object()
+            .expect("obj")
+            .clone();
+        assert!(!obj.contains_key("bytes"));
+        assert_eq!(
+            obj.get("event").and_then(JsonValue::as_str),
+            Some("b\n\"c\"")
         );
     }
 }

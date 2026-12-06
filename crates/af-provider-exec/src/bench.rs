@@ -40,6 +40,512 @@ const HOTPATH_KEYS: [&str; 12] = [
     "check_egress_ip",
 ];
 
+const STRICT_JS_HOTPATH_KEYS: [&str; 7] = [
+    "sha256",
+    "sanitize_env",
+    "frame_rpc",
+    "verify_lock",
+    "verify_skill_manifest",
+    "redact_mcp_target",
+    "subscription_step",
+];
+
+const FRAME_RPC_SAMPLE: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hello"}}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
+    "\n"
+);
+
+const REDACT_MCP_SAMPLE: &str = r#"{"capability":"io.modelcontextprotocol/files","event":"upload","bytes":2048,"status_class":"2xx","code":"ok","url":"https://storage.example.com/upload?sig=secret","headers":{"Authorization":"Bearer tok"},"requestState":"state"}"#;
+
+const SUBSCRIPTION_STEP_SAMPLE: &str = r#"{"state":"open","event":"abort"}"#;
+
+const JS_HOTPATH_HARNESS_MJS: &str = concat!(
+    r#"import { createHash } from "node:crypto";"#,
+    "\n",
+    r#"import { closeSync, constants as fsConstants, createReadStream, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";"#,
+    "\n",
+    r#"import { access, readFile, realpath, stat } from "node:fs/promises";"#,
+    "\n",
+    r#"import { isAbsolute, join, sep } from "node:path";"#,
+    "\n",
+    r#"import { pathToFileURL } from "node:url";"#,
+    "\n",
+    r#"const { sha256HexUtf8 } = await import(pathToFileURL(process.env.AF_BENCH_TS_PATH).href);"#,
+    "\n",
+    r#"const iters = Number(process.env.AF_BENCH_ITERS);"#,
+    "\n",
+    r#"const lockRoot = process.env.AF_BENCH_LOCK_ROOT;"#,
+    "\n",
+    r#"const skillRoot = process.env.AF_BENCH_SKILL_ROOT;"#,
+    "\n",
+    r#"const BLOCKED_EXACT = new Set(["ELECTRON_RUN_AS_NODE","DBUS_SESSION_BUS_ADDRESS","AF_HUMAN_SURFACE","AF_HOST_SESSION","AF_CGROUP_ROOT"]);"#,
+    "\n",
+    r#"const SECRET_SUFFIX_RE = /_(?:KEY|SECRET|TOKEN|PASSWORD|PASS|CREDENTIAL|CREDENTIALS|AUTH)$/i;"#,
+    "\n",
+    r#"const ALLOWED_PREFIX_RE = /^(?:LC|XDG|AGENT_FLOW)_[A-Za-z0-9_]+$/i;"#,
+    "\n",
+    r#"const ALLOWED_EXACT = new Set(["CI","OS","TZ","PWD","TMP","HOME","LANG","PATH","TEMP","TERM","USER","PAGER","SHELL","SHLVL","AF_RUN","EDITOR","OLDPWD","TMPDIR","VISUAL","WINDIR","APPDATA","COMSPEC","DISPLAY","LOGNAME","PATHEXT","AGY_HOME","CLICOLOR","HOMEPATH","LANGUAGE","NODE_ENV","NO_COLOR","USERNAME","AF_RUN_ID","COLORTERM","HOMEDRIVE","PNPM_HOME","AF_CARD_ID","CODEX_HOME","SYSTEMROOT","VOLTA_HOME","BUN_INSTALL","FORCE_COLOR","PROGRAMDATA","SYSTEMDRIVE","USERPROFILE","LOCALAPPDATA","PROGRAMFILES","SSL_CERT_DIR","TERM_PROGRAM","AF_SCOPE_LEAF","GH_CONFIG_DIR","SSL_CERT_FILE","CLICOLOR_FORCE","GEMINI_CLI_HOME","OPENCODE_CONFIG","WAYLAND_DISPLAY","CLAUDE_CONFIG_DIR","CURSOR_CONFIG_DIR","PROGRAMFILES(X86)","COMMONPROGRAMFILES","NODE_EXTRA_CA_CERTS","OPENCODE_CONFIG_DIR","GOOGLE_CLOUD_PROJECT","NUMBER_OF_PROCESSORS","TERM_PROGRAM_VERSION","AGENT_FLOW_STATE_ROOT","GOOGLE_CLOUD_LOCATION","CLAUDE_CODE_USE_VERTEX","GOOGLE_GEMINI_BASE_URL","PROCESSOR_ARCHITECTURE","CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_FOUNDRY","COMMONPROGRAMFILES(X86)","OPENCODE_CONFIG_CONTENT"]);"#,
+    "\n",
+    r#"function cmpStr(a, b) { return a < b ? -1 : a > b ? 1 : 0; }"#,
+    "\n",
+    r#"function hasControlChars(s) { for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c <= 0x1f || c === 0x7f) return true; } return false; }"#,
+    "\n",
+    r#"const FORBIDDEN_SEGMENTS = new Set([".claude",".codex",".gemini",".cursor",".grok",".aws",".ssh",".gnupg",".kube",".docker",".netrc",".git-credentials","auth.json",".credentials",".credentials.json","credentials","credentials.json",".claude.json","oauth_creds.json","google_accounts.json","mcp-auth.json","opencode.db",".env","id_rsa","id_ed25519","id_ecdsa","id_dsa",".npmrc",".pypirc","token.json","secrets.json","secrets.yaml","secrets.yml","service-account.json","keychain"]);"#,
+    "\n",
+    r#"const FORBIDDEN_PREFIXES = [".credentials",".claude.json","mcp-oauth-tokens","id_rsa.","id_ed25519.","id_ecdsa.","id_dsa."];"#,
+    "\n",
+    r#"const FORBIDDEN_SUFFIXES = [".pem",".key",".p12",".pfx",".keystore",".jks"];"#,
+    "\n",
+    r#"const SAFE_ENV_SUFFIXES = [".example",".sample",".template",".dist",".defaults"];"#,
+    "\n",
+    r#"function isForbiddenSecretPath(p) {"#,
+    "\n",
+    r#"  if (hasControlChars(p)) return true;"#,
+    "\n",
+    r#"  if (/^\/proc\/[^/]+(?:\/task\/[^/]+)?\/environ$/.test(p)) return true;"#,
+    "\n",
+    r#"  const parts = p.split(/[\\/]+/).filter(Boolean);"#,
+    "\n",
+    r#"  for (let i = 0; i < parts.length; i++) {"#,
+    "\n",
+    r#"    const cur = parts[i].toLowerCase();"#,
+    "\n",
+    r#"    if (FORBIDDEN_SEGMENTS.has(cur)) return true;"#,
+    "\n",
+    r#"    const prev = i > 0 ? parts[i - 1].toLowerCase() : "";"#,
+    "\n",
+    r#"    if ((prev === "gh" || prev === "github cli") && (cur === "hosts.yml" || cur === "hosts.yaml")) return true;"#,
+    "\n",
+    r#"    if (prev === "opencode" && (cur === "auth.json" || cur === "mcp-auth.json" || cur.startsWith("opencode.db"))) return true;"#,
+    "\n",
+    r#"    if (prev === "cursor" && cur === "auth.json") return true;"#,
+    "\n",
+    r#"    if ((cur === ".env" || cur.startsWith(".env.")) && !SAFE_ENV_SUFFIXES.some((s) => cur.endsWith(s))) return true;"#,
+    "\n",
+    r#"    if (cur.endsWith(".env") && cur !== "process.env" && cur !== "deno.env" && cur !== "bun.env" && cur !== "meta.env" && !cur.endsWith(".meta.env") && !cur.includes("example")) return true;"#,
+    "\n",
+    r#"    if (FORBIDDEN_PREFIXES.some((x) => cur.startsWith(x)) || FORBIDDEN_SUFFIXES.some((x) => cur.endsWith(x))) return true;"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  return false;"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function sanitizeEnv(envObj, allowKeys, stripKeys) {"#,
+    "\n",
+    r#"  const allowSet = new Set(allowKeys.map((k) => k.toUpperCase()));"#,
+    "\n",
+    r#"  const stripSet = new Set(stripKeys.map((k) => k.toUpperCase()));"#,
+    "\n",
+    r#"  const kept = [];"#,
+    "\n",
+    r#"  for (const [k, v] of Object.entries(envObj)) {"#,
+    "\n",
+    r#"    if (!k || k.includes("=") || k.includes("\0") || typeof v !== "string" || v.includes("\0")) continue;"#,
+    "\n",
+    r#"    const u = k.toUpperCase();"#,
+    "\n",
+    r#"    if (stripSet.has(u) || u.startsWith("CODEDEN_") || u.startsWith("AF_TEST_") || BLOCKED_EXACT.has(u)) continue;"#,
+    "\n",
+    r#"    if (allowSet.has(u) || (!SECRET_SUFFIX_RE.test(k) && (ALLOWED_PREFIX_RE.test(k) || ALLOWED_EXACT.has(u)))) kept.push(k);"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  kept.sort(cmpStr);"#,
+    "\n",
+    r#"  const out = {};"#,
+    "\n",
+    r#"  for (const k of kept) out[k] = envObj[k];"#,
+    "\n",
+    r#"  return JSON.stringify(out);"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function sortJson(v) {"#,
+    "\n",
+    r#"  if (Array.isArray(v)) return v.map(sortJson);"#,
+    "\n",
+    r#"  if (v && typeof v === "object") {"#,
+    "\n",
+    r#"    const out = {};"#,
+    "\n",
+    r#"    for (const k of Object.keys(v).sort(cmpStr)) out[k] = sortJson(v[k]);"#,
+    "\n",
+    r#"    return out;"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  return v;"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function validRpcId(v) { return v === null || typeof v === "string" || typeof v === "number"; }"#,
+    "\n",
+    r#"function validJsonRpc(v) {"#,
+    "\n",
+    r#"  if (!v || typeof v !== "object" || Array.isArray(v) || v.jsonrpc !== "2.0") return false;"#,
+    "\n",
+    r#"  if ("method" in v) {"#,
+    "\n",
+    r#"    if ("result" in v || "error" in v || typeof v.method !== "string" || !v.method) return false;"#,
+    "\n",
+    r#"    if ("id" in v && !validRpcId(v.id)) return false;"#,
+    "\n",
+    r#"    if ("params" in v && (!v.params || typeof v.params !== "object")) return false;"#,
+    "\n",
+    r#"    return true;"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  if (("result" in v) === ("error" in v) || !("id" in v) || !validRpcId(v.id)) return false;"#,
+    "\n",
+    r#"  if ("error" in v) {"#,
+    "\n",
+    r#"    const e = v.error;"#,
+    "\n",
+    r#"    if (!e || typeof e !== "object" || Array.isArray(e) || !Number.isSafeInteger(e.code) || typeof e.message !== "string") return false;"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  return true;"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function frameRpc(raw) {"#,
+    "\n",
+    r#"  let out = "";"#,
+    "\n",
+    r#"  for (const rawLine of raw.split("\n")) {"#,
+    "\n",
+    r#"    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;"#,
+    "\n",
+    r#"    if (!line.trim()) continue;"#,
+    "\n",
+    r#"    let parsed;"#,
+    "\n",
+    r#"    try { parsed = JSON.parse(line); } catch { continue; }"#,
+    "\n",
+    r#"    if (!validJsonRpc(parsed)) continue;"#,
+    "\n",
+    r#"    out += JSON.stringify(sortJson(parsed)) + "\n";"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  return out;"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function fileId(st) { return `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`; }"#,
+    "\n",
+    r#"async function execIdAsync(file) {"#,
+    "\n",
+    r#"  const m = await stat(file, { bigint: true });"#,
+    "\n",
+    r#"  if (!m.isFile()) throw new Error("not a file");"#,
+    "\n",
+    r#"  if (process.platform !== "win32") await access(file, fsConstants.X_OK);"#,
+    "\n",
+    r#"  return `${m.dev}:${m.ino}:${m.ctimeNs}:${m.mtimeNs}:${m.size}`;"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"async function digestAsync(file) {"#,
+    "\n",
+    r#"  const h = createHash("sha256");"#,
+    "\n",
+    r#"  for await (const chunk of createReadStream(file)) h.update(chunk);"#,
+    "\n",
+    r#"  return h.digest("hex");"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"async function verifyLock(root, provider) {"#,
+    "\n",
+    r#"  if (!isAbsolute(root) || hasControlChars(root) || isForbiddenSecretPath(root)) throw new Error("bad root");"#,
+    "\n",
+    r#"  const canonRoot = await realpath(root);"#,
+    "\n",
+    r#"  if ((canonRoot !== root && isForbiddenSecretPath(canonRoot)) || !(await stat(canonRoot)).isDirectory()) throw new Error("not dir");"#,
+    "\n",
+    r#"  const lockFile = await realpath(join(canonRoot, "tools.lock.json"));"#,
+    "\n",
+    r#"  if (isForbiddenSecretPath(lockFile) || !(await stat(lockFile)).isFile()) throw new Error("bad lock");"#,
+    "\n",
+    r#"  const lockData = JSON.parse(await readFile(lockFile, "utf8"));"#,
+    "\n",
+    r#"  if (lockData.schema !== 1) throw new Error("bad schema");"#,
+    "\n",
+    r#"  const afPath = lockData.af.path;"#,
+    "\n",
+    r#"  if (!isAbsolute(afPath) || hasControlChars(afPath) || isForbiddenSecretPath(afPath)) throw new Error("bad af");"#,
+    "\n",
+    r#"  await execIdAsync(afPath);"#,
+    "\n",
+    r#"  const afCanon = await realpath(afPath);"#,
+    "\n",
+    r#"  if (isForbiddenSecretPath(afCanon)) throw new Error("forbidden af");"#,
+    "\n",
+    r#"  await execIdAsync(afCanon);"#,
+    "\n",
+    r#"  const entry = lockData.providers[provider];"#,
+    "\n",
+    r#"  if (!entry || !isAbsolute(entry.path) || isForbiddenSecretPath(entry.path) || !/^[0-9a-fA-F]{64}$/.test(entry.sha256)) throw new Error("bad provider");"#,
+    "\n",
+    r#"  const provCanon = await realpath(entry.path);"#,
+    "\n",
+    r#"  if (isForbiddenSecretPath(provCanon)) throw new Error("forbidden provider");"#,
+    "\n",
+    r#"  const id = await execIdAsync(provCanon);"#,
+    "\n",
+    r#"  const actualSha = await digestAsync(provCanon);"#,
+    "\n",
+    r#"  if (actualSha !== entry.sha256.toLowerCase() || id !== await execIdAsync(entry.path)) throw new Error("sha mismatch");"#,
+    "\n",
+    r#"  return JSON.stringify({ af_canonical_path: afCanon, af_path: afPath, canonical_path: provCanon, declared_path: entry.path, ok: true, provider, schema: 1, sha256: actualSha, verified: true });"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function verifySkillManifest(root, rawJson) {"#,
+    "\n",
+    r#"  if (Buffer.byteLength(rawJson, "utf8") > 1048576) throw new Error("too large");"#,
+    "\n",
+    r#"  const parsed = JSON.parse(rawJson);"#,
+    "\n",
+    r#"  if (!isAbsolute(root) || hasControlChars(root) || isForbiddenSecretPath(root)) throw new Error("bad root");"#,
+    "\n",
+    r#"  const canonRoot = realpathSync(root);"#,
+    "\n",
+    r#"  if ((canonRoot !== root && isForbiddenSecretPath(canonRoot)) || !statSync(canonRoot).isDirectory()) throw new Error("not dir");"#,
+    "\n",
+    r#"  if (!parsed || !Array.isArray(parsed.resources)) throw new Error("bad manifest");"#,
+    "\n",
+    r#"  const seen = new Set();"#,
+    "\n",
+    r#"  const rows = [];"#,
+    "\n",
+    r#"  for (const item of parsed.resources) {"#,
+    "\n",
+    r#"    const uri = item.uri;"#,
+    "\n",
+    r#"    if (typeof uri !== "string" || !uri || hasControlChars(uri) || uri.includes("://") || uri.startsWith("/") || uri.includes("\\")) throw new Error("bad uri");"#,
+    "\n",
+    r#"    const segs = uri.split("/");"#,
+    "\n",
+    r#"    if (segs.some((s) => !s || s === "." || s === "..") || seen.has(uri)) throw new Error("bad seg");"#,
+    "\n",
+    r#"    seen.add(uri);"#,
+    "\n",
+    r#"    const m = typeof item.digest === "string" && /^sha256:([0-9a-f]{64})$/.exec(item.digest);"#,
+    "\n",
+    r#"    if (!m || !Number.isSafeInteger(item.size) || item.size < 0) throw new Error("bad digest");"#,
+    "\n",
+    r#"    const targetPath = join(canonRoot, uri);"#,
+    "\n",
+    r#"    if (isForbiddenSecretPath(targetPath)) throw new Error("forbidden");"#,
+    "\n",
+    r#"    const canonFile = realpathSync(targetPath);"#,
+    "\n",
+    r#"    if (isForbiddenSecretPath(canonFile)) throw new Error("forbidden");"#,
+    "\n",
+    r#"    if (!canonFile.startsWith(canonRoot + sep)) throw new Error("escape");"#,
+    "\n",
+    r#"    const pre = statSync(canonFile);"#,
+    "\n",
+    r#"    if (!pre.isFile()) throw new Error("not file");"#,
+    "\n",
+    r#"    const preId = fileId(pre);"#,
+    "\n",
+    r#"    const fd = openSync(canonFile, fsConstants.O_RDONLY);"#,
+    "\n",
+    r#"    let actual;"#,
+    "\n",
+    r#"    try {"#,
+    "\n",
+    r#"      const openSt = fstatSync(fd);"#,
+    "\n",
+    r#"      if (!openSt.isFile() || fileId(openSt) !== preId) throw new Error("changed");"#,
+    "\n",
+    r#"      if (openSt.size !== item.size) throw new Error("size mismatch");"#,
+    "\n",
+    r#"      const hash = createHash("sha256");"#,
+    "\n",
+    r#"      const chunk = Buffer.allocUnsafe(65536);"#,
+    "\n",
+    r#"      let off = 0;"#,
+    "\n",
+    r#"      while (true) {"#,
+    "\n",
+    r#"        const n = readSync(fd, chunk, 0, chunk.length, off);"#,
+    "\n",
+    r#"        if (n === 0) break;"#,
+    "\n",
+    r#"        hash.update(chunk.subarray(0, n));"#,
+    "\n",
+    r#"        off += n;"#,
+    "\n",
+    r#"      }"#,
+    "\n",
+    r#"      actual = hash.digest("hex");"#,
+    "\n",
+    r#"      if (fileId(fstatSync(fd)) !== preId || fileId(statSync(targetPath)) !== preId) throw new Error("changed");"#,
+    "\n",
+    r#"    } finally { closeSync(fd); }"#,
+    "\n",
+    r#"    if (actual !== m[1]) throw new Error("sha mismatch");"#,
+    "\n",
+    r#"    rows.push({ sha256: actual, size: item.size, uri });"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  rows.sort((a, b) => cmpStr(a.uri, b.uri));"#,
+    "\n",
+    r#"  return JSON.stringify({ ok: true, verified: rows });"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function redactMcpTarget(raw) {"#,
+    "\n",
+    r#"  if (Buffer.byteLength(raw, "utf8") > 1048576) throw new Error("too large");"#,
+    "\n",
+    r#"  const obj = JSON.parse(raw);"#,
+    "\n",
+    r#"  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("bad redact");"#,
+    "\n",
+    r#"  const out = {};"#,
+    "\n",
+    r#"  if (typeof obj.bytes === "number" && Number.isSafeInteger(obj.bytes) && obj.bytes >= 0) out.bytes = obj.bytes;"#,
+    "\n",
+    r#"  if (typeof obj.capability === "string") out.capability = obj.capability;"#,
+    "\n",
+    r#"  if (typeof obj.code === "string") out.code = obj.code;"#,
+    "\n",
+    r#"  if (typeof obj.event === "string") out.event = obj.event;"#,
+    "\n",
+    r#"  if (typeof obj.status_class === "string") out.status_class = obj.status_class;"#,
+    "\n",
+    r#"  if (typeof obj.url === "string" && obj.url.length > 0) {"#,
+    "\n",
+    r#"    out.target_ref = createHash("sha256").update(obj.url, "utf8").digest("hex").slice(0, 16);"#,
+    "\n",
+    r#"  } else if (typeof obj.target_ref === "string" && /^[0-9a-f]{16}$/.test(obj.target_ref)) {"#,
+    "\n",
+    r#"    out.target_ref = obj.target_ref;"#,
+    "\n",
+    r#"  }"#,
+    "\n",
+    r#"  return JSON.stringify(out);"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function subscriptionStep(raw) {"#,
+    "\n",
+    r#"  const obj = JSON.parse(raw);"#,
+    "\n",
+    r#"  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("bad step");"#,
+    "\n",
+    r#"  const { state, event } = obj;"#,
+    "\n",
+    r#"  let next_state, action, reason;"#,
+    "\n",
+    r#"  if (state === "open" && event === "push") { next_state = "open"; action = "deliver"; reason = "open"; }"#,
+    "\n",
+    r#"  else if (state === "open" && event === "abort") { next_state = "closing"; action = "close_now"; reason = "aborted"; }"#,
+    "\n",
+    r#"  else if (state === "open" && event === "handler_settled") { next_state = "closed"; action = "noop"; reason = "handler_settled"; }"#,
+    "\n",
+    r#"  else if (state === "closing" && event === "push") { next_state = "closing"; action = "drop_aborted"; reason = "closing_aborted"; }"#,
+    "\n",
+    r#"  else if (state === "closing" && event === "abort") { next_state = "closing"; action = "noop"; reason = "already_closing"; }"#,
+    "\n",
+    r#"  else if (state === "closing" && event === "handler_settled") { next_state = "closed"; action = "noop"; reason = "handler_settled"; }"#,
+    "\n",
+    r#"  else if (state === "closed" && event === "push") { next_state = "closed"; action = "drop_closed"; reason = "closed"; }"#,
+    "\n",
+    r#"  else if (state === "closed" && event === "abort") { next_state = "closed"; action = "noop"; reason = "already_closed"; }"#,
+    "\n",
+    r#"  else throw new Error("invalid transition");"#,
+    "\n",
+    r#"  return JSON.stringify({ action, next_state, reason });"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"async function benchAsync(fn) {"#,
+    "\n",
+    r#"  let out = "";"#,
+    "\n",
+    r#"  for (let w = 0; w < 5; w++) out = await fn();"#,
+    "\n",
+    r#"  const t0 = performance.now();"#,
+    "\n",
+    r#"  for (let i = 0; i < iters; i++) out = await fn();"#,
+    "\n",
+    r#"  return { ms: performance.now() - t0, out };"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"function bench(fn) {"#,
+    "\n",
+    r#"  let out = "";"#,
+    "\n",
+    r#"  for (let w = 0; w < 5; w++) out = fn();"#,
+    "\n",
+    r#"  const t0 = performance.now();"#,
+    "\n",
+    r#"  for (let i = 0; i < iters; i++) out = fn();"#,
+    "\n",
+    r#"  return { ms: performance.now() - t0, out };"#,
+    "\n",
+    r#"}"#,
+    "\n",
+    r#"const shaPayload = "a".repeat(4096);"#,
+    "\n",
+    r#"const envObj = { PATH: "/usr/bin" };"#,
+    "\n",
+    r#"for (let i = 0; i < 20; i++) envObj["XDG_VAR_" + i] = "value_" + i;"#,
+    "\n",
+    r#"for (let i = 0; i < 10; i++) { envObj["SVC_" + i + "_API_KEY"] = "secret_" + i; envObj["SVC_" + i + "_TOKEN"] = "tok_" + i; }"#,
+    "\n",
+    r#"const envAllow = ["SVC_0_API_KEY"];"#,
+    "\n",
+    r#"const envStrip = ["XDG_VAR_0"];"#,
+    "\n",
+    r#"const rpcSample = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n{"jsonrpc":"2.0","method":"session/update","params":{"text":"hello"}}\n{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n';"#,
+    "\n",
+    r#"const skillManifestRaw = readFileSync(join(skillRoot, "manifest.json"), "utf8");"#,
+    "\n",
+    r#"const redactSample = '{"capability":"io.modelcontextprotocol/files","event":"upload","bytes":2048,"status_class":"2xx","code":"ok","url":"https://storage.example.com/upload?sig=secret","headers":{"Authorization":"Bearer tok"},"requestState":"state"}';"#,
+    "\n",
+    r#"const stepSample = '{"state":"open","event":"abort"}';"#,
+    "\n",
+    r#"const rSha = bench(() => sha256HexUtf8(shaPayload));"#,
+    "\n",
+    r#"const rEnv = bench(() => sanitizeEnv(envObj, envAllow, envStrip));"#,
+    "\n",
+    r#"const rRpc = bench(() => frameRpc(rpcSample));"#,
+    "\n",
+    r#"const rLock = await benchAsync(() => verifyLock(lockRoot, "claude"));"#,
+    "\n",
+    r#"const rSkill = bench(() => verifySkillManifest(skillRoot, skillManifestRaw));"#,
+    "\n",
+    r#"const rRedact = bench(() => redactMcpTarget(redactSample));"#,
+    "\n",
+    r#"const rStep = bench(() => subscriptionStep(stepSample));"#,
+    "\n",
+    r#"console.log(JSON.stringify({"#,
+    "\n",
+    r#"  timings: { sha256: rSha.ms, sanitize_env: rEnv.ms, frame_rpc: rRpc.ms, verify_lock: rLock.ms, verify_skill_manifest: rSkill.ms, redact_mcp_target: rRedact.ms, subscription_step: rStep.ms },"#,
+    "\n",
+    r#"  outputs: { sha256: rSha.out, sanitize_env: rEnv.out, frame_rpc: rRpc.out, verify_lock: rLock.out, verify_skill_manifest: rSkill.out, redact_mcp_target: rRedact.out, subscription_step: rStep.out }"#,
+    "\n",
+    r#"}));"#,
+    "\n"
+);
+
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
     pub iterations: usize,
@@ -94,6 +600,7 @@ struct TempBenchDir {
     root: PathBuf,
     lock_root: PathBuf,
     skill_root: PathBuf,
+    js_script_path: PathBuf,
     sha_sample_path: PathBuf,
     skill_manifest_json: String,
 }
@@ -114,6 +621,7 @@ impl TempBenchDir {
         ));
         let lock_root = root.join("lock");
         let skill_root = root.join("skill");
+        let js_script_path = root.join("hotpath-bench.mjs");
         let sha_sample_path = root.join("sha256-sample.bin");
         fs::create_dir_all(&lock_root)
             .and_then(|()| fs::create_dir_all(skill_root.join("references")))
@@ -153,12 +661,15 @@ impl TempBenchDir {
             sha256::digest_hex(ref_bytes),
             ref_bytes.len()
         );
-        fs::write(skill_root.join("manifest.json"), &skill_manifest_json).map_err(io_err)?;
+        fs::write(skill_root.join("manifest.json"), &skill_manifest_json)
+            .and_then(|()| fs::write(&js_script_path, JS_HOTPATH_HARNESS_MJS))
+            .map_err(io_err)?;
 
         Ok(Self {
             root,
             lock_root,
             skill_root,
+            js_script_path,
             sha_sample_path,
             skill_manifest_json,
         })
@@ -260,14 +771,22 @@ impl JsRuntime {
 #[derive(Debug, Clone)]
 struct JsRuntimeBench {
     startup_ms: f64,
-    sha256_ms: f64,
+    hotpaths_ms: BTreeMap<String, f64>,
 }
 
 impl JsRuntimeBench {
     fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert("startup_ms".to_string(), JsonValue::f64(self.startup_ms));
-        map.insert("sha256_ms".to_string(), JsonValue::f64(self.sha256_ms));
+        let mut total = 0.0f64;
+        for key in STRICT_JS_HOTPATH_KEYS {
+            if let Some(&ms) = self.hotpaths_ms.get(key) {
+                total += ms;
+                map.insert(format!("{key}_ms"), JsonValue::f64(ms));
+            }
+        }
+        map.insert("total_ms".to_string(), JsonValue::f64(total));
+        map.insert("parity_verified".to_string(), JsonValue::Bool(true));
         JsonValue::Object(map)
     }
 }
@@ -308,40 +827,71 @@ fn find_evidence_sha256_ts(repo_root: Option<&Path>) -> ExecResult<PathBuf> {
     ))
 }
 
-fn parse_js_sha256_output(stdout: &[u8], expected_digest: &str, runtime: &str) -> ExecResult<f64> {
+fn parse_js_bench_output(
+    stdout: &[u8],
+    expected_outputs: &BTreeMap<&'static str, String>,
+    runtime: &str,
+) -> ExecResult<BTreeMap<String, f64>> {
     let text = String::from_utf8_lossy(stdout);
     let last_line = text
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| ExecError::io(format!("{runtime} sha256 bench produced empty output")))?;
+        .ok_or_else(|| ExecError::io(format!("{runtime} hotpath bench produced empty output")))?;
     let parsed = crate::json::parse(last_line.trim())?;
     let obj = parsed
         .as_object()
-        .ok_or_else(|| ExecError::io(format!("{runtime} sha256 output is not a JSON object")))?;
-    let digest = obj
-        .get("digest")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| ExecError::io(format!("{runtime} sha256 output missing digest")))?;
-    if digest != expected_digest {
-        return Err(ExecError::io(format!(
-            "{runtime} sha256 digest mismatch: expected {expected_digest}, got {digest}"
-        )));
+        .ok_or_else(|| ExecError::io(format!("{runtime} hotpath output is not a JSON object")))?;
+    let timings_obj = obj
+        .get("timings")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| ExecError::io(format!("{runtime} hotpath output missing timings object")))?;
+    let outputs_obj = obj
+        .get("outputs")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| ExecError::io(format!("{runtime} hotpath output missing outputs object")))?;
+
+    let mut timings = BTreeMap::new();
+    for key in STRICT_JS_HOTPATH_KEYS {
+        let expected_out = expected_outputs.get(key).ok_or_else(|| {
+            ExecError::io(format!("internal missing expected output for '{key}'"))
+        })?;
+        let actual_out = outputs_obj
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ExecError::io(format!(
+                    "{runtime} hotpath output missing canonical output for '{key}'"
+                ))
+            })?;
+        if actual_out != expected_out {
+            let expected_hash = sha256::digest_hex(expected_out.as_bytes());
+            let actual_hash = sha256::digest_hex(actual_out.as_bytes());
+            return Err(ExecError::io(format!(
+                "{runtime} {key} parity mismatch: expected digest {expected_hash} ({expected_out}), got {actual_hash} ({actual_out})"
+            )));
+        }
+        let ms = match timings_obj.get(key) {
+            Some(JsonValue::Number(raw)) => raw.parse::<f64>().ok(),
+            _ => None,
+        }
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| {
+            ExecError::io(format!(
+                "{runtime} hotpath output missing valid timing for '{key}'"
+            ))
+        })?;
+        timings.insert(key.to_string(), ms);
     }
-    let ms = match obj.get("total_ms") {
-        Some(JsonValue::Number(raw)) => raw.parse::<f64>().ok(),
-        _ => None,
-    }
-    .filter(|v| v.is_finite() && *v >= 0.0)
-    .ok_or_else(|| ExecError::io(format!("{runtime} sha256 output missing valid total_ms")))?;
-    Ok(ms)
+    Ok(timings)
 }
 
 fn measure_js_runtime(
     runtime: JsRuntime,
     evidence_ts: &Path,
+    bench_dir: &TempBenchDir,
     iterations: usize,
-    expected_digest: &str,
+    expected_outputs: &BTreeMap<&'static str, String>,
     sanitized_env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> ExecResult<Option<JsRuntimeBench>> {
@@ -360,23 +910,11 @@ fn measure_js_runtime(
     let startup_ms = measure_program_startup_ms(prog, &["--version"], sanitized_env, timeout)
         .ok_or_else(|| ExecError::io(format!("failed to measure {prog} --version startup")))?;
 
-    let script = concat!(
-        "const { pathToFileURL } = await import(\"node:url\");",
-        "const { sha256HexUtf8 } = await import(pathToFileURL(process.env.AF_BENCH_TS_PATH).href);",
-        "const iters = Number(process.env.AF_BENCH_ITERS);",
-        "const payload = \"a\".repeat(4096);",
-        "let last = \"\";",
-        "for (let w = 0; w < 5; w++) last = sha256HexUtf8(payload);",
-        "const t0 = performance.now();",
-        "for (let i = 0; i < iters; i++) last = sha256HexUtf8(payload);",
-        "const ms = performance.now() - t0;",
-        "console.log(JSON.stringify({ total_ms: ms, digest: last }));",
-    );
-
-    let args: &[&str] = match runtime {
-        JsRuntime::Bun => &["-e", script],
-        JsRuntime::Node => &["--input-type=module", "-e", script],
-    };
+    let script_arg = bench_dir
+        .js_script_path
+        .to_str()
+        .ok_or_else(|| ExecError::io("non-utf8 hotpath harness script path"))?;
+    let args = [script_arg];
 
     let mut child_env = sanitized_env.clone();
     child_env.insert(
@@ -384,55 +922,102 @@ fn measure_js_runtime(
         evidence_ts.display().to_string(),
     );
     child_env.insert("AF_BENCH_ITERS".to_string(), iterations.to_string());
+    child_env.insert(
+        "AF_BENCH_LOCK_ROOT".to_string(),
+        bench_dir.lock_root.display().to_string(),
+    );
+    child_env.insert(
+        "AF_BENCH_SKILL_ROOT".to_string(),
+        bench_dir.skill_root.display().to_string(),
+    );
 
-    let mut samples = [0.0f64; 3];
-    for slot in &mut samples {
-        match run_command_with_timeout(prog, args, &child_env, timeout) {
+    let mut samples_by_key: BTreeMap<&'static str, [f64; 3]> = STRICT_JS_HOTPATH_KEYS
+        .into_iter()
+        .map(|k| (k, [0.0f64; 3]))
+        .collect();
+    for sample_idx in 0..3 {
+        match run_command_with_timeout(prog, &args, &child_env, timeout) {
             CommandOutcome::Completed { status, stdout } if status.success() => {
-                *slot = parse_js_sha256_output(&stdout, expected_digest, prog)?;
+                let parsed = parse_js_bench_output(&stdout, expected_outputs, prog)?;
+                for key in STRICT_JS_HOTPATH_KEYS {
+                    let val = parsed.get(key).copied().ok_or_else(|| {
+                        ExecError::io(format!("{prog} missing parsed timing for '{key}'"))
+                    })?;
+                    if let Some(slots) = samples_by_key.get_mut(key) {
+                        slots[sample_idx] = val;
+                    }
+                }
             }
             CommandOutcome::TimedOut => {
                 return Err(ExecError::io(format!(
-                    "{prog} evidence-sha256 bench timed out"
+                    "{prog} hotpath parity bench timed out"
                 )));
             }
             _ => {
-                return Err(ExecError::io(format!(
-                    "{prog} evidence-sha256 bench failed"
-                )));
+                return Err(ExecError::io(format!("{prog} hotpath parity bench failed")));
             }
         }
     }
 
+    let mut hotpaths_ms = BTreeMap::new();
+    for (key, slots) in samples_by_key {
+        hotpaths_ms.insert(key.to_string(), median3_f64(slots[0], slots[1], slots[2]));
+    }
+
     Ok(Some(JsRuntimeBench {
         startup_ms,
-        sha256_ms: median3_f64(samples[0], samples[1], samples[2]),
+        hotpaths_ms,
     }))
 }
 
 fn check_rust_strictly_faster(
     runtime: &str,
-    rust_sha256_ms: f64,
+    rust_timings: &BTreeMap<&'static str, Timing>,
     rust_startup_ms: Option<f64>,
     js: &JsRuntimeBench,
 ) -> Result<(), String> {
-    if rust_sha256_ms >= js.sha256_ms {
-        return Err(format!(
-            "rust sha256 ({rust_sha256_ms:.4} ms) is not strictly faster than {runtime} ({:.4} ms)",
-            js.sha256_ms
-        ));
-    }
     let Some(rust_start) = rust_startup_ms else {
         return Err(format!(
             "missing sibling af-provider-exec binary to verify rust startup_ms < {runtime} ({:.4} ms)",
             js.startup_ms
         ));
     };
+    if !rust_start.is_finite()
+        || rust_start <= 0.0
+        || !js.startup_ms.is_finite()
+        || js.startup_ms <= 0.0
+    {
+        return Err(format!(
+            "invalid startup timing comparing rust ({rust_start} ms) vs {runtime} ({} ms)",
+            js.startup_ms
+        ));
+    }
     if rust_start >= js.startup_ms {
         return Err(format!(
             "rust startup ({rust_start:.4} ms) is not strictly faster than {runtime} ({:.4} ms)",
             js.startup_ms
         ));
+    }
+    for key in STRICT_JS_HOTPATH_KEYS {
+        let rust_ms = rust_timings
+            .get(key)
+            .map(|t| t.total_ms)
+            .ok_or_else(|| format!("missing rust timing for '{key}'"))?;
+        let js_ms = js
+            .hotpaths_ms
+            .get(key)
+            .copied()
+            .ok_or_else(|| format!("missing {runtime} timing for '{key}'"))?;
+        if !rust_ms.is_finite() || rust_ms <= 0.0 || !js_ms.is_finite() || js_ms <= 0.0 {
+            return Err(format!(
+                "invalid {key} timing comparing rust ({rust_ms} ms) vs {runtime} ({js_ms} ms)"
+            ));
+        }
+        if rust_ms >= js_ms {
+            return Err(format!(
+                "rust {key} ({rust_ms:.4} ms) is not strictly faster than {runtime} ({js_ms:.4} ms)"
+            ));
+        }
     }
     Ok(())
 }
@@ -511,7 +1096,7 @@ fn bench_sha256(iterations: usize) -> Timing {
     Timing::from_elapsed(start.elapsed().as_secs_f64(), iterations)
 }
 
-fn bench_sanitize_env(iterations: usize) -> Timing {
+fn build_sanitize_env_inputs() -> (BTreeMap<String, String>, BTreeSet<String>, BTreeSet<String>) {
     let mut env_map = BTreeMap::new();
     env_map.insert("PATH".to_string(), "/usr/bin".to_string());
     for idx in 0..20 {
@@ -523,6 +1108,11 @@ fn bench_sanitize_env(iterations: usize) -> Timing {
     }
     let allow = BTreeSet::from(["SVC_0_API_KEY".to_string()]);
     let strip = BTreeSet::from(["XDG_VAR_0".to_string()]);
+    (env_map, allow, strip)
+}
+
+fn bench_sanitize_env(iterations: usize) -> Timing {
+    let (env_map, allow, strip) = build_sanitize_env_inputs();
     let mut out = String::with_capacity(1024);
 
     let start = Instant::now();
@@ -535,15 +1125,7 @@ fn bench_sanitize_env(iterations: usize) -> Timing {
 }
 
 fn bench_frame_rpc(iterations: usize) -> ExecResult<Timing> {
-    let sample = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hello"}}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
-        "\n"
-    )
-    .as_bytes();
+    let sample = FRAME_RPC_SAMPLE.as_bytes();
 
     let mut output = Vec::with_capacity(512);
     let start = Instant::now();
@@ -619,12 +1201,16 @@ fn bench_verify_skill_manifest(
     ))
 }
 
-fn bench_write_json(
-    iterations: usize,
-    sample: &str,
-    write_fn: fn(&str, &mut String) -> ExecResult<()>,
-) -> ExecResult<Timing> {
+fn bench_write_json<F>(iterations: usize, sample: &str, mut write_fn: F) -> ExecResult<Timing>
+where
+    F: FnMut(&str, &mut String) -> ExecResult<()>,
+{
     let mut out = String::with_capacity(256);
+    for _ in 0..5 {
+        out.clear();
+        write_fn(black_box(sample), &mut out)?;
+        black_box(out.len());
+    }
     let start = Instant::now();
     for _ in 0..iterations {
         out.clear();
@@ -640,7 +1226,7 @@ fn bench_write_json(
 fn bench_redact_mcp_target(iterations: usize) -> ExecResult<Timing> {
     bench_write_json(
         iterations,
-        r#"{"capability":"io.modelcontextprotocol/files","event":"upload","bytes":2048,"status_class":"2xx","code":"ok","url":"https://storage.example.com/upload?sig=secret","headers":{"Authorization":"Bearer tok"},"requestState":"state"}"#,
+        REDACT_MCP_SAMPLE,
         mcp_redact::redact_mcp_target_write_json,
     )
 }
@@ -664,7 +1250,7 @@ fn bench_validate_envelope(iterations: usize) -> ExecResult<Timing> {
 fn bench_subscription_step(iterations: usize) -> ExecResult<Timing> {
     bench_write_json(
         iterations,
-        r#"{"state":"open","event":"abort"}"#,
+        SUBSCRIPTION_STEP_SAMPLE,
         envelope::subscription_step_write_json,
     )
 }
@@ -714,6 +1300,53 @@ fn run_rust_stage(key: &str, iterations: usize, bench_dir: &TempBenchDir) -> Exe
         "check_egress_ip" => Ok(bench_check_egress_ip(iterations)),
         _ => Err(ExecError::invalid_args(key)),
     }
+}
+
+fn compute_expected_js_outputs(
+    bench_dir: &TempBenchDir,
+) -> ExecResult<BTreeMap<&'static str, String>> {
+    let mut expected = BTreeMap::new();
+
+    let sha_payload = vec![b'a'; 4096];
+    expected.insert("sha256", sha256::digest_hex(&sha_payload));
+
+    let (env_map, allow, strip) = build_sanitize_env_inputs();
+    expected.insert(
+        "sanitize_env",
+        env::sanitize_to_json_string(&env_map, &allow, &strip),
+    );
+
+    let mut rpc_buf = Vec::with_capacity(512);
+    let mut cursor = Cursor::new(FRAME_RPC_SAMPLE.as_bytes());
+    rpc::frame_stream(&mut cursor, &mut rpc_buf, rpc::DEFAULT_MAX_LINE_BYTES)?;
+    let rpc_out = String::from_utf8(rpc_buf).map_err(io_err)?;
+    expected.insert("frame_rpc", rpc_out);
+
+    let lock_req = VerifyLockRequest {
+        state_root: bench_dir.lock_root.clone(),
+        provider: "claude".to_string(),
+    };
+    let mut lock_out = String::with_capacity(256);
+    lock::verify_lock_write_json(&lock_req, &mut lock_out)?;
+    expected.insert("verify_lock", lock_out);
+
+    let mut skill_out = String::with_capacity(256);
+    skill_manifest::verify_skill_manifest_write_json(
+        &bench_dir.skill_root,
+        &bench_dir.skill_manifest_json,
+        &mut skill_out,
+    )?;
+    expected.insert("verify_skill_manifest", skill_out);
+
+    let mut redact_out = String::with_capacity(256);
+    mcp_redact::redact_mcp_target_write_json(REDACT_MCP_SAMPLE, &mut redact_out)?;
+    expected.insert("redact_mcp_target", redact_out);
+
+    let mut step_out = String::with_capacity(128);
+    envelope::subscription_step_write_json(SUBSCRIPTION_STEP_SAMPLE, &mut step_out)?;
+    expected.insert("subscription_step", step_out);
+
+    Ok(expected)
 }
 
 pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
@@ -771,12 +1404,7 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
 
     if options.strict_vs_js {
         let evidence_ts = find_evidence_sha256_ts(options.repo_root.as_deref())?;
-        let payload = vec![b'a'; 4096];
-        let expected_digest = sha256::digest_hex(&payload);
-        let rust_sha256_ms = rust_timings
-            .get("sha256")
-            .map(|t| t.total_ms)
-            .ok_or_else(|| ExecError::io("missing rust sha256 timing"))?;
+        let expected_outputs = compute_expected_js_outputs(&bench_dir)?;
 
         let mut comparison = BTreeMap::new();
         let mut compared_any = false;
@@ -789,8 +1417,9 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
             let measured = measure_js_runtime(
                 rt,
                 &evidence_ts,
+                &bench_dir,
                 options.iterations,
-                &expected_digest,
+                &expected_outputs,
                 &sanitized_env,
                 options.timeout,
             )?;
@@ -809,25 +1438,38 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
 
             compared_any = true;
             if let Err(reason) =
-                check_rust_strictly_faster(label, rust_sha256_ms, rust_startup_ms, &js_bench)
+                check_rust_strictly_faster(label, &rust_timings, rust_startup_ms, &js_bench)
             {
                 return Err(ExecError::new("bench_regression", reason, 1));
             }
             let rust_start = rust_startup_ms.unwrap_or(0.0);
-            let sha_speedup = js_bench.sha256_ms / rust_sha256_ms.max(1e-9);
             let start_speedup = js_bench.startup_ms / rust_start.max(1e-9);
-            eprintln!(
-                "af-provider-exec-bench: rust vs {label}: sha256 {rust_sha256_ms:.4}ms < {:.4}ms ({sha_speedup:.2}x), startup {rust_start:.4}ms < {:.4}ms ({start_speedup:.2}x)",
-                js_bench.sha256_ms, js_bench.startup_ms
-            );
-
             let mut cmp_entry = BTreeMap::new();
             cmp_entry.insert("status".to_string(), JsonValue::string("pass"));
-            cmp_entry.insert("sha256_speedup_x".to_string(), JsonValue::f64(sha_speedup));
+            cmp_entry.insert("parity_verified".to_string(), JsonValue::Bool(true));
             cmp_entry.insert(
                 "startup_speedup_x".to_string(),
                 JsonValue::f64(start_speedup),
             );
+            let mut summary_parts = Vec::with_capacity(STRICT_JS_HOTPATH_KEYS.len() + 1);
+            for key in STRICT_JS_HOTPATH_KEYS {
+                let rust_ms = rust_timings.get(key).map(|t| t.total_ms).unwrap_or(0.0);
+                let js_ms = js_bench.hotpaths_ms.get(key).copied().unwrap_or(0.0);
+                let speedup = js_ms / rust_ms.max(1e-9);
+                cmp_entry.insert(format!("{key}_speedup_x"), JsonValue::f64(speedup));
+                summary_parts.push(format!(
+                    "{key} {rust_ms:.4}ms < {js_ms:.4}ms ({speedup:.2}x)"
+                ));
+            }
+            summary_parts.push(format!(
+                "startup {rust_start:.4}ms < {:.4}ms ({start_speedup:.2}x)",
+                js_bench.startup_ms
+            ));
+            eprintln!(
+                "af-provider-exec-bench: rust vs {label}: {}",
+                summary_parts.join(", ")
+            );
+
             comparison.insert(label.to_string(), JsonValue::Object(cmp_entry));
             result.insert(label.to_string(), js_bench.to_json());
         }
@@ -987,27 +1629,215 @@ mod tests {
     }
 
     #[test]
-    fn strict_comparison_rejects_equal_or_slower_rust() {
+    fn strict_comparison_rejects_equal_or_slower_rust_across_all_hotpaths() {
+        let mut rust_timings = BTreeMap::new();
+        let mut js_hotpaths = BTreeMap::new();
+        for key in STRICT_JS_HOTPATH_KEYS {
+            rust_timings.insert(
+                key,
+                Timing {
+                    total_ms: 10.0,
+                    ops_per_sec: 100.0,
+                    ns_per_op: 10_000.0,
+                },
+            );
+            js_hotpaths.insert(key.to_string(), 20.0);
+        }
         let js = JsRuntimeBench {
             startup_ms: 4.0,
-            sha256_ms: 20.0,
+            hotpaths_ms: js_hotpaths.clone(),
         };
-        assert!(check_rust_strictly_faster("bun", 10.0, Some(2.0), &js).is_ok());
-        assert!(check_rust_strictly_faster("bun", 20.0, Some(2.0), &js).is_err());
-        assert!(check_rust_strictly_faster("bun", 25.0, Some(2.0), &js).is_err());
-        assert!(check_rust_strictly_faster("node", 10.0, Some(4.0), &js).is_err());
-        assert!(check_rust_strictly_faster("node", 10.0, Some(5.0), &js).is_err());
-        assert!(check_rust_strictly_faster("node", 10.0, None, &js).is_err());
+        assert!(check_rust_strictly_faster("bun", &rust_timings, Some(2.0), &js).is_ok());
+
+        for key in STRICT_JS_HOTPATH_KEYS {
+            let mut equal_rust = rust_timings.clone();
+            equal_rust.insert(
+                key,
+                Timing {
+                    total_ms: 20.0,
+                    ops_per_sec: 50.0,
+                    ns_per_op: 20_000.0,
+                },
+            );
+            let err = check_rust_strictly_faster("bun", &equal_rust, Some(2.0), &js)
+                .expect_err("equal rust ms must fail");
+            assert!(err.contains(key), "err={err}");
+
+            let mut slower_rust = rust_timings.clone();
+            slower_rust.insert(
+                key,
+                Timing {
+                    total_ms: 25.0,
+                    ops_per_sec: 40.0,
+                    ns_per_op: 25_000.0,
+                },
+            );
+            assert!(check_rust_strictly_faster("bun", &slower_rust, Some(2.0), &js).is_err());
+
+            let mut missing_js_map = js_hotpaths.clone();
+            missing_js_map.remove(key);
+            let missing_js = JsRuntimeBench {
+                startup_ms: 4.0,
+                hotpaths_ms: missing_js_map,
+            };
+            let missing_err =
+                check_rust_strictly_faster("bun", &rust_timings, Some(2.0), &missing_js)
+                    .expect_err("missing hotpath entry must fail");
+            assert!(missing_err.contains(key), "err={missing_err}");
+        }
+
+        assert!(check_rust_strictly_faster("node", &rust_timings, Some(4.0), &js).is_err());
+        assert!(check_rust_strictly_faster("node", &rust_timings, Some(5.0), &js).is_err());
+        assert!(check_rust_strictly_faster("node", &rust_timings, None, &js).is_err());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let err_rust_start = check_rust_strictly_faster("bun", &rust_timings, Some(bad), &js)
+                .expect_err("bad rust startup must fail");
+            assert!(
+                err_rust_start.contains("invalid startup timing"),
+                "err={err_rust_start}"
+            );
+            let bad_js_start = JsRuntimeBench {
+                startup_ms: bad,
+                hotpaths_ms: js_hotpaths.clone(),
+            };
+            let err_js_start =
+                check_rust_strictly_faster("bun", &rust_timings, Some(2.0), &bad_js_start)
+                    .expect_err("bad js startup must fail");
+            assert!(
+                err_js_start.contains("invalid startup timing"),
+                "err={err_js_start}"
+            );
+
+            for key in STRICT_JS_HOTPATH_KEYS {
+                let mut bad_rust_map = rust_timings.clone();
+                bad_rust_map.insert(
+                    key,
+                    Timing {
+                        total_ms: bad,
+                        ops_per_sec: 100.0,
+                        ns_per_op: 10_000.0,
+                    },
+                );
+                let err_rust_hp = check_rust_strictly_faster("bun", &bad_rust_map, Some(2.0), &js)
+                    .expect_err("bad rust hotpath timing must fail");
+                assert!(
+                    err_rust_hp.contains("invalid ") && err_rust_hp.contains(key),
+                    "err={err_rust_hp}"
+                );
+
+                let mut bad_js_map = js_hotpaths.clone();
+                bad_js_map.insert(key.to_string(), bad);
+                let bad_js = JsRuntimeBench {
+                    startup_ms: 4.0,
+                    hotpaths_ms: bad_js_map,
+                };
+                let err_js_hp =
+                    check_rust_strictly_faster("bun", &rust_timings, Some(2.0), &bad_js)
+                        .expect_err("bad js hotpath timing must fail");
+                assert!(
+                    err_js_hp.contains("invalid ") && err_js_hp.contains(key),
+                    "err={err_js_hp}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn parses_js_sha256_output_and_verifies_digest() {
-        let expected = sha256::digest_hex(&vec![b'a'; 4096]);
-        let ok_line = format!(r#"{{"total_ms":42.5,"digest":"{expected}"}}"#);
-        let ms = parse_js_sha256_output(ok_line.as_bytes(), &expected, "node").expect("valid");
-        assert!((ms - 42.5).abs() < 1e-6);
-        let bad_digest = r#"{"total_ms":42.5,"digest":"0000"}"#;
-        assert!(parse_js_sha256_output(bad_digest.as_bytes(), &expected, "node").is_err());
-        assert!(parse_js_sha256_output(b"", &expected, "node").is_err());
+    fn parses_js_hotpath_outputs_and_rejects_missing_or_mismatched_parity() {
+        let bench_dir = TempBenchDir::create().expect("bench dir");
+        let expected = compute_expected_js_outputs(&bench_dir).expect("expected");
+
+        let mut timings_map = BTreeMap::new();
+        let mut outputs_map = BTreeMap::new();
+        for key in STRICT_JS_HOTPATH_KEYS {
+            timings_map.insert(key.to_string(), JsonValue::f64(42.5));
+            outputs_map.insert(
+                key.to_string(),
+                JsonValue::string(expected.get(key).expect("expected key")),
+            );
+        }
+        let mut root_map = BTreeMap::new();
+        root_map.insert(
+            "timings".to_string(),
+            JsonValue::Object(timings_map.clone()),
+        );
+        root_map.insert(
+            "outputs".to_string(),
+            JsonValue::Object(outputs_map.clone()),
+        );
+        let valid_json = JsonValue::Object(root_map).to_json_string();
+        let parsed = parse_js_bench_output(valid_json.as_bytes(), &expected, "node")
+            .expect("valid full hotpath output must pass");
+        assert_eq!(parsed.len(), STRICT_JS_HOTPATH_KEYS.len());
+
+        assert!(parse_js_bench_output(b"", &expected, "node").is_err());
+
+        for key in STRICT_JS_HOTPATH_KEYS {
+            let mut missing_timing = timings_map.clone();
+            missing_timing.remove(key);
+            let mut bad_obj = BTreeMap::new();
+            bad_obj.insert("timings".to_string(), JsonValue::Object(missing_timing));
+            bad_obj.insert(
+                "outputs".to_string(),
+                JsonValue::Object(outputs_map.clone()),
+            );
+            let raw = JsonValue::Object(bad_obj).to_json_string();
+            let err = parse_js_bench_output(raw.as_bytes(), &expected, "node")
+                .expect_err("missing timing entry must fail");
+            assert!(err.message.contains(key), "msg={}", err.message);
+
+            let mut missing_output = outputs_map.clone();
+            missing_output.remove(key);
+            let mut bad_obj2 = BTreeMap::new();
+            bad_obj2.insert(
+                "timings".to_string(),
+                JsonValue::Object(timings_map.clone()),
+            );
+            bad_obj2.insert("outputs".to_string(), JsonValue::Object(missing_output));
+            let raw2 = JsonValue::Object(bad_obj2).to_json_string();
+            let err2 = parse_js_bench_output(raw2.as_bytes(), &expected, "node")
+                .expect_err("missing canonical output entry must fail");
+            assert!(err2.message.contains(key), "msg={}", err2.message);
+
+            let mut bad_parity = outputs_map.clone();
+            bad_parity.insert(key.to_string(), JsonValue::string("corrupted-output"));
+            let mut bad_obj3 = BTreeMap::new();
+            bad_obj3.insert(
+                "timings".to_string(),
+                JsonValue::Object(timings_map.clone()),
+            );
+            bad_obj3.insert("outputs".to_string(), JsonValue::Object(bad_parity));
+            let raw3 = JsonValue::Object(bad_obj3).to_json_string();
+            let err3 = parse_js_bench_output(raw3.as_bytes(), &expected, "node")
+                .expect_err("canonical parity mismatch must fail");
+            assert!(
+                err3.message.contains("parity mismatch"),
+                "msg={}",
+                err3.message
+            );
+        }
+
+        let outputs_json = JsonValue::Object(outputs_map).to_json_string();
+        for key in STRICT_JS_HOTPATH_KEYS {
+            for bad_raw in ["0.0", "-0.0", "-1.5", "1e309", "\"NaN\"", "\"Infinity\""] {
+                let mut timing_entries = Vec::with_capacity(STRICT_JS_HOTPATH_KEYS.len());
+                for k in STRICT_JS_HOTPATH_KEYS {
+                    let v = if k == key { bad_raw } else { "42.5" };
+                    timing_entries.push(format!(r#""{k}":{v}"#));
+                }
+                let raw = format!(
+                    r#"{{"timings":{{{}}},"outputs":{outputs_json}}}"#,
+                    timing_entries.join(",")
+                );
+                let err = parse_js_bench_output(raw.as_bytes(), &expected, "node")
+                    .expect_err("non-finite or non-positive timing must fail");
+                assert!(
+                    err.message.contains("missing valid timing") && err.message.contains(key),
+                    "msg={}",
+                    err.message
+                );
+            }
+        }
     }
 }
