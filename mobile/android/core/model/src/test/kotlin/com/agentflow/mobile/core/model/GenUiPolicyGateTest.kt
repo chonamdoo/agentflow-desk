@@ -320,4 +320,45 @@ class GenUiPolicyGateTest {
         assertEquals(listOf("invalid_evidence", "invalid_evidence"), normLineEnd.evidence.unverified.map { it.code })
         assertEquals(listOf("opt-1", "opt-1"), normLineEnd.evidence.unverified.map { it.optionId })
     }
+
+    @Test
+    fun rejectsIpv6ZoneIdsWhileAllowingCleanPublicIpv6() {
+        assertEquals(
+            "https://[2606:4700:4700::1111]/dns",
+            DecisionEvidenceSanitizer.safeExternalUrl("https://[2606:4700:4700::1111]/dns"),
+        )
+        assertNull(DecisionEvidenceSanitizer.safeExternalUrl("http://[fe80::1%25en0]/x"))
+        assertNull(DecisionEvidenceSanitizer.safeExternalUrl("http://[2606:4700:4700::1111%25lo0]/x"))
+        assertNull(DecisionEvidenceSanitizer.safeExternalUrl("http://[2606:4700:4700::1111%lo0]/x"))
+        assertNull(DecisionEvidenceSanitizer.safeExternalUrl("https://[2606:4700:4700::1111%25en0]:443/x"))
+
+        val claims = DecisionOptionClaims(
+            pros = persistentListOf(
+                DecisionEvidenceClaim(
+                    "공개 문서 링크",
+                    persistentListOf(
+                        DecisionEvidenceItem(kind = "link", url = "https://example.com/docs/spec", title = "스펙"),
+                        DecisionEvidenceItem(kind = "link", url = "http://127.0.0.1:8080/internal"),
+                    ),
+                ),
+                DecisionEvidenceClaim(
+                    "IPv6 zone 링크",
+                    persistentListOf(
+                        DecisionEvidenceItem(kind = "link", url = "http://[2606:4700:4700::1111%25lo0]/x"),
+                    ),
+                ),
+            ),
+        )
+        val norm = DecisionEvidenceSanitizer.normalizeStoredDecision(
+            optionEntries = listOf("opt-1" to claims),
+            blockClaims = DecisionOptionClaims(),
+            rawEvidence = DecisionCardEvidence(),
+        )
+        val keptPros = norm.optionClaims.single().second.pros
+        assertEquals(listOf("공개 문서 링크"), keptPros.map { it.text })
+        assertEquals(listOf("https://example.com/docs/spec"), keptPros.single().evidence.mapNotNull { it.safeLinkUrl })
+        assertEquals(1, norm.evidence.unverified.size)
+        assertEquals("IPv6 zone 링크", norm.evidence.unverified.single().text)
+        assertEquals("invalid_evidence", norm.evidence.unverified.single().code)
+    }
 }

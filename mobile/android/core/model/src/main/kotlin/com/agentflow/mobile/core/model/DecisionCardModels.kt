@@ -373,9 +373,9 @@ object DecisionEvidenceSanitizer {
 
     private fun isForbiddenHost(rawHost: String): Boolean {
         val trimmed = rawHost.trim()
-        if (trimmed.isEmpty()) return true
+        if (trimmed.isEmpty() || trimmed.contains('%')) return true
         if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-            val inner = trimmed.substring(1, trimmed.length - 1).substringBefore('%')
+            val inner = trimmed.substring(1, trimmed.length - 1)
             if (inner.isEmpty() || !inner.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return true
             return runCatching { InetAddress.getByName("[$inner]") }.getOrNull()?.let(::isForbiddenInetAddress) ?: true
         }
