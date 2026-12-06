@@ -38,12 +38,14 @@ public struct GenUiOption: Identifiable, Codable, Sendable, Equatable, Hashable 
     public let title: String
     public let subtitle: String
     public let selected: Bool
+    public let claims: DecisionOptionClaims
 
-    public init(id: String, title: String, subtitle: String, selected: Bool = false) {
+    public init(id: String, title: String, subtitle: String, selected: Bool = false, claims: DecisionOptionClaims = DecisionOptionClaims()) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
         self.selected = selected
+        self.claims = claims
     }
 }
 
@@ -74,6 +76,8 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let plainTextFallback: String
     /// True once the server reports the block as submitted; it can no longer be sent again.
     public let isSubmitted: Bool
+    public let blockClaims: DecisionOptionClaims
+    public let decisionEvidence: DecisionCardEvidence
 
     public init(
         id: String,
@@ -88,7 +92,9 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
         columns: [String] = [],
         rows: [[String]] = [],
         plainTextFallback: String,
-        isSubmitted: Bool = false
+        isSubmitted: Bool = false,
+        blockClaims: DecisionOptionClaims = DecisionOptionClaims(),
+        decisionEvidence: DecisionCardEvidence = DecisionCardEvidence()
     ) {
         self.isSubmitted = isSubmitted
         self.id = id
@@ -103,6 +109,8 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.columns = columns
         self.rows = rows
         self.plainTextFallback = plainTextFallback
+        self.blockClaims = blockClaims
+        self.decisionEvidence = decisionEvidence
     }
 }
 

@@ -973,7 +973,20 @@ public struct RoomDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            let decisionPresentation = card.kind == .actionProposal
+                ? DecisionCardPresentation(roomCard: card)
+                : DecisionCardPresentation.empty
+            if !decisionPresentation.isEmpty {
+                DecisionCardHeaderSectionsView(presentation: decisionPresentation)
+            }
+
             if isSettled {
+                if !decisionPresentation.isEmpty {
+                    DecisionUnverifiedSectionView(
+                        items: decisionPresentation.unverifiedItems,
+                        overflowText: decisionPresentation.unverifiedOverflowText
+                    )
+                }
                 let actionLabel = RoomCardActionKind(wireValue: card.committedAction)?.settledLabelKo
                 let summaryText = if let actionLabel, actionLabel != effectiveStatus.labelKo {
                     "\(effectiveStatus.labelKo) · \(actionLabel)"
@@ -983,6 +996,12 @@ public struct RoomDetailView: View {
                 KindTag(summaryText)
                     .accessibilityIdentifier("room-owner-card-settled-\(card.cardId)")
             } else if !canMutate {
+                if !decisionPresentation.isEmpty {
+                    DecisionUnverifiedSectionView(
+                        items: decisionPresentation.unverifiedItems,
+                        overflowText: decisionPresentation.unverifiedOverflowText
+                    )
+                }
                 Text("보기 전용 기기에서는 실행하거나 재개할 수 없습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
@@ -1013,6 +1032,14 @@ public struct RoomDetailView: View {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         ForEach(Array(actionOptions.enumerated()), id: \.element.id) { idx, option in
                             let canonicalLabel = option.actionKind.labelKo
+                            let isRecommended = decisionPresentation.recommendation?.optionId == option.optionId
+                            let isSplitChoice = decisionPresentation.triangulation?.splitHighlightedOptionIds.contains(option.optionId) == true
+                            if isRecommended || isSplitChoice {
+                                AgentFlowWrapLayout(spacing: AgentFlowSpace.u1) {
+                                    if isRecommended { DecisionRecommendationBadge() }
+                                    if isSplitChoice { DecisionSplitBadge() }
+                                }
+                            }
                             if idx == 0 {
                                 Button {
                                     guard !isCommitting else { return }
@@ -1066,6 +1093,16 @@ public struct RoomDetailView: View {
                                     .font(AgentFlowFont.xxxs)
                                     .foregroundStyle(palette.fg3)
                             }
+                            if let optionClaims = decisionPresentation.optionClaimsById[option.optionId] {
+                                DecisionOptionClaimsView(claims: optionClaims)
+                            }
+                        }
+
+                        if !decisionPresentation.isEmpty {
+                            DecisionUnverifiedSectionView(
+                                items: decisionPresentation.unverifiedItems,
+                                overflowText: decisionPresentation.unverifiedOverflowText
+                            )
                         }
 
                         Button {

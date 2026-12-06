@@ -298,6 +298,7 @@ public struct RoomOwnerCardDTO: Decodable, Sendable {
     public let status: String?
     public let optionsJson: String?
     public let options: [JsonValue]?
+    public let evidenceJson: JsonValue?
     public let expiresAt: FlexibleTimestamp?
     public let committedAction: String?
     public let committedRef: String?
@@ -320,6 +321,8 @@ public struct RoomOwnerCardDTO: Decodable, Sendable {
         case optionsJson
         case options_json
         case options
+        case evidenceJson
+        case evidence_json
         case expiresAt
         case expires_at
         case committedAction
@@ -350,6 +353,8 @@ public struct RoomOwnerCardDTO: Decodable, Sendable {
         self.optionsJson = try container.decodeIfPresent(String.self, forKey: .optionsJson)
             ?? container.decodeIfPresent(String.self, forKey: .options_json)
         self.options = try? container.decodeIfPresent([JsonValue].self, forKey: .options)
+        self.evidenceJson = (try? container.decodeIfPresent(JsonValue.self, forKey: .evidenceJson))
+            ?? (try? container.decodeIfPresent(JsonValue.self, forKey: .evidence_json))
         self.expiresAt = try? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .expiresAt)
             ?? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .expires_at)
         self.committedAction = try container.decodeIfPresent(String.self, forKey: .committedAction)
@@ -1040,7 +1045,8 @@ enum SurfaceMapper {
             label: label,
             description: description?.isEmpty == false ? description : nil,
             botId: botId?.isEmpty == false ? botId : nil,
-            params: params
+            params: params,
+            claims: DecisionEvidenceJsonParser.parseOptionClaims(from: map)
         )
     }
 
@@ -1094,7 +1100,33 @@ enum SurfaceMapper {
     static func roomOwnerCard(_ dto: RoomOwnerCardDTO, fallbackRoomId: String) -> RoomOwnerCard? {
         let trimmedId = dto.cardId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty else { return nil }
-        let options = parseRoomOwnerCardOptions(optionsJson: dto.optionsJson, directArray: dto.options)
+        let rawOptions = parseRoomOwnerCardOptions(optionsJson: dto.optionsJson, directArray: dto.options)
+        let parsedEnvelope = DecisionEvidenceJsonParser.parseRoomEvidenceEnvelope(from: dto.evidenceJson)
+        let normalized = DecisionEvidenceValidator.normalizeStoredDecision(
+            optionEntries: rawOptions.map { ($0.optionId, $0.claims) },
+            blockClaims: DecisionOptionClaims(),
+            rawEvidence: parsedEnvelope.evidence
+        )
+        let options = zip(rawOptions, normalized.options).map { option, norm in
+            RoomOwnerCardOption(
+                optionId: option.optionId,
+                actionKind: option.actionKind,
+                label: option.label,
+                description: option.description,
+                botId: option.botId,
+                params: option.params,
+                claims: norm.claims
+            )
+        }
+        let hasOptionClaims = options.contains { !$0.claims.isEmpty }
+        let evidenceState: RoomCardEvidenceState
+        if hasOptionClaims || !normalized.evidence.isEmpty {
+            evidenceState = .present
+        } else if parsedEnvelope.isEmptyEnvelope {
+            evidenceState = .missingEvidence
+        } else {
+            evidenceState = .legacy
+        }
         return RoomOwnerCard(
             cardId: trimmedId,
             kind: RoomOwnerCardKind(wireValue: dto.kind),
@@ -1108,6 +1140,9 @@ enum SurfaceMapper {
             status: RoomOwnerCardStatus(wireValue: dto.status),
             optionsJson: dto.optionsJson,
             options: options,
+            evidenceJson: parsedEnvelope.rawJson,
+            decisionEvidence: normalized.evidence,
+            evidenceState: evidenceState,
             expiresAt: dto.expiresAt?.date,
             committedAction: dto.committedAction?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.committedAction : nil,
             committedRef: dto.committedRef?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.committedRef : nil,

@@ -56,6 +56,10 @@ final class Adr0005AlignmentTests: XCTestCase {
         let inventory = UserFacingCopy.primaryLabelInventory
         XCTAssertFalse(inventory.isEmpty)
         assertNoForbiddenCopy(inventory, context: "UserFacingCopy.primaryLabelInventory")
+        for text in inventory {
+            XCTAssertFalse(text.contains("확신"), "Forbidden overconfidence word leaked: \(text)")
+            XCTAssertFalse(text.contains("정답"), "Forbidden overconfidence word leaked: \(text)")
+        }
     }
 
     @MainActor
