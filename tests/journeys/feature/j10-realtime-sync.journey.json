@@ -1,0 +1,351 @@
+{
+  "schemaVersion": 1,
+  "id": "J10-realtime-sync",
+  "title": "2-WS 실시간 전파(세션 아카이브, 봇 수정/삭제, 룸 삭제, 자동화/설정 변경, fromSeq 재연결 및 server_restarted resync, 유령 ID 0건)",
+  "category": "feature",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# j10\n" } }],
+    "localSites": [],
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } }
+  },
+  "clients": ["clientA", "clientB"],
+  "steps": [
+    {
+      "id": "j10-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실시간 동기화 검증용 프로젝트를 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": { "name": "J10 Sync Project", "path": "$REPO_MAIN" }
+      },
+      "save": { "pid": "/project/id" }
+    },
+    {
+      "id": "j10-create-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "아카이브 전파 검증용 세션을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "body": { "projectId": "$VAR_PID", "provider": "claude", "cwd": "$REPO_MAIN" }
+      },
+      "save": { "sid": "/sessionId" }
+    },
+    {
+      "id": "j10-archive-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "세션 아카이브 시 clientB WebSocket에 session.archived가 즉시 전파됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID/archive",
+        "expectStatus": 200,
+        "body": {}
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "session.archived",
+          "withinMs": 3000,
+          "payloadEq": { "sessionId": "$VAR_SID" }
+        }
+      ]
+    },
+    {
+      "id": "j10-verify-no-ghost-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "아카이브된 세션이 활성 세션 목록에 유령 ID로 남지 않음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions?projectId=$VAR_PID",
+        "expectStatus": 200,
+        "expectArrayNone": {
+          "": { "id": "$VAR_SID" }
+        }
+      }
+    },
+    {
+      "id": "j10-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "봇 수정·삭제 실시간 전파 검증용 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "j10-bot",
+          "slug": "j10-bot",
+          "displayName": "J10 Bot V1",
+          "role": "assistant"
+        }
+      },
+      "save": { "bot_id": "/bot/botId" }
+    },
+    {
+      "id": "j10-edit-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "봇 수정 시 clientB WebSocket에 bot.updated가 전파됨을 확인한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/bots/$VAR_BOT_ID",
+        "expectStatus": 200,
+        "body": { "displayName": "J10 Bot V2" }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "bot.updated",
+          "withinMs": 3000,
+          "payloadEq": { "botId": "$VAR_BOT_ID" }
+        }
+      ]
+    },
+    {
+      "id": "j10-create-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸 삭제 실시간 전파 검증용 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "j10-room",
+          "name": "J10 Room",
+          "mode": "standup",
+          "members": ["$VAR_BOT_ID"]
+        }
+      },
+      "save": { "room_id": "/roomId" }
+    },
+    {
+      "id": "j10-delete-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸 삭제 시 clientB WebSocket에 room.halted(ARCHIVED)가 전파됨을 확인한다",
+      "api": {
+        "method": "DELETE",
+        "path": "/api/bots/rooms/$VAR_ROOM_ID",
+        "expectStatus": 200,
+        "expectJson": { "/ok": true }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "room.halted",
+          "withinMs": 3000,
+          "payloadEq": { "roomId": "$VAR_ROOM_ID", "state": "HALTED_LOOP", "reason": "owner_deleted" }
+        }
+      ]
+    },
+    {
+      "id": "j10-verify-no-ghost-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "삭제된 룸이 활성 룸 목록에 유령 ID로 남지 않음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms",
+        "expectStatus": 200,
+        "expectArrayNone": {
+          "/rooms": { "roomId": "$VAR_ROOM_ID" }
+        }
+      }
+    },
+    {
+      "id": "j10-delete-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "봇 삭제 시 clientB WebSocket에 bot.updated(action=archived)가 전파됨을 확인한다",
+      "api": {
+        "method": "DELETE",
+        "path": "/api/bots/$VAR_BOT_ID",
+        "expectStatus": 200,
+        "expectJson": { "/ok": true }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "bot.updated",
+          "withinMs": 3000,
+          "payloadEq": { "botId": "$VAR_BOT_ID", "state": "archived", "action": "archived" }
+        }
+      ]
+    },
+    {
+      "id": "j10-verify-no-ghost-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "삭제된 봇이 active 상태로 남지 않음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots",
+        "expectStatus": 200,
+        "expectArrayNone": {
+          "/bots": { "botId": "$VAR_BOT_ID", "state": "active" }
+        }
+      }
+    },
+    {
+      "id": "j10-create-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "자동화 생성 시 clientB WebSocket에 automation.created가 전파됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": { "name": "J10 Auto", "enabled": false, "prompt": "check status" }
+      },
+      "save": { "auto_id": "/id" },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "automation.created",
+          "withinMs": 3000,
+          "payloadEq": { "automationId": "$VAR_AUTO_ID" }
+        }
+      ]
+    },
+    {
+      "id": "j10-update-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "자동화 수정 시 clientB WebSocket에 automation.updated가 전파됨을 확인한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/automations/$VAR_AUTO_ID",
+        "expectStatus": 200,
+        "body": { "name": "J10 Auto Updated", "enabled": true }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "automation.updated",
+          "withinMs": 3000,
+          "payloadEq": { "automationId": "$VAR_AUTO_ID" }
+        }
+      ]
+    },
+    {
+      "id": "j10-delete-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "자동화 삭제 시 clientB WebSocket에 automation.deleted가 전파됨을 확인한다",
+      "api": {
+        "method": "DELETE",
+        "path": "/api/automations/$VAR_AUTO_ID",
+        "expectStatus": 200,
+        "expectJson": { "/ok": true }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "automation.deleted",
+          "withinMs": 3000,
+          "payloadEq": { "automationId": "$VAR_AUTO_ID" }
+        }
+      ]
+    },
+    {
+      "id": "j10-verify-no-ghost-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "삭제된 자동화가 목록에 유령 ID로 남지 않음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/automations",
+        "expectStatus": 200,
+        "expectArrayNone": {
+          "": { "id": "$VAR_AUTO_ID" }
+        }
+      }
+    },
+    {
+      "id": "j10-settings-update-and-save-seq",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "설정 변경 시 settings.updated가 전파되고 현재 seq를 기록한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": { "responseStyle": { "preset": "concise" } }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "settings.updated",
+          "withinMs": 3000
+        }
+      ],
+      "saveWs": { "last_seq": "/seq" }
+    },
+    {
+      "id": "j10-disconnect-client-b",
+      "tier": "T0",
+      "actor": "clientB",
+      "intent": "clientB WebSocket 연결을 끊고 놓친 이벤트 재동기화를 준비한다",
+      "wsAction": { "client": "clientB", "action": "disconnect" }
+    },
+    {
+      "id": "j10-mutate-while-disconnected",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "clientB 연결 해제 중 설정을 다시 변경한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": { "responseStyle": { "preset": "friendly" } }
+      }
+    },
+    {
+      "id": "j10-reconnect-from-seq-catchup",
+      "tier": "T0",
+      "actor": "clientB",
+      "intent": "clientB가 fromSeq로 재연결해 누락된 settings.updated 이벤트를 이어받음을 검증한다",
+      "wsAction": { "client": "clientB", "action": "reconnect", "fromSeq": "$VAR_LAST_SEQ" },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "settings.updated",
+          "withinMs": 3000
+        }
+      ]
+    },
+    {
+      "id": "j10-restart-server",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "서버를 정상 재기동해 재연결 시나리오를 검증한다",
+      "serverControl": { "action": "restart", "hostMode": "normal" }
+    },
+    {
+      "id": "j10-reconnect-resync-server-restarted",
+      "tier": "T0",
+      "actor": "clientB",
+      "intent": "서버 headSeq보다 큰 fromSeq로 재연결 시 resync(reason=server_restarted)가 내려옴을 검증한다",
+      "wsAction": { "client": "clientB", "action": "reconnect", "fromSeq": 999999 },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "resync",
+          "withinMs": 3000,
+          "payloadEq": { "reason": "server_restarted" }
+        }
+      ]
+    }
+  ]
+}

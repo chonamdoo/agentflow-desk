@@ -36,6 +36,7 @@ pub struct FakeScriptRule {
     pub provider: Option<String>,
     pub seq: Option<u64>,
     pub prompt_contains: Option<String>,
+    pub account_contains: Option<String>,
     pub action: FakeAction,
     pub response_text: Option<String>,
     pub file_path: Option<String>,
@@ -81,6 +82,26 @@ pub struct AfInvocationRecord {
     pub argv: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GhInvocationRecord {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub command: String,
+    pub argv: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FakeAfBoardState {
+    pub mode: String,
+    pub run_seq: u64,
+    pub active_run: Option<String>,
+    pub origin: Option<String>,
+    pub request_id: Option<String>,
+    pub done_sha: Option<String>,
+}
+
 struct CliCtx<'a> {
     dir: &'a Path,
     cfg: &'a FakeCliStateConfig,
@@ -112,6 +133,17 @@ pub fn read_invocations_jsonl(path: &Path) -> Result<Vec<InvocationRecord>, Stri
 }
 
 pub fn read_af_invocations_jsonl(path: &Path) -> Result<Vec<AfInvocationRecord>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(s)?;
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(s))
+        .collect()
+}
+
+pub fn read_gh_invocations_jsonl(path: &Path) -> Result<Vec<GhInvocationRecord>, String> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
@@ -294,6 +326,11 @@ impl CliCtx<'_> {
                 && r.prompt_contains
                     .as_deref()
                     .is_none_or(|n| rec.prompt_text.contains(n))
+                && r.account_contains.as_deref().is_none_or(|p| {
+                    rec.account_env_key
+                        .as_deref()
+                        .is_some_and(|a| a.contains(p))
+                })
         });
         let ok_msg = || "journey fake ok".to_string();
         let (act, reply, delay_ms) = match matched {
@@ -332,17 +369,26 @@ fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, Stri
             let (code, cx, cl) = if act == FakeAction::FailExit17 {
                 (17, "simulated failure", "simulated failure")
             } else {
-                (1, "429 Too Many Requests", "429 rate_limit_error")
+                (
+                    1,
+                    "HTTP 429 Too Many Requests · resets 2099-01-01T00:00:00Z",
+                    "You've hit your limit · resets 2099-01-01T00:00:00Z",
+                )
             };
             if codex {
-                eprintln!("{}", json!({"type": "error", "message": cx}));
+                eprintln!("{cx}");
+                Ok(code)
             } else {
                 println!(
                     "{}",
                     json!({"type": "result", "is_error": true, "result": cl})
                 );
+                Ok(if act == FakeAction::Fail429RateLimit {
+                    0
+                } else {
+                    code
+                })
             }
-            Ok(code)
         }
         _ if codex => {
             println!(
@@ -393,7 +439,36 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     emit(false, seq, act, &reply)
 }
 
+fn run_codex_app_server() -> Result<i32, String> {
+    let (stdin, mut out) = (std::io::stdin(), std::io::stdout());
+    for line in stdin.lock().lines() {
+        let Ok(msg) = serde_json::from_str::<Value>(line.map_err(s)?.trim()) else {
+            continue;
+        };
+        let (id, m) = (&msg["id"], msg["method"].as_str().unwrap_or(""));
+        if id.is_null() {
+            continue;
+        }
+        let res = match m {
+            "initialize" => json!({ "userAgent": "codex-fake/1.0" }),
+            "account/read" => json!({ "account": { "type": "chatgpt", "planType": "pro" } }),
+            "account/rateLimits/read" => json!({
+                "rateLimitsByLimitId": {
+                    "codex": { "limitId": "codex", "primary": { "used_percent": 30.0 } }
+                }
+            }),
+            "model/list" => json!({ "data": [] }),
+            _ => json!({}),
+        };
+        rpc(&mut out, id, "result", res)?;
+    }
+    Ok(0)
+}
+
 fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
+    if args.first().map(String::as_str) == Some("app-server") {
+        return run_codex_app_server();
+    }
     let cv = fvals(args, "-c");
     let effort = cv
         .iter()
@@ -498,8 +573,19 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
             }
             "session/prompt" => {
                 let mut parts = Vec::new();
+                let mut turn_flags = flags.clone();
                 if let Some(bs) = p["prompt"].as_array() {
-                    parts.extend(bs.iter().filter_map(|b| b["text"].as_str()));
+                    for b in bs {
+                        if let Some(t) = b["text"].as_str() {
+                            parts.push(t);
+                        }
+                        if b["type"].as_str() == Some("image")
+                            && b["data"].as_str().is_some_and(|d| !d.is_empty())
+                        {
+                            let mime = b["mimeType"].as_str().unwrap_or("");
+                            turn_flags.push(format!("acp-image:{mime}"));
+                        }
+                    }
                 }
                 let prompt = parts.join("\n");
                 let rec = InvocationRecord {
@@ -510,7 +596,7 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     instructions_text: Some(prompt.clone()),
                     prompt_text: prompt,
                     resume_token: resume.clone(),
-                    sandbox_flags: flags.clone(),
+                    sandbox_flags: turn_flags,
                     readable_dirs: dirs.clone(),
                     mcp_targets: mcp.clone(),
                     ..InvocationRecord::default()
@@ -523,7 +609,11 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     let (exit, code, msg) = if act == FakeAction::FailExit17 {
                         (17, -32000, "simulated failure")
                     } else {
-                        (1, 429, "429 rate limit exceeded")
+                        (
+                            1,
+                            -32000,
+                            "RESOURCE_EXHAUSTED: You've hit your limit · resets 2099-01-01T00:00:00Z",
+                        )
                     };
                     rpc(&mut out, id, "error", json!({"code":code,"message":msg}))?;
                     return Ok(exit);
@@ -545,8 +635,12 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn record_af_invocation(dir: &Path, mut rec: AfInvocationRecord) -> Result<(), String> {
-    let lock = dir.join("af-seq.lock");
+fn append_locked_jsonl<T: Serialize>(
+    dir: &Path,
+    stem: &str,
+    mut make_rec: impl FnMut(u64, u64) -> T,
+) -> Result<(), String> {
+    let lock = dir.join(format!("{stem}-seq.lock"));
     let mut locked = false;
     for _ in 0..400 {
         if fs::create_dir(&lock).is_ok() {
@@ -556,28 +650,57 @@ fn record_af_invocation(dir: &Path, mut rec: AfInvocationRecord) -> Result<(), S
         thread::sleep(Duration::from_millis(5));
     }
     if !locked {
-        return Err("timed out acquiring af-seq.lock".into());
+        return Err(format!("timed out acquiring {stem}-seq.lock"));
     }
     let res = (|| -> Result<(), String> {
-        let sf = dir.join("af-seq.txt");
+        let sf = dir.join(format!("{stem}-seq.txt"));
         let prev = fs::read_to_string(&sf).ok();
         let next = prev.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
         fs::write(&sf, next.to_string()).map_err(s)?;
-        rec.seq = next;
-        rec.ts_ms = SystemTime::now()
+        let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let rec = make_rec(next, ts_ms);
         let line = serde_json::to_string(&rec).map_err(s)?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("af-invocations.jsonl"))
+            .open(dir.join(format!("{stem}-invocations.jsonl")))
             .map_err(s)?;
         f.write_all(format!("{line}\n").as_bytes()).map_err(s)
     })();
     let _ = fs::remove_dir(&lock);
     res
+}
+
+fn record_af_invocation(dir: &Path, mut rec: AfInvocationRecord) -> Result<(), String> {
+    append_locked_jsonl(dir, "af", |seq, ts_ms| {
+        rec.seq = seq;
+        rec.ts_ms = ts_ms;
+        rec.clone()
+    })
+}
+
+fn record_gh_invocation(dir: &Path, mut rec: GhInvocationRecord) -> Result<(), String> {
+    append_locked_jsonl(dir, "gh", |seq, ts_ms| {
+        rec.seq = seq;
+        rec.ts_ms = ts_ms;
+        rec.clone()
+    })
+}
+
+pub fn read_af_board_state(dir: &Path) -> Result<FakeAfBoardState, String> {
+    match fs::read(dir.join("af-board.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(s),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(FakeAfBoardState::default()),
+        Err(err) => Err(s(err)),
+    }
+}
+
+pub fn write_af_board_state(dir: &Path, st: &FakeAfBoardState) -> Result<(), String> {
+    let bytes = serde_json::to_vec(st).map_err(s)?;
+    fs::write(dir.join("af-board.json"), bytes).map_err(s)
 }
 
 fn parse_decl_nodes(yaml: &str) -> (String, String, Vec<Value>) {
@@ -684,7 +807,18 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
                 let req = fval(cli, "--request-id")
                     .unwrap_or_else(|| "0190a1b2-c3d4-4e5f-8a9b-000000000001".into());
                 let origin = fval(cli, "--origin").unwrap_or_else(|| "desk:1".into());
-                let run_id = "0190a1b2-c3d4-7e5f-8a9b-000000000001";
+                let mut board = read_af_board_state(&dir)?;
+                board.run_seq = board.run_seq.saturating_add(1);
+                let run_id = if origin.starts_with("desk:") && board.run_seq == 1 {
+                    "0190a1b2-c3d4-7e5f-8a9b-000000000001".to_string()
+                } else {
+                    format!("0190a1b2-c3d4-7e5f-8a9b-{:012}", board.run_seq)
+                };
+                board.mode = "live".into();
+                board.active_run = Some(run_id.clone());
+                board.origin = Some(origin.clone());
+                board.request_id = Some(req.clone());
+                write_af_board_state(&dir, &board)?;
                 let wt = PathBuf::from(&cfg.sandbox_root).join("af-wt");
                 record_af_invocation(
                     &dir,
@@ -708,9 +842,79 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
             "status" => {
                 if cli.iter().any(|a| a == "--all") {
                     println!(r#"{{"schema":"af-board/1","projects":[],"global":{{}}}}"#);
+                } else if cli.iter().any(|a| a == "--summary") {
+                    let run_id = fval(cli, "--run").unwrap_or_default();
+                    let board = read_af_board_state(&dir)?;
+                    let sha = board.done_sha.unwrap_or_else(|| "a".repeat(40));
+                    println!(
+                        "{}",
+                        json!({"summary":{"schema":1,"run":run_id,"outcome":"done","sha":sha}})
+                    );
                 } else {
-                    println!(r#"{{"schema":"af-board/1","runs":[],"cards":[]}}"#);
+                    let board = read_af_board_state(&dir)?;
+                    let runs = match (board.mode.as_str(), board.active_run.as_deref()) {
+                        ("live" | "done" | "aborted", Some(r)) => {
+                            let (desired, card_state) = match board.mode.as_str() {
+                                "done" => ("done", "DONE"),
+                                "aborted" => ("aborted", "ABORTED"),
+                                _ => ("live", "IDLE"),
+                            };
+                            vec![json!({
+                                "run": r,
+                                "origin": board.origin,
+                                "request_id": board.request_id,
+                                "desired": desired,
+                                "waiting": {"kind": "none"},
+                                "card_state": card_state
+                            })]
+                        }
+                        _ => Vec::new(),
+                    };
+                    println!(
+                        "{}",
+                        json!({"schema":"af-board/1","runs":runs,"requests":[],"prs":[]})
+                    );
                 }
+                Ok(0)
+            }
+            "publish" => {
+                let run_id = fval(cli, "--run");
+                let board = read_af_board_state(&dir)?;
+                let sha = board.done_sha.unwrap_or_else(|| "a".repeat(40));
+                record_af_invocation(
+                    &dir,
+                    AfInvocationRecord {
+                        command: "publish".into(),
+                        composition: run_id,
+                        argv: cli_vec,
+                        ..AfInvocationRecord::default()
+                    },
+                )?;
+                println!(
+                    "{}",
+                    json!({"url":"https://github.com/acme/demo/pull/77","number":77,"sha":sha})
+                );
+                Ok(0)
+            }
+            "abort" => {
+                let run_id = fval(cli, "--run");
+                let mut board = read_af_board_state(&dir)?;
+                board.mode = "aborted".into();
+                write_af_board_state(&dir, &board)?;
+                record_af_invocation(
+                    &dir,
+                    AfInvocationRecord {
+                        command: "abort".into(),
+                        composition: run_id,
+                        argv: cli_vec,
+                        ..AfInvocationRecord::default()
+                    },
+                )?;
+                println!(r#"{{"ok":true}}"#);
+                Ok(0)
+            }
+            "cost" => {
+                println!(r#"{{"format":"af-cost/1","summary":{{"usd":null}}}}"#);
                 Ok(0)
             }
             "doctor" | "board" => {
@@ -722,6 +926,123 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
     };
     run().unwrap_or_else(|e| {
         eprintln!("fake-af error: {e}");
+        1
+    })
+}
+
+pub fn run_fake_gh_main(args: &[String]) -> i32 {
+    let run = || -> Result<i32, String> {
+        let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let (head, cli) = (&args[..sep], args.get(sep + 1..).unwrap_or(&[]));
+        let dir = PathBuf::from(fval(head, "--state-dir").ok_or("missing --state-dir")?);
+        let cli_vec: Vec<String> = cli.to_vec();
+        let c0 = cli.first().map(String::as_str).unwrap_or("");
+        let c1 = cli.get(1).map(String::as_str).unwrap_or("");
+        match (c0, c1) {
+            ("api", "user") => {
+                record_gh_invocation(
+                    &dir,
+                    GhInvocationRecord {
+                        command: "api user".into(),
+                        argv: cli_vec,
+                        ..GhInvocationRecord::default()
+                    },
+                )?;
+                println!(r#"{{"login":"af-factory"}}"#);
+                Ok(0)
+            }
+            ("issue", "list") => {
+                record_gh_invocation(
+                    &dir,
+                    GhInvocationRecord {
+                        command: "issue list".into(),
+                        argv: cli_vec,
+                        ..GhInvocationRecord::default()
+                    },
+                )?;
+                let raw =
+                    fs::read_to_string(dir.join("gh-issues.json")).unwrap_or_else(|_| "[]".into());
+                println!("{raw}");
+                Ok(0)
+            }
+            ("issue", "view") => {
+                record_gh_invocation(
+                    &dir,
+                    GhInvocationRecord {
+                        command: "issue view".into(),
+                        argv: cli_vec,
+                        ..GhInvocationRecord::default()
+                    },
+                )?;
+                let num = cli.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let raw = fs::read(dir.join("gh-issues.json")).unwrap_or_else(|_| b"[]".to_vec());
+                let issues: Vec<Value> = serde_json::from_slice(&raw).map_err(s)?;
+                if let Some(found) = issues
+                    .into_iter()
+                    .find(|i| i["number"].as_u64() == Some(num))
+                {
+                    println!("{found}");
+                    Ok(0)
+                } else {
+                    eprintln!("could not resolve to an issue");
+                    Ok(1)
+                }
+            }
+            ("pr", "view") => {
+                record_gh_invocation(
+                    &dir,
+                    GhInvocationRecord {
+                        command: "pr view".into(),
+                        argv: cli_vec,
+                        ..GhInvocationRecord::default()
+                    },
+                )?;
+                let num = cli.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let raw = fs::read(dir.join("gh-prs.json")).unwrap_or_else(|_| b"[]".to_vec());
+                let prs: Vec<Value> = serde_json::from_slice(&raw).map_err(s)?;
+                if let Some(mut found) = prs.into_iter().find(|p| p["number"].as_u64() == Some(num))
+                {
+                    let sha = read_af_board_state(&dir)?
+                        .done_sha
+                        .unwrap_or_else(|| "a".repeat(40));
+                    if found["headRefOid"].as_str() == Some("DYNAMIC") {
+                        found["headRefOid"] = Value::String(sha.clone());
+                    }
+                    if let Some(checks) = found["statusCheckRollup"].as_array_mut() {
+                        for chk in checks {
+                            if chk["headSha"].as_str() == Some("DYNAMIC") {
+                                chk["headSha"] = Value::String(sha.clone());
+                            }
+                        }
+                    }
+                    println!("{found}");
+                    Ok(0)
+                } else {
+                    eprintln!("no pull requests found");
+                    Ok(1)
+                }
+            }
+            ("run", "list") => {
+                record_gh_invocation(
+                    &dir,
+                    GhInvocationRecord {
+                        command: "run list".into(),
+                        argv: cli_vec,
+                        ..GhInvocationRecord::default()
+                    },
+                )?;
+                let sha = fval(cli, "--commit").unwrap_or_else(|| "a".repeat(40));
+                println!(
+                    "{}",
+                    json!([{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS","headSha":sha}])
+                );
+                Ok(0)
+            }
+            _ => Err(format!("unsupported fake-gh subcommand: {c0} {c1}")),
+        }
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("fake-gh error: {e}");
         1
     })
 }

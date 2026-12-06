@@ -1,0 +1,507 @@
+{
+  "schemaVersion": 1,
+  "id": "J08-multi-account",
+  "title": "다중 계정 Option B B1-B6 (백업 순서, 429 사전 선택·1클릭 전환·핸드오프, 자동 전환+알림+해제, 전 계정 소진 정지, 봇 failover_on_limit, 설정 무변조)",
+  "category": "feature",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# j8\n" } }],
+    "localSites": [],
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } },
+    "seedProfileDirs": ["acc-c1", "acc-c2", "acc-c3", "acc-c4", "acc-x1"],
+    "fakeScript": [
+      { "provider": "claude", "accountContains": "acc-c1", "promptContains": "J8_HIT_LIMIT", "action": "fail_429_rate_limit" }
+    ]
+  },
+  "clients": ["clientA", "clientB"],
+  "steps": [
+    {
+      "id": "j8-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "다중 계정 세션 테스트용 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": { "name": "J8 Project", "path": "$REPO_MAIN" }
+      },
+      "save": { "proj_id": "/project/id" }
+    },
+    {
+      "id": "j8-create-acc-c1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 주 계정 acc-c1을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c1",
+          "providerKind": "claude",
+          "label": "claude-1",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c1"
+        }
+      }
+    },
+    {
+      "id": "j8-create-acc-c2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 백업 계정 acc-c2를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c2",
+          "providerKind": "claude",
+          "label": "claude-2",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c2"
+        }
+      }
+    },
+    {
+      "id": "j8-create-acc-c3",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 2차 백업 계정 acc-c3를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c3",
+          "providerKind": "claude",
+          "label": "claude-3",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c3"
+        }
+      }
+    },
+    {
+      "id": "j8-create-acc-x1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "교차 프로바이더 격리 검증용 Codex 계정 acc-x1을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-x1",
+          "providerKind": "codex",
+          "label": "codex-1",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-x1"
+        }
+      }
+    },
+    {
+      "id": "j8-b1-configure-backup-order",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1: 프로바이더별 백업 계정 순서를 설정하고 자동 전환은 꺼 둔다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "accountFailover": {
+              "claude": { "autoSwitchOnLimit": false, "backupAccountIds": ["acc-c2", "acc-c3"] },
+              "codex": { "autoSwitchOnLimit": false, "backupAccountIds": [] }
+            }
+          }
+        },
+        "expectJson": {
+          "/providers/accountFailover/claude/autoSwitchOnLimit": false,
+          "/providers/accountFailover/claude/backupAccountIds": ["acc-c2", "acc-c3"],
+          "/providers/accountFailover/codex/backupAccountIds": []
+        }
+      }
+    },
+    {
+      "id": "j8-b2-create-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "acc-c1로 세션을 시작하고 최근 턴 맥락을 심는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "role": "agent",
+          "provider": "claude",
+          "accountId": "acc-c1",
+          "text": "J8_HANDOFF_SECRET_42",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": { "sid_b2": "/sessionId" },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c1"
+        }
+      }
+    },
+    {
+      "id": "j8-b2-trigger-429-notice",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B2: 한도 도달 시 자동 전환 없이 백업 계정(acc-c2) 사전 선택 알림이 발생함을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_B2/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "expectTerminalStatus": "failed",
+        "body": { "text": "J8_HIT_LIMIT now" }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "provider.limit_reached",
+          "withinMs": 3000,
+          "payloadEq": {
+            "accountId": "acc-c1",
+            "allBackupsLimited": false,
+            "recommendedBackupAccountId": "acc-c2",
+            "recommendedBackupAccountLabel": "claude-2"
+          }
+        }
+      ]
+    },
+    {
+      "id": "j8-b2-1click-switch-and-handoff",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B2: 1클릭 전환으로 acc-c2로 전환하고 다음에 묻지 않기를 켜며 최근 턴 맥락이 핸드오프됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_B2/switch-account",
+        "expectStatus": 200,
+        "body": {
+          "accountId": "acc-c2",
+          "autoSwitchOnLimit": true,
+          "retryPrompt": "J8_MANUAL_CONTINUE"
+        },
+        "expectJson": {
+          "/switchedFromAccountId": "acc-c1",
+          "/accountId": "acc-c2",
+          "/autoSwitchOnLimit": true
+        }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "agent.turn.completed",
+          "withinMs": 5000,
+          "payloadEq": { "sessionId": "$VAR_SID_B2" }
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 3,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c2",
+          "resumeTokenPresent": false,
+          "promptContains": ["J8_HANDOFF_SECRET_42", "J8_MANUAL_CONTINUE"]
+        }
+      }
+    },
+    {
+      "id": "j8-b3-auto-failover-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B3: 다음에 묻지 않기 활성 상태에서 한도 도달 시 acc-c2로 자동 전환되고 provider.failover 알림이 전파됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "role": "agent",
+          "provider": "claude",
+          "accountId": "acc-c1",
+          "text": "J8_HIT_LIMIT auto failover",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": { "sid_b3": "/sessionId" },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "provider.failover",
+          "withinMs": 3000,
+          "payloadEq": {
+            "scope": "session",
+            "reason": "usage_limit_reached",
+            "title": "사용 한도로 백업 계정으로 자동 전환했습니다"
+          }
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 5,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c2"
+        }
+      }
+    },
+    {
+      "id": "j8-b3-reset-auto-switch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B3: 자동 전환 설정을 다시 해제(false)할 수 있음을 검증한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "accountFailover": { "claude": { "autoSwitchOnLimit": false } }
+          }
+        },
+        "expectJson": { "/providers/accountFailover/claude/autoSwitchOnLimit": false }
+      }
+    },
+    {
+      "id": "j8-b4-enable-all-limit-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B4 준비: acc-c1/acc-c2/acc-c3 전 계정 한도 도달 스크립트를 설정한다",
+      "fakeControl": {
+        "updateScript": [
+          { "provider": "claude", "accountContains": "acc-c1", "action": "fail_429_rate_limit" },
+          { "provider": "claude", "accountContains": "acc-c2", "action": "fail_429_rate_limit" },
+          { "provider": "claude", "accountContains": "acc-c3", "action": "fail_429_rate_limit" }
+        ]
+      }
+    },
+    {
+      "id": "j8-b4-re-enable-auto-switch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B4: 전 계정 한도 테스트를 위해 자동 전환을 켠다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "accountFailover": {
+              "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2", "acc-c3"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "j8-b4-all-exhausted-clean-stop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B4: 모든 백업 계정이 한도에 도달하면 루프 없이 1회씩만 시도하고 정지함을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "expectTerminalStatus": "failed",
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "role": "agent",
+          "provider": "claude",
+          "accountId": "acc-c1",
+          "text": "J8_EXHAUST_ALL",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "provider.limit_reached",
+          "withinMs": 3000,
+          "payloadEq": {
+            "allBackupsLimited": true,
+            "attemptedAccountIds": ["acc-c1", "acc-c2", "acc-c3"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "j8-b5-restore-backup-ok",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5 준비: acc-c1만 429이고 백업 acc-c2는 정상 응답하도록 설정한다",
+      "fakeControl": {
+        "updateScript": [
+          { "provider": "claude", "accountContains": "acc-c1", "action": "fail_429_rate_limit" }
+        ]
+      }
+    },
+    {
+      "id": "j8-b5-create-bot-opt-out",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5 준비: 교차 프로바이더 폴백을 비활성화해 동일 프로바이더 계정 전환만 검증한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": { "providers": { "disabled": ["codex", "agy"] } }
+      }
+    },
+    {
+      "id": "j8-b5-create-bot-opt-out-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5: failoverOnLimit=false 봇은 자동 전환하지 않음을 검증하기 위해 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "j8-bot-off",
+          "slug": "j8-bot-off",
+          "displayName": "J8 Bot Off",
+          "agentHarness": "claude",
+          "accountId": "acc-c1",
+          "subagentConfig": { "mode": "auto", "maxConcurrency": 2, "failoverOnLimit": false, "subAgents": [] }
+        }
+      }
+    },
+    {
+      "id": "j8-b5-bot-opt-out-stops",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5: failoverOnLimit=false 봇은 acc-c1 한도 시 acc-c2로 전환하지 않고 실패한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/j8-bot-off/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "expectTerminalStatus": "failed",
+        "body": { "content": "J8_BOT_OPT_OUT" }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 9,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c1"
+        }
+      }
+    },
+    {
+      "id": "j8-b5-create-acc-c4",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5: 한도 미기록 상태의 깨끗한 백업 계정 acc-c4를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c4",
+          "providerKind": "claude",
+          "label": "claude-4",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c4"
+        }
+      }
+    },
+    {
+      "id": "j8-b5-set-clean-backup-order",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5: 백업 순서를 acc-c4로 갱신한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "accountFailover": {
+              "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c4"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "j8-b5-create-bot-opt-in",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5: failoverOnLimit=true 옵트인 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "j8-bot-on",
+          "slug": "j8-bot-on",
+          "displayName": "J8 Bot On",
+          "agentHarness": "claude",
+          "accountId": "acc-c1",
+          "subagentConfig": { "mode": "auto", "maxConcurrency": 2, "failoverOnLimit": true, "subAgents": [] }
+        }
+      }
+    },
+    {
+      "id": "j8-b5-bot-opt-in-succeeds",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B5: failoverOnLimit=true 봇은 acc-c2로 자동 전환해 성공하고 provider.failover를 발행한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/j8-bot-on/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "body": { "content": "J8_BOT_OPT_IN" }
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "provider.failover",
+          "withinMs": 3000,
+          "payloadEq": { "scope": "bot", "reason": "usage_limit_reached" }
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 10,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c4"
+        }
+      }
+    },
+    {
+      "id": "j8-b6-zero-mutation-and-zero-token-leak",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B6: 프로바이더 프로필 디렉터리 파일 변조 0건과 토큰 미노출을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_B2",
+        "expectStatus": 200,
+        "expectResponseNotContains": ["SENTINEL_OAUTH_SECRET_999"]
+      },
+      "profileAssert": { "unchanged": true }
+    }
+  ]
+}

@@ -20,9 +20,9 @@ use tokio::time::{Instant, sleep, timeout};
 use url::{Host, Url};
 
 use crate::fake_cli::{
-    AfInvocationRecord, FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord,
-    SUPPORTED_PROVIDERS, read_af_invocations_jsonl, read_invocations_jsonl,
-    write_workspace_file_confined,
+    AfInvocationRecord, FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, GhInvocationRecord,
+    InvocationRecord, SUPPORTED_PROVIDERS, read_af_invocations_jsonl, read_gh_invocations_jsonl,
+    read_invocations_jsonl, write_workspace_file_confined,
 };
 use crate::schema::GitRepoFixture;
 
@@ -59,6 +59,11 @@ pub struct SandboxLaunchConfig {
     pub stubbed_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
     pub fake_af: bool,
+    pub fake_gh: bool,
+    pub fake_gh_issues: Vec<Value>,
+    pub fake_gh_prs: Vec<Value>,
+    pub seed_profile_dirs: Vec<String>,
+    pub host_mode: Option<String>,
     pub git_repos: Vec<GitRepoFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
@@ -266,11 +271,127 @@ fn sh_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
 }
 
+fn find_host_git() -> Result<PathBuf, String> {
+    [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+    .ok_or_else(|| "missing host git binary".into())
+}
+
+fn init_git_repo(git_bin: &Path, repo_dir: &Path) -> Result<(), String> {
+    let run_git = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .map_err(s)?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    run_git(&["init", "-q"])?;
+    run_git(&["symbolic-ref", "HEAD", "refs/heads/main"])?;
+    run_git(&["config", "user.name", "Journey Test"])?;
+    run_git(&["config", "user.email", "journey@example.com"])?;
+    run_git(&["add", "-A"])?;
+    run_git(&["commit", "--allow-empty", "-q", "-m", "init"])?;
+    Ok(())
+}
+
+async fn spawn_server_process(
+    root: &Path,
+    cfg: &SandboxLaunchConfig,
+    seq: u64,
+    host_mode: Option<&str>,
+) -> Result<(Child, u16, String), String> {
+    let tok_file = root.join("install-token");
+    let stderr_path = root.join("server.stderr");
+    let env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    let mut cmd = Command::new(&cfg.paths.server_bin);
+    let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
+    cmd.env_clear()
+        .envs(&env)
+        .args(base_flags.split_ascii_whitespace());
+    for (f, v) in [
+        ("--token-file", tok_file),
+        ("--lock-home", root.join("lock")),
+        ("--data-dir", root.join("data")),
+        ("--migrations-dir", cfg.paths.migrations_dir.clone()),
+    ] {
+        cmd.arg(f).arg(v);
+    }
+    if host_mode == Some("boot-hold") {
+        let mode_file = root.join("host-mode");
+        write_mode(&mode_file, b"boot-hold\n", None)?;
+        cmd.arg("--host-mode")
+            .arg("boot-hold")
+            .arg("--host-mode-file")
+            .arg(mode_file)
+            .arg("--headless-host");
+    }
+    cmd.arg("--instance-id").arg(format!("journey-l1-{seq}"));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(File::create(&stderr_path).map_err(s)?));
+    let mut child = cmd.kill_on_drop(true).spawn().map_err(s)?;
+    let mut rdr = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let ready = timeout(Duration::from_secs(10), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if rdr.read_line(&mut line).await.map_err(s)? == 0 {
+                return Err("af-desk-server exited before ready".to_string());
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                && v["ready"] == true
+                && let Some(p) = v["port"].as_u64().and_then(|n| u16::try_from(n).ok())
+                && p > 0
+                && let Some(u) = v["url"].as_str()
+            {
+                return Ok((p, u.to_string()));
+            }
+        }
+    })
+    .await;
+    let (port, base_url) = match ready {
+        Ok(Ok(pair)) => pair,
+        other => {
+            let _ = child.kill().await;
+            let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(format!("server start failed ({other:?}): {err}"));
+        }
+    };
+    if let Err(e) = validate_loopback_url(&base_url) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(format!("non-loopback: {e:?}"));
+    }
+    tokio::spawn(async move {
+        let mut l = String::new();
+        while rdr.read_line(&mut l).await.unwrap_or(0) > 0 {
+            l.clear();
+        }
+    });
+    Ok((child, port, base_url))
+}
+
 pub struct OutOfProcessSandbox {
     pub root: PathBuf,
     pub base_url: String,
     pub port: u16,
     pub repos: BTreeMap<String, PathBuf>,
+    cfg: SandboxLaunchConfig,
+    seq: u64,
     child: Option<Child>,
     _root_guard: TempRootGuard,
 }
@@ -292,6 +413,65 @@ impl OutOfProcessSandbox {
         self.path("fake/af-invocations.jsonl")
     }
 
+    pub fn gh_invocations_path(&self) -> PathBuf {
+        self.path("fake/gh-invocations.jsonl")
+    }
+
+    pub fn snapshot_profiles(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let profiles = self.path("data/profiles");
+        if !profiles.is_dir() {
+            return out;
+        }
+        let mut stack = vec![profiles.clone()];
+        while let Some(cur) = stack.pop() {
+            for e in fs::read_dir(&cur).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(rel) = p.strip_prefix(&profiles)
+                    && let Ok(bytes) = fs::read(&p)
+                {
+                    out.insert(rel.to_string_lossy().into(), bytes);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn commit_repo_file(
+        &self,
+        repo_name: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let repo_dir = self
+            .repos
+            .get(repo_name)
+            .ok_or_else(|| format!("missing repo '{repo_name}'"))?;
+        write_workspace_file_confined(&self.root, repo_dir, rel_path, content)?;
+        let git_bin = find_host_git()?;
+        let run_git = |args: &[&str]| -> Result<String, String> {
+            let out = std::process::Command::new(&git_bin)
+                .args(args)
+                .current_dir(repo_dir)
+                .output()
+                .map_err(s)?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        run_git(&["checkout", "-q", "-B", "af/journey-run"])?;
+        run_git(&["add", "-A"])?;
+        run_git(&["commit", "-q", "-m", "journey change"])?;
+        run_git(&["rev-parse", "HEAD"])
+    }
+
     pub async fn start(cfg: SandboxLaunchConfig) -> Result<Self, String> {
         validate_label(&cfg.label)?;
         validate_stubbed_providers(&cfg.stubbed_providers)?;
@@ -309,7 +489,16 @@ impl OutOfProcessSandbox {
         for sub in ["lock", "data", "home", "bin", "fake", "repos/main"] {
             fs::create_dir_all(root.join(sub)).map_err(s)?;
         }
+        let (bin, fake) = (root.join("bin"), root.join("fake"));
         let mut repos = BTreeMap::new();
+        let needs_git = cfg.git_repos.iter().any(|r| r.init_git);
+        let git_bin = if needs_git {
+            let gb = find_host_git()?;
+            symlink(&gb, bin.join("git")).map_err(s)?;
+            Some(gb)
+        } else {
+            None
+        };
         if cfg.git_repos.is_empty() {
             repos.insert("main".into(), root.join("repos/main"));
         } else {
@@ -320,10 +509,14 @@ impl OutOfProcessSandbox {
                 for (rel, content) in &repo.initial_files {
                     write_workspace_file_confined(&root, &repo_dir, rel, content)?;
                 }
+                if repo.init_git
+                    && let Some(gb) = git_bin.as_deref()
+                {
+                    init_git_repo(gb, &repo_dir)?;
+                }
                 repos.insert(repo.name.clone(), repo_dir);
             }
         }
-        let (bin, fake) = (root.join("bin"), root.join("fake"));
         for util in POSIX_UTILITY_ALLOWLIST.split_ascii_whitespace() {
             let dst = ["/bin", "/usr/bin"]
                 .into_iter()
@@ -334,6 +527,21 @@ impl OutOfProcessSandbox {
                 bin.join(util),
             )
             .map_err(s)?;
+        }
+        for acc_id in &cfg.seed_profile_dirs {
+            validate_label(acc_id)?;
+            let pdir = root.join("data/profiles").join(acc_id);
+            fs::create_dir_all(&pdir).map_err(s)?;
+            write_mode(
+                &pdir.join("credentials.json"),
+                br#"{"token":"SENTINEL_OAUTH_SECRET_999"}"#,
+                None,
+            )?;
+            write_mode(
+                &pdir.join("transcript.jsonl"),
+                b"{\"role\":\"user\",\"text\":\"local-cli\"}\n",
+                None,
+            )?;
         }
         let state = FakeCliStateConfig {
             sandbox_root: root.display().to_string(),
@@ -369,11 +577,24 @@ impl OutOfProcessSandbox {
             let af_sh = format!("#!/bin/sh\nexec {rq} fake-af --state-dir {sq} -- \"$@\"\n");
             write_mode(&af_bin, af_sh.as_bytes(), Some(0o755))?;
             let lock = json!({"schema": 1, "af": {"path": af_bin.display().to_string()}});
+            let lock_bytes = serde_json::to_vec(&lock).map_err(s)?;
+            write_mode(&root.join("data/tools.lock.json"), &lock_bytes, None)?;
+            write_mode(&root.join("home/tools.lock.json"), &lock_bytes, None)?;
+        }
+        if cfg.fake_gh {
             write_mode(
-                &root.join("data/tools.lock.json"),
-                &serde_json::to_vec(&lock).map_err(s)?,
+                &fake.join("gh-issues.json"),
+                &serde_json::to_vec(&cfg.fake_gh_issues).map_err(s)?,
                 None,
             )?;
+            write_mode(
+                &fake.join("gh-prs.json"),
+                &serde_json::to_vec(&cfg.fake_gh_prs).map_err(s)?,
+                None,
+            )?;
+            let gh_bin = bin.join("gh");
+            let gh_sh = format!("#!/bin/sh\nexec {rq} fake-gh --state-dir {sq} -- \"$@\"\n");
+            write_mode(&gh_bin, gh_sh.as_bytes(), Some(0o755))?;
         }
         let tok_file = root.join("install-token");
         write_mode(
@@ -381,72 +602,41 @@ impl OutOfProcessSandbox {
             format!("{SANDBOX_TOKEN}\n").as_bytes(),
             Some(0o600),
         )?;
-        let stderr_path = root.join("server.stderr");
-        let env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, &root);
-        let mut cmd = Command::new(&cfg.paths.server_bin);
-        let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
-        cmd.env_clear()
-            .envs(&env)
-            .args(base_flags.split_ascii_whitespace());
-        for (f, v) in [
-            ("--token-file", tok_file),
-            ("--lock-home", root.join("lock")),
-            ("--data-dir", root.join("data")),
-            ("--migrations-dir", cfg.paths.migrations_dir),
-        ] {
-            cmd.arg(f).arg(v);
-        }
-        cmd.arg("--instance-id").arg(format!("journey-l1-{seq}"));
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(File::create(&stderr_path).map_err(s)?));
-        let mut child = cmd.kill_on_drop(true).spawn().map_err(s)?;
-        let mut rdr = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-        let ready = timeout(Duration::from_secs(10), async {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if rdr.read_line(&mut line).await.map_err(s)? == 0 {
-                    return Err("af-desk-server exited before ready".to_string());
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(line.trim())
-                    && v["ready"] == true
-                    && let Some(p) = v["port"].as_u64().and_then(|n| u16::try_from(n).ok())
-                    && p > 0
-                    && let Some(u) = v["url"].as_str()
-                {
-                    return Ok((p, u.to_string()));
-                }
-            }
-        })
-        .await;
-        let (port, base_url) = match ready {
-            Ok(Ok(pair)) => pair,
-            other => {
-                let _ = child.kill().await;
-                let err = fs::read_to_string(&stderr_path).unwrap_or_default();
-                return Err(format!("server start failed ({other:?}): {err}"));
-            }
-        };
-        if let Err(e) = validate_loopback_url(&base_url) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(format!("non-loopback: {e:?}"));
-        }
-        tokio::spawn(async move {
-            let mut l = String::new();
-            while rdr.read_line(&mut l).await.unwrap_or(0) > 0 {
-                l.clear();
-            }
-        });
+        let (child, port, base_url) =
+            spawn_server_process(&root, &cfg, seq, cfg.host_mode.as_deref()).await?;
         Ok(Self {
             root,
             base_url,
             port,
             repos,
+            cfg,
+            seq,
             child: Some(child),
             _root_guard: guard,
         })
+    }
+
+    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+        if let Some(mut c) = self.child.take() {
+            if let Some(pid) = c.id().filter(|&pid| pid > 1) {
+                let _ = Command::new(self.path("bin/kill"))
+                    .args(["-TERM", &pid.to_string()])
+                    .output()
+                    .await;
+            }
+            if timeout(Duration::from_secs(3), c.wait()).await.is_err() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+        }
+        let next_seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (child, port, base_url) =
+            spawn_server_process(&self.root, &self.cfg, next_seq, host_mode).await?;
+        self.seq = next_seq;
+        self.port = port;
+        self.base_url = base_url;
+        self.child = Some(child);
+        Ok(())
     }
 
     pub fn read_invocations(&self) -> Result<Vec<InvocationRecord>, String> {
@@ -455,6 +645,10 @@ impl OutOfProcessSandbox {
 
     pub fn read_af_invocations(&self) -> Result<Vec<AfInvocationRecord>, String> {
         read_af_invocations_jsonl(&self.af_invocations_path())
+    }
+
+    pub fn read_gh_invocations(&self) -> Result<Vec<GhInvocationRecord>, String> {
+        read_gh_invocations_jsonl(&self.gh_invocations_path())
     }
 
     pub async fn request_url(
@@ -560,6 +754,33 @@ impl OutOfProcessSandbox {
                 return Err(format!("timeout room {room_id} state={st_s}"));
             }
             sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn wait_for_factory_tick(
+        &self,
+        project_id: &str,
+        min_updated_at: &str,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let path = format!("/api/projects/{project_id}/factory");
+        loop {
+            let (st, snap) = self.request(Method::GET, &path, None).await?;
+            if st != StatusCode::OK {
+                return Err(format!("factory {project_id}: {st} {snap}"));
+            }
+            let done = snap["loop"]["loop"]["lastPassAt"].is_string()
+                && (min_updated_at.is_empty()
+                    || snap["loop"]["updatedAt"]
+                        .as_str()
+                        .is_some_and(|u| u > min_updated_at));
+            if done {
+                return Ok(snap);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout factory tick {project_id}"));
+            }
+            sleep(Duration::from_millis(20)).await;
         }
     }
 

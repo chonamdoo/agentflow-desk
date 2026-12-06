@@ -4,7 +4,9 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::fake_cli::{FakeAction, FakeProviderSpec, FakeScriptRule, SUPPORTED_PROVIDERS};
+pub use crate::fake_cli::{
+    FakeAction, FakeProviderSpec, FakeScriptRule, GhInvocationRecord, SUPPORTED_PROVIDERS,
+};
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 pub const MAX_LIVE_TURNS_LIMIT: u32 = 6;
@@ -40,6 +42,7 @@ pub enum StepTier {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct GitRepoFixture {
     pub name: String,
+    pub init_git: bool,
     pub initial_files: BTreeMap<String, String>,
 }
 
@@ -51,6 +54,10 @@ pub struct FixturesSpec {
     pub fake_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
     pub fake_af: bool,
+    pub fake_gh: bool,
+    pub fake_gh_issues: Vec<Value>,
+    pub fake_gh_prs: Vec<Value>,
+    pub seed_profile_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,7 +70,14 @@ pub struct ApiStep {
     pub wait_terminal: Option<String>,
     pub expect_terminal_status: Option<String>,
     pub wait_invocations: Option<usize>,
+    pub wait_poll_ms: Option<u64>,
     pub expect_json: BTreeMap<String, Value>,
+    pub expect_json_contains: BTreeMap<String, Vec<String>>,
+    pub expect_json_not_contains: BTreeMap<String, Vec<String>>,
+    pub expect_json_absent: Vec<String>,
+    pub expect_response_not_contains: Vec<String>,
+    pub expect_array_any: BTreeMap<String, Value>,
+    pub expect_array_none: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +117,18 @@ pub struct AfRecordingAssert {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub argv_contains: Vec<String>,
+    pub absent_command: Option<String>,
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct GhRecordingAssert {
+    pub invocation_order: Option<u64>,
+    pub command: Option<String>,
+    pub argv_contains: Vec<String>,
+    pub absent_command: Option<String>,
+    pub count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -110,6 +136,46 @@ pub struct AfRecordingAssert {
 pub struct FakeAssert {
     pub recording: Option<RecordingAssert>,
     pub af_recording: Option<AfRecordingAssert>,
+    pub gh_recording: Option<GhRecordingAssert>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct WsAction {
+    pub client: String,
+    pub action: String,
+    pub from_seq: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct TouchGitCommit {
+    pub repo: String,
+    pub rel_path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct FakeControl {
+    pub update_script: Option<Vec<FakeScriptRule>>,
+    pub af_board_mode: Option<String>,
+    pub gh_issues: Option<Vec<Value>>,
+    pub gh_prs: Option<Vec<Value>>,
+    pub touch_git_commit: Option<TouchGitCommit>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ServerControl {
+    pub action: String,
+    pub host_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ProfileAssert {
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,11 +206,16 @@ pub struct StepSpec {
     pub api: Option<ApiStep>,
     pub ui: Option<Value>,
     pub ws_assert: Vec<WsAssert>,
+    pub ws_action: Option<WsAction>,
+    pub fake_control: Option<FakeControl>,
+    pub server_control: Option<ServerControl>,
+    pub profile_assert: Option<ProfileAssert>,
     pub fake_assert: Option<FakeAssert>,
     pub live_assert: Option<Value>,
     pub db_assert: Vec<DbAssert>,
     pub site_assert: Option<SiteAssert>,
     pub save: BTreeMap<String, String>,
+    pub save_ws: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -236,9 +307,10 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
             ) && (a.path.starts_with('/') || a.path.starts_with('$'))
                 && a.wait_invocations.is_none_or(|n| n > 0)
+                && a.wait_poll_ms.is_none_or(|ms| ms > 0 && ms <= 30_000)
                 && a.wait_terminal
                     .as_deref()
-                    .is_none_or(|w| matches!(w, "session" | "bot" | "room"))
+                    .is_none_or(|w| matches!(w, "session" | "bot" | "room" | "factory"))
                 && a.expect_terminal_status
                     .as_deref()
                     .is_none_or(|e| a.wait_terminal.is_some() && !e.trim().is_empty());
@@ -246,12 +318,31 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 return Err(format!("step '{}' invalid api spec", st.id));
             }
         }
-        if st
-            .fake_assert
-            .as_ref()
-            .is_some_and(|fa| fa.recording.is_none() && fa.af_recording.is_none())
-        {
+        if st.fake_assert.as_ref().is_some_and(|fa| {
+            fa.recording.is_none() && fa.af_recording.is_none() && fa.gh_recording.is_none()
+        }) {
             return Err(format!("step '{}' empty fakeAssert", st.id));
+        }
+        if let Some(wa) = &st.ws_action
+            && (!clients.contains(wa.client.as_str())
+                || !matches!(wa.action.as_str(), "disconnect" | "reconnect"))
+        {
+            return Err(format!("step '{}' invalid wsAction", st.id));
+        }
+        if let Some(sc) = &st.server_control
+            && (sc.action != "restart"
+                || sc
+                    .host_mode
+                    .as_deref()
+                    .is_some_and(|m| !matches!(m, "normal" | "boot-hold")))
+        {
+            return Err(format!("step '{}' invalid serverControl", st.id));
+        }
+        if let Some(fc) = &st.fake_control
+            && let Some(tgc) = &fc.touch_git_commit
+            && (!is_valid_label(&tgc.repo) || !is_normal_rel_path(&tgc.rel_path))
+        {
+            return Err(format!("step '{}' invalid touchGitCommit", st.id));
         }
         for w in &st.ws_assert {
             if !clients.contains(w.client.as_str()) || w.event_type.trim().is_empty() {
