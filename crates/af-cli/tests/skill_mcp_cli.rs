@@ -1110,3 +1110,238 @@ fn r2_intermediate_symlinks_size_cap_and_non_string_frontmatter_fail_closed() {
     );
     assert_eq!(out_bad_json.status.code(), Some(2), "{out_bad_json:?}");
 }
+
+#[test]
+fn r3_is_name_hyphen_variants_and_strict_rejections_e2e() {
+    let ws = TempWorkspace::new("af-skill-mcp-r3-names");
+    let repo = init_git_repo(&ws, "repo");
+    let names = ["normal-skill", "foo--bar", "foo-", "-foo"];
+    let mut expected_bodies: Vec<(String, String, String)> = Vec::new();
+    let mut manifest_skills = Vec::new();
+
+    for name in names {
+        let local_dir = repo.join(".agent-flow/local-skills").join(name);
+        fs::create_dir_all(&local_dir).unwrap();
+        let body = format!("---\nname: {name}\ndescription: Skill {name}\n---\n# Body {name}\n");
+        let sha = sha256_hex(body.as_bytes());
+        fs::write(local_dir.join("SKILL.md"), body.as_bytes()).unwrap();
+        let rel_dir = format!(".agent-flow/local-skills/{name}");
+        let add = ws.run_af(
+            &repo,
+            &["skill", "add", &rel_dir, "--node", "work"],
+            None,
+            &[],
+        );
+        assert_eq!(add.status.code(), Some(0), "{name}: {add:?}");
+
+        let pin_dir = ws.root.join("pin-skills").join(name);
+        fs::create_dir_all(&pin_dir).unwrap();
+        let pin_path = pin_dir.join("SKILL.md");
+        fs::write(&pin_path, body.as_bytes()).unwrap();
+        manifest_skills.push(json!({
+            "name": name,
+            "description": format!("Skill {name}"),
+            "sha256": sha,
+            "path": pin_path,
+        }));
+        expected_bodies.push((name.to_owned(), body, sha));
+    }
+
+    let apply = ws.run_af(
+        &repo,
+        &["skill", "apply"],
+        None,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(apply.status.code(), Some(0), "{apply:?}");
+
+    let spec_path = ws.root.join("spec.md");
+    fs::write(
+        &spec_path,
+        "# Spec\n\n- S1: Verify hyphen names (verify: manual)\n",
+    )
+    .unwrap();
+    let start = ws.run_af(
+        &repo,
+        &[
+            "start",
+            "--composition",
+            "core-stage1",
+            "--spec",
+            spec_path.to_str().unwrap(),
+        ],
+        None,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(start.status.code(), Some(0), "{start:?}");
+    let first_line = std::str::from_utf8(&start.stdout)
+        .unwrap()
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap();
+    let start_json: Value = serde_json::from_str(first_line).unwrap();
+    let run_id = start_json["run"].as_str().unwrap().to_owned();
+
+    let manifest_path = ws.root.join("mixed-names.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({ "schema": 1, "skills": manifest_skills })).unwrap(),
+    )
+    .unwrap();
+
+    let mut req_vals = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "skills_list", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "skills/list"}),
+    ];
+    let mut next_id = 4i64;
+    for (name, _, _) in &expected_bodies {
+        req_vals.push(json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": name}}}));
+        next_id += 1;
+        req_vals.push(json!({"jsonrpc": "2.0", "id": next_id, "method": "skills/get", "params": {"uri": format!("skill://run/{name}/SKILL.md")}}));
+        next_id += 1;
+        req_vals.push(json!({"jsonrpc": "2.0", "id": next_id, "method": "resources/read", "params": {"uri": format!("skill://run/{name}/SKILL.md")}}));
+        next_id += 1;
+    }
+
+    let too_long = "a".repeat(65);
+    let invalid_names = [
+        "",
+        too_long.as_str(),
+        "Foo",
+        "foo_bar",
+        "foo/bar",
+        "..",
+        "foo bar",
+        "f\u{00e9}o",
+    ];
+    let invalid_start_id = next_id;
+    for bad in invalid_names {
+        req_vals.push(json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": bad}}}));
+        next_id += 1;
+        req_vals.push(json!({"jsonrpc": "2.0", "id": next_id, "method": "skills/get", "params": {"uri": format!("skill://run/{bad}/SKILL.md")}}));
+        next_id += 1;
+        req_vals.push(json!({"jsonrpc": "2.0", "id": next_id, "method": "resources/read", "params": {"uri": format!("skill://run/{bad}/SKILL.md")}}));
+        next_id += 1;
+    }
+
+    let requests = req_vals
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    let assert_catalog_responses = |stdout: &[u8], mode: &str| {
+        let res = parse_ndjson(stdout);
+        let listed_tools: Vec<String> = res[1]["result"]["structuredContent"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect();
+        let listed_sep: Vec<String> = res[2]["result"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["frontmatter"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        for name in names {
+            assert!(
+                listed_tools.contains(&name.to_owned()),
+                "{mode}: {listed_tools:?}"
+            );
+            assert!(
+                listed_sep.contains(&name.to_owned()),
+                "{mode}: {listed_sep:?}"
+            );
+        }
+
+        let mut idx = 3usize;
+        for (name, body, sha) in &expected_bodies {
+            assert_eq!(
+                res[idx]["result"]["content"][0]["text"], *body,
+                "{mode} {name}"
+            );
+            assert_eq!(
+                res[idx]["result"]["structuredContent"]["sha256"], *sha,
+                "{mode} {name}"
+            );
+            assert_eq!(
+                res[idx + 1]["result"]["skill"]["uri"],
+                format!("skill://run/{name}/SKILL.md"),
+                "{mode} {name}"
+            );
+            assert_eq!(
+                res[idx + 1]["result"]["skill"]["frontmatter"]["name"],
+                *name,
+                "{mode} {name}"
+            );
+            assert_eq!(
+                res[idx + 2]["result"]["contents"][0]["text"],
+                *body,
+                "{mode} {name}"
+            );
+            idx += 3;
+        }
+        assert_eq!(res[idx]["id"], invalid_start_id, "{mode}");
+        for err_resp in &res[idx..] {
+            assert_eq!(err_resp["error"]["code"], -32602, "{mode}: {err_resp:?}");
+        }
+    };
+
+    let out_run = ws.run_af(
+        &repo,
+        &["skill", "mcp", "--run", &run_id],
+        Some(&requests),
+        &[],
+    );
+    assert_eq!(out_run.status.code(), Some(0), "{out_run:?}");
+    assert_catalog_responses(&out_run.stdout, "--run");
+
+    let out_pin = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--pin-manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+        Some(&requests),
+        &[],
+    );
+    assert_eq!(out_pin.status.code(), Some(0), "{out_pin:?}");
+    assert_catalog_responses(&out_pin.stdout, "--pin-manifest");
+
+    let dummy_skill = ws.root.join("pin-skills/normal-skill/SKILL.md");
+    let dummy_sha = &expected_bodies[0].2;
+    for (idx, bad) in invalid_names.iter().enumerate() {
+        let bad_manifest = ws.root.join(format!("bad-name-{idx}.json"));
+        fs::write(
+            &bad_manifest,
+            serde_json::to_vec(&json!({
+                "schema": 1,
+                "skills": [{
+                    "name": bad,
+                    "sha256": dummy_sha,
+                    "path": dummy_skill,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bad_out = ws.run_af(
+            &ws.root,
+            &[
+                "skill",
+                "mcp",
+                "--pin-manifest",
+                bad_manifest.to_str().unwrap(),
+            ],
+            Some(""),
+            &[],
+        );
+        assert_eq!(bad_out.status.code(), Some(2), "{bad:?}: {bad_out:?}");
+        assert!(bad_out.stdout.is_empty(), "{bad:?}");
+    }
+}

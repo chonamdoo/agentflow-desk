@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use af_core::ledger::sha256_hex;
 use af_core::record::Payload;
+use af_decl::schema::is_name;
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -216,17 +217,6 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
         "mcp needs --run <uuidv7>, --worktree <int-<run>|path>, or --pin-manifest <path>".to_owned()
     })?;
     Ok(Opts { source })
-}
-
-fn is_kebab_skill_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && !name.contains("--")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn is_hex_sha256(s: &str) -> bool {
@@ -490,7 +480,7 @@ fn build_run_skill(
     name: &str,
     pin: &af_core::record::SkillPin,
 ) -> Result<PinnedSkill, (String, u8)> {
-    if !is_kebab_skill_name(name) || !is_hex_sha256(&pin.sha256) {
+    if !is_name(name) || !is_hex_sha256(&pin.sha256) {
         return Err(err2(format!("run {run}: invalid pinned skill {name:?}")));
     }
     let skill_filename = format!("skill-{name}.md");
@@ -682,7 +672,7 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
     }
     let mut skills = BTreeMap::new();
     for skill in manifest.skills {
-        if !is_kebab_skill_name(&skill.name) || skills.contains_key(&skill.name) {
+        if !is_name(&skill.name) || skills.contains_key(&skill.name) {
             return Err(err2(format!(
                 "invalid or duplicate skill {:?} in pin manifest",
                 skill.name
@@ -827,7 +817,7 @@ fn parse_skill_uri(uri: &str) -> Result<(String, String), RpcErr> {
         Some((n, r)) => (n, r),
         None => (rest, "SKILL.md"),
     };
-    if !is_kebab_skill_name(name) {
+    if !is_name(name) {
         return Err(RpcErr::invalid_params(format!(
             "invalid skill name in URI: {uri}"
         )));
@@ -1053,7 +1043,7 @@ fn call_skills_get(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
         let n = explicit_name
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcErr::invalid_params("missing name, id, or uri"))?;
-        if !is_kebab_skill_name(n) {
+        if !is_name(n) {
             return Err(RpcErr::invalid_params(format!("invalid skill name: {n}")));
         }
         let rel = file_arg.unwrap_or("SKILL.md");
@@ -1167,7 +1157,7 @@ fn handle_skills_get(
         }
         (u_name, u_rel)
     } else if let Some(name) = name_arg {
-        if !is_kebab_skill_name(name) {
+        if !is_name(name) {
             return Err(RpcErr::invalid_params(format!(
                 "invalid skill name: {name}"
             )));
@@ -1459,13 +1449,30 @@ mod tests {
             parse_skill_uri("skill://run/my-skill").unwrap(),
             ("my-skill".to_owned(), "SKILL.md".to_owned())
         );
+        assert_eq!(
+            parse_skill_uri("skill://run/-foo/SKILL.md").unwrap(),
+            ("-foo".to_owned(), "SKILL.md".to_owned())
+        );
+        assert_eq!(
+            parse_skill_uri("skill://run/foo-/SKILL.md").unwrap(),
+            ("foo-".to_owned(), "SKILL.md".to_owned())
+        );
+        assert_eq!(
+            parse_skill_uri("skill://run/foo--bar/references/a.md").unwrap(),
+            ("foo--bar".to_owned(), "references/a.md".to_owned())
+        );
+        let too_long = format!("skill://run/{}/SKILL.md", "a".repeat(65));
         for bad in [
             "file:///etc/passwd",
             "skill://other/my-skill/SKILL.md",
             "skill://run/../secret",
             "skill://run/My_Skill/SKILL.md",
-            "skill://run/-bad/SKILL.md",
-            "skill://run/a--b/SKILL.md",
+            "skill://run/Foo/SKILL.md",
+            "skill://run/foo_bar/SKILL.md",
+            "skill://run/foo bar/SKILL.md",
+            "skill://run/f\u{00e9}o/SKILL.md",
+            "skill://run//SKILL.md",
+            too_long.as_str(),
             "skill://run/my-skill/../secret",
             "skill://run/my-skill/./SKILL.md",
             "skill://run/my-skill//SKILL.md",
@@ -1647,5 +1654,142 @@ mod tests {
         assert_eq!(lines[0]["error"]["code"], -32600);
         assert_eq!(lines[1]["id"], 9);
         assert_eq!(lines[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn canonical_is_name_permits_edge_hyphens_and_rejects_invalid_names() {
+        let tmp = std::env::temp_dir().join(format!("af-run-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("agent-flow")).unwrap();
+        let dir = RunDir::create(&tmp, "test-run-names").unwrap();
+        let lock = dir.lock().unwrap();
+        let mut catalog = Catalog {
+            run_dir: Some(dir),
+            skills: BTreeMap::new(),
+        };
+        for name in ["normal-skill", "foo--bar", "foo-", "-foo"] {
+            let body = format!("---\nname: {name}\ndescription: Desc {name}\n---\n# {name}\n");
+            let bytes = body.as_bytes();
+            let sha = sha256_hex(bytes);
+            catalog
+                .run_dir
+                .as_ref()
+                .unwrap()
+                .write_in(&lock, "bundle", &format!("skill-{name}.md"), bytes)
+                .unwrap();
+            let pin = af_core::record::SkillPin {
+                sha256: sha.clone(),
+                tier: "core".to_owned(),
+                bytes: bytes.len() as u64,
+                inject: Vec::new(),
+                available: Vec::new(),
+                source: BTreeMap::new(),
+                eval_status: Value::Null,
+                shadows: Vec::new(),
+                host_delivery: "mcp".to_owned(),
+                attached_to: Vec::new(),
+                locked: false,
+                shadowable: false,
+                files: Vec::new(),
+                skipped: Vec::new(),
+                required_read: false,
+            };
+            let built = build_run_skill(
+                catalog.run_dir.as_ref().unwrap(),
+                "test-run-names",
+                name,
+                &pin,
+            )
+            .unwrap();
+            catalog.skills.insert(name.to_owned(), built);
+        }
+        drop(lock);
+
+        let mut session = SessionState::default();
+        for name in ["normal-skill", "foo--bar", "foo-", "-foo"] {
+            let expected = format!("---\nname: {name}\ndescription: Desc {name}\n---\n# {name}\n");
+            let get_tool = handle_line(
+                &catalog,
+                &mut session,
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "skills_get", "arguments": {"name": name}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(get_tool["result"]["content"][0]["text"], expected);
+
+            let uri = format!("skill://run/{name}/SKILL.md");
+            let res_read = handle_line(
+                &catalog,
+                &mut session,
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "resources/read",
+                    "params": {"uri": uri}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(res_read["result"]["contents"][0]["text"], expected);
+        }
+
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            too_long.as_str(),
+            "Foo",
+            "foo_bar",
+            "foo/bar",
+            "..",
+            "foo bar",
+            "f\u{00e9}o",
+        ] {
+            let bad_pin = af_core::record::SkillPin {
+                sha256: sha256_hex(b"hi"),
+                tier: "core".to_owned(),
+                bytes: 2,
+                inject: Vec::new(),
+                available: Vec::new(),
+                source: BTreeMap::new(),
+                eval_status: Value::Null,
+                shadows: Vec::new(),
+                host_delivery: "mcp".to_owned(),
+                attached_to: Vec::new(),
+                locked: false,
+                shadowable: false,
+                files: Vec::new(),
+                skipped: Vec::new(),
+                required_read: false,
+            };
+            assert!(
+                build_run_skill(
+                    catalog.run_dir.as_ref().unwrap(),
+                    "test-run-names",
+                    bad,
+                    &bad_pin
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+            for req in [
+                json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "skills_get", "arguments": {"name": bad}}}),
+                json!({"jsonrpc": "2.0", "id": 11, "method": "skills/get", "params": {"name": bad}}),
+                json!({"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": {"uri": format!("skill://run/{bad}/SKILL.md")}}),
+            ] {
+                let resp = handle_line(
+                    &catalog,
+                    &mut session,
+                    &serde_json::to_string(&req).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(resp["error"]["code"], -32602, "{bad:?} -> {resp:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
