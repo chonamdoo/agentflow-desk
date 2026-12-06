@@ -14,7 +14,7 @@ use super::common::{
 use crate::skill_eval::mini_regex::MiniRegex;
 
 pub const EMBEDDED_REPORT_SCHEMA: &str =
-    include_str!("../../../../../skills/desk/security-audit/1.0.0/references/report-schema.json");
+    include_str!("../../../../../skills/desk/security-audit/1.1.0/references/report-schema.json");
 pub const MAX_CANONICAL_KEY_BYTES: usize = 1024 * 1024;
 pub const MAX_UNIQUE_SET_BYTES: usize = 5 * 1024 * 1024;
 

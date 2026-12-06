@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::SkillBundleError;
-use crate::fs_no_follow::read_desk_skill_tree_no_follow;
+use crate::fs_no_follow::{assert_desk_skill_dir_absent_no_follow, read_desk_skill_tree_no_follow};
 use crate::skill_md::{is_valid_skill_name, parse_desk_skill_md};
 use crate::store::gate::{GateFile, enforce_publish_gate};
 use crate::store::paths::validate_rel_path;
@@ -42,6 +42,8 @@ pub struct SkillRelease {
     pub license: String,
     pub provenance: SkillReleaseProvenance,
     pub revoked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purged: bool,
 }
 
 /// Canonical repository source coordinates for a release.
@@ -168,6 +170,18 @@ fn validate_lock_structure(lock: &SkillLock) -> Result<(), SkillBundleError> {
             }
             validate_release_metadata(&entry.id, release)?;
         }
+        let has_active_release = entry.releases.iter().any(|r| !r.revoked && !r.purged);
+        if let Some(purged_rel) = entry.releases.iter().find(|r| r.purged)
+            && !has_active_release
+        {
+            return Err(SkillBundleError::rejected(
+                "purged_without_active_successor",
+                format!(
+                    "Purged release {}@{} requires an active non-revoked successor of the same skill",
+                    entry.id, purged_rel.version
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -265,6 +279,15 @@ pub(crate) fn validate_release_metadata(
             "invalid_release_files",
             format!(
                 "Release {skill_id}@{} must declare SKILL.md",
+                release.version
+            ),
+        ));
+    }
+    if release.purged && !release.revoked {
+        return Err(SkillBundleError::rejected(
+            "purged_requires_revoked",
+            format!(
+                "Purged release {skill_id}@{} must also be revoked",
                 release.version
             ),
         ));
@@ -458,7 +481,7 @@ pub fn verify_base_lock_immutability(
                     ),
                 ));
             };
-            if cur_rel.source.path != base_rel.source.path
+            if cur_rel.source != base_rel.source
                 || cur_rel.files != base_rel.files
                 || cur_rel.tree != base_rel.tree
                 || cur_rel.body != base_rel.body
@@ -481,6 +504,15 @@ pub fn verify_base_lock_immutability(
                     ),
                 ));
             }
+            if base_rel.purged && !cur_rel.purged {
+                return Err(SkillBundleError::rejected(
+                    "release_unpurged",
+                    format!(
+                        "Purged release {}@{} cannot be unpurged",
+                        entry.id, base_rel.version
+                    ),
+                ));
+            }
         }
     }
     let base_keys: BTreeSet<(&str, &str)> = base
@@ -494,11 +526,19 @@ pub fn verify_base_lock_immutability(
         })
         .collect();
     for ((id, version), rel) in &current_map {
-        if rel.revoked && !base_keys.contains(&(*id, *version)) {
-            return Err(SkillBundleError::rejected(
-                "release_born_revoked",
-                format!("New release {id}@{version} cannot be added already revoked"),
-            ));
+        if !base_keys.contains(&(*id, *version)) {
+            if rel.purged {
+                return Err(SkillBundleError::rejected(
+                    "release_born_purged",
+                    format!("New release {id}@{version} cannot be added already purged"),
+                ));
+            }
+            if rel.revoked {
+                return Err(SkillBundleError::rejected(
+                    "release_born_revoked",
+                    format!("New release {id}@{version} cannot be added already revoked"),
+                ));
+            }
         }
     }
     Ok(())
@@ -517,6 +557,10 @@ pub fn verify_lock_against_repo(
     }
     for entry in &lock.skills {
         for release in &entry.releases {
+            if release.purged {
+                assert_desk_skill_dir_absent_no_follow(repo_root, &release.source.path)?;
+                continue;
+            }
             let tree_files = read_desk_skill_tree_no_follow(repo_root, &release.source.path)?;
             let borrowed: Vec<(&str, &[u8])> = tree_files
                 .iter()

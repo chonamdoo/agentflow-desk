@@ -255,3 +255,136 @@ fn default_skill_upgrade_prefers_stable_releases() {
         .max_by(|a, b| compare_stable_first(a, b));
     assert_eq!(picked, Some("1.0.1"));
 }
+
+#[test]
+fn boot_backfill_moves_a_bot_off_a_purged_security_audit_release() {
+    let tmp = TempRoot::new("purged-security-audit-upgrade");
+    let data_dir = tmp.path.join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+    let purged = find_reviewed_release("security-audit", "1.0.0")
+        .expect("load reviewed releases")
+        .expect("security-audit@1.0.0 tombstone must exist");
+    assert!(purged.release.revoked);
+    assert!(purged.release.purged);
+    assert!(purged.files.is_empty());
+    assert!(purged.raw_skill_md.is_empty());
+
+    let live = find_reviewed_release("security-audit", "1.1.0")
+        .expect("load reviewed releases")
+        .expect("security-audit@1.1.0 must exist");
+    assert!(!live.release.revoked);
+    assert!(!live.release.purged);
+
+    let bot = db
+        .create_bot(&json!({
+            "slug": "security-reviewer",
+            "displayName": "Security Reviewer",
+            "kind": "specialist",
+            "role": "Security audits",
+            "autonomyLevel": 0
+        }))
+        .expect("create security reviewer bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let bots_root = data_dir.join("bots");
+    db.install_bot_skill_release(
+        &bot_id,
+        &bots_root,
+        "security-audit",
+        "1.1.0",
+        &live.release.tree.sha256,
+    )
+    .expect("install 1.1.0 first");
+
+    db.with_conn(|conn| {
+        for table in ["bot_skills", "bot_skill_catalog"] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET git_commit = ?1, tree_sha256 = ?2 WHERE bot_id = ?3 AND skill_id = ?4"
+                ),
+                [
+                    purged.release.source.base_commit.as_str(),
+                    purged.release.tree.sha256.as_str(),
+                    bot_id.as_str(),
+                    "security-audit",
+                ],
+            )?;
+        }
+        conn.execute(
+            "UPDATE bot_skill_catalog SET version = '1.0.0' WHERE bot_id = ?1 AND skill_id = ?2",
+            [bot_id.as_str(), "security-audit"],
+        )?;
+        Ok(())
+    })
+    .expect("pin bot to purged 1.0.0 tree sha");
+
+    let installed_dir = bots_root.join(&bot_id).join("skills/security-audit");
+    let stale_script = installed_dir.join("scripts/validate-findings.cjs");
+    fs::create_dir_all(stale_script.parent().expect("scripts dir")).expect("mkdir scripts");
+    fs::write(&stale_script, b"stale cjs").expect("write stale cjs");
+
+    let installed_tree = |db: &DeskDb| {
+        db.list_bot_skills(&bot_id)
+            .expect("list bot skills")
+            .iter()
+            .find(|s| s.get("skillId").and_then(Value::as_str) == Some("security-audit"))
+            .map(|s| (s["version"].clone(), s["treeSha256"].clone()))
+            .expect("security-audit installed")
+    };
+    assert_eq!(
+        installed_tree(&db),
+        (json!("1.0.0"), json!(purged.release.tree.sha256))
+    );
+
+    let canon_bots_root = fs::canonicalize(&data_dir)
+        .expect("canon data")
+        .join("bots");
+    let before_err = db
+        .resolve_pinned_bot_skill_for_turn(&bot_id, &canon_bots_root, "security-audit")
+        .expect_err("stale purged pin must fail verification before backfill");
+    assert!(
+        matches!(
+            before_err,
+            af_desk_db::DbError::Conflict {
+                code: "skill_pin_mismatch",
+                ..
+            }
+        ),
+        "unexpected error: {before_err:?}"
+    );
+
+    let equipped = backfill_default_bot_skills_on_boot(&db, &data_dir).expect("boot backfill");
+    assert_eq!(equipped, 1);
+    assert_eq!(
+        installed_tree(&db),
+        (json!("1.1.0"), json!(live.release.tree.sha256))
+    );
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).expect("idempotent second backfill"),
+        0
+    );
+
+    let resolved = db
+        .resolve_pinned_bot_skill_for_turn(&bot_id, &canon_bots_root, "security-audit")
+        .expect("resolve upgraded skill from disk");
+    let binding = resolved.release_binding.expect("verified release binding");
+    assert_eq!(binding.version, "1.1.0");
+    assert_eq!(binding.tree_sha256, live.release.tree.sha256);
+
+    let skill_md = fs::read_to_string(
+        canon_bots_root
+            .join(&bot_id)
+            .join("skills/security-audit/SKILL.md"),
+    )
+    .expect("read installed SKILL.md");
+    assert!(skill_md.contains("af-security-audit-validate"));
+    assert!(!skill_md.contains(".cjs"));
+    assert!(
+        !canon_bots_root
+            .join(&bot_id)
+            .join("skills/security-audit/scripts")
+            .exists()
+    );
+}
