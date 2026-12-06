@@ -1,16 +1,10 @@
-add_account_modal.rs
 add_project_modal.rs
 agent_config_pane.rs
 automations_pane.rs
-banners.rs
-bot_avatars.rs
 bot_import_views.rs
-channels_ops_view.rs
 composer.rs
 connect_wizard_modal.rs
-connections_pane.rs
 diff_pane.rs
-failover_toast.rs
 features/qa/browser_field.rs
 features/qa/browser_frame.rs
 features/qa/browser_panel.rs
@@ -20,7 +14,6 @@ features/workflows/af_workflow_modal.rs
 features/workflows/workflow_modal.rs
 features/workflows/workflow_progress.rs
 global_search_modal.rs
-icons.rs
 inbox_pane.rs
 limit_switch_modal.rs
 main.rs
@@ -39,6 +32,4 @@ studios_think_pane.rs
 task_pane.rs
 theme.rs
 turn_diff.rs
-ui_components/factory_stop.rs
-ui_components/self_improvement.rs
 workbench_git_pane.rs

@@ -116,6 +116,60 @@ screens! {
         frame: Center,
         required: [Empty, Typical, Dense, LongText, Blocked],
     },
+    ConnectionsOverview => {
+        key: "connections.overview",
+        entries: fixtures::connections_overview::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked],
+    },
+    ChannelsOps => {
+        key: "channels.ops",
+        entries: fixtures::channels_ops::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText],
+    },
+    AddAccountModal => {
+        key: "modal.add-account",
+        entries: fixtures::add_account_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Blocked, LongText],
+    },
+    FailoverToast => {
+        key: "overlay.failover-toast",
+        entries: fixtures::failover_toast::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, LongText],
+    },
+    BannersShowcase => {
+        key: "banners.showcase",
+        entries: fixtures::banners_showcase::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, Busy, LongText],
+    },
+    FactoryStop => {
+        key: "component.factory-stop",
+        entries: fixtures::factory_stop::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Busy, Blocked],
+    },
+    SelfImprovement => {
+        key: "component.self-improvement",
+        entries: fixtures::self_improvement::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    BotAvatars => {
+        key: "component.bot-avatars",
+        entries: fixtures::bot_avatars::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense],
+    },
+    IconsCatalog => {
+        key: "component.icons",
+        entries: fixtures::icons::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,7 +345,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Project => [ProjectHeader],
     Confirm => [],
     Bots => [BotsChat, DecisionCardRoom, DecisionCardChoice],
-    Connections => [],
+    Connections => [ConnectionsOverview],
     Schedule => [],
     HealthStudio => [HealthStudio],
     Reports => [],
