@@ -3920,3 +3920,121 @@ fn server_rs_blocks_desk_gpui_deps_across_all_sections_and_diff() {
         "no-server-rs-to-desk-gpui-dep"
     ));
 }
+
+#[test]
+fn server_rs_dep_guard_blocks_toml_triple_quotes_unicode_escapes_replace_and_underscore_tables() {
+    let safe_repo = TempDir::new("srv-deps-toml-safe");
+    safe_repo.write(
+        "server-rs/Cargo.toml",
+        concat!(
+            "[workspace]\nmembers = [\"crates/af-protocol\", \"crates/af-desk-server\"]\n",
+            "[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            "[workspace.dependencies]\n",
+            "serde = { version = '''1.0''', features = [\"\"\"\nderive\"\"\"] }\n",
+        ),
+    );
+    safe_repo.write(
+        "server-rs/crates/af-protocol/Cargo.toml",
+        concat!(
+            "[package]\nname = \"af-protocol\"\n",
+            "description = \"\"\"\n# not a comment\nline\\b\\f\\u0061\\U00000062\"\"\"\n",
+            "[lints]\nworkspace = true\n",
+        ),
+    );
+    safe_repo.write(
+        "server-rs/crates/af-desk-server/Cargo.toml",
+        concat!(
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n",
+            "[dependencies]\n",
+            "af-protocol = { path = \"\\u002e\\u002e/af-protocol\" }\n",
+            "[dev_dependencies]\n",
+            "serde_json = '''1'''\n",
+        ),
+    );
+    let safe_v = check_manifests_in_dir(safe_repo.path());
+    assert!(
+        safe_v.is_empty(),
+        "valid triple-quoted/escaped Cargo.toml must pass: {safe_v:?}"
+    );
+    let safe_diff = make_added_file_diff(
+        "server-rs/crates/af-desk-server/Cargo.toml",
+        "[dependencies]\naf-protocol = { path = '''../af-protocol''' }\n",
+    );
+    assert!(lint_diff_text(&safe_diff, false).is_empty());
+
+    let bypass_bodies = [
+        "[dev-dependencies]\nfoo = { package = '''desk-protocol''', path = '''../../../experiments/desk-gpui/crates/desk-protocol''' }\n",
+        "[dependencies]\nfoo = { package = \"\"\"\ndesk-protocol\"\"\", path = \"\"\"\n# keep inside string\n../../../experiments/desk-gpui/crates/desk-protocol\"\"\" }\n",
+        "[dependencies]\nfoo = { package = \"\"\"desk-\\\n  protocol\"\"\", version = \"0.1\" }\n",
+        "[dependencies]\nfoo = { package = \"\\u0064\\u0065sk-protocol\", version = \"0.1\" }\n",
+        "[dependencies]\nfoo = { path = \"\\U0000002e\\u002e/../..\\u002fexperiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[dependencies]\n\"\\u0064esk-protocol\" = \"0.1\"\n",
+        "[dependencies]\nfoo = { package = '''desk-'quoted'noop''', path = '''../../../experiments/desk-gpui/crates/desk-protocol''' }\n",
+        "[replace]\n\"desk-protocol:0.1.0\" = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[replace.\"https://github.com/rust-lang/crates.io-index#desk-protocol:0.1.0\"]\npath = \"../other\"\n",
+        "[replace]\n\"serde:1.0.0\" = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[dev_dependencies]\ndesk-protocol = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[build_dependencies]\nalias = { package = \"desk-gpui\", version = \"0.1\" }\n",
+        "[target.'cfg(unix)'.dev_dependencies]\ndesk-protocol = \"0.1\"\n",
+        "[target.'cfg(unix)'.build_dependencies]\nalias = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+    ];
+
+    for (idx, body) in bypass_bodies.iter().enumerate() {
+        let diff = make_added_file_diff("server-rs/crates/af-desk-server/Cargo.toml", body);
+        assert!(
+            has_rule(
+                &lint_diff_text(&diff, false),
+                "no-server-rs-to-desk-gpui-dep"
+            ),
+            "case #{idx} must fail check_cargo_toml_diff:\n{body}"
+        );
+
+        let repo = TempDir::new(&format!("srv-deps-bypass-{idx}"));
+        repo.write(
+            "server-rs/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        );
+        repo.write(
+            "server-rs/crates/af-desk-server/Cargo.toml",
+            &format!("[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n{body}"),
+        );
+        assert!(
+            has_rule(
+                &check_manifests_in_dir(repo.path()),
+                "no-server-rs-to-desk-gpui-dep"
+            ),
+            "case #{idx} must fail check_manifests_in_dir:\n{body}"
+        );
+    }
+
+    for ws_body in [
+        "[workspace.dev_dependencies]\ndesk-protocol = { path = \"../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[workspace.build_dependencies]\nalias = { package = \"desk-gpui\", version = \"0.1\" }\n",
+        "[workspace.dependencies]\nfoo = { package = \"\"\"\ndesk-protocol\"\"\", path = '''../experiments/desk-gpui/crates/desk-protocol''' }\n",
+    ] {
+        let ws_diff = make_added_file_diff("server-rs/Cargo.toml", ws_body);
+        assert!(
+            has_rule(
+                &lint_diff_text(&ws_diff, false),
+                "no-server-rs-to-desk-gpui-dep"
+            ),
+            "workspace case must fail diff:\n{ws_body}"
+        );
+
+        let repo = TempDir::new("srv-deps-ws-bypass");
+        repo.write(
+            "server-rs/Cargo.toml",
+            &format!(
+                "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n{ws_body}"
+            ),
+        );
+        repo.write(
+            "server-rs/crates/af-desk-server/Cargo.toml",
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n",
+        );
+        assert!(has_rule(
+            &check_manifests_in_dir(repo.path()),
+            "no-server-rs-to-desk-gpui-dep"
+        ));
+    }
+}

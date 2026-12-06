@@ -867,4 +867,51 @@ fn repo_guards_block_server_rs_to_desk_gpui_deps_across_sections_and_cli() {
         "{}",
         String::from_utf8_lossy(&fail.stderr)
     );
+
+    for (ws_body, crate_body) in [
+        (
+            "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n[dev-dependencies]\nfoo = { package = '''desk-protocol''', path = '''../../../experiments/desk-gpui/crates/desk-protocol''' }\n",
+        ),
+        (
+            "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n[dependencies]\nfoo = { package = \"\"\"\ndesk-protocol\"\"\", path = \"\\u002e\\u002e/../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        ),
+        (
+            "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n[replace]\n\"desk-protocol:0.1.0\" = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        ),
+        (
+            "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n[target.'cfg(unix)'.dev_dependencies]\ndesk-protocol = \"0.1\"\n",
+        ),
+        (
+            "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n[workspace.dev_dependencies]\ndesk-protocol = { path = \"../experiments/desk-gpui/crates/desk-protocol\" }\n",
+            "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n",
+        ),
+    ] {
+        repo.write("server-rs/Cargo.toml", ws_body);
+        repo.write("server-rs/crates/af-desk-server/Cargo.toml", crate_body);
+        let bypass_fail = run_cli(&[
+            "--repo-root",
+            root,
+            "--check-repo-guards",
+            "--repo-guards-base",
+            "main",
+        ]);
+        assert_eq!(bypass_fail.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&bypass_fail.stderr).contains("no-server-rs-to-desk-gpui-dep"),
+            "{}",
+            String::from_utf8_lossy(&bypass_fail.stderr)
+        );
+        let manifest_fail = run_cli(&["--repo-root", root, "--check-manifests"]);
+        assert_eq!(manifest_fail.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&manifest_fail.stderr)
+                .contains("no-server-rs-to-desk-gpui-dep"),
+            "{}",
+            String::from_utf8_lossy(&manifest_fail.stderr)
+        );
+    }
 }

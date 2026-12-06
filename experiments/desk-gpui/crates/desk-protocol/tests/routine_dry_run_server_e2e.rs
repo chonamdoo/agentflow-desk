@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -165,15 +166,15 @@ impl RealServerSubprocess {
             }
         };
 
-        assert_loopback_url(&base_url);
-
-        Self {
+        let server = Self {
             root,
             port,
             base_url,
             child: Some(child),
             _root_guard: guard,
-        }
+        };
+        assert_loopback_url(&server.base_url);
+        server
     }
 
     fn root(&self) -> &Path {
@@ -286,6 +287,22 @@ fn find_repo_root() -> PathBuf {
     );
 }
 
+fn resolve_explicit_path(raw: &Path, repo_root: &Path) -> PathBuf {
+    if raw.is_absolute() {
+        return raw.to_path_buf();
+    }
+    let repo_candidate = repo_root.join(raw);
+    if repo_candidate.exists() {
+        return repo_candidate;
+    }
+    if raw.exists()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(raw);
+    }
+    repo_candidate
+}
+
 fn resolve_server_and_migrations() -> (PathBuf, PathBuf) {
     static SERVER_BIN: OnceLock<PathBuf> = OnceLock::new();
     let repo_root = find_repo_root();
@@ -297,7 +314,7 @@ fn resolve_server_and_migrations() -> (PathBuf, PathBuf) {
             if let Ok(raw) = std::env::var("AFDESK_SERVER_BIN") {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    let p = PathBuf::from(trimmed);
+                    let p = resolve_explicit_path(Path::new(trimmed), &repo_root);
                     assert!(
                         p.is_file(),
                         "AFDESK_SERVER_BIN does not exist: {}",
@@ -311,12 +328,20 @@ fn resolve_server_and_migrations() -> (PathBuf, PathBuf) {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+                .map(|v| {
+                    let p = PathBuf::from(v);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        repo_root.join(p)
+                    }
+                })
                 .unwrap_or_else(|| repo_root.join("server-rs/target"));
 
             let manifest = repo_root.join("server-rs/Cargo.toml");
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
             let status = Command::new(cargo)
+                .current_dir(&repo_root)
                 .args([
                     "build",
                     "--locked",

@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::Violation;
 use crate::repo_guards::{RepoGuardRule, walk_dir_skipping};
-use crate::text::{first_added_in_span, split_top_level};
+use crate::text::first_added_in_span;
 
 const WORKSPACE_MANIFESTS: [&str; 3] = [
     "Cargo.toml",
@@ -263,31 +263,38 @@ fn collect_desk_gpui_crates(repo_root: &Path) -> BTreeSet<String> {
     forbidden
 }
 
+fn extract_replace_crate_name(spec: &str) -> &str {
+    let after_hash = spec.rsplit_once('#').map_or(spec, |(_, rhs)| rhs);
+    after_hash
+        .split_once(':')
+        .map_or(after_hash, |(lhs, _)| lhs)
+}
+
+fn is_dep_section_name(name: &str) -> bool {
+    matches!(
+        name,
+        "dependencies"
+            | "dev-dependencies"
+            | "dev_dependencies"
+            | "build-dependencies"
+            | "build_dependencies"
+    )
+}
+
 fn extract_dep_ref(path: &[String]) -> Option<(&str, &[String])> {
     let first = path.first().map(String::as_str)?;
     match first {
-        "dependencies" | "dev-dependencies" | "build-dependencies" if path.len() >= 2 => {
-            Some((path[1].as_str(), &path[2..]))
-        }
-        "target"
-            if path.len() >= 4
-                && matches!(
-                    path[2].as_str(),
-                    "dependencies" | "dev-dependencies" | "build-dependencies"
-                ) =>
-        {
+        s if is_dep_section_name(s) && path.len() >= 2 => Some((path[1].as_str(), &path[2..])),
+        "target" if path.len() >= 4 && is_dep_section_name(path[2].as_str()) => {
             Some((path[3].as_str(), &path[4..]))
         }
-        "workspace"
-            if path.len() >= 3
-                && matches!(
-                    path[1].as_str(),
-                    "dependencies" | "dev-dependencies" | "build-dependencies"
-                ) =>
-        {
+        "workspace" if path.len() >= 3 && is_dep_section_name(path[1].as_str()) => {
             Some((path[2].as_str(), &path[3..]))
         }
         "patch" if path.len() >= 3 => Some((path[2].as_str(), &path[3..])),
+        "replace" if path.len() >= 2 => {
+            Some((extract_replace_crate_name(path[1].as_str()), &path[2..]))
+        }
         _ => None,
     }
 }
@@ -672,6 +679,92 @@ fn join_rel_posix(dir: &Path, child: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlQuoteState {
+    None,
+    BasicSingle,
+    LiteralSingle,
+    BasicMulti,
+    LiteralMulti,
+}
+
+fn scan_toml_segment(
+    s: &str,
+    mut state: TomlQuoteState,
+    stop_at_comment: bool,
+) -> (usize, TomlQuoteState) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match state {
+            TomlQuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = TomlQuoteState::BasicMulti;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = TomlQuoteState::LiteralMulti;
+                    i += 3;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => state = TomlQuoteState::BasicSingle,
+                    b'\'' => state = TomlQuoteState::LiteralSingle,
+                    b'#' if stop_at_comment => return (i, TomlQuoteState::None),
+                    _ => {}
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicSingle => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralSingle => {
+                if bytes[i] == b'\'' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicMulti => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'"') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralMulti => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'\'') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    (bytes.len(), state)
+}
+
 fn parse_toml(input: &str) -> ParsedToml {
     let normalized = input.replace("\r\n", "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
@@ -713,13 +806,28 @@ fn parse_toml(input: &str) -> ParsedToml {
             let start_line = line_no;
             let mut end_line = line_no;
 
-            while needs_more_lines(&val_buf) && i + 1 < raw_lines.len() {
+            loop {
+                let (more, quote_state) = needs_more_lines_state(&val_buf);
+                if !more || i + 1 >= raw_lines.len() {
+                    break;
+                }
                 i += 1;
                 end_line = i + 1;
-                let next_part = strip_toml_comment(raw_lines[i]).trim();
-                if !next_part.is_empty() {
-                    val_buf.push(' ');
+                let line = raw_lines[i];
+                let (end_idx, _) = scan_toml_segment(line, quote_state, true);
+                let next_part = &line[..end_idx];
+                if matches!(
+                    quote_state,
+                    TomlQuoteState::BasicMulti | TomlQuoteState::LiteralMulti
+                ) {
+                    val_buf.push('\n');
                     val_buf.push_str(next_part);
+                } else {
+                    let trimmed_next = next_part.trim();
+                    if !trimmed_next.is_empty() {
+                        val_buf.push('\n');
+                        val_buf.push_str(trimmed_next);
+                    }
                 }
             }
 
@@ -751,7 +859,7 @@ fn collect_value_entries(
         let inner = &raw_val[1..raw_val.len() - 1];
         let mut saw_level = false;
         let before = out.len();
-        for item in split_top_level(inner, b',') {
+        for item in split_toml_top_level(inner, b',') {
             let item = item.trim();
             if item.is_empty() {
                 continue;
@@ -799,7 +907,7 @@ fn parse_toml_value(raw: &str) -> TomlVal {
     }
     if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
         let inner = &trimmed[1..trimmed.len() - 1];
-        let items = split_top_level(inner, b',')
+        let items = split_toml_top_level(inner, b',')
             .into_iter()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -810,29 +918,92 @@ fn parse_toml_value(raw: &str) -> TomlVal {
     TomlVal::Other(trimmed.to_string())
 }
 
-fn parse_toml_string(raw: &str) -> Option<String> {
-    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
-        let inner = &raw[1..raw.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => out.push(other),
-                    None => break,
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return Some(out);
+fn parse_unicode_escape<I: Iterator<Item = char>>(chars: &mut I, digits: usize) -> Option<char> {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        hex.push(chars.next()?);
     }
-    if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+    let code = u32::from_str_radix(&hex, 16).ok()?;
+    char::from_u32(code)
+}
+
+fn unescape_basic_string(raw_inner: &str, multiline: bool) -> Option<String> {
+    let inner = if multiline {
+        if let Some(rest) = raw_inner.strip_prefix("\r\n") {
+            rest
+        } else if let Some(rest) = raw_inner.strip_prefix('\n') {
+            rest
+        } else {
+            raw_inner
+        }
+    } else {
+        raw_inner
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'u' => out.push(parse_unicode_escape(&mut chars, 4)?),
+            'U' => out.push(parse_unicode_escape(&mut chars, 8)?),
+            c2 if multiline && matches!(c2, ' ' | '\t' | '\n' | '\r') => {
+                let mut saw_newline = matches!(c2, '\n' | '\r');
+                if !saw_newline {
+                    while let Some(&next) = chars.peek() {
+                        if matches!(next, ' ' | '\t') {
+                            chars.next();
+                        } else if matches!(next, '\n' | '\r') {
+                            chars.next();
+                            saw_newline = true;
+                            break;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                if !saw_newline {
+                    return None;
+                }
+                while let Some(&next) = chars.peek() {
+                    if matches!(next, ' ' | '\t' | '\n' | '\r') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    if raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") && raw.len() >= 6 {
+        return unescape_basic_string(&raw[3..raw.len() - 3], true);
+    }
+    if raw.starts_with("'''") && raw.ends_with("'''") && raw.len() >= 6 {
+        let inner = &raw[3..raw.len() - 3];
+        let trimmed = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        return Some(trimmed.to_string());
+    }
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 && !raw.starts_with("\"\"\"") {
+        return unescape_basic_string(&raw[1..raw.len() - 1], false);
+    }
+    if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 && !raw.starts_with("'''") {
         return Some(raw[1..raw.len() - 1].to_string());
     }
     None
@@ -849,7 +1020,7 @@ fn parse_section_header(line: &str) -> Option<Vec<String>> {
 }
 
 fn parse_dotted_key(raw: &str) -> Vec<String> {
-    split_top_level(raw, b'.')
+    split_toml_top_level(raw, b'.')
         .into_iter()
         .map(str::trim)
         .filter(|seg| !seg.is_empty())
@@ -857,88 +1028,262 @@ fn parse_dotted_key(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if q == b'"' && b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-        } else {
-            match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'=' => return Some((&line[..i], &line[i + 1..])),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn needs_more_lines(val: &str) -> bool {
-    let bytes = val.as_bytes();
-    let mut quote: Option<u8> = None;
+fn split_toml_top_level(input: &str, delim: u8) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut state = TomlQuoteState::None;
+    let mut paren_depth = 0usize;
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if q == b'"' && b == b'\\' {
-                i += 2;
-                continue;
+        match state {
+            TomlQuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = TomlQuoteState::BasicMulti;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = TomlQuoteState::LiteralMulti;
+                    i += 3;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => state = TomlQuoteState::BasicSingle,
+                    b'\'' => state = TomlQuoteState::LiteralSingle,
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth = brace_depth.saturating_sub(1),
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    c if c == delim
+                        && paren_depth == 0
+                        && brace_depth == 0
+                        && bracket_depth == 0 =>
+                    {
+                        parts.push(&input[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
             }
-            if b == q {
-                quote = None;
+            TomlQuoteState::BasicSingle => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
             }
-            i += 1;
-            continue;
+            TomlQuoteState::LiteralSingle => {
+                if bytes[i] == b'\'' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicMulti => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'"') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralMulti => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'\'') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
         }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
     }
-    brace_depth > 0 || bracket_depth > 0
+    parts.push(&input[start..]);
+    parts
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut state = TomlQuoteState::None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match state {
+            TomlQuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = TomlQuoteState::BasicMulti;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = TomlQuoteState::LiteralMulti;
+                    i += 3;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => state = TomlQuoteState::BasicSingle,
+                    b'\'' => state = TomlQuoteState::LiteralSingle,
+                    b'=' => return Some((&line[..i], &line[i + 1..])),
+                    _ => {}
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicSingle => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralSingle => {
+                if bytes[i] == b'\'' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicMulti => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'"') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralMulti => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'\'') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn needs_more_lines_state(val: &str) -> (bool, TomlQuoteState) {
+    let bytes = val.as_bytes();
+    let mut state = TomlQuoteState::None;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match state {
+            TomlQuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = TomlQuoteState::BasicMulti;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = TomlQuoteState::LiteralMulti;
+                    i += 3;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => state = TomlQuoteState::BasicSingle,
+                    b'\'' => state = TomlQuoteState::LiteralSingle,
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth = brace_depth.saturating_sub(1),
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicSingle => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralSingle => {
+                if bytes[i] == b'\'' {
+                    state = TomlQuoteState::None;
+                }
+                i += 1;
+            }
+            TomlQuoteState::BasicMulti => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'"') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+            TomlQuoteState::LiteralMulti => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'\'') {
+                        run += 1;
+                    }
+                    state = TomlQuoteState::None;
+                    i += run;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    let in_multiline_quote = matches!(
+        state,
+        TomlQuoteState::BasicMulti | TomlQuoteState::LiteralMulti
+    );
+    (
+        brace_depth > 0 || bracket_depth > 0 || in_multiline_quote,
+        state,
+    )
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if q == b'"' && b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'#' => return &line[..i],
-            _ => {}
-        }
-        i += 1;
-    }
-    line
+    let (end_idx, _) = scan_toml_segment(line, TomlQuoteState::None, true);
+    &line[..end_idx]
 }
