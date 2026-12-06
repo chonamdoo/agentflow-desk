@@ -9,6 +9,8 @@
 - `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
 - `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, 변이 18개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
+- `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F7`, 4개 교차 단계 전이, 변이 15개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, #322).
+- `failover_output.txt`: `failover_model`의 출력이다.
 
 ## 실행
 
@@ -22,6 +24,8 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin custom_workflo
 diff /tmp/cw.txt design/model/custom_workflow_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin factory_loop_model > /tmp/fl.txt; echo "rc=$?"
 diff /tmp/fl.txt design/model/factory_loop_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin failover_model > /tmp/fo.txt; echo "rc=$?"
+diff /tmp/fo.txt design/model/failover_output.txt && echo SAME
 ```
 
 ## 무엇을 보는가
@@ -154,6 +158,43 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin factory_loop_
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
 | 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리) | 3,916 | 10,486 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX (반례 0) | 18 / 18 |
+
+## 복수 계정 페일오버 모델 (`src/bin/failover_model.rs`, `s26-7`, #322)
+
+복수 계정 자동 전환 안 B(`SPEC/CONTRACTS.md` §26.7, `ADR-0028` Class A/B `B9`, PR #322)의 턴 단위 페일오버 이력(`TurnFailoverHistory`·`FailoverCursor`), 프로바이더별 opt-in OFF 관문, `backupAccountIds` 허용 목록, 실행 전 알림·`tool_event` 금지, 턴 내 계정 재사용 금지, 홉 상한 및 소진 시 즉시 중단, 하위 에이전트 이력·정책 상속 불변식(`F1`–`F7`)을 전수 검증한다. `src/lib.rs`의 탐색기(`explore`, `found`, `report`)를 공유한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin failover_model > /tmp/fo.txt; echo "rc=$?"
+diff -u /tmp/fo.txt design/model/failover_output.txt && echo SAME
+cargo test --release --manifest-path design/model/Cargo.toml --bin failover_model
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 1 | 복수 계정 페일오버 안 B 상태 기계(사전 전환→1단계·`single:reseed`, 심화 `pass1`→`pass2`, 메인→하위 에이전트, 팬아웃→`synthesis` 4개 교차 단계 `TurnFailoverHistory` 보존, `autoSwitchOnLimit=false`·`AFDESK_B_OFF=1`·한도 외 오류·`failover_on_limit=false` 차단, `backupAccountIds` 허용 목록, 실행 성공 전 토스트·`tool_event` 금지, 계정 재사용 금지, 홉 상한·소진 시 즉시 중단, 하위 에이전트 상속) | 799 | 1,392 | F1 F2 F3 F4 F5 F6 F7 (반례 0, 순환 0) | 15 / 15 |
+
+### 커버리지 기록 (`failover_model`, `sync_commit: 20a66f477`)
+
+- `sync_commit`: `20a66f477` (`Merge pull request #322 from chonamdoo/agy/s26-7-server`)
+- 커버 대상 파일:
+  - `server-rs/crates/af-desk-db/src/settings.rs`
+  - `server-rs/crates/af-desk-server/src/account_failover.rs`
+  - `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`
+  - `server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs`
+
+| 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`20a66f477`) |
+|---|---|
+| `F1` 교차 단계 1 (`proactive` → `single`/`pass1`·`single:reseed`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `TurnFailoverHistory::record`, `SubagentPoolResolution::begin_failover`, `claim_candidate`, `resolve_subagent_pool_on_db`, `run_bot_passes` (`PH_PROACTIVE` → `run_pass_with_failover_and_evidence` / `single:reseed`) |
+| `F1` 교차 단계 2 (`pass1` → `pass2`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `run_bot_passes` (`pass1` `&mut pool` → `pass2` `&mut pool`), `SubagentPoolResolution::begin_failover` |
+| `F1`·`F7` 교차 단계 3 (메인 → `subagent`) `TurnFailoverHistory`·정책 상속 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`pool.clone()`), `run_single_subagent_task` (`pool.begin_failover`, `eligible_candidates`, `claim_candidate`) |
+| `F1` 교차 단계 4 (팬아웃 → `synthesis`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`run_pass_with_failover(..., phase: "synthesis")`) |
+| `F2` 동종 프로바이더 opt-in OFF·`AFDESK_B_OFF=1`·한도 외 오류·`failover_on_limit` 관문 | `account_failover.rs`: `is_bot_failover_candidate_allowed`, `is_class_b_account_failover_disabled`; `settings.rs`: `AccountFailoverSettingsData::is_auto_switch_enabled`, `read_account_failover_settings`; `bot_chat_runner.rs`: `is_rate_limit_turn_error`, `claim_candidate`, `run_pass_with_failover_and_evidence`, `run_bot_passes` |
+| `F3` `backupAccountIds` 허용 목록 강제 | `account_failover.rs`: `is_bot_failover_candidate_allowed`; `settings.rs`: `ProviderAccountFailoverPolicy`, `validate_account_failover_patch`, `dedup_trimmed_backup_ids`; `bot_chat_runner.rs`: `resolve_subagent_pool_on_db` (`same_provider_backups`), `eligible_candidates` |
+| `F4` 백업 실행 성공 전 알림·`tool_event` 미발행 | `bot_chat_runner.rs`: `run_bot_passes` (`proactive_from` 지연), `finalize_proactive_success`, `run_pass_with_failover_and_evidence`, `run_single_subagent_task`, `build_failover_tool_event`, `emit_bot_failover_realtime_event`; `account_failover.rs`: `build_failover_event_payload` |
+| `F5` 동일 턴 내 계정 재사용 금지 | `account_failover.rs`: `is_bot_failover_candidate_allowed` (`attempted_account_ids`), `same_account_ref`; `bot_chat_runner.rs`: `TurnFailoverHistory::record`, `begin_failover`, `claim_candidate` |
+| `F6` 홉 상한 및 백업 소진 시 무루프 즉시 중단 | `bot_chat_runner.rs`: `eligible_candidates`, `run_pass_with_failover_and_evidence` (`all_exhausted` 즉시 `Err` 반환), `run_single_subagent_task` |
+| `F7` 하위 에이전트 페일오버 이력·정책 상속 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`let mut pool_owned = pool.clone()`), `run_single_subagent_task`; `account_failover_bot_e2e.rs`: `subagent_task_respects_same_provider_opt_in_gate` |
+| 실제 코드 반례 재현 시험(`#322` R1 B1) | `bot_chat_runner.rs`: `turn_failover_history_blocks_cross_phase_reentry_into_opt_in_off_provider`; `account_failover_bot_e2e.rs`: `cross_phase_proactive_to_reactive_failover_blocks_opt_in_off_provider_reentry`, `deep_drill_cross_phase_failover_blocks_opt_in_off_reentry_and_formats_cross_provider_copy` |
 
 ## 설계가 바뀔 때
 
