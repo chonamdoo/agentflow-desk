@@ -180,6 +180,38 @@ pub(crate) struct TurnHandles<'a> {
     pub cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
+pub const AFDESK_TEST_ENV_VAR: &str = "AFDESK_TEST";
+pub const AFDESK_ISOLATED_BIN_DIR_ENV_VAR: &str = "AFDESK_ISOLATED_BIN_DIR";
+const ISOLATED_PASSTHROUGH_KEYS: &str = "HOME AFDESK_DATA_DIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy TMPDIR LANG LC_ALL";
+
+fn is_isolated_passthrough_env_key(key: &str) -> bool {
+    ISOLATED_PASSTHROUGH_KEYS
+        .split_ascii_whitespace()
+        .any(|k| k == key)
+}
+
+pub(crate) fn resolve_isolated_bin_dir(
+    test_flag: Option<&str>,
+    raw_dir: Option<&str>,
+) -> Option<PathBuf> {
+    if test_flag.map(str::trim) != Some("1") {
+        return None;
+    }
+    raw_dir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn isolated_bin_dir_from_env() -> Option<PathBuf> {
+    resolve_isolated_bin_dir(
+        std::env::var(AFDESK_TEST_ENV_VAR).ok().as_deref(),
+        std::env::var(AFDESK_ISOLATED_BIN_DIR_ENV_VAR)
+            .ok()
+            .as_deref(),
+    )
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 pub struct TestProviderExecEnv {
@@ -272,9 +304,12 @@ impl ProviderCli {
         let path = test_exec_env
             .as_ref()
             .map(|e| e.bin_dir.display().to_string())
+            .or_else(|| isolated_bin_dir_from_env().map(|d| d.display().to_string()))
             .unwrap_or_else(|| build_enriched_path(Some(&home_dir), env_path.as_deref()));
         #[cfg(not(any(test, feature = "test-support")))]
-        let path = build_enriched_path(Some(&home_dir), env_path.as_deref());
+        let path = isolated_bin_dir_from_env()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| build_enriched_path(Some(&home_dir), env_path.as_deref()));
         Ok(Self {
             binary,
             path,
@@ -297,6 +332,18 @@ impl ProviderCli {
         };
         #[cfg(not(any(test, feature = "test-support")))]
         let strip_prefixes: &[String] = &[];
+        #[cfg(any(test, feature = "test-support"))]
+        let used_test_exec_env = self.test_exec_env.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let used_test_exec_env = false;
+        if !used_test_exec_env && isolated_bin_dir_from_env().is_some() {
+            cmd.env_clear();
+            for (k, v) in std::env::vars() {
+                if is_isolated_passthrough_env_key(&k) {
+                    cmd.env(k, v);
+                }
+            }
+        }
         cmd.env("PATH", &self.path);
         for key in &spec.env_remove {
             cmd.env_remove(key);
@@ -1203,7 +1250,6 @@ pub(crate) fn resolve_binary_for_name(
     None
 }
 
-#[cfg(any(test, feature = "test-support"))]
 fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     let candidate = dir.join(bin_name);
     is_executable_file(&candidate).then_some(candidate)
@@ -1232,6 +1278,9 @@ pub(crate) fn resolve_test_or_system_binary(
     {
         return resolve_in_exclusive_dir(&exec_env.bin_dir, bin_name);
     }
+    if let Some(isolated_dir) = isolated_bin_dir_from_env() {
+        return resolve_in_exclusive_dir(&isolated_dir, bin_name);
+    }
     if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
         let trimmed = override_bin.trim();
         if !trimmed.is_empty() {
@@ -1252,6 +1301,9 @@ pub fn probe_installed_provider_binary(
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
+    if let Some(isolated_dir) = isolated_bin_dir_from_env() {
+        return resolve_in_exclusive_dir(&isolated_dir, provider.descriptor().binary_name);
+    }
     resolve_binary_for_name(
         provider.descriptor().binary_name,
         home_dir,
@@ -1266,6 +1318,9 @@ pub fn resolve_provider_binary(
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
+    if let Some(isolated_dir) = isolated_bin_dir_from_env() {
+        return resolve_in_exclusive_dir(&isolated_dir, provider.descriptor().binary_name);
+    }
     resolve_provider_binary_with_system_dirs(
         provider,
         home_dir,
@@ -3237,5 +3292,15 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_isolated_bin_dir_requires_test_flag_and_non_empty_dir() {
+        assert_eq!(resolve_isolated_bin_dir(None, Some("/tmp/bin")), None);
+        assert_eq!(resolve_isolated_bin_dir(Some("0"), Some("/tmp/bin")), None);
+        assert_eq!(resolve_isolated_bin_dir(Some("1"), None), None);
+        assert_eq!(resolve_isolated_bin_dir(Some("1"), Some("   ")), None);
+        let got = resolve_isolated_bin_dir(Some("1"), Some("/tmp/isolated-bin"));
+        assert_eq!(got, Some(PathBuf::from("/tmp/isolated-bin")));
     }
 }

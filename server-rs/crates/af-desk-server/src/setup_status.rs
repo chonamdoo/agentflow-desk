@@ -90,6 +90,9 @@ pub struct SetupProbeEnv {
 impl SetupProbeEnv {
     pub fn for_production(data_dir: &Path) -> Self {
         let home = resolve_user_home_dir(data_dir);
+        if let Some(bin_dir) = crate::providers::drivers::isolated_bin_dir_from_env() {
+            return Self::for_isolated_path(bin_dir, home, DEFAULT_COMMAND_TIMEOUT);
+        }
         let path = std::env::var("PATH").unwrap_or_default();
         Self {
             path,
