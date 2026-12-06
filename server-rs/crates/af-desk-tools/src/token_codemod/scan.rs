@@ -243,7 +243,7 @@ pub fn resolve(table: &TokenTable, group: Group, value: f32) -> Resolution {
         ),
         Group::Radius => (
             table.in_module("radius").collect(),
-            Vec::new(),
+            table.in_module("radius::legacy").collect(),
             Class::OffScale,
         ),
         Group::Text => (
@@ -251,7 +251,10 @@ pub fn resolve(table: &TokenTable, group: Group, value: f32) -> Resolution {
                 .in_module("type_scale")
                 .filter(|e| !is_line_height(e))
                 .collect(),
-            table.in_module("type_scale::legacy").collect(),
+            table
+                .in_module("type_scale::legacy")
+                .filter(|e| !is_line_height(e))
+                .collect(),
             Class::OffScale,
         ),
         Group::LineHeight => (
@@ -259,10 +262,20 @@ pub fn resolve(table: &TokenTable, group: Group, value: f32) -> Resolution {
                 .in_module("type_scale")
                 .filter(is_line_height)
                 .collect(),
-            Vec::new(),
+            table
+                .in_module("type_scale::legacy")
+                .filter(is_line_height)
+                .collect(),
             Class::OffScale,
         ),
-        Group::Size => (table.in_module("border").collect(), Vec::new(), Class::Dim),
+        Group::Size => (
+            table
+                .in_module("border")
+                .filter(|e| e.name == "HAIRLINE")
+                .collect(),
+            Vec::new(),
+            Class::Dim,
+        ),
         Group::Border => (
             table.in_module("border").collect(),
             Vec::new(),
@@ -317,6 +330,8 @@ pub struct PxSite {
 pub struct HelperSite {
     pub line: usize,
     pub name: String,
+    pub method: &'static str,
+    pub range: Range<usize>,
     pub usage: Usage,
     pub value: f32,
     pub resolution: Resolution,
@@ -467,10 +482,12 @@ fn numeric_helper(src: &str, tokens: &[Token], i: usize) -> Option<HelperSite> {
         return None;
     }
     let name = token.text(src);
-    let (usage, value) = helper_value(name)?;
+    let (method, usage, value) = parse_helper(name)?;
     Some(HelperSite {
         line: token.line,
         name: name.to_string(),
+        method,
+        range: token.start..tokens[i + 2].end,
         usage,
         value,
         resolution: Resolution {
@@ -481,15 +498,19 @@ fn numeric_helper(src: &str, tokens: &[Token], i: usize) -> Option<HelperSite> {
 }
 
 pub fn helper_value(name: &str) -> Option<(Usage, f32)> {
+    parse_helper(name).map(|(_, usage, value)| (usage, value))
+}
+
+pub fn parse_helper(name: &str) -> Option<(&'static str, Usage, f32)> {
     if let Some((_, rems)) = TEXT_HELPER_REMS.iter().find(|(n, _)| *n == name) {
-        return Some((Usage::Text, rems * REM_PX));
+        return Some(("text_size", Usage::Text, rems * REM_PX));
     }
     let suffix_after = |prefix: &str| name.strip_prefix(prefix)?.strip_prefix('_');
     for prefix in RADIUS {
         if let Some((_, rems)) = suffix_after(prefix)
             .and_then(|s| CORNER_SUFFIX_REMS.iter().find(|(suffix, _)| *suffix == s))
         {
-            return Some((Usage::Radius, rems * REM_PX));
+            return Some((prefix, Usage::Radius, rems * REM_PX));
         }
     }
     for prefix in BORDER {
@@ -498,7 +519,7 @@ pub fn helper_value(name: &str) -> Option<(Usage, f32)> {
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|w| *w >= 2)
         {
-            return Some((Usage::Border, f32::from(width)));
+            return Some((prefix, Usage::Border, f32::from(width)));
         }
     }
     let box_prefixes = PADDING
@@ -524,7 +545,7 @@ pub fn helper_value(name: &str) -> Option<(Usage, f32)> {
                 .map(|(_, rems)| rems * REM_PX)
         };
         if let Some(px) = px {
-            return Some((Usage::from_method(prefix), sign * px));
+            return Some((prefix, Usage::from_method(prefix), sign * px));
         }
     }
     None
@@ -664,5 +685,61 @@ mod tests {
         let lines: Vec<usize> = scan.px_literals.iter().map(|s| s.line).collect();
         assert_eq!(lines, vec![2, 22]);
         assert!(scan.helpers.is_empty());
+    }
+
+    #[test]
+    fn resolves_radius_legacy_line_height_legacy_and_keeps_2px_size_as_dim() {
+        let theme_src = "pub mod border {\n    pub const HAIRLINE: f32 = 1.0;\n    pub const THICK: f32 = 2.0;\n}\npub mod radius {\n    pub const XS: f32 = 5.0;\n    pub mod legacy {\n        pub const R4: f32 = 4.0;\n        pub const R6: f32 = 6.0;\n        pub const R8: f32 = 8.0;\n    }\n}\npub mod type_scale {\n    pub const BODY: f32 = 14.0;\n    pub const LH_BODY: f32 = 22.0;\n    pub mod legacy {\n        pub const T12: f32 = 12.0;\n        pub const LH_19: f32 = 19.0;\n    }\n}\n";
+        let tbl = TokenTable::parse(theme_src).expect("theme");
+        let src = "fn f() {\n    div().w(px(1.0)).w(px(2.0)).rounded(px(6.0)).line_height(px(19.0)).text_size(px(19.0)).border_l_2().rounded_lg();\n}\n";
+        let scan = scan_source(src, &tbl);
+        let px_tokens: Vec<(Usage, Class, Option<&str>)> = scan
+            .px_literals
+            .iter()
+            .map(|s| (s.usage, s.resolution.class, s.resolution.token.as_deref()))
+            .collect();
+        assert_eq!(
+            px_tokens,
+            vec![
+                (Usage::Size, Class::Scale, Some("border::HAIRLINE")),
+                (Usage::Size, Class::Dim, None),
+                (Usage::Radius, Class::Legacy, Some("radius::legacy::R6")),
+                (
+                    Usage::LineHeight,
+                    Class::Legacy,
+                    Some("type_scale::legacy::LH_19"),
+                ),
+                (Usage::Text, Class::OffScale, None),
+            ]
+        );
+        let helpers: Vec<(&str, &str, Class, Option<&str>)> = scan
+            .helpers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.as_str(),
+                    h.method,
+                    h.resolution.class,
+                    h.resolution.token.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            helpers,
+            vec![
+                (
+                    "border_l_2",
+                    "border_l",
+                    Class::Scale,
+                    Some("border::THICK"),
+                ),
+                (
+                    "rounded_lg",
+                    "rounded",
+                    Class::Legacy,
+                    Some("radius::legacy::R8"),
+                ),
+            ]
+        );
     }
 }

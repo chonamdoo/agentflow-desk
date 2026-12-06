@@ -21,12 +21,20 @@ pub mod spacing {
 
 pub mod border {
     pub const HAIRLINE: f32 = 1.0;
+    pub const THICK: f32 = 2.0;
 }
 
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
     pub const MD: f32 = 9.0;
+    pub const LG: f32 = 12.0;
+
+    pub mod legacy {
+        pub const R4: f32 = 4.0;
+        pub const R6: f32 = 6.0;
+        pub const R8: f32 = 8.0;
+    }
 }
 
 pub mod type_scale {
@@ -40,5 +48,6 @@ pub mod type_scale {
     pub mod legacy {
         pub const T11_5: f32 = 11.5;
         pub const T12: f32 = 12.0;
+        pub const LH_19: f32 = 19.0;
     }
 }

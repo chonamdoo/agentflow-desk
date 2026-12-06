@@ -35,6 +35,7 @@ pub fn render(root: &str, token_count: usize, files: &[FileSummary]) -> String {
     let expressions: usize = files.iter().map(|f| f.scan.px_expressions).sum();
     let substitutable = px
         .iter()
+        .chain(helpers.iter())
         .filter(|o| o.resolution.class.substitutable() && o.value > 0.0)
         .count();
 
@@ -75,7 +76,13 @@ pub fn render(root: &str, token_count: usize, files: &[FileSummary]) -> String {
             .px_literals
             .iter()
             .filter(|s| s.resolution.class.substitutable() && !s.negative)
-            .count();
+            .count()
+            + file
+                .scan
+                .helpers
+                .iter()
+                .filter(|h| h.resolution.class.substitutable() && h.value > 0.0)
+                .count();
         let _ = writeln!(
             out,
             "{}  {literal}  {subs}  {}",

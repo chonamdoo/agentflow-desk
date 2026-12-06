@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use report::FileSummary;
-use rewrite::{Plan, apply_plan, plan_source};
+use rewrite::{Plan, SubstitutionKind, apply_plan, plan_source};
 use scan::scan_source;
 use table::TokenTable;
 
@@ -294,11 +294,18 @@ fn write_plan(out: &mut dyn Write, rel: &str, plan: &Plan) -> std::io::Result<()
         )?;
     }
     for sub in &plan.substitutions {
-        writeln!(
-            out,
-            "{rel}:{}: px({}) -> px({})",
-            sub.line, sub.before, sub.after
-        )?;
+        match sub.kind {
+            SubstitutionKind::PxLiteral => {
+                writeln!(
+                    out,
+                    "{rel}:{}: px({}) -> px({})",
+                    sub.line, sub.before, sub.after
+                )?;
+            }
+            SubstitutionKind::Helper => {
+                writeln!(out, "{rel}:{}: .{} -> .{}", sub.line, sub.before, sub.after)?;
+            }
+        }
     }
     Ok(())
 }

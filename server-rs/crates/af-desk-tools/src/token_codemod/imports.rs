@@ -115,6 +115,22 @@ pub fn theme_items(stmt: &UseStmt) -> Option<Vec<String>> {
     )
 }
 
+pub fn is_px_imported(uses: &[UseStmt]) -> bool {
+    uses.iter().filter(|u| !u.conditional).any(|u| {
+        let path = u.path.strip_prefix("::").unwrap_or(&u.path);
+        if matches!(path, "gpui::px" | "gpui::*" | "super::*") {
+            return true;
+        }
+        let Some(inner) = path
+            .strip_prefix("gpui::{")
+            .and_then(|rest| rest.strip_suffix('}'))
+        else {
+            return false;
+        };
+        inner.split(',').map(str::trim).any(|item| item == "px")
+    })
+}
+
 pub fn imported_modules(uses: &[UseStmt], conditional: bool) -> BTreeSet<String> {
     uses.iter()
         .filter(|u| u.conditional == conditional)
@@ -363,5 +379,19 @@ mod tests {
             render_theme_use(&long),
             "use crate::theme::{\n    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, spa,\n};"
         );
+    }
+
+    #[test]
+    fn detects_unconditional_px_imports() {
+        let parse = |src: &str| file_scope_uses(src, &super::super::lexer::tokenize(src));
+        assert!(is_px_imported(&parse("use gpui::{Styled, div, px};")));
+        assert!(is_px_imported(&parse("use gpui::{prelude::*, px};")));
+        assert!(is_px_imported(&parse("use gpui::px;")));
+        assert!(is_px_imported(&parse("use super::*;")));
+        assert!(!is_px_imported(&parse("use gpui::{Styled, div};")));
+        assert!(!is_px_imported(&parse("use gpui::prelude::*;")));
+        assert!(!is_px_imported(&parse(
+            "#[cfg(test)]\nuse gpui::px;\nuse gpui::div;"
+        )));
     }
 }

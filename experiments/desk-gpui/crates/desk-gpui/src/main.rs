@@ -17,6 +17,7 @@ mod cli;
 mod composer;
 mod connect_wizard_modal;
 mod connections_pane;
+mod design_tokens;
 mod diff_pane;
 mod evidence_decision_card;
 #[cfg(test)]
