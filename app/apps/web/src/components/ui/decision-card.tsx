@@ -154,6 +154,12 @@ const int = (o: Rec, k: string) =>
   typeof o[k] === "number" && Number.isInteger(o[k]) && Number.isFinite(o[k])
     ? (o[k] as number)
     : undefined;
+const parseOptionalInt = (o: Rec, k: string, rejectMalformed: boolean) => {
+  const v = o[k];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v === "number" && Number.isInteger(v) && Number.isFinite(v)) return v;
+  return rejectMalformed ? -1 : undefined;
+};
 const mapObj = <T,>(raw: unknown, fn: (o: Rec, i: number) => T | null): T[] =>
   Array.isArray(raw)
     ? raw.flatMap((e, i) => {
@@ -183,6 +189,21 @@ const cleanText = (raw: string | undefined, keepNl = false) =>
         })
         .join("")
         .trim();
+const isCanonicalVoteSource = (s: string) =>
+  s === "proposer" || s === "paraphrase" || s.startsWith("provider:");
+
+function sanitizeVoteSource(raw: string | undefined): string {
+  if (typeof raw !== "string") return "";
+  if (raw === "proposer" || raw === "paraphrase") return raw;
+  if (!hasHidden(raw) && raw.startsWith("provider:")) {
+    const rawProvider = raw.slice(9);
+    const provider = cleanText(rawProvider);
+    return provider && provider === rawProvider ? `provider:${provider}` : "";
+  }
+  const cleaned = cleanText(raw);
+  return isCanonicalVoteSource(cleaned) ? "" : cleaned;
+}
+
 const containsForbiddenTitlePhrase = (text: string) => {
   const lower = text.trim().toLowerCase();
   return FORBIDDEN_TITLE_PHRASES.some((p) => lower.includes(p));
@@ -321,13 +342,15 @@ function isValidStoredEvidenceItem(item: EvidenceItem): boolean {
   if (!kind) return false;
   if (kind === "file_line") {
     const validLine =
-      item.line !== undefined &&
+      typeof item.line === "number" &&
       Number.isInteger(item.line) &&
       item.line >= 1 &&
       item.line <= MAX_EVIDENCE_LINE;
     const validEnd =
       item.lineEnd === undefined ||
+      item.lineEnd === null ||
       (validLine &&
+        typeof item.lineEnd === "number" &&
         Number.isInteger(item.lineEnd) &&
         item.lineEnd >= (item.line ?? 0) &&
         item.lineEnd <= MAX_EVIDENCE_LINE);
@@ -352,11 +375,12 @@ const parseEvidence = (raw: unknown): EvidenceItem[] =>
   mapObj(raw, (e) => {
     const rawKind = str(e, "kind");
     if (!rawKind?.trim()) return null;
+    const isFileLine = rawKind.trim() === "file_line";
     return {
       kind: rawKind,
       path: str(e, "path"),
-      line: int(e, "line"),
-      lineEnd: int(e, "lineEnd"),
+      line: parseOptionalInt(e, "line", isFileLine),
+      lineEnd: parseOptionalInt(e, "lineEnd", isFileLine),
       command: str(e, "command"),
       output: str(e, "output"),
       metric: str(e, "metric"),
@@ -384,7 +408,7 @@ function parseTriangulation(raw: unknown): CardTriangulation | undefined {
     rawInd === "cross_provider" || rawInd === "same_provider" ? rawInd : undefined;
   const votes = mapObj(raw.votes, (e) => {
     const v: TriangulationVote = {
-      source: cleanText(str(e, "source")),
+      source: sanitizeVoteSource(str(e, "source")),
       optionId: cleanText(str(e, "optionId")),
       reason: cleanText(str(e, "reason")),
       evidenceRefs: parseStrings(e.evidenceRefs),
@@ -580,17 +604,23 @@ export function firstGenUiArray(record: Rec, keys: readonly string[]): unknown[]
   return [];
 }
 
-export function findGenUiDecisionContainer(record: Rec): Rec | null {
+export function findGenUiDecisionContainer(record: Rec, allowOptions = true): Rec | null {
   const list = genUiContainerOrder(record);
+  if (!allowOptions) {
+    return (
+      list.find((c) => Array.isArray(c.fields) && c.fields.length > 0) ??
+      list.find((c) => Array.isArray(c.fields)) ??
+      list.find((c) => Object.keys(c).some((k) => KNOWN_TOP_KEYS.has(k))) ??
+      null
+    );
+  }
   return (
     list.find(
       (c) =>
         (Array.isArray(c.options) && c.options.length > 0) ||
         (Array.isArray(c.items) && c.items.length > 0),
     ) ??
-    list.find(
-      (c) => Array.isArray(c.options) || Array.isArray(c.items) || Array.isArray(c.fields),
-    ) ??
+    list.find((c) => Array.isArray(c.options) || Array.isArray(c.items)) ??
     list.find((c) => Object.keys(c).some((k) => KNOWN_TOP_KEYS.has(k))) ??
     null
   );
@@ -715,14 +745,14 @@ export function parseCommentPolicyReport(raw: unknown): CommentPolicyReport | un
 }
 
 const formatSource = (s: string) => {
-  const cleaned = cleanText(s);
-  return cleaned === "proposer"
+  const safe = sanitizeVoteSource(s);
+  return safe === "proposer"
     ? "제안자"
-    : cleaned === "paraphrase"
+    : safe === "paraphrase"
       ? "재표현 확인"
-      : cleaned.startsWith("provider:")
-        ? `2차 확인 (${cleaned.slice(9).trim() || "외부"})`
-        : cleaned || "확인";
+      : safe.startsWith("provider:")
+        ? `2차 확인 (${safe.slice(9) || "외부"})`
+        : safe || "확인";
 };
 
 export function uniqKeys(values: readonly string[]): string[] {
@@ -770,11 +800,22 @@ export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem
   const title = kind === "link" ? cleanText(item.title) : "";
   const urlText = kind === "link" ? cleanText(item.url) : "";
   const cleanPath = cleanText(item.path);
+  const hasValidLine =
+    typeof item.line === "number" &&
+    Number.isInteger(item.line) &&
+    item.line >= 1 &&
+    item.line <= MAX_EVIDENCE_LINE;
+  const hasValidLineEnd =
+    hasValidLine &&
+    typeof item.lineEnd === "number" &&
+    Number.isInteger(item.lineEnd) &&
+    item.lineEnd > (item.line as number) &&
+    item.lineEnd <= MAX_EVIDENCE_LINE;
   const mono =
     kind === "file_line"
-      ? item.line === undefined
+      ? !hasValidLine
         ? cleanPath
-        : `${cleanPath}:${item.line}${item.lineEnd && item.lineEnd > item.line ? `-${item.lineEnd}` : ""}`
+        : `${cleanPath}:${item.line}${hasValidLineEnd ? `-${item.lineEnd}` : ""}`
       : kind === "measured_value"
         ? [cleanText(item.metric), cleanText(item.value)].filter(Boolean).join(" = ")
         : "";
