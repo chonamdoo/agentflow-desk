@@ -182,6 +182,13 @@ pub enum RoomTurnNext {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomSendMode {
+    Default,
+    Steer,
+    StopAndSend,
+}
+
 /// Parameters for atomically committing a single executed bot turn to a room.
 #[derive(Debug, Clone)]
 pub struct RoomBotTurnCommit {
@@ -2733,13 +2740,6 @@ impl DeskDb {
 
     /// Appends a message to a room with `turn_seq` CAS check, `sendMode` interruption handling, follow-up round reactivation, and optional handoff routing.
     pub fn send_p4_room_message(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum RoomSendMode {
-            Default,
-            Steer,
-            StopAndSend,
-        }
-
         let send_mode = match body.get("sendMode") {
             None | Some(Value::Null) => RoomSendMode::Default,
             Some(Value::String(raw)) => match raw.trim() {

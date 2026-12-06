@@ -893,6 +893,66 @@ impl RunningServer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_provider_exec_env(
+        &self,
+        env: Option<crate::providers::drivers::TestProviderExecEnv>,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_provider_exec_env
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_resolve_provider_binary(&self, bin_name: &str) -> Option<PathBuf> {
+        let data_dir = self
+            .state
+            .data_dir
+            .as_deref()
+            .unwrap_or(&self.state.config.lock_home);
+        let (home_dir, _) = crate::providers::drivers::resolve_provider_agy_home_and_env(
+            &self.state.batch3_state,
+            data_dir,
+        );
+        crate::providers::drivers::resolve_test_or_system_binary(
+            &self.state.batch3_state,
+            bin_name,
+            &home_dir,
+            Some("/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin"),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn test_resolved_agy_homes(&self) -> (String, String) {
+        let db = self.state.db.as_ref().expect("sandbox db");
+        let data_dir = self.state.data_dir.as_deref().expect("sandbox data_dir");
+        let (session_env, _, _) =
+            crate::session_runner::resolve_session_account_isolation_for_state(
+                &self.state.batch3_state,
+                db,
+                data_dir,
+                crate::providers::SupportedProvider::Agy.id(),
+                None,
+                None,
+            )
+            .await
+            .expect("resolve agy session account isolation");
+        let bot_room_env = crate::session_runner::resolve_agy_env_for_session(
+            &self.state.batch3_state,
+            db,
+            data_dir,
+            None,
+        )
+        .await;
+        (
+            session_env.get("AGY_HOME").cloned().unwrap_or_default(),
+            bot_room_env.get("AGY_HOME").cloned().unwrap_or_default(),
+        )
+    }
+
     /// Configures the periodic progress heartbeat interval for isolated test runs.
     pub fn set_progress_heartbeat_interval(&self, interval: Option<Duration>) {
         if let Ok(mut guard) = self.state.batch3_state.progress_heartbeat_interval.lock() {
