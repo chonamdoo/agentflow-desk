@@ -1815,6 +1815,623 @@ pub fn run_scheduler_tick_sync(
     Ok(started)
 }
 
+pub(crate) struct RoutineRunRequestOptions {
+    pub dry_run: bool,
+    pub prompt_override: Option<String>,
+    pub tz_offset_minutes: i32,
+}
+
+fn parse_optional_bool_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, (&'static str, String)> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err((
+            "invalid_dry_run",
+            format!("Field '{key}' must be a boolean"),
+        )),
+    }
+}
+
+pub(crate) fn parse_routine_run_request(
+    body: &Value,
+) -> Result<RoutineRunRequestOptions, (&'static str, String)> {
+    let Some(obj) = body.as_object() else {
+        return Err((
+            "invalid_routine_run",
+            "Routine run payload must be a JSON object".to_string(),
+        ));
+    };
+    let camel = parse_optional_bool_field(obj, "dryRun")?;
+    let snake = parse_optional_bool_field(obj, "dry_run")?;
+    let dry_run = match (camel, snake) {
+        (Some(a), Some(b)) if a != b => {
+            return Err((
+                "invalid_dry_run",
+                "Conflicting 'dryRun' and 'dry_run' boolean values".to_string(),
+            ));
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => false,
+    };
+    let tz_offset_minutes = match obj.get("tzOffsetMinutes") {
+        None | Some(Value::Null) => 0,
+        Some(val) => val
+            .as_i64()
+            .map(|n| n.clamp(-720, 840) as i32)
+            .ok_or_else(|| {
+                (
+                    "invalid_tz_offset",
+                    "Field 'tzOffsetMinutes' must be an integer".to_string(),
+                )
+            })?,
+    };
+    let prompt_override = obj
+        .get("prompt")
+        .or_else(|| obj.get("promptMd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Ok(RoutineRunRequestOptions {
+        dry_run,
+        prompt_override,
+        tz_offset_minutes,
+    })
+}
+
+fn validate_policy_str(
+    meta: &Value,
+    key: &str,
+    allowed: &[&str],
+    err_code: &str,
+    errors: &mut Vec<String>,
+) -> String {
+    match meta.get(key) {
+        None | Some(Value::Null) => "skip".to_string(),
+        Some(val) => match val.as_str().map(str::trim) {
+            Some("") => "skip".to_string(),
+            Some(s) => {
+                let norm = s.to_ascii_lowercase();
+                if !allowed.contains(&norm.as_str()) {
+                    push_unique_code(errors, err_code);
+                }
+                norm
+            }
+            None => {
+                push_unique_code(errors, err_code);
+                "invalid".to_string()
+            }
+        },
+    }
+}
+
+fn push_unique_code(list: &mut Vec<String>, code: &str) {
+    if !list.iter().any(|existing| existing == code) {
+        list.push(code.to_string());
+    }
+}
+
+fn normalize_quiet_hours(raw: Option<&Value>) -> Result<Option<Value>, ()> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = val.as_object() else {
+        return Err(());
+    };
+    let Some((sh, sm)) = parse_time_of_day(obj.get("start").and_then(Value::as_str)) else {
+        return Err(());
+    };
+    let Some((eh, em)) = parse_time_of_day(obj.get("end").and_then(Value::as_str)) else {
+        return Err(());
+    };
+    let tz = match obj.get("timezone") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err(()),
+    };
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("start".to_string(), json!(format!("{sh:02}:{sm:02}")));
+    normalized.insert("end".to_string(), json!(format!("{eh:02}:{em:02}")));
+    if let Some(tz_str) = tz {
+        normalized.insert("timezone".to_string(), Value::String(tz_str));
+    }
+    Ok(Some(Value::Object(normalized)))
+}
+
+fn validate_days_of_week(
+    meta: &Value,
+    schedule_mode: &str,
+    has_explicit_cron: bool,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match meta.get("daysOfWeek") {
+        Some(raw) if !raw.is_null() => match raw.as_array() {
+            Some(arr) => {
+                let all_valid = arr.iter().all(|item| {
+                    if let Some(s) = item.as_str() {
+                        parse_dow_token(s).is_ok()
+                    } else if let Some(n) = item.as_u64() {
+                        n <= 7
+                    } else {
+                        false
+                    }
+                });
+                if !all_valid || (schedule_mode == "weekly" && !has_explicit_cron && arr.is_empty())
+                {
+                    push_unique_code(errors, "invalid_days_of_week");
+                }
+            }
+            None => push_unique_code(errors, "invalid_days_of_week"),
+        },
+        _ => {
+            if schedule_mode == "weekly" && !has_explicit_cron {
+                push_unique_code(warnings, "missing_days_of_week");
+            }
+        }
+    }
+}
+
+fn slot_in_quiet_hours(slot_ms: i64, quiet: &Value, default_offset: FixedOffset) -> bool {
+    let Some(start) = parse_time_of_day(quiet.get("start").and_then(Value::as_str)) else {
+        return false;
+    };
+    let Some(end) = parse_time_of_day(quiet.get("end").and_then(Value::as_str)) else {
+        return false;
+    };
+    let start_mins = start.0 * 60 + start.1;
+    let end_mins = end.0 * 60 + end.1;
+    if start_mins == end_mins {
+        return false;
+    }
+    let fallback_mins = default_offset.local_minus_utc() / 60;
+    let quiet_offset = quiet
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tz| resolve_timezone_offset(Some(tz), fallback_mins))
+        .unwrap_or(default_offset);
+    let Some(dt_utc) = DateTime::from_timestamp_millis(slot_ms) else {
+        return false;
+    };
+    let local = dt_utc.with_timezone(&quiet_offset);
+    let slot_mins = local.hour() * 60 + local.minute();
+    if start_mins < end_mins {
+        slot_mins >= start_mins && slot_mins < end_mins
+    } else {
+        slot_mins >= start_mins || slot_mins < end_mins
+    }
+}
+
+struct DryRunSummaryInput<'a> {
+    valid: bool,
+    estop_active: bool,
+    bot_archived: bool,
+    paused: bool,
+    active_run_exists: bool,
+    schedule_summary: &'a str,
+    next_run_label: Option<&'a str>,
+    errors: &'a [String],
+}
+
+fn format_dry_run_result_label(input: &DryRunSummaryInput<'_>) -> String {
+    if !input.valid {
+        return format!(
+            "점검 실패({}) · 외부 쓰기 0건 · 실행 없음",
+            input.errors.join(", ")
+        );
+    }
+    if input.estop_active {
+        return "차단(긴급 정지 활성) · 외부 쓰기 0건 · 실행 없음".to_string();
+    }
+    if input.bot_archived {
+        return "차단(보관된 봇) · 외부 쓰기 0건 · 실행 없음".to_string();
+    }
+    if input.paused {
+        let next_part = input
+            .next_run_label
+            .map(|label| format!(" · 재개 시 다음 예정 {label}"))
+            .unwrap_or_default();
+        return format!(
+            "정상(일시정지 유지 · {}{next_part}) · 외부 쓰기 0건 · 실행 없음",
+            input.schedule_summary
+        );
+    }
+    if input.active_run_exists {
+        return format!(
+            "대기(진행 중인 실행 있음 · {}) · 외부 쓰기 0건 · 실행 없음",
+            input.schedule_summary
+        );
+    }
+    let next_part = input
+        .next_run_label
+        .map(|label| format!(" · 다음 예정 {label}"))
+        .unwrap_or_default();
+    format!(
+        "정상({}{next_part}) · 외부 쓰기 0건 · 실행 없음",
+        input.schedule_summary
+    )
+}
+
+fn find_owned_bot_routine(db: &DeskDb, bid: &str, routine_id: &str) -> Result<Value, DbError> {
+    let scoped_alt = if routine_id.starts_with(&format!("{bid}:")) {
+        routine_id.to_string()
+    } else {
+        format!("{bid}:{routine_id}")
+    };
+    db.list_bot_routines(bid)?
+        .into_iter()
+        .find(|r| {
+            let owner_ok = r.get("botId").and_then(Value::as_str) == Some(bid);
+            let r_id = r.get("routineId").and_then(Value::as_str);
+            owner_ok && (r_id == Some(routine_id) || r_id == Some(scoped_alt.as_str()))
+        })
+        .ok_or_else(|| DbError::NotFound {
+            code: "routine_not_found",
+            message: format!("Routine {routine_id} not found"),
+        })
+}
+
+pub fn evaluate_bot_routine_dry_run_at(
+    db: &DeskDb,
+    bot_id: &str,
+    routine_id: &str,
+    prompt_override: Option<&str>,
+    fallback_tz_offset_minutes: i32,
+    now_ms: i64,
+) -> Result<Value, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let bid = bot
+        .get("botId")
+        .and_then(Value::as_str)
+        .unwrap_or(bot_id)
+        .to_string();
+    let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
+    let routine = find_owned_bot_routine(db, &bid, routine_id)?;
+    let resolved_rid = routine["routineId"]
+        .as_str()
+        .unwrap_or(routine_id)
+        .to_string();
+    let (global_estop, _) = db.get_estop()?;
+    let estop_active = global_estop || bot_state == "estopped";
+    let bot_archived = bot_state == "archived";
+    let paused = routine
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || routine
+            .get("watchDisabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || routine.get("state").and_then(Value::as_str) == Some("paused");
+    let active_run_exists = db.has_active_bot_routine_run(&bid, &resolved_rid)?;
+    let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if estop_active {
+        push_unique_code(&mut warnings, "estop_active");
+    }
+    if bot_archived {
+        push_unique_code(&mut warnings, "bot_archived");
+    }
+    if paused {
+        push_unique_code(&mut warnings, "routine_paused");
+    }
+    if active_run_exists {
+        push_unique_code(&mut warnings, "routine_run_active");
+    }
+
+    if let Some(raw_mode_val) = meta.get("scheduleMode")
+        && !raw_mode_val.is_null()
+    {
+        match raw_mode_val.as_str().map(str::trim) {
+            Some("") => {}
+            Some(s)
+                if matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "daily"
+                        | "weekdays"
+                        | "weekly"
+                        | "monthly"
+                        | "interval"
+                        | "custom"
+                        | "off"
+                        | "first_chat"
+                ) => {}
+            _ => push_unique_code(&mut errors, "invalid_schedule_mode"),
+        }
+    }
+
+    let schedule_mode = resolve_schedule_mode(&meta);
+
+    if let Some(raw_tod) = meta.get("timeOfDay")
+        && !raw_tod.is_null()
+    {
+        let valid_tod = raw_tod
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || parse_time_of_day(Some(s)).is_some());
+        if !valid_tod {
+            push_unique_code(&mut errors, "invalid_time_of_day");
+        }
+    }
+
+    if let Some(raw_dom) = meta.get("dayOfMonth")
+        && !raw_dom.is_null()
+    {
+        let valid_dom = raw_dom.as_u64().is_some_and(|d| (1..=31).contains(&d));
+        if !valid_dom {
+            push_unique_code(&mut errors, "invalid_day_of_month");
+        }
+    }
+
+    let raw_cron = meta
+        .get("cron")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cron_val) = meta.get("cron")
+        && !cron_val.is_null()
+        && !cron_val.is_string()
+    {
+        push_unique_code(&mut errors, "invalid_cron");
+    }
+    if let Some(expr) = raw_cron
+        && ParsedCron::parse(expr).is_err()
+    {
+        push_unique_code(&mut errors, "invalid_cron");
+    }
+
+    let effective_cron = effective_cron_for_preset(&schedule_mode, &meta);
+    if schedule_mode == "custom" {
+        match effective_cron.as_deref() {
+            None => push_unique_code(&mut errors, "missing_cron"),
+            Some(expr) if ParsedCron::parse(expr).is_err() => {
+                push_unique_code(&mut errors, "invalid_cron");
+            }
+            Some(_) => {}
+        }
+    } else if let Some(expr) = effective_cron.as_deref()
+        && ParsedCron::parse(expr).is_err()
+    {
+        push_unique_code(&mut errors, "invalid_cron");
+    }
+
+    if schedule_mode == "interval" && parse_interval_minutes(&meta).is_none() {
+        push_unique_code(&mut errors, "invalid_interval");
+    }
+
+    validate_days_of_week(
+        &meta,
+        &schedule_mode,
+        raw_cron.is_some(),
+        &mut errors,
+        &mut warnings,
+    );
+
+    let explicit_tz = meta
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(tz) = explicit_tz
+        && named_timezone_offset_minutes(tz).is_none()
+        && parse_utc_offset_minutes(tz).is_none()
+    {
+        push_unique_code(&mut warnings, "unrecognized_timezone");
+    }
+    let offset = resolve_timezone_offset(explicit_tz, fallback_tz_offset_minutes);
+    let timezone_label = explicit_tz
+        .map(ToString::to_string)
+        .unwrap_or_else(|| timezone_label_for_offset(fallback_tz_offset_minutes));
+
+    let missed_policy = validate_policy_str(
+        &meta,
+        "missedPolicy",
+        &["skip", "run_once", "run_once_on_wake", "catch_up"],
+        "invalid_missed_policy",
+        &mut errors,
+    );
+    let overlap_policy = validate_policy_str(
+        &meta,
+        "overlapPolicy",
+        &["skip", "queue", "run_anyway"],
+        "invalid_overlap_policy",
+        &mut errors,
+    );
+
+    if let Some(max_cu) = meta.get("maxCatchUp")
+        && !max_cu.is_null()
+    {
+        let ok = max_cu.as_u64().is_some_and(|n| (1..=100).contains(&n));
+        if !ok {
+            push_unique_code(&mut errors, "invalid_max_catch_up");
+        }
+    }
+
+    let (quiet_hours, quiet_hours_valid) = match normalize_quiet_hours(meta.get("quietHours")) {
+        Ok(Some(qh)) => {
+            if let Some(qh_tz) = qh.get("timezone").and_then(Value::as_str)
+                && named_timezone_offset_minutes(qh_tz).is_none()
+                && parse_utc_offset_minutes(qh_tz).is_none()
+            {
+                push_unique_code(&mut warnings, "unrecognized_timezone");
+            }
+            (qh, true)
+        }
+        Ok(None) => (Value::Null, false),
+        Err(()) => {
+            push_unique_code(&mut errors, "invalid_quiet_hours");
+            (Value::Null, false)
+        }
+    };
+
+    if af_desk_db::validation::validate_schedule_payload_dates(&meta).is_err()
+        && !errors.iter().any(|e| e == "invalid_quiet_hours")
+    {
+        push_unique_code(&mut errors, "invalid_schedule_dates");
+    }
+
+    if matches!(schedule_mode.as_str(), "off" | "first_chat") {
+        push_unique_code(&mut warnings, "manual_schedule_only");
+    }
+
+    let mut valid = errors.is_empty();
+    let next_scheduled_slot_ms = if valid && !matches!(schedule_mode.as_str(), "off" | "first_chat")
+    {
+        expand_routine_occurrences(
+            &meta,
+            now_ms.saturating_add(1),
+            now_ms.saturating_add(NEXT_RUN_LOOKAHEAD_MS),
+            fallback_tz_offset_minutes,
+            1,
+        )
+        .into_iter()
+        .next()
+    } else {
+        None
+    };
+    if valid
+        && !matches!(schedule_mode.as_str(), "off" | "first_chat")
+        && next_scheduled_slot_ms.is_none()
+    {
+        push_unique_code(&mut errors, "no_upcoming_occurrence");
+        valid = false;
+    }
+
+    if quiet_hours_valid
+        && let Some(slot_ms) = next_scheduled_slot_ms
+        && slot_in_quiet_hours(slot_ms, &quiet_hours, offset)
+    {
+        push_unique_code(&mut warnings, "next_slot_in_quiet_hours");
+    }
+
+    let next_run_at_ms = if paused || estop_active || bot_archived {
+        None
+    } else {
+        next_scheduled_slot_ms
+    };
+    let next_run_label = next_scheduled_slot_ms.and_then(|ts| {
+        DateTime::from_timestamp_millis(ts).map(|dt| {
+            format!(
+                "{} {}",
+                dt.with_timezone(&offset).format("%Y-%m-%d %H:%M"),
+                timezone_label
+            )
+        })
+    });
+
+    let deep_drill = routine
+        .get("deepDrill")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
+                explicit
+            } else {
+                meta.get("executionMode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"))
+            }
+        });
+    let prompt = prompt_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
+    let prompt_preview = af_desk_db::validation::truncate_preview_ellipsis(&prompt, 240);
+    let schedule_summary = format_schedule_summary(&meta);
+    let would_execute = valid && !estop_active && !bot_archived && !paused && !active_run_exists;
+    let state = if !valid {
+        "FAILED"
+    } else if estop_active {
+        "ESTOPPED"
+    } else if !warnings.is_empty() {
+        "NEEDS_YOU"
+    } else {
+        "DONE"
+    };
+    let result_label = format_dry_run_result_label(&DryRunSummaryInput {
+        valid,
+        estop_active,
+        bot_archived,
+        paused,
+        active_run_exists,
+        schedule_summary: &schedule_summary,
+        next_run_label: next_run_label.as_deref(),
+        errors: &errors,
+    });
+
+    Ok(json!({
+        "ok": valid,
+        "botId": bid,
+        "routineId": resolved_rid,
+        "routineRemainedPaused": paused,
+        "externalWritesAttempted": 0,
+        "state": state,
+        "summary": result_label,
+        "dryRun": {
+            "result": result_label,
+            "valid": valid,
+            "wouldExecute": would_execute,
+            "sideEffects": false,
+            "botRunCreated": false,
+            "providerInvoked": false,
+            "estopActive": estop_active,
+            "botArchived": bot_archived,
+            "paused": paused,
+            "activeRunExists": active_run_exists,
+            "scheduleMode": schedule_mode,
+            "scheduleSummary": schedule_summary,
+            "cron": effective_cron,
+            "timezone": timezone_label,
+            "nextRunAtMs": next_run_at_ms,
+            "nextScheduledSlotMs": next_scheduled_slot_ms,
+            "nextRunLabel": next_run_label,
+            "missedPolicy": missed_policy,
+            "overlapPolicy": overlap_policy,
+            "quietHours": quiet_hours,
+            "deepDrill": deep_drill,
+            "promptPreview": prompt_preview,
+            "warnings": warnings,
+            "errors": errors,
+        }
+    }))
+}
+
+pub(crate) async fn preview_bot_routine_dry_run(
+    db: &Arc<DeskDb>,
+    bot_id: String,
+    routine_id: String,
+    prompt_override: Option<String>,
+    fallback_tz_offset_minutes: i32,
+) -> Result<Value, DbError> {
+    let now_ms = now_millis();
+    run_db(db, move |db| {
+        evaluate_bot_routine_dry_run_at(
+            db,
+            &bot_id,
+            &routine_id,
+            prompt_override.as_deref(),
+            fallback_tz_offset_minutes,
+            now_ms,
+        )
+    })
+    .await
+}
+
 pub(crate) async fn dispatch_bot_routine_run(
     runtime: BotChatRuntime,
     bot_id: String,
@@ -1838,25 +2455,9 @@ pub(crate) async fn dispatch_bot_routine_run(
             .and_then(Value::as_str)
             .unwrap_or(&bid_req)
             .to_string();
-        let routines = db.list_bot_routines(&bid)?;
-        let scoped_alt = if rid_req.starts_with(&format!("{bid}:")) {
-            rid_req.clone()
-        } else {
-            format!("{bid}:{rid_req}")
-        };
-        let routine = routines
-            .into_iter()
-            .find(|r| {
-                let r_id = r.get("routineId").and_then(Value::as_str);
-                r_id == Some(rid_req.as_str()) || r_id == Some(scoped_alt.as_str())
-            })
-            .ok_or_else(|| DbError::NotFound {
-                code: "routine_not_found",
-                message: format!("Routine {rid_req} not found"),
-            })?;
-        let resolved_rid = routine
-            .get("routineId")
-            .and_then(Value::as_str)
+        let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
+        let resolved_rid = routine["routineId"]
+            .as_str()
             .unwrap_or(&rid_req)
             .to_string();
         if db.has_active_bot_routine_run(&bid, &resolved_rid)? {
@@ -2761,6 +3362,339 @@ mod tests {
             call_count, 2,
             "routine deepDrill must execute both Pass 1 and Pass 2"
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn parse_routine_run_request_enforces_boolean_dry_run_and_defaults_to_live() {
+        use super::parse_routine_run_request;
+
+        let empty = parse_routine_run_request(&json!({})).expect("empty object");
+        assert!(!empty.dry_run);
+        assert!(empty.prompt_override.is_none());
+        assert_eq!(empty.tz_offset_minutes, 0);
+
+        let dry_camel = parse_routine_run_request(&json!({
+            "dryRun": true,
+            "prompt": "  Check now  ",
+            "tzOffsetMinutes": 540
+        }))
+        .expect("camel dryRun");
+        assert!(dry_camel.dry_run);
+        assert_eq!(dry_camel.prompt_override.as_deref(), Some("Check now"));
+        assert_eq!(dry_camel.tz_offset_minutes, 540);
+
+        let dry_snake = parse_routine_run_request(&json!({ "dry_run": true })).expect("snake");
+        assert!(dry_snake.dry_run);
+
+        let dry_both_agree =
+            parse_routine_run_request(&json!({ "dryRun": false, "dry_run": false }))
+                .expect("agreeing false");
+        assert!(!dry_both_agree.dry_run);
+
+        assert_eq!(
+            parse_routine_run_request(&json!(["bad"]))
+                .err()
+                .map(|e| e.0),
+            Some("invalid_routine_run")
+        );
+        for bad in [
+            json!({ "dryRun": "true" }),
+            json!({ "dryRun": 1 }),
+            json!({ "dryRun": null }),
+            json!({ "dry_run": "false" }),
+            json!({ "dryRun": true, "dry_run": false }),
+        ] {
+            assert_eq!(
+                parse_routine_run_request(&bad).err().map(|e| e.0),
+                Some("invalid_dry_run"),
+                "payload={bad}"
+            );
+        }
+        assert_eq!(
+            parse_routine_run_request(&json!({ "tzOffsetMinutes": "KST" }))
+                .err()
+                .map(|e| e.0),
+            Some("invalid_tz_offset")
+        );
+    }
+
+    #[test]
+    fn evaluate_bot_routine_dry_run_at_computes_slot_warnings_and_errors_without_db_writes() {
+        use std::fs;
+
+        use af_desk_db::DeskDb;
+        use serde_json::Value;
+
+        use super::evaluate_bot_routine_dry_run_at;
+
+        let dir = std::env::temp_dir().join(format!("sched-dry-unit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Dry Unit Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "morning-kst",
+                "title": "아침 점검",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "Asia/Seoul",
+                "paused": false,
+                "promptMd": "Check morning metrics"
+            }),
+        )
+        .expect("create daily");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "manual-only",
+                "title": "수동 점검",
+                "scheduleMode": "off",
+                "timezone": "Mars/Olympus",
+                "paused": false
+            }),
+        )
+        .expect("create manual");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "bad-fields",
+                "title": "잘못된 설정",
+                "scheduleMode": "bogus_mode",
+                "timeOfDay": "99:99",
+                "maxCatchUp": 0,
+                "quietHours": "not-an-object",
+                "missedPolicy": "bogus",
+                "overlapPolicy": "bogus",
+                "paused": false
+            }),
+        )
+        .expect("create bad");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "bad-interval",
+                "title": "간격 누락",
+                "scheduleMode": "interval",
+                "paused": false
+            }),
+        )
+        .expect("create bad interval");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "bad-qh-tz",
+                "title": "잘못된 방해금지 시간대",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "quietHours": { "start": "09:00", "end": "18:00", "timezone": 123 },
+                "paused": false
+            }),
+        )
+        .expect("create bad qh tz");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "norm-qh",
+                "title": "정규화 방해금지",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "Asia/Seoul",
+                "quietHours": { "start": "09:00", "end": "18:00", "timezone": " Asia/Seoul ", "extra": true },
+                "paused": false
+            }),
+        )
+        .expect("create norm qh");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "weekly-missing-dow",
+                "title": "요일 누락 주간",
+                "scheduleMode": "weekly",
+                "timeOfDay": "09:00",
+                "paused": false
+            }),
+        )
+        .expect("create weekly missing dow");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "weekly-bad-dow",
+                "title": "잘못된 요일",
+                "scheduleMode": "weekly",
+                "daysOfWeek": ["funday"],
+                "timeOfDay": "09:00",
+                "paused": false
+            }),
+        )
+        .expect("create weekly bad dow");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "weekly-empty-dow",
+                "title": "빈 요일",
+                "scheduleMode": "weekly",
+                "daysOfWeek": [],
+                "timeOfDay": "09:00",
+                "paused": false
+            }),
+        )
+        .expect("create weekly empty dow");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "feb-31-cron",
+                "title": "2월 31일 크론",
+                "scheduleMode": "custom",
+                "cron": "0 9 31 2 *",
+                "timezone": "Asia/Seoul",
+                "paused": false
+            }),
+        )
+        .expect("create feb 31 cron");
+
+        let now = ts_ms("2026-12-06T08:30:00+09:00");
+        let expected_slot = ts_ms("2026-12-06T09:00:00+09:00");
+
+        let events_before = db.list_events_after(0, 500).expect("events before").len();
+
+        let has_code = |v: &Value, field: &str, code: &str| {
+            v["dryRun"][field]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|item| item == code))
+        };
+
+        let preview = evaluate_bot_routine_dry_run_at(&db, &bot_id, "morning-kst", None, 540, now)
+            .expect("evaluate daily");
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["state"], "DONE");
+        assert_eq!(preview["externalWritesAttempted"], 0);
+        assert_eq!(preview["routineRemainedPaused"], false);
+        let d = &preview["dryRun"];
+        assert_eq!(d["valid"], true);
+        assert_eq!(d["wouldExecute"], true);
+        assert_eq!(d["botRunCreated"], false);
+        assert_eq!(d["providerInvoked"], false);
+        assert_eq!(d["nextRunAtMs"], expected_slot);
+        assert_eq!(d["nextScheduledSlotMs"], expected_slot);
+        assert_eq!(d["nextRunLabel"], "2026-12-06 09:00 Asia/Seoul");
+
+        let manual = evaluate_bot_routine_dry_run_at(&db, &bot_id, "manual-only", None, 0, now)
+            .expect("evaluate manual");
+        assert_eq!(manual["ok"], true);
+        assert_eq!(manual["state"], "NEEDS_YOU");
+        assert!(manual["dryRun"]["nextScheduledSlotMs"].is_null());
+        assert!(has_code(&manual, "warnings", "manual_schedule_only"));
+        assert!(has_code(&manual, "warnings", "unrecognized_timezone"));
+
+        let bad = evaluate_bot_routine_dry_run_at(&db, &bot_id, "bad-fields", None, 0, now)
+            .expect("evaluate bad");
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["state"], "FAILED");
+        assert_eq!(bad["dryRun"]["valid"], false);
+        assert_eq!(bad["dryRun"]["wouldExecute"], false);
+        assert!(bad["dryRun"]["quietHours"].is_null());
+        for code in [
+            "invalid_schedule_mode",
+            "invalid_time_of_day",
+            "invalid_max_catch_up",
+            "invalid_quiet_hours",
+            "invalid_missed_policy",
+            "invalid_overlap_policy",
+        ] {
+            assert!(has_code(&bad, "errors", code), "missing {code}");
+        }
+
+        let bad_int = evaluate_bot_routine_dry_run_at(&db, &bot_id, "bad-interval", None, 0, now)
+            .expect("evaluate bad interval");
+        assert_eq!(bad_int["ok"], false);
+        assert_eq!(bad_int["state"], "FAILED");
+        assert!(has_code(&bad_int, "errors", "invalid_interval"));
+
+        let bad_qh_tz = evaluate_bot_routine_dry_run_at(&db, &bot_id, "bad-qh-tz", None, 540, now)
+            .expect("evaluate bad qh tz");
+        assert_eq!(bad_qh_tz["ok"], false);
+        assert_eq!(bad_qh_tz["state"], "FAILED");
+        assert!(bad_qh_tz["dryRun"]["quietHours"].is_null());
+        assert!(has_code(&bad_qh_tz, "errors", "invalid_quiet_hours"));
+
+        let norm_qh = evaluate_bot_routine_dry_run_at(&db, &bot_id, "norm-qh", None, 540, now)
+            .expect("evaluate norm qh");
+        assert_eq!(norm_qh["ok"], true);
+        assert_eq!(
+            norm_qh["dryRun"]["quietHours"],
+            json!({ "start": "09:00", "end": "18:00", "timezone": "Asia/Seoul" })
+        );
+        assert!(has_code(&norm_qh, "warnings", "next_slot_in_quiet_hours"));
+
+        let missing_dow =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "weekly-missing-dow", None, 540, now)
+                .expect("evaluate weekly missing dow");
+        assert_eq!(missing_dow["ok"], true);
+        assert_eq!(missing_dow["state"], "NEEDS_YOU");
+        assert!(has_code(&missing_dow, "warnings", "missing_days_of_week"));
+
+        let bad_dow =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "weekly-bad-dow", None, 540, now)
+                .expect("evaluate weekly bad dow");
+        assert_eq!(bad_dow["ok"], false);
+        assert_eq!(bad_dow["state"], "FAILED");
+        assert_eq!(bad_dow["dryRun"]["valid"], false);
+        assert_eq!(bad_dow["dryRun"]["wouldExecute"], false);
+        assert!(has_code(&bad_dow, "errors", "invalid_days_of_week"));
+
+        let empty_dow =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "weekly-empty-dow", None, 540, now)
+                .expect("evaluate weekly empty dow");
+        assert_eq!(empty_dow["ok"], false);
+        assert_eq!(empty_dow["state"], "FAILED");
+        assert!(has_code(&empty_dow, "errors", "invalid_days_of_week"));
+
+        let empty_slots =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "feb-31-cron", None, 540, now)
+                .expect("evaluate feb 31 cron");
+        assert_eq!(empty_slots["ok"], false);
+        assert_eq!(empty_slots["state"], "FAILED");
+        assert_eq!(empty_slots["dryRun"]["valid"], false);
+        assert_eq!(empty_slots["dryRun"]["wouldExecute"], false);
+        assert!(empty_slots["dryRun"]["nextScheduledSlotMs"].is_null());
+        assert!(has_code(&empty_slots, "errors", "no_upcoming_occurrence"));
+
+        assert!(db.list_bot_runs(&bot_id).expect("runs").is_empty());
+        assert_eq!(
+            events_before,
+            db.list_events_after(0, 500).expect("events").len()
+        );
+
+        db.archive_bot(&bot_id).expect("archive bot");
+        let archived = evaluate_bot_routine_dry_run_at(&db, &bot_id, "morning-kst", None, 540, now)
+            .expect("evaluate archived");
+        assert_eq!(archived["dryRun"]["botArchived"], true);
+        assert_eq!(archived["dryRun"]["wouldExecute"], false);
+        assert!(archived["dryRun"]["nextRunAtMs"].is_null());
+        assert!(has_code(&archived, "warnings", "bot_archived"));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

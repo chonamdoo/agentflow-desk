@@ -655,6 +655,126 @@ struct BotRoutineDeleteEnvelope {
     ok: bool,
 }
 
+fn deserialize_optional_quiet_hours<'de, D>(
+    deserializer: D,
+) -> Result<Option<RoutineQuietHours>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
+    let Some(start) = obj
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(end) = obj
+        .get("end")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let timezone = match obj.get("timezone") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Ok(None),
+    };
+    Ok(Some(RoutineQuietHours {
+        start: start.to_string(),
+        end: end.to_string(),
+        timezone,
+    }))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoutineDryRunPreview {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub result: String,
+    #[serde(default)]
+    pub valid: bool,
+    #[serde(default)]
+    pub would_execute: bool,
+    #[serde(default)]
+    pub side_effects: bool,
+    #[serde(default)]
+    pub bot_run_created: bool,
+    #[serde(default)]
+    pub provider_invoked: bool,
+    #[serde(default)]
+    pub estop_active: bool,
+    #[serde(default)]
+    pub bot_archived: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub active_run_exists: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub schedule_mode: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub schedule_summary: String,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub timezone: String,
+    #[serde(default)]
+    pub next_run_at_ms: Option<i64>,
+    #[serde(default)]
+    pub next_scheduled_slot_ms: Option<i64>,
+    #[serde(default)]
+    pub next_run_label: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub missed_policy: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub overlap_policy: String,
+    #[serde(default, deserialize_with = "deserialize_optional_quiet_hours")]
+    pub quiet_hours: Option<RoutineQuietHours>,
+    #[serde(default)]
+    pub deep_drill: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub prompt_preview: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub warnings: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoutineDryRunResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bot_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub routine_id: String,
+    #[serde(default)]
+    pub routine_remained_paused: bool,
+    #[serde(default)]
+    pub external_writes_attempted: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary: String,
+    pub dry_run: BotRoutineDryRunPreview,
+}
+
 /// Deliverable artifact summary returned in [`BotDetail`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2122,6 +2242,15 @@ impl DeskClient {
         let url = self.bot_scoped_url(bot_id, Some(&tail))?;
         let body = serde_json::json!({ "dryRun": true });
         self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    pub async fn dry_run_bot_routine_preview(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<BotRoutineDryRunResponse, DeskError> {
+        let val = self.dry_run_bot_routine(bot_id, routine_id).await?;
+        serde_json::from_value(val).map_err(DeskError::Decode)
     }
 
     /// Calls `POST /api/bots/:botId/routines/:routineId/run` to trigger an immediate live run.

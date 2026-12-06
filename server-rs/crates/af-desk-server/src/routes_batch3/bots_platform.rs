@@ -4902,22 +4902,41 @@ async fn handle_bot_subroute(
     }
 
     if let Some(routine_rest) = tail.strip_prefix("routines/") {
-        if let Some(routine_id) = routine_rest.strip_suffix("/run")
-            && !routine_id.is_empty()
-            && !routine_id.contains('/')
+        if let Some(raw_routine_id) = routine_rest.strip_suffix("/run")
+            && !raw_routine_id.is_empty()
+            && !raw_routine_id.contains('/')
             && *method == Method::POST
         {
+            let routine_id = match decode_routine_path_id(raw_routine_id) {
+                Ok(id) => id,
+                Err(msg) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_routine_id", msg));
+                }
+            };
             let body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let prompt_override = body
-                .get("prompt")
-                .or_else(|| body.get("promptMd"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let run_opts = match crate::schedule::parse_routine_run_request(&body) {
+                Ok(opts) => opts,
+                Err((code, msg)) => return Some(ctx.err(StatusCode::BAD_REQUEST, code, &msg)),
+            };
+            if run_opts.dry_run {
+                let res = crate::schedule::preview_bot_routine_dry_run(
+                    ctx.db,
+                    bot_id,
+                    routine_id,
+                    run_opts.prompt_override,
+                    run_opts.tz_offset_minutes,
+                )
+                .await;
+                return Some(match res {
+                    Ok(preview) => {
+                        json_response_opts(StatusCode::OK, &preview, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
             let runtime = BotChatRuntime {
                 db: Arc::clone(ctx.db),
                 state: Arc::clone(ctx.state),
@@ -4927,8 +4946,8 @@ async fn handle_bot_subroute(
             let res = crate::schedule::dispatch_bot_routine_run(
                 runtime,
                 bot_id,
-                routine_id.to_string(),
-                prompt_override,
+                routine_id,
+                run_opts.prompt_override,
             )
             .await;
             return Some(match res {
@@ -4939,7 +4958,12 @@ async fn handle_bot_subroute(
             });
         }
         if !routine_rest.is_empty() && !routine_rest.contains('/') {
-            let rid = routine_rest.to_string();
+            let rid = match decode_routine_path_id(routine_rest) {
+                Ok(id) => id,
+                Err(msg) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_routine_id", msg));
+                }
+            };
             if *method == Method::PATCH {
                 let body = match ctx.parse_json() {
                     Ok(v) => v,
@@ -5357,6 +5381,21 @@ async fn handle_bot_subroute(
     }
 
     None
+}
+
+fn decode_routine_path_id(raw: &str) -> Result<String, &'static str> {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
+        .map_err(|()| "Invalid percent-encoding in routine id")?;
+    if decoded.trim().is_empty()
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded == "."
+        || decoded.contains("..")
+    {
+        return Err("Invalid routine id");
+    }
+    Ok(decoded)
 }
 
 #[cfg(test)]
