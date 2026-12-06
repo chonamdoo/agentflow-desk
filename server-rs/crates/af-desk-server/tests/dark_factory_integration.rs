@@ -593,37 +593,38 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(scout_honest["state"], "idle");
     assert_eq!(scout_honest["executed"], false);
 
-    let (st, _) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/projects/{pid}/factory/admit"),
-        Some(json!({
-            "id": "item-hygiene",
-            "workKey": "issue-42",
-            "stage": "reviewing",
-            "mergeChecks": [
-                { "prNumber": 7, "state": "closed", "merged": false },
-                { "prNumber": 8, "state": "open" }
-            ]
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-
-    let (st, _) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/projects/{pid}/factory/admit"),
-        Some(json!({
-            "id": "item-held",
-            "workKey": "issue-43",
-            "stage": "held"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    {
+        let state_ref = srv.state();
+        let db = state_ref.db.as_ref().expect("db");
+        db.upsert_factory_item(
+            &pid,
+            Some("item-hygiene"),
+            "reviewing",
+            "issue-42",
+            &json!({
+                "id": "item-hygiene",
+                "workKey": "issue-42",
+                "stage": "reviewing",
+                "mergeChecks": [
+                    { "prNumber": 7, "state": "closed", "merged": false },
+                    { "prNumber": 8, "state": "open" }
+                ]
+            }),
+        )
+        .expect("seed item-hygiene");
+        db.upsert_factory_item(
+            &pid,
+            Some("item-held"),
+            "held",
+            "issue-43",
+            &json!({
+                "id": "item-held",
+                "workKey": "issue-43",
+                "stage": "held"
+            }),
+        )
+        .expect("seed item-held");
+    }
 
     let (st, factory_state) = http_req(
         port,
@@ -742,20 +743,23 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    let (st, _) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/projects/{pid}/factory/admit"),
-        Some(json!({
-            "id": "item-queued-held",
-            "workKey": "issue-45",
-            "stage": "queued",
-            "held": true
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    {
+        let state_ref = srv.state();
+        let db = state_ref.db.as_ref().expect("db");
+        db.upsert_factory_item(
+            &pid,
+            Some("item-queued-held"),
+            "queued",
+            "issue-45",
+            &json!({
+                "id": "item-queued-held",
+                "workKey": "issue-45",
+                "stage": "queued",
+                "held": true
+            }),
+        )
+        .expect("seed item-queued-held");
+    }
 
     let (st, tick_honest) = http_req(
         port,

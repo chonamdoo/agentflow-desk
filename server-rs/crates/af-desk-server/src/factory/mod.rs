@@ -10,10 +10,12 @@ use af_desk_db::factory::normalize_factory_autonomy_mode;
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
-    BoardRunCheck, FactoryLimits, ItemEvent, LimitValidationError, WorkType,
-    merge_protected_paths_into_limits, parse_vision_protected_paths, validate_limits_for_mode,
+    BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError, Timestamp,
+    WorkType, admit_issue, classify_by_labels, merge_protected_paths_into_limits,
+    next as next_factory_item_state, parse_vision_protected_paths, validate_limits_for_mode,
 };
 use bytes::Bytes;
+use chrono::DateTime;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::config::HostMode;
+use crate::factory::ports::RepoRef;
 use crate::factory::vision::{
     VisionPolicyError, read_project_vision, resolve_project_effective_limits, write_project_vision,
 };
@@ -623,6 +626,13 @@ async fn handle_project_admit(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if !body.is_object() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object body",
+        );
+    }
     let pid_check = project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
         Ok(proj) => proj,
@@ -635,48 +645,155 @@ async fn handle_project_admit(
             "Project kill-switch is active; resume the project factory first",
         );
     }
-    let lookup_item_id = body
-        .get("itemId")
-        .or_else(|| body.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let lookup_work_key = body
-        .get("workKey")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    if let Err((code, message)) = validate_admit_stage(&body) {
+        return ctx.err(StatusCode::BAD_REQUEST, code, message);
+    }
+    let explicit_work_type = match parse_optional_admit_work_type(&body) {
+        Ok(v) => v,
+        Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+    };
+    let explicit_title = match parse_optional_admit_title(&body) {
+        Ok(v) => v,
+        Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+    };
+    let lookup_item_id = match parse_optional_non_empty_str_field(
+        &body,
+        &["itemId", "id"],
+        "invalid_request",
+        "Field 'itemId' must be a non-empty string",
+    ) {
+        Ok(v) => v,
+        Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+    };
+    let lookup_work_key = match parse_optional_non_empty_str_field(
+        &body,
+        &["workKey"],
+        "invalid_work_key",
+        "Field 'workKey' must be a non-empty string",
+    ) {
+        Ok(v) => v,
+        Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+    };
+    let labels = match parse_optional_labels(&body) {
+        Ok(v) => v,
+        Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+    };
+    let explicit_created_at = match parse_optional_created_at(&body) {
+        Ok(v) => v,
+        Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+    };
+    if lookup_item_id.is_none() && lookup_work_key.is_none() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "missing_work_key",
+            "Expected non-empty workKey or itemId",
+        );
+    }
+    let item_id = lookup_item_id.clone().unwrap_or_else(new_uuid);
+    let project_repo = loop_task::resolve_project_repo(&project);
+    let parsed_key = match lookup_work_key.as_deref() {
+        Some(raw) => match parse_admit_work_key(raw, project_repo.as_ref(), &item_id) {
+            Ok(parsed) => Some(parsed),
+            Err((code, message)) => return ctx.err(StatusCode::BAD_REQUEST, code, message),
+        },
+        None => None,
+    };
+    let is_autonomous = matches!(
+        project.autonomy_mode.as_str(),
+        "software_factory" | "dark_factory"
+    );
+    enum AdmitLookup {
+        ById(af_desk_db::factory::FactoryItemStateRow),
+        ByWorkKey(af_desk_db::factory::FactoryItemStateRow),
+        OriginCollision { work_key: String, number: u64 },
+        None,
+    }
     let pid_state_lookup = project_id.clone();
     let id_for_lookup = lookup_item_id.clone();
-    let wk_for_lookup = lookup_work_key.clone();
+    let canonical_for_lookup = parsed_key
+        .as_ref()
+        .filter(|pk| pk.canonical_work_key != "work")
+        .map(|pk| pk.canonical_work_key.clone());
+    let raw_for_lookup = parsed_key
+        .as_ref()
+        .filter(|pk| pk.canonical_work_key != "work" && pk.raw_work_key != pk.canonical_work_key)
+        .map(|pk| pk.raw_work_key.clone());
+    let issue_number_for_lookup = parsed_key
+        .as_ref()
+        .filter(|pk| pk.is_issue)
+        .map(|pk| pk.number);
     let existing_state = match run_db(ctx.db, move |db| {
         if let Some(ref iid) = id_for_lookup
             && let Some(row) = db.get_factory_item_state(&pid_state_lookup, iid)?
         {
-            return Ok(Some(row));
+            return Ok(AdmitLookup::ById(row));
         }
-        if id_for_lookup.is_none()
-            && let Some(ref wk) = wk_for_lookup
+        if let Some(ref wk) = canonical_for_lookup
+            && let Some(row) = db.find_factory_item_state_by_work_key(&pid_state_lookup, wk)?
         {
-            return db.find_factory_item_state_by_work_key(&pid_state_lookup, wk);
+            return Ok(AdmitLookup::ByWorkKey(row));
         }
-        Ok(None)
+        if let Some(ref raw_wk) = raw_for_lookup
+            && let Some(row) = db.find_factory_item_state_by_work_key(&pid_state_lookup, raw_wk)?
+        {
+            return Ok(AdmitLookup::ByWorkKey(row));
+        }
+        if let Some(issue_number) = issue_number_for_lookup {
+            let states = db.list_factory_item_states(&pid_state_lookup)?;
+            if let Some(wk) = canonical_for_lookup.as_deref()
+                && let Some(row) = states
+                    .iter()
+                    .find(|r| r.work_key.eq_ignore_ascii_case(wk))
+                    .cloned()
+            {
+                return Ok(AdmitLookup::ByWorkKey(row));
+            }
+            if let Some(colliding) = states.iter().find(|r| r.state.issue.number == issue_number) {
+                return Ok(AdmitLookup::OriginCollision {
+                    work_key: colliding.work_key.clone(),
+                    number: issue_number,
+                });
+            }
+        }
+        Ok(AdmitLookup::None)
     })
     .await
     {
         Ok(row) => row,
         Err(err) => return db_error_response(err, &b1),
     };
-    if let Some(row) = existing_state {
-        let actor = if ctx.actor.trim().is_empty() {
-            "human".to_string()
-        } else {
-            ctx.actor.trim().to_string()
-        };
-        let work_type = body
-            .get("workType")
-            .and_then(Value::as_str)
-            .and_then(parse_work_type_wire)
+    let actor = if ctx.actor.trim().is_empty() {
+        "human".to_string()
+    } else {
+        ctx.actor.trim().to_string()
+    };
+    let existing_row = match existing_state {
+        AdmitLookup::OriginCollision { work_key, number } => {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "factory_item_origin_exists",
+                &format!(
+                    "A factory item with origin issue:{number} ({work_key}) already exists in this project"
+                ),
+            );
+        }
+        AdmitLookup::ByWorkKey(row)
+            if lookup_item_id.is_some() || row.state.stage() != ItemStage::Ignored =>
+        {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "factory_item_work_key_exists",
+                &format!(
+                    "A factory item for {} already exists in this project",
+                    row.work_key
+                ),
+            );
+        }
+        AdmitLookup::ById(row) | AdmitLookup::ByWorkKey(row) => Some(row),
+        AdmitLookup::None => None,
+    };
+    if let Some(row) = existing_row {
+        let work_type = explicit_work_type
             .or(row.state.work_type)
             .unwrap_or(WorkType::Chore);
         let event = ItemEvent::Admitted {
@@ -695,7 +812,11 @@ async fn handle_project_admit(
         return match res {
             Ok(v) => {
                 if let Some(sup) = ctx.state.factory_supervisor() {
-                    sup.notify_project_if_tracked(&pid_notify);
+                    if is_autonomous {
+                        sup.notify_project(&pid_notify);
+                    } else {
+                        sup.notify_project_if_tracked(&pid_notify);
+                    }
                 }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
@@ -703,22 +824,71 @@ async fn handle_project_admit(
         };
     }
 
-    let work_key = lookup_work_key.unwrap_or_else(|| "work".to_string());
-    let stage = body
-        .get("stage")
-        .and_then(Value::as_str)
-        .unwrap_or("queued")
-        .to_string();
-    let item_id = lookup_item_id;
+    let Some(parsed_key) = parsed_key else {
+        return ctx.err(
+            StatusCode::NOT_FOUND,
+            "item_not_found",
+            &format!("Factory item {item_id} not found"),
+        );
+    };
+    let title = explicit_title.unwrap_or_else(|| parsed_key.canonical_work_key.clone());
+    let work_type = explicit_work_type
+        .or_else(|| classify_by_labels(&labels))
+        .unwrap_or_else(|| loop_task::classify_by_keywords(&title));
+    let created_at = explicit_created_at.unwrap_or_else(|| {
+        ctx.state
+            .factory_supervisor()
+            .map(|sup| sup.clock_now())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp())
+    });
+    let request_id = new_uuid();
+    let issue_ref = IssueRef {
+        repo: parsed_key.repo,
+        number: parsed_key.number,
+        title,
+        author: actor.clone(),
+        labels,
+        created_at,
+    };
+    let ignored_state = match admit_issue(item_id, issue_ref, false, work_type, None) {
+        Ok(state) => state,
+        Err(err) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &err.to_string());
+        }
+    };
+    let event = ItemEvent::Admitted {
+        by: actor,
+        work_type,
+        request_id,
+    };
+    let item_state = match next_factory_item_state(&ignored_state, event.clone()) {
+        Ok(state) => state,
+        Err(err) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &err.to_string());
+        }
+    };
+    let canonical_work_key = parsed_key.canonical_work_key;
     let pid_notify = project_id.clone();
+    let at = now_iso();
     let res = run_db(ctx.db, move |db| {
-        db.upsert_factory_item(&project_id, item_id.as_deref(), &stage, &work_key, &body)
+        let inserted = db.insert_factory_item_state(
+            &project_id,
+            &canonical_work_key,
+            &item_state,
+            &event,
+            &at,
+        )?;
+        inserted.to_api_json()
     })
     .await;
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
-                sup.notify_project_if_tracked(&pid_notify);
+                if is_autonomous {
+                    sup.notify_project(&pid_notify);
+                } else {
+                    sup.notify_project_if_tracked(&pid_notify);
+                }
             }
             json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
         }
@@ -1043,4 +1213,257 @@ fn parse_work_type_wire(raw: &str) -> Option<WorkType> {
         "security" => Some(WorkType::Security),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAdmitWorkKey {
+    pub canonical_work_key: String,
+    pub raw_work_key: String,
+    pub repo: String,
+    pub number: u64,
+    pub is_issue: bool,
+}
+
+fn validate_admit_stage(body: &Value) -> Result<(), (&'static str, &'static str)> {
+    match body.get("stage") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("queued") => Ok(()),
+        Some(_) => Err((
+            "invalid_stage",
+            "Admitting work only accepts stage 'queued'",
+        )),
+    }
+}
+
+fn parse_optional_admit_work_type(
+    body: &Value,
+) -> Result<Option<WorkType>, (&'static str, &'static str)> {
+    match body.get("workType") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => parse_work_type_wire(s).map(Some).ok_or((
+            "invalid_work_type",
+            "Field 'workType' must be one of bug, feature, chore, docs, refactor, or security",
+        )),
+        Some(_) => Err((
+            "invalid_work_type",
+            "Field 'workType' must be a valid work type string",
+        )),
+    }
+}
+
+fn parse_optional_admit_title(
+    body: &Value,
+) -> Result<Option<String>, (&'static str, &'static str)> {
+    match body.get("title") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(("invalid_title", "Field 'title' must be a non-empty string"));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(("invalid_title", "Field 'title' must be a non-empty string")),
+    }
+}
+
+fn parse_optional_non_empty_str_field(
+    body: &Value,
+    keys: &[&str],
+    err_code: &'static str,
+    err_msg: &'static str,
+) -> Result<Option<String>, (&'static str, &'static str)> {
+    for key in keys {
+        if let Some(val) = body.get(*key) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(raw) = val.as_str() else {
+                return Err((err_code, err_msg));
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err((err_code, err_msg));
+            }
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_optional_labels(body: &Value) -> Result<Vec<String>, (&'static str, &'static str)> {
+    match body.get("labels") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let Some(s) = entry.as_str() else {
+                    return Err((
+                        "invalid_request",
+                        "Field 'labels' must be an array of strings",
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err((
+            "invalid_request",
+            "Field 'labels' must be an array of strings",
+        )),
+    }
+}
+
+fn parse_optional_created_at(
+    body: &Value,
+) -> Result<Option<Timestamp>, (&'static str, &'static str)> {
+    match body.get("createdAt") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_i64().map(Some).ok_or((
+            "invalid_request",
+            "Field 'createdAt' must be an integer timestamp or RFC3339 string",
+        )),
+        Some(Value::String(s)) => DateTime::parse_from_rfc3339(s.trim())
+            .map(|dt| Some(dt.timestamp()))
+            .map_err(|_| {
+                (
+                    "invalid_request",
+                    "Field 'createdAt' must be an integer timestamp or RFC3339 string",
+                )
+            }),
+        Some(_) => Err((
+            "invalid_request",
+            "Field 'createdAt' must be an integer timestamp or RFC3339 string",
+        )),
+    }
+}
+
+fn parse_positive_issue_number(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+fn canonicalize_issue_number(
+    raw_work_key: &str,
+    number: u64,
+    project_repo: Option<&RepoRef>,
+) -> ParsedAdmitWorkKey {
+    let (repo, canonical_work_key) = match project_repo {
+        Some(r) => {
+            let slug = r.slug();
+            (slug.clone(), format!("issue:{slug}#{number}"))
+        }
+        None => ("local".to_string(), format!("issue:{number}")),
+    };
+    ParsedAdmitWorkKey {
+        canonical_work_key,
+        raw_work_key: raw_work_key.to_string(),
+        repo,
+        number,
+        is_issue: true,
+    }
+}
+
+pub fn parse_admit_work_key(
+    raw: &str,
+    project_repo: Option<&RepoRef>,
+    item_id: &str,
+) -> Result<ParsedAdmitWorkKey, (&'static str, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err((
+            "invalid_work_key",
+            "Field 'workKey' must be a non-empty string",
+        ));
+    }
+    if let Some(rest) = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("issue:"))
+        .and_then(|_| trimmed.get(6..))
+    {
+        let rest = rest.trim();
+        if let Some((repo_part, num_part)) = rest.split_once('#') {
+            let Ok(parsed_repo) = RepoRef::parse(repo_part) else {
+                return Err((
+                    "invalid_work_key",
+                    "Issue workKey must use issue:<owner>/<repo>#<number> or issue:<number>",
+                ));
+            };
+            let Some(number) = parse_positive_issue_number(num_part.trim()) else {
+                return Err((
+                    "invalid_work_key",
+                    "Issue workKey must contain a positive issue number",
+                ));
+            };
+            let parsed_slug = parsed_repo.slug();
+            let slug = match project_repo {
+                Some(proj_repo) => {
+                    let proj_slug = proj_repo.slug();
+                    if !parsed_slug.eq_ignore_ascii_case(&proj_slug) {
+                        return Err((
+                            "invalid_work_key",
+                            "Issue workKey repository does not match project repository",
+                        ));
+                    }
+                    proj_slug
+                }
+                None => parsed_slug.to_ascii_lowercase(),
+            };
+            return Ok(ParsedAdmitWorkKey {
+                canonical_work_key: format!("issue:{slug}#{number}"),
+                raw_work_key: trimmed.to_string(),
+                repo: slug,
+                number,
+                is_issue: true,
+            });
+        }
+        let Some(number) = parse_positive_issue_number(rest) else {
+            return Err((
+                "invalid_work_key",
+                "Issue workKey must be issue:<number> or issue:<owner>/<repo>#<number> with a positive issue number",
+            ));
+        };
+        return Ok(canonicalize_issue_number(trimmed, number, project_repo));
+    }
+    if let Some(digits) = trimmed.strip_prefix('#')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        let Some(number) = parse_positive_issue_number(digits) else {
+            return Err((
+                "invalid_work_key",
+                "Issue workKey must contain a positive issue number",
+            ));
+        };
+        return Ok(canonicalize_issue_number(trimmed, number, project_repo));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let Some(number) = parse_positive_issue_number(trimmed) else {
+            return Err((
+                "invalid_work_key",
+                "Issue workKey must contain a positive issue number",
+            ));
+        };
+        return Ok(canonicalize_issue_number(trimmed, number, project_repo));
+    }
+    Ok(ParsedAdmitWorkKey {
+        canonical_work_key: trimmed.to_string(),
+        raw_work_key: trimmed.to_string(),
+        repo: "local".to_string(),
+        number: synthetic_manual_issue_number(item_id),
+        is_issue: false,
+    })
+}
+
+fn synthetic_manual_issue_number(seed: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    1_000_000_000 + (hash % 8_000_000_000)
 }

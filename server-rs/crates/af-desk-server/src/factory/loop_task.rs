@@ -1319,7 +1319,12 @@ impl FactorySupervisor {
             let mut current_rev = row.rev;
             let mut current_state = row.state.clone();
 
-            if let Some(issue_snap) = observed_issues.get(&current_state.issue.number)
+            let matches_project_repo = current_state.issue.repo != "local"
+                && repo
+                    .as_ref()
+                    .is_some_and(|r| current_state.issue.repo.eq_ignore_ascii_case(&r.slug()));
+            if matches_project_repo
+                && let Some(issue_snap) = observed_issues.get(&current_state.issue.number)
                 && issue_snap.state == IssueState::Closed
                 && !matches!(
                     current_state.data,
@@ -2236,7 +2241,7 @@ impl FactorySupervisor {
             return Ok(StartCallResult::Continued);
         };
         let issue_body = match self
-            .resolve_issue_body_before_start(ctx, row.state.issue.number)
+            .resolve_issue_body_before_start(ctx, &row.state.issue.repo, row.state.issue.number)
             .await?
         {
             IssueBodyResolution::Ready(body) => body,
@@ -2281,19 +2286,26 @@ impl FactorySupervisor {
     async fn resolve_issue_body_before_start(
         &self,
         ctx: &mut PassWorkCtx<'_>,
+        issue_repo: &str,
         issue_number: u64,
     ) -> Result<IssueBodyResolution, String> {
-        if let Some(snap) = ctx.observed_issues.get(&issue_number) {
-            if snap.state == IssueState::Closed {
-                return Ok(IssueBodyResolution::Closed);
-            }
-            return Ok(IssueBodyResolution::Ready(Some(snap.body.clone())));
+        if issue_repo == "local" {
+            return Ok(IssueBodyResolution::Ready(None));
         }
         let repo_ref = match ctx.gh_repo {
             GhRepoState::Unconfigured => return Ok(IssueBodyResolution::Ready(None)),
             GhRepoState::Unavailable => return Ok(IssueBodyResolution::StopStartingMore),
             GhRepoState::Ready(repo_ref) => repo_ref,
         };
+        if !issue_repo.eq_ignore_ascii_case(&repo_ref.slug()) {
+            return Ok(IssueBodyResolution::Ready(None));
+        }
+        if let Some(snap) = ctx.observed_issues.get(&issue_number) {
+            if snap.state == IssueState::Closed {
+                return Ok(IssueBodyResolution::Closed);
+            }
+            return Ok(IssueBodyResolution::Ready(Some(snap.body.clone())));
+        }
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(IssueBodyResolution::Stopped(report));
         }
