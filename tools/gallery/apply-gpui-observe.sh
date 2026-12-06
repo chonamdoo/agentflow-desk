@@ -6,7 +6,7 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 DEST=${1:-"$REPO_ROOT/target/gallery-spike/gpui-observe"}
 PATCH=${GPUI_OBSERVE_PATCH:-"$SCRIPT_DIR/gpui-observe.patch"}
 VERSION=0.2.2
-LOCK="$REPO_ROOT/experiments/desk-gpui/Cargo.lock"
+LOCK=${GPUI_OBSERVE_LOCK:-"$REPO_ROOT/experiments/desk-gpui/Cargo.lock"}
 
 LOCKED=$(awk '/^name = "gpui"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$LOCK")
 if [ "$LOCKED" != "$VERSION" ]; then
