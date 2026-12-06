@@ -1,9 +1,9 @@
-#[path = "turn_diff.rs"]
-mod turn_diff;
 #[path = "chat_send.rs"]
 pub mod chat_send;
 #[path = "send_recovery.rs"]
 mod send_recovery;
+#[path = "turn_diff.rs"]
+mod turn_diff;
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
 use std::collections::{HashMap, HashSet};
@@ -22,9 +22,9 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle,
     Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
-    SharedString, Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine,
-    actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
+    MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
+    Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
+    deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{
@@ -71,10 +71,10 @@ use crate::ui_components::{
     render_user_message_bubble, render_user_message_with_mentions,
 };
 use crate::working_card::{
-    WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData,
-    WorkingDetails, WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep,
-    WorkingStepKind, WorkingVisualState, default_failed_note, default_late_note,
-    default_stopped_note, format_done_summary, render_working_card,
+    WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
+    WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
+    WorkingVisualState, default_failed_note, default_late_note, default_stopped_note,
+    format_done_summary, render_working_card,
 };
 
 pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
@@ -327,9 +327,7 @@ fn parse_workspace_link_syntax(trimmed: &str) -> Option<(&str, Option<u32>)> {
 
 fn is_parseable_markdown_link_target(target: &str) -> bool {
     let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -354,9 +352,7 @@ pub fn classify_markdown_link_target(
     workspace_root: Option<&Path>,
 ) -> MarkdownLinkTarget {
     let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return MarkdownLinkTarget::Rejected;
     }
 
@@ -396,8 +392,7 @@ pub fn classify_markdown_link_target(
     if !candidate.starts_with(root) || !is_safe_workspace_text_file(&candidate) {
         return MarkdownLinkTarget::Rejected;
     }
-    if let (Ok(canon_root), Ok(canon_candidate)) =
-        (root.canonicalize(), candidate.canonicalize())
+    if let (Ok(canon_root), Ok(canon_candidate)) = (root.canonicalize(), candidate.canonicalize())
         && (!canon_candidate.starts_with(&canon_root)
             || !is_safe_workspace_text_file(&canon_candidate))
     {
@@ -826,7 +821,8 @@ pub fn build_inline_markdown_runs(
     base_color: Rgba,
     code_bg: Rgba,
 ) -> (String, Vec<TextRun>) {
-    let (text, runs, _) = build_inline_markdown_runs_with_links(input, palette, base_color, code_bg);
+    let (text, runs, _) =
+        build_inline_markdown_runs_with_links(input, palette, base_color, code_bg);
     (text, runs)
 }
 
@@ -951,12 +947,7 @@ pub fn render_markdown_list_block(
     text_ctx: Option<&MarkdownBlockTextCtx>,
 ) -> Div {
     let palette = style.palette;
-    let mut list = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .pl(px(4.0));
+    let mut list = div().w_full().flex().flex_col().gap(px(4.0)).pl(px(4.0));
     for (item_ix, item) in items.iter().enumerate() {
         let marker = if ordered {
             format!("{}.", item_ix + 1)
@@ -1110,16 +1101,17 @@ pub fn render_markdown_table_inner(
     }
 
     for (row_idx, row) in rows.iter().enumerate() {
-        let mut row_el = div()
-            .w_full()
-            .min_w(px(min_table_w))
-            .flex()
-            .flex_row()
-            .bg(if row_idx % 2 == 1 {
-                rgb(palette.s1)
-            } else {
-                rgb(palette.sunk)
-            });
+        let mut row_el =
+            div()
+                .w_full()
+                .min_w(px(min_table_w))
+                .flex()
+                .flex_row()
+                .bg(if row_idx % 2 == 1 {
+                    rgb(palette.s1)
+                } else {
+                    rgb(palette.sunk)
+                });
         if row_idx + 1 < rows.len() {
             row_el = row_el.border_b_1().border_color(rgba(palette.line));
         }
@@ -1257,13 +1249,16 @@ impl ThreadModelPickerController {
             normalize_selection(&providers, &sel, true, lock_provider_for_session).or(Some(sel))
         });
         let selection_changed = self.model_selection != normalized;
-        let tab_valid = self.model_picker_tab_provider.as_deref().is_some_and(|tab| {
-            if providers.is_empty() {
-                true
-            } else {
-                providers.iter().any(|p| p.id == tab)
-            }
-        });
+        let tab_valid = self
+            .model_picker_tab_provider
+            .as_deref()
+            .is_some_and(|tab| {
+                if providers.is_empty() {
+                    true
+                } else {
+                    providers.iter().any(|p| p.id == tab)
+                }
+            });
         let needs_tab_sync = !providers.is_empty() && (selection_changed || !tab_valid);
         let unchanged = self.picker_providers == providers
             && !selection_changed
@@ -1301,7 +1296,11 @@ impl ThreadModelPickerController {
                 .map(|sel| sel.provider.clone())
                 .filter(|pid| self.picker_providers.iter().any(|p| &p.id == pid))
                 .or_else(|| self.picker_providers.first().map(|p| p.id.clone()))
-                .or_else(|| self.model_selection.as_ref().map(|sel| sel.provider.clone()));
+                .or_else(|| {
+                    self.model_selection
+                        .as_ref()
+                        .map(|sel| sel.provider.clone())
+                });
         }
     }
 
@@ -1503,7 +1502,9 @@ pub fn build_unfinished_work_items_resume_prompt(items: &[SessionWorkItem]) -> O
         return None;
     }
     let mut lines = Vec::with_capacity(open.len() + 2);
-    lines.push("남은 작업 항목을 이어서 진행해 주세요. 각 항목의 조건을 그대로 지켜 주세요.".to_string());
+    lines.push(
+        "남은 작업 항목을 이어서 진행해 주세요. 각 항목의 조건을 그대로 지켜 주세요.".to_string(),
+    );
     lines.push(String::new());
     for item in open {
         let status_label = work_item_status_badge_spec(&item.status).label;
@@ -1582,8 +1583,12 @@ pub struct ThreadPane {
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
     resolve_message_model_selection: Box<
-        dyn Fn(Option<&str>, &str, &ModelSelection, &[PickerProvider])
-            -> Option<SendMessageModelSelection>,
+        dyn Fn(
+            Option<&str>,
+            &str,
+            &ModelSelection,
+            &[PickerProvider],
+        ) -> Option<SendMessageModelSelection>,
     >,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
@@ -1639,8 +1644,13 @@ pub struct ThreadPane {
 
 impl ThreadPane {
     pub(crate) fn reopen_draft(&mut self, id: u64) -> bool {
-        let Some(server) = self.send_server.as_ref() else { return false };
-        let origin = Origin { server: server.clone(), chat: Chat::New(id) };
+        let Some(server) = self.send_server.as_ref() else {
+            return false;
+        };
+        let origin = Origin {
+            server: server.clone(),
+            chat: Chat::New(id),
+        };
         if !self.new_task_draft
             || !self.send_ready
             || self
@@ -1847,11 +1857,7 @@ impl ThreadPane {
         &self.work_items
     }
 
-    fn insert_unfinished_work_items_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn insert_unfinished_work_items_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = build_unfinished_work_items_resume_prompt(self.visible_work_items())
         else {
             return;
@@ -1956,7 +1962,8 @@ impl ThreadPane {
                 StatusTone::Idle,
             ));
         }
-        let header_left = probe_div_children(child_probe, "work-items-header-left", header_left_div);
+        let header_left =
+            probe_div_children(child_probe, "work-items-header-left", header_left_div);
 
         let header_probe = probe.clone();
         let header_child_probe = child_probe.cloned();
@@ -2300,14 +2307,13 @@ impl ThreadPane {
             }
         }
 
-        Some(probe_div_children(child_probe, "work-items-bar", centered_reading_row(card)).flex_shrink_0())
+        Some(
+            probe_div_children(child_probe, "work-items-bar", centered_reading_row(card))
+                .flex_shrink_0(),
+        )
     }
 
-    pub fn set_session_context_tokens(
-        &mut self,
-        tokens: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_session_context_tokens(&mut self, tokens: Option<u64>, cx: &mut Context<Self>) {
         if self.session_context_tokens != tokens {
             self.session_context_tokens = tokens;
             cx.notify();
@@ -2316,10 +2322,7 @@ impl ThreadPane {
 
     pub fn dismiss_compact_suggestion(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.session_id.clone() {
-            record_dismissed_compact_session(
-                &mut self.compact_suggestion_dismissed_sessions,
-                sid,
-            );
+            record_dismissed_compact_session(&mut self.compact_suggestion_dismissed_sessions, sid);
             cx.notify();
         }
     }
@@ -2385,8 +2388,12 @@ impl ThreadPane {
 
     pub fn set_model_selection_resolver(
         &mut self,
-        resolver: impl Fn(Option<&str>, &str, &ModelSelection, &[PickerProvider])
-            -> Option<SendMessageModelSelection>
+        resolver: impl Fn(
+            Option<&str>,
+            &str,
+            &ModelSelection,
+            &[PickerProvider],
+        ) -> Option<SendMessageModelSelection>
         + 'static,
     ) {
         self.resolve_message_model_selection = Box::new(resolver);
@@ -2415,12 +2422,19 @@ impl ThreadPane {
     }
 
     pub fn set_send_connection(&mut self, generation: u64, server: Arc<str>) {
-        if self.send_ready && self.send_server.as_ref().is_some_and(|previous| previous != &server) {
+        if self.send_ready
+            && self
+                .send_server
+                .as_ref()
+                .is_some_and(|previous| previous != &server)
+        {
             self.suspend_send();
         }
         self.send_ready = true;
         self.outbox.generation = generation;
-        if self.send_server.as_ref() == Some(&server) { return; }
+        if self.send_server.as_ref() == Some(&server) {
+            return;
+        }
         self.send_server = Some(server);
         let chat = if let Some(sid) = &self.session_id {
             Chat::Existing(Arc::from(sid.as_str()))
@@ -2431,8 +2445,13 @@ impl ThreadPane {
     }
 
     fn select_chat(&mut self, chat: Chat) {
-        let next = self.send_server.as_ref().map(|server| Origin { server: server.clone(), chat });
-        if next == self.outbox.active { return; }
+        let next = self.send_server.as_ref().map(|server| Origin {
+            server: server.clone(),
+            chat,
+        });
+        if next == self.outbox.active {
+            return;
+        }
         self.composer_drag.end_drag();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
@@ -2442,9 +2461,21 @@ impl ThreadPane {
         let composer = std::mem::take(&mut self.composer);
         let files = std::mem::take(&mut self.pending_attachments);
         let old = self.outbox.active.take().expect("previous origin");
-        let keep_request = matches!(old.chat, Chat::New(_)) && self.outbox.entries.values().any(|entry| entry.intent.origin == old);
+        let keep_request = matches!(old.chat, Chat::New(_))
+            && self
+                .outbox
+                .entries
+                .values()
+                .any(|entry| entry.intent.origin == old);
         if keep_request || !composer.text().is_empty() || !files.is_empty() {
-            self.saved_inputs.insert(old, SavedComposer { composer, files, project: self.draft_project.clone() });
+            self.saved_inputs.insert(
+                old,
+                SavedComposer {
+                    composer,
+                    files,
+                    project: self.draft_project.clone(),
+                },
+            );
         }
         if let Some(saved) = next.as_ref().and_then(|key| self.saved_inputs.remove(key)) {
             self.composer = saved.composer;
@@ -2491,7 +2522,9 @@ impl ThreadPane {
     }
 
     fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
-        if self.sending() || self.composer.is_composing() || (self.search_open && self.search_focused)
+        if self.sending()
+            || self.composer.is_composing()
+            || (self.search_open && self.search_focused)
         {
             return None;
         }
@@ -2667,8 +2700,11 @@ impl ThreadPane {
     pub fn record_inline_approval_decision(&mut self, item: &InboxItemView, approved: bool) {
         self.pending_approvals
             .retain(|pending| pending.id != item.id);
-        let record =
-            FoldedApprovalRecord::from_inline_decision(item.id.clone(), item.title.clone(), approved);
+        let record = FoldedApprovalRecord::from_inline_decision(
+            item.id.clone(),
+            item.title.clone(),
+            approved,
+        );
         self.upsert_folded_approval(record);
     }
 
@@ -2895,9 +2931,7 @@ impl ThreadPane {
             let tick_gen = self.working_tick_gen;
             let task = cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(1))
-                        .await;
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
                     let keep_going = this
                         .update(cx, |pane, cx| {
                             if pane.working_tick_gen != tick_gen || !pane.is_turn_active() {
@@ -2935,7 +2969,9 @@ impl ThreadPane {
             now,
         )?;
         if card.visual_state == WorkingVisualState::Active {
-            card.phase_label = card.phase_label.or_else(|| self.working_progress.phase_label.clone());
+            card.phase_label = card
+                .phase_label
+                .or_else(|| self.working_progress.phase_label.clone());
         }
         Some(card)
     }
@@ -2966,7 +3002,9 @@ impl ThreadPane {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
         {
-            let elapsed = Instant::now().saturating_duration_since(started).as_millis();
+            let elapsed = Instant::now()
+                .saturating_duration_since(started)
+                .as_millis();
             self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
         }
         let was_sending = self.sending();
@@ -3012,7 +3050,8 @@ impl ThreadPane {
                 == trimmed;
         self.working_last_user_item_id = Some(item_id);
         if !echoes_local {
-            self.working_last_prompt = (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
+            self.working_last_prompt =
+                (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
             cleanup_clipboard_temp_attachments(&self.working_last_attachments);
             self.working_last_attachments.clear();
         }
@@ -3093,13 +3132,28 @@ impl ThreadPane {
         self.send_ready && (self.controls_ready() || self.new_task_draft)
     }
 
-    pub fn finish_send(&mut self, id: u64, result: Result<(), SendFailure>, cx: &mut Context<Self>) -> Option<Arc<SendIntent>> {
+    pub fn finish_send(
+        &mut self,
+        id: u64,
+        result: Result<(), SendFailure>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<SendIntent>> {
         let failed = result.is_err();
-        let offscreen_draft = (!failed).then(|| self.outbox.entries.get(&id)).flatten()
-            .filter(|entry| matches!(entry.intent.origin.chat, Chat::New(_)) && self.outbox.active.as_ref() != Some(&entry.intent.origin))
+        let offscreen_draft = (!failed)
+            .then(|| self.outbox.entries.get(&id))
+            .flatten()
+            .filter(|entry| {
+                matches!(entry.intent.origin.chat, Chat::New(_))
+                    && self.outbox.active.as_ref() != Some(&entry.intent.origin)
+            })
             .map(|entry| entry.intent.origin.clone());
         let completed_files = (!failed)
-            .then(|| self.outbox.entries.get(&id).map(|entry| entry.intent.content.files.clone()))
+            .then(|| {
+                self.outbox
+                    .entries
+                    .get(&id)
+                    .map(|entry| entry.intent.content.files.clone())
+            })
             .flatten()
             .unwrap_or_default();
         let active = self.outbox.finish(id, result.err());
@@ -3116,15 +3170,25 @@ impl ThreadPane {
             }
         }
         if let Some(origin) = offscreen_draft
-            && !self.outbox.entries.values().any(|entry| entry.intent.origin == origin)
-            && self.saved_inputs.get(&origin).is_some_and(|saved| saved.composer.text().is_empty() && saved.files.is_empty())
+            && !self
+                .outbox
+                .entries
+                .values()
+                .any(|entry| entry.intent.origin == origin)
+            && self
+                .saved_inputs
+                .get(&origin)
+                .is_some_and(|saved| saved.composer.text().is_empty() && saved.files.is_empty())
         {
             self.saved_inputs.remove(&origin);
         }
         if let Some(intent) = &active {
             if failed {
                 self.reset_working_tracking();
-                if self.last_a2ui_submit.as_ref().is_some_and(|(_, text)| text == &intent.content.text)
+                if self
+                    .last_a2ui_submit
+                    .as_ref()
+                    .is_some_and(|(_, text)| text == &intent.content.text)
                     && let Some((block, _)) = self.last_a2ui_submit.take()
                 {
                     self.submitted_a2ui_labels.remove(&block);
@@ -3144,9 +3208,12 @@ impl ThreadPane {
     }
 
     pub fn unchanged_start(&self, intent: &SendIntent) -> bool {
-        self.new_task_draft && self.outbox.active.as_ref() == Some(&intent.origin)
-            && self.composer.text().is_empty() && self.pending_attachments.is_empty()
-            && !self.sending() && intent.content.start.as_ref() == Some(&(self.capture_start)())
+        self.new_task_draft
+            && self.outbox.active.as_ref() == Some(&intent.origin)
+            && self.composer.text().is_empty()
+            && self.pending_attachments.is_empty()
+            && !self.sending()
+            && intent.content.start.as_ref() == Some(&(self.capture_start)())
     }
 
     fn is_following_latest(&self) -> bool {
@@ -3158,10 +3225,10 @@ impl ThreadPane {
             return false;
         };
         if let Some(ix) = self
-                .items
-                .iter()
-                .filter(|item| is_visible_thread_item(item))
-                .position(|item| item.id == id)
+            .items
+            .iter()
+            .filter(|item| is_visible_thread_item(item))
+            .position(|item| item.id == id)
         {
             self.list_state.splice(ix..ix + 1, 1);
         }
@@ -3191,7 +3258,9 @@ impl ThreadPane {
         } else {
             if items_changed {
                 self.expanded_file_records.retain(|id| {
-                    items.iter().any(|item| &item.id == id && item.file_evidence.is_some())
+                    items
+                        .iter()
+                        .any(|item| &item.id == id && item.file_evidence.is_some())
                 });
             }
             if items_changed && let Some(state) = &self.search_list_state {
@@ -3207,18 +3276,21 @@ impl ThreadPane {
                 self.clear_unread_marker();
             } else if items_changed
                 && self.unread_message_id.as_deref().is_none_or(|id| {
-                    !items.iter().any(|item| item.id == id && is_chat_message(item))
+                    !items
+                        .iter()
+                        .any(|item| item.id == id && is_chat_message(item))
                 })
             {
                 let still_unread = self.unread_message_id.as_deref().and_then(|id| {
                     let start = self.items.iter().position(|item| item.id == id)?;
-                    let unread_ids: HashSet<_> = self.items[start..].iter()
+                    let unread_ids: HashSet<_> = self.items[start..]
+                        .iter()
                         .filter(|item| is_chat_message(item))
                         .map(|item| item.id.as_str())
                         .collect();
-                    items.iter().find(|item| {
-                        is_chat_message(item) && unread_ids.contains(item.id.as_str())
-                    })
+                    items
+                        .iter()
+                        .find(|item| is_chat_message(item) && unread_ids.contains(item.id.as_str()))
                 });
                 self.unread_message_id = still_unread
                     .or_else(|| first_appended_message(&self.items, &items))
@@ -3227,7 +3299,9 @@ impl ThreadPane {
             if items_changed {
                 update_thread_list(
                     &self.list_state,
-                    self.items.iter().filter(|item| is_visible_thread_item(item)),
+                    self.items
+                        .iter()
+                        .filter(|item| is_visible_thread_item(item)),
                     items.iter().filter(|item| is_visible_thread_item(item)),
                 );
             }
@@ -3286,8 +3360,14 @@ impl ThreadPane {
         self.search_list_state = None;
     }
 
-    pub(crate) fn toggle_file_record(&mut self, visible_ix: usize, id: &str, cx: &mut Context<Self>) {
-        let Some((orig_ix, _)) = self.visible_item_at(visible_ix)
+    pub(crate) fn toggle_file_record(
+        &mut self,
+        visible_ix: usize,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((orig_ix, _)) = self
+            .visible_item_at(visible_ix)
             .filter(|(_, item)| item.id == id && item.file_evidence.is_some())
         else {
             return;
@@ -3551,7 +3631,9 @@ impl ThreadPane {
             cx.emit(InspectWorkflow(self.session_id.clone()));
             return;
         }
-        if can_interrupt_session(&self.session_status) || !self.can_send() { return; }
+        if can_interrupt_session(&self.session_status) || !self.can_send() {
+            return;
+        }
         let draft_text = self.composer.text().to_string();
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(&draft_text))
@@ -3567,28 +3649,55 @@ impl ThreadPane {
         }
     }
 
-    fn submit_content(&mut self, text: impl Into<gpui::SharedString>, files: Vec<ComposerAttachment>, cx: &mut Context<Self>) {
-        if !self.can_send() { return; }
+    fn submit_content(
+        &mut self,
+        text: impl Into<gpui::SharedString>,
+        files: Vec<ComposerAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_send() {
+            return;
+        }
         let text = text.into();
         let start = self.new_task_draft.then(|| (self.capture_start)());
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(text.as_ref()))
             .flatten();
-        let content = Arc::new(SendContent { text, files, start, model_selection });
+        let content = Arc::new(SendContent {
+            text,
+            files,
+            start,
+            model_selection,
+        });
         if let Some(intent) = self.outbox.capture(content) {
             self.dispatch_send(intent, cx);
         }
     }
 
-    pub(crate) fn retry_session_prompt(&mut self, connection: u64, session: &str, prompt: String, cx: &mut Context<Self>) -> bool {
-        if self.send_connection() != Some(connection) { return false; }
-        let Some(server) = self.send_server.clone() else { return false; };
+    pub(crate) fn retry_session_prompt(
+        &mut self,
+        connection: u64,
+        session: &str,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.send_connection() != Some(connection) {
+            return false;
+        }
+        let Some(server) = self.send_server.clone() else {
+            return false;
+        };
         let files = if self.session_id.as_deref() == Some(session) {
             self.working_last_attachments.clone()
         } else {
             Vec::new()
         };
-        let Some(intent) = self.outbox.capture_retry(server, session, prompt, files, None) else { return false; };
+        let Some(intent) = self
+            .outbox
+            .capture_retry(server, session, prompt, files, None)
+        else {
+            return false;
+        };
         if self.outbox.active.as_ref() == Some(&intent.origin) {
             self.dispatch_send(intent, cx);
         } else {
@@ -3607,12 +3716,21 @@ impl ThreadPane {
         self.pending_stop_after_send = false;
         self.working_details_expanded = false;
         self.working_last_user_item_id = None;
-        self.working_last_prompt = (!intent.content.text.is_empty()).then(|| intent.content.text.clone());
-        let prev_working_attachments =
-            std::mem::replace(&mut self.working_last_attachments, intent.content.files.clone());
+        self.working_last_prompt =
+            (!intent.content.text.is_empty()).then(|| intent.content.text.clone());
+        let prev_working_attachments = std::mem::replace(
+            &mut self.working_last_attachments,
+            intent.content.files.clone(),
+        );
         for old in &prev_working_attachments {
-            if !self.working_last_attachments.iter().any(|cur| cur.path == old.path)
-                && !self.pending_attachments.iter().any(|cur| cur.path == old.path)
+            if !self
+                .working_last_attachments
+                .iter()
+                .any(|cur| cur.path == old.path)
+                && !self
+                    .pending_attachments
+                    .iter()
+                    .any(|cur| cur.path == old.path)
             {
                 cleanup_clipboard_temp_attachment(&old.path);
             }
@@ -3625,8 +3743,12 @@ impl ThreadPane {
     }
 
     fn recover_send(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.sending() || !self.can_send() { return; }
-        let Some(entry) = self.outbox.visible().find(|entry| entry.intent.id == id) else { return };
+        if self.sending() || !self.can_send() {
+            return;
+        }
+        let Some(entry) = self.outbox.visible().find(|entry| entry.intent.id == id) else {
+            return;
+        };
         let retry_text = entry.intent.content.text.clone();
         match &entry.failure {
             Some(SendFailure::Unknown) => {
@@ -3636,14 +3758,21 @@ impl ThreadPane {
             Some(SendFailure::Files(_)) => {
                 let generation = self.outbox.generation;
                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                    files: true, directories: false, multiple: true, prompt: Some("보낼 파일 다시 선택".into()),
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some("보낼 파일 다시 선택".into()),
                 });
                 cx.spawn(async move |this, cx| {
-                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                    let Ok(Ok(Some(paths))) = rx.await else {
+                        return;
+                    };
                     let mut files = Vec::new();
                     let (_, errors) = add_composer_attachments(&mut files, &paths);
                     let _ = this.update(cx, |pane, cx| {
-                        if pane.send_connection() != Some(generation) { return; }
+                        if pane.send_connection() != Some(generation) {
+                            return;
+                        }
                         if !errors.is_empty() {
                             if let Some(entry) = pane.outbox.entries.get_mut(&id) {
                                 entry.failure = Some(SendFailure::Files(errors.join(" · ")));
@@ -3651,24 +3780,19 @@ impl ThreadPane {
                             }
                         } else if pane.can_send() {
                             let next_model = pane.active_send_model_selection(retry_text.as_ref());
-                            if let Some(intent) = pane.outbox.retry_with_model(
-                                id,
-                                Some(files),
-                                next_model,
-                            ) {
+                            if let Some(intent) =
+                                pane.outbox.retry_with_model(id, Some(files), next_model)
+                            {
                                 pane.dispatch_send(intent, cx);
                             }
                         }
                     });
-                }).detach();
+                })
+                .detach();
             }
             Some(_) => {
                 let next_model = self.active_send_model_selection(retry_text.as_ref());
-                if let Some(intent) = self.outbox.retry_with_model(
-                    id,
-                    None,
-                    next_model,
-                ) {
+                if let Some(intent) = self.outbox.retry_with_model(id, None, next_model) {
                     self.dispatch_send(intent, cx);
                 }
             }
@@ -3693,7 +3817,8 @@ impl ThreadPane {
             } else if !in_search && !ks.modifiers.alt && !self.composer.is_composing() {
                 match ks.key.as_str() {
                     "left" => {
-                        self.composer.move_line_start_with_select(ks.modifiers.shift);
+                        self.composer
+                            .move_line_start_with_select(ks.modifiers.shift);
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -3838,10 +3963,21 @@ impl ThreadPane {
             }
         }
         match ks.key.as_str() {
-            "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
-                && self.items.iter().any(|item| item.file_evidence.as_ref().is_some_and(|e| !e.files().is_empty())) =>
+            "tab"
+                if !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && self.items.iter().any(|item| {
+                        item.file_evidence
+                            .as_ref()
+                            .is_some_and(|e| !e.files().is_empty())
+                    }) =>
             {
-                if ks.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+                if ks.modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
                 cx.stop_propagation();
             }
             "escape" => {
@@ -4551,17 +4687,16 @@ fn is_gfm_table_separator(line: &str, expected_cols: usize) -> bool {
     }
     cells.iter().all(|cell| {
         let trimmed = cell.trim();
-        let inner = trimmed
-            .strip_prefix(':')
-            .unwrap_or(trimmed);
-        let inner = inner
-            .strip_suffix(':')
-            .unwrap_or(inner);
+        let inner = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
         !inner.is_empty() && inner.bytes().all(|b| b == b'-')
     })
 }
 
-fn parse_markdown_table_at(lines: &[&str], start: usize) -> Option<(Vec<String>, Vec<Vec<String>>, usize)> {
+fn parse_markdown_table_at(
+    lines: &[&str],
+    start: usize,
+) -> Option<(Vec<String>, Vec<Vec<String>>, usize)> {
     if start + 1 >= lines.len() {
         return None;
     }
@@ -4660,7 +4795,8 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
                         Some(lang.to_string())
                     };
                     idx += 1;
-                } else if let Some((headers, rows, next_idx)) = parse_markdown_table_at(&lines, idx) {
+                } else if let Some((headers, rows, next_idx)) = parse_markdown_table_at(&lines, idx)
+                {
                     flush_prose(&mut prose_lines, &mut blocks);
                     blocks.push(MessageBlock::Table { headers, rows });
                     idx = next_idx;
@@ -5007,7 +5143,8 @@ fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
     let parts: Vec<&str> = joined.split("\n\n").collect();
     let total = parts.len();
     for (idx, para) in parts.into_iter().enumerate() {
-        if para.is_empty() || (para.trim().is_empty() && !(idx + 1 == total && has_trailing_newline))
+        if para.is_empty()
+            || (para.trim().is_empty() && !(idx + 1 == total && has_trailing_newline))
         {
             continue;
         }
@@ -5016,18 +5153,13 @@ fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
 }
 
 fn centered_reading_row(content: impl IntoElement) -> Div {
-    div()
-        .w_full()
-        .px_6()
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .w_full()
-                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-                .min_w_0()
-                .child(content),
-        )
+    div().w_full().px_6().flex().justify_center().child(
+        div()
+            .w_full()
+            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .min_w_0()
+            .child(content),
+    )
 }
 
 impl Render for ThreadPane {
@@ -5048,7 +5180,8 @@ impl Render for ThreadPane {
         let turn_active = self.is_turn_active();
         let lookup = is_workflow_lookup(self.composer.text());
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
-        let show_jump = item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
+        let show_jump =
+            item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
             .selected_item_id
@@ -5121,7 +5254,11 @@ impl Render for ThreadPane {
                                     .text_color(rgb(palette.fg))
                                     .child(display_title),
                             )
-                            .child(div().flex_shrink_0().child(status_badge(palette, status_spec))),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(status_badge(palette, status_spec)),
+                            ),
                     ),
             );
         }
@@ -5173,13 +5310,11 @@ impl Render for ThreadPane {
                                     cx.notify();
                                 }),
                             )
-                            .child(
-                                div().flex_shrink_0().child(icon_svg(
-                                    IconName::Search,
-                                    13.0,
-                                    Hsla::from(rgb(palette.fg3)),
-                                )),
-                            )
+                            .child(div().flex_shrink_0().child(icon_svg(
+                                IconName::Search,
+                                13.0,
+                                Hsla::from(rgb(palette.fg3)),
+                            )))
                             .child(
                                 div()
                                     .flex_1()
@@ -5303,43 +5438,41 @@ impl Render for ThreadPane {
             let pane_dismiss = cx.entity().clone();
             let pane_hover = cx.entity().clone();
             root = root.child(
-                centered_reading_row(
-                    div().mt_2().child(render_restart_recovery_card(
-                        "thread-restart-recovery",
-                        &label,
-                        self.resuming_recovery,
-                        palette,
-                        move |cx| {
-                            let sid = resume_sid.clone();
-                            pane_resume.update(cx, |this, cx| {
-                                this.set_resuming_recovery(true, cx);
-                                if let Some(handler) = this.on_resume_recovery.clone() {
-                                    handler(sid);
-                                }
-                            });
-                        },
-                        move |cx| {
-                            let sid = dismiss_sid.clone();
-                            pane_dismiss.update(cx, |this, cx| {
-                                this.resumable_session = None;
-                                this.recovery_timer = None;
-                                this.resuming_recovery = false;
-                                if let Some(handler) = this.on_dismiss_recovery.clone() {
-                                    handler(sid);
-                                }
+                centered_reading_row(div().mt_2().child(render_restart_recovery_card(
+                    "thread-restart-recovery",
+                    &label,
+                    self.resuming_recovery,
+                    palette,
+                    move |cx| {
+                        let sid = resume_sid.clone();
+                        pane_resume.update(cx, |this, cx| {
+                            this.set_resuming_recovery(true, cx);
+                            if let Some(handler) = this.on_resume_recovery.clone() {
+                                handler(sid);
+                            }
+                        });
+                    },
+                    move |cx| {
+                        let sid = dismiss_sid.clone();
+                        pane_dismiss.update(cx, |this, cx| {
+                            this.resumable_session = None;
+                            this.recovery_timer = None;
+                            this.resuming_recovery = false;
+                            if let Some(handler) = this.on_dismiss_recovery.clone() {
+                                handler(sid);
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |hovered, cx| {
+                        pane_hover.update(cx, |this, cx| {
+                            if let Some(timer) = this.recovery_timer.as_mut() {
+                                timer.set_hovered(hovered, thread_now_epoch_ms());
                                 cx.notify();
-                            });
-                        },
-                        move |hovered, cx| {
-                            pane_hover.update(cx, |this, cx| {
-                                if let Some(timer) = this.recovery_timer.as_mut() {
-                                    timer.set_hovered(hovered, thread_now_epoch_ms());
-                                    cx.notify();
-                                }
-                            });
-                        },
-                    )),
-                )
+                            }
+                        });
+                    },
+                )))
                 .flex_shrink_0(),
             );
         }
@@ -5390,7 +5523,12 @@ impl Render for ThreadPane {
                 )
         } else {
             let pane_entity = cx.entity().clone();
-            div().flex().flex_col().flex_1().w_full().min_h_0()
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .w_full()
+                .min_h_0()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -5404,125 +5542,136 @@ impl Render for ThreadPane {
                             }
                         }
                     })
-                }).child(
-                list(self.active_list_state().clone(), move |visible_ix, _window, cx| {
-                    let (
-                        orig_ix,
-                        item_opt,
-                        is_selected,
-                        mode,
-                        selection,
-                        focus_handle,
-                        submitted_a2ui_labels,
-                        a2ui_toggle_overrides,
-                        a2ui_tx,
-                        can_submit_a2ui,
-                        has_later_user_message,
-                        show_unread,
-                        mention_candidates,
-                        on_open_image_preview,
-                        on_open_loopback_url,
-                        workspace_root,
-                        streaming_md_cache,
-                    ) = {
-                        let pane = pane_entity.read(cx);
-                        let pair = pane.visible_item_at(visible_ix);
-                        let orig_ix = pair.map(|(ix, _)| ix).unwrap_or(visible_ix);
-                        let item = pair.map(|(_, it)| it.clone());
-                        let selected = item.as_ref().is_some_and(|it| {
-                            pane.selected_item_id.as_deref() == Some(it.id.as_str())
-                        });
-                        let has_later_user_message = item.as_ref().is_some_and(|_| {
-                            pane.items
-                                .get(orig_ix + 1..)
-                                .is_some_and(|rest| {
-                                    rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
-                                })
-                        });
-                        let show_unread = !pane.is_search_filtering() && item.as_ref().is_some_and(
-                            |item| pane.unread_message_id.as_deref() == Some(item.id.as_str()),
-                        );
-                        (
-                            orig_ix,
-                            item,
-                            selected,
-                            pane.theme_mode,
-                            pane.text_selection.clone(),
-                            pane.focus_handle.clone(),
-                            pane.submitted_a2ui_labels.clone(),
-                            pane.a2ui_toggle_overrides.clone(),
-                            pane.a2ui_action_tx.clone(),
-                            !pane.is_turn_active() && pane.can_send(),
-                            has_later_user_message,
-                            show_unread,
-                            pane.mention_candidates.clone(),
-                            pane.on_open_image_preview.clone(),
-                            pane.on_open_loopback_url.clone(),
-                            pane.workspace_root.clone(),
-                            pane.streaming_md_cache.clone(),
-                        )
-                    };
-                    let Some(item) = item_opt else {
-                        return div().into_any_element();
-                    };
-                    let row_palette = ThemePalette::for_mode(mode);
-                    let media_callbacks = ThreadMediaCallbacks {
-                        on_open_image_preview,
-                        on_open_loopback_url,
-                        workspace_root,
-                    };
-                    let evidence_row = ((item.role_kind == ThreadRoleKind::Assistant
-                        && item.meta.as_deref() != Some("작성 중…")
-                        && item.file_evidence.is_some())
-                        || (item.role_kind == ThreadRoleKind::Error && item.file_evidence.is_some())).then(|| {
-                        let pane = pane_entity.read(cx);
-                        let id = item.id.clone();
-                        let expanded = pane.expanded_file_records.contains(&id);
-                        let target = pane_entity.clone();
-                        turn_diff::render(orig_ix, item.file_evidence.as_deref(), expanded, row_palette,
-                            pane.layout_probe.as_ref(), move |cx| {
-                                target.update(cx, |pane, cx| pane.toggle_file_record(visible_ix, &id, cx));
-                            })
-                    });
-                    let row_el = render_thread_item(
-                        orig_ix,
-                        &item,
-                        is_selected,
-                        row_palette,
-                        selection,
-                        focus_handle,
-                        pane_entity.clone(),
-                        &submitted_a2ui_labels,
-                        &a2ui_toggle_overrides,
-                        a2ui_tx,
-                        can_submit_a2ui,
-                        has_later_user_message,
-                        &mention_candidates,
-                        &media_callbacks,
-                        &streaming_md_cache,
-                        evidence_row,
-                    );
-                    if show_unread {
-                        div().w_full().child(render_unread_divider(row_palette))
-                            .child(row_el).into_any_element()
-                    } else {
-                        row_el
-                    }
                 })
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .pt_4()
-                .pb(px(spacing::CHAT_TAIL_BREATHING_PX)),
-            )
-            .when(show_jump, |body| {
-                body.child(
-                    div()
-                        .flex_shrink_0()
-                        .py_1()
-                        .flex()
-                        .justify_center()
-                        .child(
+                .child(
+                    list(
+                        self.active_list_state().clone(),
+                        move |visible_ix, _window, cx| {
+                            let (
+                                orig_ix,
+                                item_opt,
+                                is_selected,
+                                mode,
+                                selection,
+                                focus_handle,
+                                submitted_a2ui_labels,
+                                a2ui_toggle_overrides,
+                                a2ui_tx,
+                                can_submit_a2ui,
+                                has_later_user_message,
+                                show_unread,
+                                mention_candidates,
+                                on_open_image_preview,
+                                on_open_loopback_url,
+                                workspace_root,
+                                streaming_md_cache,
+                            ) = {
+                                let pane = pane_entity.read(cx);
+                                let pair = pane.visible_item_at(visible_ix);
+                                let orig_ix = pair.map(|(ix, _)| ix).unwrap_or(visible_ix);
+                                let item = pair.map(|(_, it)| it.clone());
+                                let selected = item.as_ref().is_some_and(|it| {
+                                    pane.selected_item_id.as_deref() == Some(it.id.as_str())
+                                });
+                                let has_later_user_message = item.as_ref().is_some_and(|_| {
+                                    pane.items.get(orig_ix + 1..).is_some_and(|rest| {
+                                        rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
+                                    })
+                                });
+                                let show_unread = !pane.is_search_filtering()
+                                    && item.as_ref().is_some_and(|item| {
+                                        pane.unread_message_id.as_deref() == Some(item.id.as_str())
+                                    });
+                                (
+                                    orig_ix,
+                                    item,
+                                    selected,
+                                    pane.theme_mode,
+                                    pane.text_selection.clone(),
+                                    pane.focus_handle.clone(),
+                                    pane.submitted_a2ui_labels.clone(),
+                                    pane.a2ui_toggle_overrides.clone(),
+                                    pane.a2ui_action_tx.clone(),
+                                    !pane.is_turn_active() && pane.can_send(),
+                                    has_later_user_message,
+                                    show_unread,
+                                    pane.mention_candidates.clone(),
+                                    pane.on_open_image_preview.clone(),
+                                    pane.on_open_loopback_url.clone(),
+                                    pane.workspace_root.clone(),
+                                    pane.streaming_md_cache.clone(),
+                                )
+                            };
+                            let Some(item) = item_opt else {
+                                return div().into_any_element();
+                            };
+                            let row_palette = ThemePalette::for_mode(mode);
+                            let media_callbacks = ThreadMediaCallbacks {
+                                on_open_image_preview,
+                                on_open_loopback_url,
+                                workspace_root,
+                            };
+                            let evidence_row = ((item.role_kind == ThreadRoleKind::Assistant
+                                && item.meta.as_deref() != Some("작성 중…")
+                                && item.file_evidence.is_some())
+                                || (item.role_kind == ThreadRoleKind::Error
+                                    && item.file_evidence.is_some()))
+                            .then(|| {
+                                let pane = pane_entity.read(cx);
+                                let id = item.id.clone();
+                                let expanded = pane.expanded_file_records.contains(&id);
+                                let target = pane_entity.clone();
+                                turn_diff::render(
+                                    orig_ix,
+                                    item.file_evidence.as_deref(),
+                                    expanded,
+                                    row_palette,
+                                    pane.layout_probe.as_ref(),
+                                    move |cx| {
+                                        target.update(cx, |pane, cx| {
+                                            pane.toggle_file_record(visible_ix, &id, cx)
+                                        });
+                                    },
+                                )
+                            });
+                            let row_el = render_thread_item(
+                                orig_ix,
+                                &item,
+                                is_selected,
+                                row_palette,
+                                selection,
+                                focus_handle,
+                                pane_entity.clone(),
+                                &submitted_a2ui_labels,
+                                &a2ui_toggle_overrides,
+                                a2ui_tx,
+                                can_submit_a2ui,
+                                has_later_user_message,
+                                &mention_candidates,
+                                &media_callbacks,
+                                &streaming_md_cache,
+                                evidence_row,
+                            );
+                            if show_unread {
+                                div()
+                                    .w_full()
+                                    .child(render_unread_divider(row_palette))
+                                    .child(row_el)
+                                    .into_any_element()
+                            } else {
+                                row_el
+                            }
+                        },
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pt_4()
+                    .pb(px(spacing::CHAT_TAIL_BREATHING_PX)),
+                )
+                .when(show_jump, |body| {
+                    body.child(
+                        div().flex_shrink_0().py_1().flex().justify_center().child(
                             div()
                                 .id("thread-jump-to-latest")
                                 .flex()
@@ -5543,15 +5692,19 @@ impl Render for ThreadPane {
                                     this.snap_to_bottom();
                                     cx.notify();
                                 }))
-                                .child(icon_svg(IconName::ChevronDown, 14.0, Hsla::from(rgb(palette.fg2))))
+                                .child(icon_svg(
+                                    IconName::ChevronDown,
+                                    14.0,
+                                    Hsla::from(rgb(palette.fg2)),
+                                ))
                                 .child(if self.unread_message_id.is_some() {
                                     "새 메시지 보기"
                                 } else {
                                     "최신 메시지"
                                 }),
                         ),
-                )
-            })
+                    )
+                })
         };
 
         let mut root = root.child(body);
@@ -5711,11 +5864,8 @@ impl Render for ThreadPane {
         }
 
         if self.items.is_empty()
-            && let Some(mcp_tray) = render_mcp_preview_tray(
-                "thread-mcp-preview",
-                &self.mcp_preview_servers,
-                palette,
-            )
+            && let Some(mcp_tray) =
+                render_mcp_preview_tray("thread-mcp-preview", &self.mcp_preview_servers, palette)
         {
             composer_card = composer_card.child(mcp_tray);
         }
@@ -5833,12 +5983,10 @@ impl Render for ThreadPane {
                                 },
                             ))
                             .child(crate::ui_components::render_composer_hint_chip(
-                                palette,
-                                "@ 멘션",
+                                palette, "@ 멘션",
                             ))
                             .child(crate::ui_components::render_composer_hint_chip(
-                                palette,
-                                "/ 스킬",
+                                palette, "/ 스킬",
                             )),
                     )
                     .child(
@@ -5898,64 +6046,76 @@ impl Render for ThreadPane {
                                                         .and_then(|g| *g)
                                                         .is_none(),
                                                 |wrap| {
-                                                    wrap.child(render_model_picker_fallback_overlay(
-                                                        self.build_model_picker_popover(palette, cx),
-                                                    ))
+                                                    wrap.child(
+                                                        render_model_picker_fallback_overlay(
+                                                            self.build_model_picker_popover(
+                                                                palette, cx,
+                                                            ),
+                                                        ),
+                                                    )
                                                 },
                                             ),
                                     )
                                 },
                             )
-                            .child(if should_render_thread_composer_stop(
-                                lookup,
-                                self.can_stop_composer_turn(),
-                                self.composer.text(),
-                                !self.pending_attachments.is_empty(),
-                            ) {
-                                render_composer_stop_button(
-                                    "thread-send-btn",
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.stop_active_working_turn(cx);
-                                    }),
-                                )
-                                .flex_shrink_0()
-                            } else {
-                                div()
-                                    .id("thread-send-btn")
-                                    .size(px(32.0))
+                            .child(
+                                if should_render_thread_composer_stop(
+                                    lookup,
+                                    self.can_stop_composer_turn(),
+                                    self.composer.text(),
+                                    !self.pending_attachments.is_empty(),
+                                ) {
+                                    render_composer_stop_button(
+                                        "thread-send-btn",
+                                        palette,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.stop_active_working_turn(cx);
+                                        }),
+                                    )
                                     .flex_shrink_0()
-                                    .rounded(px(radius::MD))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(send_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .shadow(palette.lift_1())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_send(cx);
-                                    }))
-                                    .child(icon_svg(
-                                        if lookup {
-                                            IconName::Search
-                                        } else if self.sending() {
-                                            IconName::ArrowUp
-                                        } else {
-                                            IconName::ChevronRight
-                                        },
-                                        15.0,
-                                        Hsla::from(send_fg),
-                                    ))
-                            }),
+                                } else {
+                                    div()
+                                        .id("thread-send-btn")
+                                        .size(px(32.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(radius::MD))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(send_bg)
+                                        .hover(|s| s.shadow(palette.lift_2()))
+                                        .active(|s| s.shadow(palette.lift_1()))
+                                        .shadow(palette.lift_1())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_send(cx);
+                                        }))
+                                        .child(icon_svg(
+                                            if lookup {
+                                                IconName::Search
+                                            } else if self.sending() {
+                                                IconName::ArrowUp
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            15.0,
+                                            Hsla::from(send_fg),
+                                        ))
+                                },
+                            ),
                     ),
             );
 
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
-            let mut approvals_col = div().w_full().flex_shrink_0().flex().flex_col().gap(px(8.0));
+            let mut approvals_col = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0));
             for (ix, record) in self.folded_approvals.iter().rev().take(1).enumerate() {
-                approvals_col = approvals_col.child(render_folded_approval_row(ix, record, palette));
+                approvals_col =
+                    approvals_col.child(render_folded_approval_row(ix, record, palette));
             }
             if !self.pending_approvals.is_empty() {
                 let (approve_bg, approve_fg) = primary_action_style(palette, true);
@@ -6364,7 +6524,11 @@ impl Render for ThreadPane {
 
         if self.model_picker.model_picker_open
             && !self.model_picker.picker_providers.is_empty()
-            && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
+            && let Some(bounds) = self
+                .model_picker_trigger_bounds
+                .lock()
+                .ok()
+                .and_then(|g| *g)
         {
             out = out.child(render_model_picker_anchored_overlay(
                 bounds,
@@ -6457,15 +6621,33 @@ fn render_thread_item(
             evidence_row,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
-        ThreadRoleKind::Tool => {
-            render_tool_row(ix, item, is_selected, palette, selection, focus_handle, pane)
-        }
-        ThreadRoleKind::Error => {
-            render_error_row(ix, item, palette, selection, focus_handle, pane, evidence_row)
-        }
-        ThreadRoleKind::Other => {
-            render_other_row(ix, item, is_selected, palette, selection, focus_handle, pane)
-        }
+        ThreadRoleKind::Tool => render_tool_row(
+            ix,
+            item,
+            is_selected,
+            palette,
+            selection,
+            focus_handle,
+            pane,
+        ),
+        ThreadRoleKind::Error => render_error_row(
+            ix,
+            item,
+            palette,
+            selection,
+            focus_handle,
+            pane,
+            evidence_row,
+        ),
+        ThreadRoleKind::Other => render_other_row(
+            ix,
+            item,
+            is_selected,
+            palette,
+            selection,
+            focus_handle,
+            pane,
+        ),
     }
 }
 
@@ -6506,11 +6688,7 @@ fn render_user_message(
         && parse_mention_segments(&item.body, &mention_names)
             .iter()
             .any(|seg| matches!(seg, MentionSegment::Mention(_)));
-    let paragraphs: Vec<&str> = item
-        .body
-        .split("\n\n")
-        .filter(|s| !s.is_empty())
-        .collect();
+    let paragraphs: Vec<&str> = item.body.split("\n\n").filter(|s| !s.is_empty()).collect();
 
     let user_code_bg = palette.inline_code_bg();
     let bubble_body: AnyElement = if has_mentions {
@@ -6741,10 +6919,9 @@ fn render_assistant_message(
                 content: code,
                 closed,
             } => {
-                if lang
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
-                {
+                if lang.as_deref().is_some_and(|l| {
+                    l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
+                }) {
                     let block_id = format!("{}:a2ui:{}", item.id, b_ix);
                     if is_streaming_item && !closed {
                         content = content.child(
@@ -7030,14 +7207,9 @@ fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<
         .collect()
 }
 
-fn is_composer_turn_stoppable(
-    controls_ready: bool,
-    session_status: &str,
-    sending: bool,
-) -> bool {
+fn is_composer_turn_stoppable(controls_ready: bool, session_status: &str, sending: bool) -> bool {
     controls_ready
-        && (can_interrupt_session(session_status)
-            || (sending && can_stop_session(session_status)))
+        && (can_interrupt_session(session_status) || (sending && can_stop_session(session_status)))
 }
 
 fn should_render_thread_composer_stop(
@@ -7057,23 +7229,33 @@ fn first_appended_message<'a>(
         is_visible_thread_item(item)
             && (item.role_kind != ThreadRoleKind::Assistant || is_chat_message(item))
     };
-    let last = previous.iter().rfind(|item| is_chat_message(item))
+    let last = previous
+        .iter()
+        .rfind(|item| is_chat_message(item))
         .or_else(|| previous.iter().rfind(|item| established(item)));
     let boundary = last.and_then(|last| {
-        next.iter().rposition(|item| item.id == last.id).or_else(|| {
-            let old_ids: HashSet<_> = previous.iter()
-                .filter(|item| established(item))
-                .map(|item| item.id.as_str())
-                .collect();
-            next.iter().rposition(|item| old_ids.contains(item.id.as_str()))
-        })
+        next.iter()
+            .rposition(|item| item.id == last.id)
+            .or_else(|| {
+                let old_ids: HashSet<_> = previous
+                    .iter()
+                    .filter(|item| established(item))
+                    .map(|item| item.id.as_str())
+                    .collect();
+                next.iter()
+                    .rposition(|item| old_ids.contains(item.id.as_str()))
+            })
     });
-    next[boundary.map_or(0, |ix| ix + 1)..].iter().find(|item| is_chat_message(item))
+    next[boundary.map_or(0, |ix| ix + 1)..]
+        .iter()
+        .find(|item| is_chat_message(item))
 }
 
 fn is_chat_message(item: &ThreadItemView) -> bool {
-    matches!(item.role_kind, ThreadRoleKind::User | ThreadRoleKind::Assistant)
-        && !item.body.trim().is_empty()
+    matches!(
+        item.role_kind,
+        ThreadRoleKind::User | ThreadRoleKind::Assistant
+    ) && !item.body.trim().is_empty()
 }
 
 fn update_thread_list<'a>(
@@ -7081,16 +7263,23 @@ fn update_thread_list<'a>(
     previous: impl DoubleEndedIterator<Item = &'a ThreadItemView> + Clone,
     next: impl DoubleEndedIterator<Item = &'a ThreadItemView> + Clone,
 ) {
-    let prefix = previous.clone().zip(next.clone())
-        .take_while(|(old, new)| old == new).count();
+    let prefix = previous
+        .clone()
+        .zip(next.clone())
+        .take_while(|(old, new)| old == new)
+        .count();
     let old_count = state.item_count();
     let new_count = next.clone().count();
     if prefix == old_count && prefix == new_count {
         return;
     }
-    let suffix = previous.clone().rev().zip(next.clone().rev())
+    let suffix = previous
+        .clone()
+        .rev()
+        .zip(next.clone().rev())
         .take(old_count.min(new_count) - prefix)
-        .take_while(|(old, new)| old == new).count();
+        .take_while(|(old, new)| old == new)
+        .count();
     let replaced = prefix..old_count - suffix;
     let anchor = state.logical_scroll_top();
     let new_anchor = if replaced.contains(&anchor.item_ix) {
@@ -7098,13 +7287,24 @@ fn update_thread_list<'a>(
             if let Some(item_ix) = next.clone().position(|candidate| candidate.id == row.id) {
                 return Some(gpui::ListOffset { item_ix, ..anchor });
             }
-            let positions: HashMap<_, _> =
-                next.enumerate().map(|(ix, item)| (item.id.as_str(), ix)).collect();
-            let nearest = previous.clone().skip(anchor.item_ix + 1)
+            let positions: HashMap<_, _> = next
+                .enumerate()
+                .map(|(ix, item)| (item.id.as_str(), ix))
+                .collect();
+            let nearest = previous
+                .clone()
+                .skip(anchor.item_ix + 1)
                 .find_map(|item| positions.get(item.id.as_str()))
-                .or_else(|| previous.rev().skip(old_count - anchor.item_ix)
-                    .find_map(|item| positions.get(item.id.as_str())));
-            nearest.map(|&item_ix| gpui::ListOffset { item_ix, offset_in_item: px(0.) })
+                .or_else(|| {
+                    previous
+                        .rev()
+                        .skip(old_count - anchor.item_ix)
+                        .find_map(|item| positions.get(item.id.as_str()))
+                });
+            nearest.map(|&item_ix| gpui::ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            })
         })
     } else {
         None
@@ -7208,13 +7408,11 @@ fn render_tool_row(
                 cx.notify();
             });
         })
-        .child(
-            div().flex_shrink_0().child(icon_svg(
-                IconName::Terminal,
-                12.5,
-                Hsla::from(rgb(palette.running)),
-            )),
-        )
+        .child(div().flex_shrink_0().child(icon_svg(
+            IconName::Terminal,
+            12.5,
+            Hsla::from(rgb(palette.running)),
+        )))
         .child(
             div()
                 .flex_shrink_0()
@@ -7443,72 +7641,69 @@ fn render_other_row(
     };
 
     centered_reading_row(
-        div()
-            .w_full()
-            .py_1()
-            .child(
-                base_card
-                    .id(("thread-other", ix))
-                    .w_full()
-                    .min_w_0()
-                    .border_color(border_color)
-                    .flex()
-                    .flex_col()
-                    .gap(px(if is_approval { 6.0 } else { 4.0 }))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                        cx.stop_propagation();
-                        let body = ctx_body.clone();
-                        let id = ctx_id.clone();
-                        let pos = event.position;
-                        pane_for_ctx.update(cx, |this, cx| {
-                            this.focus_handle.focus(window);
-                            this.context_menu = Some(ContextMenuTarget {
-                                position: pos,
-                                message_text: body,
-                                item_id: id,
-                            });
-                            cx.notify();
+        div().w_full().py_1().child(
+            base_card
+                .id(("thread-other", ix))
+                .w_full()
+                .min_w_0()
+                .border_color(border_color)
+                .flex()
+                .flex_col()
+                .gap(px(if is_approval { 6.0 } else { 4.0 }))
+                .text_xs()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let body = ctx_body.clone();
+                    let id = ctx_id.clone();
+                    let pos = event.position;
+                    pane_for_ctx.update(cx, |this, cx| {
+                        this.focus_handle.focus(window);
+                        this.context_menu = Some(ContextMenuTarget {
+                            position: pos,
+                            message_text: body,
+                            item_id: id,
                         });
-                    })
-                    .on_click(move |_, _, cx| {
-                        pane.update(cx, |this, cx| {
-                            this.selected_item_id =
-                                if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
-                                    None
-                                } else {
-                                    Some(item_id.clone())
-                                };
-                            cx.notify();
-                        });
-                    })
-                    .child(header)
-                    .when(is_approval, |d| {
-                        d.child(render_approval_reason_callout(
-                            palette,
-                            explain_inbox_approval_reason_ko("approval", &item.badge, &item.body),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .line_height(px(19.0))
-                            .text_color(if is_approval {
-                                rgb(palette.fg)
+                        cx.notify();
+                    });
+                })
+                .on_click(move |_, _, cx| {
+                    pane.update(cx, |this, cx| {
+                        this.selected_item_id =
+                            if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                                None
                             } else {
-                                rgb(palette.fg2)
-                            })
-                            .child(SelectableText::new(
-                                make_block_id(ix, 5, 0),
-                                StyledText::new(item.body.clone()),
-                                selection,
-                                focus_handle,
-                                palette.mode,
-                            )),
-                    ),
-            ),
+                                Some(item_id.clone())
+                            };
+                        cx.notify();
+                    });
+                })
+                .child(header)
+                .when(is_approval, |d| {
+                    d.child(render_approval_reason_callout(
+                        palette,
+                        explain_inbox_approval_reason_ko("approval", &item.badge, &item.body),
+                    ))
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(19.0))
+                        .text_color(if is_approval {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(SelectableText::new(
+                            make_block_id(ix, 5, 0),
+                            StyledText::new(item.body.clone()),
+                            selection,
+                            focus_handle,
+                            palette.mode,
+                        )),
+                ),
+        ),
     )
     .into_any_element()
 }
@@ -7568,10 +7763,7 @@ fn render_folded_approval_row(
 }
 
 fn compact_single_line(raw: &str, max_chars: usize) -> String {
-    let joined: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let joined: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = joined.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -7687,20 +7879,32 @@ pub(crate) fn build_thread_working_card_data(
 
     let elapsed_ms = if is_active {
         working_started_at
-            .map(|started| now.saturating_duration_since(started).as_millis().min(u64::MAX as u128) as u64)
+            .map(|started| {
+                now.saturating_duration_since(started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            })
             .unwrap_or(0)
     } else if let Some(final_ms) = working_final_elapsed_ms {
         final_ms
     } else {
         working_started_at
-            .map(|started| now.saturating_duration_since(started).as_millis().min(u64::MAX as u128) as u64)
+            .map(|started| {
+                now.saturating_duration_since(started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            })
             .unwrap_or(0)
     };
 
     let silent_ms = if is_active {
         working_last_activity_at
             .or(working_started_at)
-            .map(|last| now.saturating_duration_since(last).as_millis().min(u64::MAX as u128) as u64)
+            .map(|last| {
+                now.saturating_duration_since(last)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            })
             .unwrap_or(0)
     } else {
         0
@@ -7748,18 +7952,30 @@ pub(crate) fn build_thread_working_card_data(
                         failed_tools += 1;
                         WorkingStep::failed(
                             kind,
-                            if is_read { "파일 읽기 실패" } else { "명령 실패" },
+                            if is_read {
+                                "파일 읽기 실패"
+                            } else {
+                                "명령 실패"
+                            },
                             None,
                         )
                     }
                     Some("취소됨") => WorkingStep::skipped(
                         kind,
-                        if is_read { "파일 읽기 취소됨" } else { "명령 취소됨" },
+                        if is_read {
+                            "파일 읽기 취소됨"
+                        } else {
+                            "명령 취소됨"
+                        },
                         None,
                     ),
                     Some("실행 중") if is_stopped_status && !is_active => WorkingStep::skipped(
                         kind,
-                        if is_read { "파일 읽기 취소됨" } else { "명령 취소됨" },
+                        if is_read {
+                            "파일 읽기 취소됨"
+                        } else {
+                            "명령 취소됨"
+                        },
                         None,
                     ),
                     Some("실행 중") if is_active => {
@@ -7787,9 +8003,7 @@ pub(crate) fn build_thread_working_card_data(
                     has_streaming_reply = true;
                 }
             }
-            ThreadRoleKind::User
-            | ThreadRoleKind::HookSummary
-            | ThreadRoleKind::Other => {}
+            ThreadRoleKind::User | ThreadRoleKind::HookSummary | ThreadRoleKind::Other => {}
         }
     }
 
@@ -7829,9 +8043,9 @@ pub(crate) fn build_thread_working_card_data(
     let note = match visual_state {
         WorkingVisualState::Late => Some(default_late_note(silent_ms / 1000)),
         WorkingVisualState::Stopped => Some(default_stopped_note()),
-        WorkingVisualState::Failed => Some(default_failed_note(
-            turn_error.as_deref().or(error_message),
-        )),
+        WorkingVisualState::Failed => {
+            Some(default_failed_note(turn_error.as_deref().or(error_message)))
+        }
         WorkingVisualState::Active | WorkingVisualState::Done => None,
     };
 
@@ -8122,7 +8336,9 @@ mod tests {
         let unclosed = parse_inline_markdown("진행 중 **미완성 및 `미완성코드");
         assert_eq!(
             unclosed,
-            vec![InlineSpan::Plain("진행 중 **미완성 및 `미완성코드".to_string())]
+            vec![InlineSpan::Plain(
+                "진행 중 **미완성 및 `미완성코드".to_string()
+            )]
         );
 
         let empty_markers = parse_inline_markdown("빈 **** 과 `` 처리");
@@ -8480,7 +8696,8 @@ mod tests {
     #[test]
     fn thread_composer_wrapping_clamps_height_and_builds_attachment_payload() {
         let long_mixed = "입력창 오른쪽 테두리를 넘어서지 않고 깔끔하게 자동 줄바꿈이 되어야 하며 long_identifier_without_spaces_should_also_wrap_inside_composer_bounds.";
-        let rows_wide = estimate_wrapped_rows(long_mixed, 680.0, THREAD_COMPOSER_FONT_SIZE_PX, 1, 8);
+        let rows_wide =
+            estimate_wrapped_rows(long_mixed, 680.0, THREAD_COMPOSER_FONT_SIZE_PX, 1, 8);
         let rows_narrow =
             estimate_wrapped_rows(long_mixed, 240.0, THREAD_COMPOSER_FONT_SIZE_PX, 1, 8);
         assert!(rows_narrow > rows_wide);
@@ -8613,10 +8830,7 @@ mod tests {
     fn thread_composer_stop_switches_to_send_when_draft_or_attachment_present() {
         assert!(should_render_thread_composer_stop(false, true, "", false));
         assert!(should_render_thread_composer_stop(
-            false,
-            true,
-            "  \n\t ",
-            false
+            false, true, "  \n\t ", false
         ));
         assert!(!should_render_thread_composer_stop(
             false,
@@ -8790,8 +9004,14 @@ mod tests {
             base + Duration::from_secs(2),
         )
         .expect("active card ending in failed tool should build");
-        assert_eq!(failed_last.steps.last().map(|s| s.status), Some(WorkingStepStatus::Failed));
-        assert_eq!(failed_last.steps.last().map(|s| s.label.as_str()), Some("명령 실패"));
+        assert_eq!(
+            failed_last.steps.last().map(|s| s.status),
+            Some(WorkingStepStatus::Failed)
+        );
+        assert_eq!(
+            failed_last.steps.last().map(|s| s.label.as_str()),
+            Some("명령 실패")
+        );
 
         let cancelled_last = build_thread_working_card_data(
             "sess-tools-cancel-last",
@@ -8819,7 +9039,8 @@ mod tests {
 
     #[test]
     fn humanizes_known_english_approval_reasons_while_preserving_commands() {
-        let input = "Supervised mode: every edit and command needs approval\n\n$ cargo test --workspace";
+        let input =
+            "Supervised mode: every edit and command needs approval\n\n$ cargo test --workspace";
         assert_eq!(
             humanize_approval_reason_ko(input),
             "승인 확인 모드: 파일 수정이나 명령 실행 전 확인이 필요합니다.\n\n$ cargo test --workspace"
@@ -8840,7 +9061,10 @@ mod tests {
             humanize_approval_reason_ko("Writing files outside the workspace requires approval"),
             "작업 폴더 밖 파일 수정에는 확인이 필요합니다."
         );
-        assert_eq!(humanize_approval_reason_ko("이미 한글인 설명"), "이미 한글인 설명");
+        assert_eq!(
+            humanize_approval_reason_ko("이미 한글인 설명"),
+            "이미 한글인 설명"
+        );
     }
 
     #[test]
@@ -8861,11 +9085,17 @@ mod tests {
         let mut next = rows(13);
         next[3].body.push_str(" 이어지는 내용");
         let state = ListState::new(old.len(), ListAlignment::Bottom, px(400.0));
-        state.scroll_to(gpui::ListOffset { item_ix: 5, offset_in_item: px(11.0) });
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 5,
+            offset_in_item: px(11.0),
+        });
         update_thread_list(&state, old.iter(), next.iter());
         assert_eq!(state.logical_scroll_top().item_ix, 5);
         assert_eq!(state.logical_scroll_top().offset_in_item, px(11.0));
-        assert_eq!(first_appended_message(&old, &next).map(|item| item.id.as_str()), Some("message-12"));
+        assert_eq!(
+            first_appended_message(&old, &next).map(|item| item.id.as_str()),
+            Some("message-12")
+        );
         assert!(first_appended_message(&old, &next[..12]).is_none());
         let mut pending = rows(13);
         pending[12].body.clear();
@@ -8874,7 +9104,10 @@ mod tests {
             first_appended_message(&pending, &next).map(|item| item.id.as_str()),
             Some("message-12"),
         );
-        state.scroll_to(gpui::ListOffset { item_ix: next.len(), offset_in_item: px(0.0) });
+        state.scroll_to(gpui::ListOffset {
+            item_ix: next.len(),
+            offset_in_item: px(0.0),
+        });
         update_thread_list(&state, next.iter(), rows(14).iter());
         assert_eq!(state.logical_scroll_top().item_ix, 14);
     }
@@ -9273,15 +9506,19 @@ mod tests {
             MarkdownLinkTarget::Rejected
         );
         assert_eq!(
-            classify_markdown_link_target("/workspace/project/Tool.app/Contents/Info.plist", Some(root)),
+            classify_markdown_link_target(
+                "/workspace/project/Tool.app/Contents/Info.plist",
+                Some(root)
+            ),
             MarkdownLinkTarget::Rejected
         );
         assert_eq!(
             classify_markdown_link_target("/workspace/project/.env", Some(root)),
             MarkdownLinkTarget::Rejected
         );
-        let unsafe_exec_links =
-            parse_inline_markdown("[실행](/workspace/evil.command) [스크립트](run.sh) [앱](App.app)");
+        let unsafe_exec_links = parse_inline_markdown(
+            "[실행](/workspace/evil.command) [스크립트](run.sh) [앱](App.app)",
+        );
         assert!(
             unsafe_exec_links
                 .iter()
@@ -9370,9 +9607,7 @@ mod tests {
         expected_win_arg.push(strip_windows_verbatim_prefix(canon_file.as_os_str()));
         assert_eq!(win.args, vec![expected_win_arg]);
         assert!(
-            !win.args[0]
-                .to_string_lossy()
-                .contains(r"\\?\"),
+            !win.args[0].to_string_lossy().contains(r"\\?\"),
             "explorer /select argument must not include Windows verbatim prefix"
         );
         assert_eq!(
@@ -9469,10 +9704,7 @@ mod tests {
                 },
                 MessageBlock::BulletList {
                     ordered: true,
-                    items: vec![
-                        "순서 항목 하나".to_string(),
-                        "순서 항목 둘".to_string(),
-                    ],
+                    items: vec!["순서 항목 하나".to_string(), "순서 항목 둘".to_string(),],
                 },
                 MessageBlock::Table {
                     headers: vec!["항목".to_string(), "상태".to_string(), "비고".to_string()],
@@ -9565,30 +9797,55 @@ mod tests {
 
     #[test]
     fn work_items_checklist_helpers_cover_counts_badges_prompt_and_ssot_themes() {
-        let make_item = |id: &str, seq: i64, status: &str, title: &str, constraint: Option<&str>| {
-            SessionWorkItem {
-                id: id.to_string(),
-                session_id: "sess-1".to_string(),
-                project_id: None,
-                origin_turn_seq: seq,
-                title: title.to_string(),
-                verbatim_constraint: constraint.map(ToString::to_string),
-                status: status.to_string(),
-                evidence_ref: None,
-                created_at: "2026-12-04T00:00:00Z".to_string(),
-                updated_at: "2026-12-04T00:00:00Z".to_string(),
-            }
-        };
+        let make_item =
+            |id: &str, seq: i64, status: &str, title: &str, constraint: Option<&str>| {
+                SessionWorkItem {
+                    id: id.to_string(),
+                    session_id: "sess-1".to_string(),
+                    project_id: None,
+                    origin_turn_seq: seq,
+                    title: title.to_string(),
+                    verbatim_constraint: constraint.map(ToString::to_string),
+                    status: status.to_string(),
+                    evidence_ref: None,
+                    created_at: "2026-12-04T00:00:00Z".to_string(),
+                    updated_at: "2026-12-04T00:00:00Z".to_string(),
+                }
+            };
 
         assert_eq!(count_open_work_items(&[]), 0);
         assert!(build_unfinished_work_items_resume_prompt(&[]).is_none());
 
         let items = vec![
-            make_item("wi-1", 1, "open", "결제 웹훅 검증", Some("재시도는 최대 5회")),
-            make_item("wi-2", 2, "in_progress", "체크리스트 바 추가", Some("raw hex 0건")),
+            make_item(
+                "wi-1",
+                1,
+                "open",
+                "결제 웹훅 검증",
+                Some("재시도는 최대 5회"),
+            ),
+            make_item(
+                "wi-2",
+                2,
+                "in_progress",
+                "체크리스트 바 추가",
+                Some("raw hex 0건"),
+            ),
             make_item("wi-3", 3, "blocked", "실기기 캡처 확인", None),
-            make_item("wi-4", 4, "verified_done", "마이그레이션 완료", Some("완료된 항목")),
-            make_item("wi-5", 5, "dropped_by_user", "불필요한 옵션 제거", Some("제외된 항목")),
+            make_item(
+                "wi-4",
+                4,
+                "verified_done",
+                "마이그레이션 완료",
+                Some("완료된 항목"),
+            ),
+            make_item(
+                "wi-5",
+                5,
+                "dropped_by_user",
+                "불필요한 옵션 제거",
+                Some("제외된 항목"),
+            ),
         ];
 
         assert_eq!(count_open_work_items(&items), 3);
@@ -9755,7 +10012,10 @@ mod tests {
         assert_eq!(all_visible.len(), 5);
 
         assert_eq!(format_work_items_summary_badge_label(3, 1), "남은 작업 3건");
-        assert_eq!(format_work_items_summary_badge_label(0, 3), "모두 완료 (3건)");
+        assert_eq!(
+            format_work_items_summary_badge_label(0, 3),
+            "모두 완료 (3건)"
+        );
         assert_eq!(
             format_work_items_secondary_count(3, 1, 5).as_deref(),
             Some("완료 1건")
@@ -9820,11 +10080,18 @@ mod tests {
         assert_eq!(intent.content.text.as_ref(), "@UI 디자인 검토해줘");
         assert_eq!(intent.content.files.len(), 1);
         assert_eq!(
-            intent.content.model_selection.as_ref().map(|m| m.model.as_str()),
+            intent
+                .content
+                .model_selection
+                .as_ref()
+                .map(|m| m.model.as_str()),
             Some("gpt-6-luna")
         );
 
-        outbox.finish(intent.id, Some(SendFailure::Rejected("cli_error".to_string())));
+        outbox.finish(
+            intent.id,
+            Some(SendFailure::Rejected("cli_error".to_string())),
+        );
         let switched_model = SendMessageModelSelection {
             provider: Some("claude".to_string()),
             model: "claude-opus-5-5".to_string(),
@@ -9844,10 +10111,18 @@ mod tests {
                 m.effort.as_deref(),
                 m.account_id.as_str(),
             )),
-            Some((Some("claude"), "claude-opus-5-5", Some("medium"), "host:claude"))
+            Some((
+                Some("claude"),
+                "claude-opus-5-5",
+                Some("medium"),
+                "host:claude"
+            ))
         );
 
-        outbox.finish(retried.id, Some(SendFailure::Rejected("cli_error".to_string())));
+        outbox.finish(
+            retried.id,
+            Some(SendFailure::Rejected("cli_error".to_string())),
+        );
         let cleared_retry = outbox.retry_with_model(retried.id, None, None).unwrap();
         assert!(cleared_retry.content.model_selection.is_none());
         assert_eq!(cleared_retry.content.files.len(), 1);
@@ -9963,7 +10238,8 @@ mod tests {
             base + Duration::from_secs(1),
         ));
 
-        let active_after_finish_send_ok = awaiting_confirmation_after_ok || can_interrupt_session("idle");
+        let active_after_finish_send_ok =
+            awaiting_confirmation_after_ok || can_interrupt_session("idle");
         assert!(active_after_finish_send_ok);
         assert!(!tracker.finished_turn_ids.contains("turn-1"));
 
