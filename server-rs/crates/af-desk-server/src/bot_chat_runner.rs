@@ -3051,7 +3051,10 @@ fn emit_bot_progress(
 
 /// Builds the static bot system identity prompt without date or runtime-mutable state.
 pub fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
-    format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}")
+    format!(
+        "You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}\n{}",
+        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
+    )
 }
 
 pub(crate) fn build_deep_drill_pass1_role_prompt(

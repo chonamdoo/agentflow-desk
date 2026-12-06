@@ -732,6 +732,13 @@ fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
             "committed_ref",
             "TEXT",
         )?;
+        add_column_if_missing(
+            conn,
+            &mut card_cols,
+            "p4_room_owner_cards",
+            "evidence_json",
+            "TEXT",
+        )?;
     }
     Ok(())
 }

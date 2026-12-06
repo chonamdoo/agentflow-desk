@@ -355,6 +355,7 @@ impl ServerFixture {
                     reason: "새 브랜치에서 구현 시작".to_string(),
                     prompt: Some("Add endpoint".to_string()),
                     options_json: r#"[{"optionId":"opt-code","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                    evidence_json: None,
                     expires_at: Some(af_desk_db::write::now_millis() + 60_000),
                 },
             )
@@ -1501,6 +1502,7 @@ impl AttachFixture {
                     reason: "새 브랜치에서 구현 시작".to_string(),
                     prompt: Some("Add endpoint".to_string()),
                     options_json: r#"[{"optionId":"opt-code","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                    evidence_json: None,
                     expires_at: Some(af_desk_db::write::now_millis() + 60_000),
                 },
             )
@@ -2408,6 +2410,7 @@ async fn attach_ignores_client_and_card_exec_args() {
                 reason: "작업 제안".to_string(),
                 prompt: Some("Run harmless change".to_string()),
                 options_json: malicious_options,
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -5151,6 +5154,7 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
                 reason: "Low-autonomy member proposal".to_string(),
                 prompt: Some("Card authored by low member".to_string()),
                 options_json: card_options,
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )

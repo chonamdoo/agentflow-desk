@@ -8,6 +8,11 @@ use url::Url;
 
 use crate::a2ui::{A2UiActionPayload, validate_and_classify_a2ui_surface};
 use crate::client::{DeskClient, decode_json_response};
+use crate::decision_evidence::{
+    CardEvidence, EvidenceClaim, OptionClaims, deserialize_claims_lossy, filter_stored_claims_only,
+    normalize_genui_container_in_place, normalize_stored_decision,
+    parse_block_claims_from_container, parse_card_evidence_from_container, parse_claims_lossy,
+};
 use crate::error::DeskError;
 
 /// AG-UI `ACTIVITY_SNAPSHOT.activityType` value for bot-authored GenUI blocks.
@@ -25,12 +30,7 @@ pub const GENUI_ALLOWED_KINDS: [&str; 7] = [
 ];
 
 /// Privacy-leaking or unshipped component kinds that must degrade to plain text.
-pub const GENUI_PRIVACY_REJECTED_KINDS: [&str; 4] = [
-    "map",
-    "favicon",
-    "link_card",
-    "citation",
-];
+pub const GENUI_PRIVACY_REJECTED_KINDS: [&str; 4] = ["map", "favicon", "link_card", "citation"];
 
 /// Authority-spoofing GenUI component kinds that must always degrade to plain text.
 pub const GENUI_FORBIDDEN_KINDS: [&str; 5] = [
@@ -370,7 +370,9 @@ where
     F: Fn(&str) -> bool,
 {
     let has_unresolved_other = calls.iter().any(|call| {
-        !is_component(&call.name) && !call.resolved && !is_settled_tool_result(call.result.as_deref())
+        !is_component(&call.name)
+            && !call.resolved
+            && !is_settled_tool_result(call.result.as_deref())
     });
     if !has_unresolved_other {
         return HashSet::new();
@@ -575,6 +577,24 @@ pub struct GenUiOption {
     pub subtitle: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub selected: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_claims_lossy"
+    )]
+    pub impact: Vec<EvidenceClaim>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_claims_lossy"
+    )]
+    pub pros: Vec<EvidenceClaim>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_claims_lossy"
+    )]
+    pub cons: Vec<EvidenceClaim>,
 }
 
 /// Progress row inside a `progress_group` GenUI block.
@@ -735,7 +755,10 @@ impl GenUiBreakdown {
         {
             return step;
         }
-        let base = self.max.filter(|m| m.is_finite() && *m > 0.0).unwrap_or_else(|| item.safe_amount().max(self.total()));
+        let base = self
+            .max
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .unwrap_or_else(|| item.safe_amount().max(self.total()));
         if base >= 100_000.0 {
             10_000.0
         } else if base >= 10_000.0 {
@@ -772,7 +795,12 @@ impl GenUiBreakdown {
                 _ => format!("{formatted_num} {currency}"),
             };
         }
-        if let Some(unit) = self.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(unit) = self
+            .unit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return match unit {
                 "%" | "원" => format!("{formatted_num}{unit}"),
                 _ => format!("{formatted_num} {unit}"),
@@ -948,15 +976,12 @@ impl From<GenUiBlockWire> for GenUiBlock {
                 .unwrap_or(Value::Null),
         };
 
-        let submitted_values = wire
-            .submitted_values
-            .filter(|v| !v.is_null())
-            .or_else(|| {
-                content_ref
-                    .and_then(|c| c.get("submittedValues"))
-                    .filter(|v| !v.is_null())
-                    .cloned()
-            });
+        let submitted_values = wire.submitted_values.filter(|v| !v.is_null()).or_else(|| {
+            content_ref
+                .and_then(|c| c.get("submittedValues"))
+                .filter(|v| !v.is_null())
+                .cloned()
+        });
 
         let a2ui_candidate = content_ref
             .and_then(|c| c.get("a2ui"))
@@ -1159,12 +1184,117 @@ impl GenUiBlock {
             .unwrap_or_default()
     }
 
-    /// Extracts choice list options, preferring `content.options` (which includes `selected`).
+    /// Extracts choice list options, preferring `content.options` (which includes `selected`), with `Stored` evidence filtering.
     pub fn options(&self) -> Vec<GenUiOption> {
-        extract_vec_field(self.content.as_ref(), "options")
+        let mut opts: Vec<GenUiOption> = extract_vec_field(self.content.as_ref(), "options")
             .or_else(|| extract_vec_field(Some(&self.payload), "options"))
             .or_else(|| extract_vec_field(Some(&self.payload), "items"))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for opt in &mut opts {
+            opt.impact = filter_stored_claims_only(&opt.impact);
+            opt.pros = filter_stored_claims_only(&opt.pros);
+            opt.cons = filter_stored_claims_only(&opt.cons);
+        }
+        opts
+    }
+
+    /// Returns a copy with `AgentInput` evidence normalization applied to inline decision containers.
+    pub fn with_agent_input_evidence_normalized(&self) -> Self {
+        let mut next = self.clone();
+        if let Some(Value::Object(content)) = next.content.as_mut() {
+            normalize_genui_container_in_place(content);
+        }
+        if let Some(payload) = next.payload.as_object_mut() {
+            normalize_genui_container_in_place(payload);
+        }
+        next
+    }
+
+    /// Extracts `Stored`-validated block-level claims for option-less decision blocks (`content` then `payload`).
+    pub fn block_claims(&self) -> OptionClaims {
+        let (_, guarded_block, _) = self.resolve_stored_decision();
+        guarded_block
+    }
+
+    /// Extracts `Stored`-validated card-level decision evidence (`recommendation`, `unverified`, `triangulation`) from the same container order as `options()`.
+    pub fn decision_evidence(&self) -> CardEvidence {
+        let (_, _, guarded_evidence) = self.resolve_stored_decision();
+        guarded_evidence
+    }
+
+    fn decision_container(&self) -> Option<&serde_json::Map<String, Value>> {
+        let content_obj = self.content.as_ref().and_then(Value::as_object);
+        let payload_obj = self.payload.as_object();
+        if let Some(c) = content_obj
+            && c.get("options").is_some_and(Value::is_array)
+        {
+            return Some(c);
+        }
+        if let Some(p) = payload_obj
+            && (p.get("options").is_some_and(Value::is_array)
+                || p.get("items").is_some_and(Value::is_array))
+        {
+            return Some(p);
+        }
+        let has_ev = |obj: &serde_json::Map<String, Value>| {
+            [
+                "impact",
+                "pros",
+                "cons",
+                "recommendation",
+                "unverified",
+                "unverifiedOverflow",
+                "triangulation",
+            ]
+            .iter()
+            .any(|k| obj.contains_key(*k))
+        };
+        if let Some(c) = content_obj
+            && has_ev(c)
+        {
+            return Some(c);
+        }
+        if let Some(p) = payload_obj
+            && has_ev(p)
+        {
+            return Some(p);
+        }
+        None
+    }
+
+    fn resolve_stored_decision(&self) -> (Vec<(String, OptionClaims)>, OptionClaims, CardEvidence) {
+        let Some(container) = self.decision_container() else {
+            return (Vec::new(), OptionClaims::default(), CardEvidence::default());
+        };
+        let raw_opts = container
+            .get("options")
+            .and_then(Value::as_array)
+            .or_else(|| container.get("items").and_then(Value::as_array));
+        let option_entries: Vec<(String, OptionClaims)> = raw_opts
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        let id = obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let claims = OptionClaims {
+                            impact: parse_claims_lossy(obj.get("impact")),
+                            pros: parse_claims_lossy(obj.get("pros")),
+                            cons: parse_claims_lossy(obj.get("cons")),
+                        };
+                        Some((id, claims))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_block = parse_block_claims_from_container(container);
+        let raw_evidence = parse_card_evidence_from_container(container);
+        normalize_stored_decision(&option_entries, &raw_block, raw_evidence)
     }
 
     /// Extracts progress items, merging `content.progress` ids with `payload.progressItems` details.
@@ -1340,7 +1470,11 @@ impl GenUiBlock {
                         .get(&key)
                         .and_then(|raw| parse_f64_string(raw))
                         .unwrap_or_else(|| item.safe_amount());
-                    let safe_val = if val.is_finite() && val >= 0.0 { val } else { 0.0 };
+                    let safe_val = if val.is_finite() && val >= 0.0 {
+                        val
+                    } else {
+                        0.0
+                    };
                     total += safe_val;
                     map.insert(key, f64_to_json_number(safe_val));
                 }
@@ -1377,7 +1511,10 @@ impl GenUiBlock {
 }
 
 /// Converts a slice of [`GenUiField`] and raw string inputs into a typed JSON object.
-pub fn serialize_form_values_json(fields: &[GenUiField], values: &HashMap<String, String>) -> Value {
+pub fn serialize_form_values_json(
+    fields: &[GenUiField],
+    values: &HashMap<String, String>,
+) -> Value {
     let mut map = serde_json::Map::with_capacity(values.len().max(fields.len()));
     for field in fields {
         if let Some(raw) = values.get(&field.id) {
@@ -1683,10 +1820,7 @@ fn parse_numeric_submission_value(raw: &str, prefer_integer: bool) -> Option<Val
 
 fn f64_to_json_number(val: f64) -> Value {
     let safe = if val.is_finite() { val } else { 0.0 };
-    if (safe - safe.round()).abs() < 1e-9
-        && safe >= i64::MIN as f64
-        && safe <= i64::MAX as f64
-    {
+    if (safe - safe.round()).abs() < 1e-9 && safe >= i64::MIN as f64 && safe <= i64::MAX as f64 {
         return Value::Number((safe.round() as i64).into());
     }
     serde_json::Number::from_f64(safe)
@@ -1924,7 +2058,10 @@ mod tests {
             "color": "#112233",
             "title": "완성된 제목"
         });
-        assert_eq!(settled_args(&settled_following_text, false), settled_following_text);
+        assert_eq!(
+            settled_args(&settled_following_text, false),
+            settled_following_text
+        );
     }
 
     #[test]
@@ -2010,7 +2147,10 @@ mod tests {
 
         assert_eq!(drawn_too_early_answer("table"), GENUI_NOT_DRAWN_MESSAGE);
         assert_eq!(drawn_too_early_answer("askForm"), GENUI_NOT_ASKED_MESSAGE);
-        assert_eq!(drawn_too_early_answer("askApproval"), GENUI_NOT_ASKED_MESSAGE);
+        assert_eq!(
+            drawn_too_early_answer("askApproval"),
+            GENUI_NOT_ASKED_MESSAGE
+        );
     }
 
     #[test]

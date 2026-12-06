@@ -1950,6 +1950,7 @@ mod tests {
                     reason: "Low-autonomy proposal".to_string(),
                     prompt: Some("Implement fix".to_string()),
                     options_json: "[]".to_string(),
+                    evidence_json: None,
                     expires_at: None,
                 },
             )
@@ -1969,6 +1970,7 @@ mod tests {
                     reason: "Coordinator fallback proposal".to_string(),
                     prompt: Some("Implement fix".to_string()),
                     options_json: "[]".to_string(),
+                    evidence_json: None,
                     expires_at: None,
                 },
             )

@@ -26,6 +26,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use url::{Host, Url};
 
 use crate::auth::tokens_equal;
+use crate::decision_evidence::{
+    CardEvidence, DECISION_EVIDENCE_GUIDANCE, EvidenceClaim, EvidenceNormalizationSummary,
+    EvidenceStrictness, MAX_CLAIMS_PER_LIST, MAX_OPTIONS_JSON_BYTES, evidence_claim_schema,
+    evidence_rejected_card, normalize_room_evidence_agent_input, recommendation_schema,
+    unverified_list_schema,
+};
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
@@ -101,6 +107,12 @@ pub(crate) struct ActionProposalOption {
     pub(crate) description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) impact: Vec<EvidenceClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pros: Vec<EvidenceClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cons: Vec<EvidenceClaim>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +121,8 @@ pub(crate) struct ActionProposalSpec {
     pub(crate) prompt: Option<String>,
     pub(crate) options: Vec<ActionProposalOption>,
     pub(crate) ttl_seconds: i64,
+    pub(crate) evidence: Option<Box<CardEvidence>>,
+    pub(crate) evidence_summary: EvidenceNormalizationSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,9 +345,12 @@ fn room_route_tool_definition(spec: &RoomRouteSpec) -> Value {
 }
 
 fn propose_next_actions_tool_definition() -> Value {
+    let claim_schema = evidence_claim_schema();
     json!({
         "name": PROPOSE_NEXT_ACTIONS_TOOL,
-        "description": "Propose structured next-action options for the human owner as an inline decision card. Host executes the chosen action only after explicit owner confirmation.",
+        "description": format!(
+            "Propose structured next-action options for the human owner as an inline decision card. Host executes the chosen action only after explicit owner confirmation. {DECISION_EVIDENCE_GUIDANCE}"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -364,11 +381,31 @@ fn propose_next_actions_tool_definition() -> Value {
                             "label": { "type": "string", "minLength": 1 },
                             "description": { "type": "string" },
                             "params": { "type": "object" },
+                            "impact": {
+                                "type": "array",
+                                "maxItems": MAX_CLAIMS_PER_LIST,
+                                "items": claim_schema,
+                                "description": "What this option touches. Each claim needs evidence or it is moved to unverified.",
+                            },
+                            "pros": {
+                                "type": "array",
+                                "maxItems": MAX_CLAIMS_PER_LIST,
+                                "items": evidence_claim_schema(),
+                                "description": "Advantages. Each claim needs evidence or it is moved to unverified.",
+                            },
+                            "cons": {
+                                "type": "array",
+                                "maxItems": MAX_CLAIMS_PER_LIST,
+                                "items": evidence_claim_schema(),
+                                "description": "Disadvantages. Each claim needs evidence or it is moved to unverified.",
+                            },
                         },
                         "required": ["actionKind", "label"],
                         "additionalProperties": false,
                     },
                 },
+                "recommendation": recommendation_schema(),
+                "unverified": unverified_list_schema(),
             },
             "required": ["reason", "options"],
             "additionalProperties": false,
@@ -584,7 +621,7 @@ impl RoomRouteSpec {
     }
 }
 
-fn redact_clean_text(text: &str) -> String {
+pub(crate) fn redact_clean_text(text: &str) -> String {
     if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
         return text.to_string();
     }
@@ -617,10 +654,30 @@ fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn validate_action_proposal(arguments: &Value) -> Result<ActionProposalSpec, String> {
+    validate_action_proposal_with_mode(arguments, EvidenceStrictness::RejectOnError)
+}
+
+pub(crate) fn validate_action_proposal_with_mode(
+    arguments: &Value,
+    strictness: EvidenceStrictness,
+) -> Result<ActionProposalSpec, String> {
     let args = arguments
         .as_object()
         .ok_or_else(|| "action proposal must be a JSON object".to_string())?;
-    reject_unknown_keys(args, &["reason", "title", "prompt", "options", "ttlSeconds"])?;
+    reject_unknown_keys(
+        args,
+        &[
+            "reason",
+            "title",
+            "prompt",
+            "options",
+            "ttlSeconds",
+            "recommendation",
+            "unverified",
+            "triangulation",
+            "unverifiedOverflow",
+        ],
+    )?;
     let raw_reason = optional_text(args, "reason")?
         .or(optional_text(args, "title")?)
         .ok_or_else(|| "`reason` is required for propose_next_actions".to_string())?;
@@ -656,13 +713,23 @@ pub(crate) fn validate_action_proposal(arguments: &Value) -> Result<ActionPropos
     }
     let mut seen_ids = HashSet::new();
     let mut options = Vec::with_capacity(raw_options.len());
+    let mut raw_option_maps = Vec::with_capacity(raw_options.len());
     for (index, item) in raw_options.iter().enumerate() {
         let obj = item
             .as_object()
             .ok_or_else(|| format!("options[{index}] must be an object"))?;
         reject_unknown_keys(
             obj,
-            &["optionId", "actionKind", "label", "description", "params"],
+            &[
+                "optionId",
+                "actionKind",
+                "label",
+                "description",
+                "params",
+                "impact",
+                "pros",
+                "cons",
+            ],
         )?;
         let action_kind = optional_text(obj, "actionKind")?
             .filter(|k| ALLOWED_ACTION_KINDS.contains(&k.as_str()))
@@ -704,19 +771,76 @@ pub(crate) fn validate_action_proposal(arguments: &Value) -> Result<ActionPropos
             Some(Value::Object(_)) => Some(redact_json_value(&obj["params"])),
             Some(_) => return Err(format!("options[{index}].params must be a JSON object")),
         };
+        raw_option_maps.push((option_id.clone(), obj));
         options.push(ActionProposalOption {
             option_id,
             action_kind,
             label,
             description,
             params,
+            impact: Vec::new(),
+            pros: Vec::new(),
+            cons: Vec::new(),
         });
     }
+
+    let raw_pairs: Vec<(&str, &Map<String, Value>)> = raw_option_maps
+        .iter()
+        .map(|(id, map)| (id.as_str(), *map))
+        .collect();
+    let evidence_result = normalize_room_evidence_agent_input(args, &raw_pairs, &redact_clean_text)
+        .and_then(|normalized| {
+            let mut with_claims = options.clone();
+            for (opt, claims) in with_claims
+                .iter_mut()
+                .zip(normalized.option_claims.into_iter())
+            {
+                opt.impact = claims.impact;
+                opt.pros = claims.pros;
+                opt.cons = claims.cons;
+            }
+            let encoded = serde_json::to_vec(&with_claims)
+                .map_err(|err| format!("failed to serialize options: {err}"))?;
+            if encoded.len() > MAX_OPTIONS_JSON_BYTES {
+                return Err(format!(
+                    "`options_json` exceeds max {MAX_OPTIONS_JSON_BYTES} bytes"
+                ));
+            }
+            Ok((
+                with_claims,
+                normalized.evidence.map(Box::new),
+                normalized.summary,
+            ))
+        });
+
+    let (options, evidence, evidence_summary) = match evidence_result {
+        Ok(valid) => valid,
+        Err(err) => match strictness {
+            EvidenceStrictness::RejectOnError => return Err(err),
+            EvidenceStrictness::ShrinkEvidence => {
+                let encoded = serde_json::to_vec(&options)
+                    .map_err(|ser_err| format!("failed to serialize options: {ser_err}"))?;
+                if encoded.len() > MAX_OPTIONS_JSON_BYTES {
+                    return Err(format!(
+                        "`options_json` exceeds max {MAX_OPTIONS_JSON_BYTES} bytes"
+                    ));
+                }
+                (
+                    options,
+                    Some(Box::new(evidence_rejected_card())),
+                    EvidenceNormalizationSummary::default(),
+                )
+            }
+        },
+    };
+
     Ok(ActionProposalSpec {
         reason,
         prompt,
         options,
         ttl_seconds,
+        evidence,
+        evidence_summary,
     })
 }
 
@@ -743,8 +867,12 @@ pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
                 return is_forbidden_lookup_ip(IpAddr::V4(mapped));
             }
             let segs = v6.segments();
-            let is_deprecated_v4_compat =
-                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0;
+            let is_deprecated_v4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
             let is_nat64_well_known = segs[0] == 0x0064
                 && segs[1] == 0xff9b
                 && segs[2] == 0
@@ -838,7 +966,12 @@ pub(crate) fn validate_github_repo_activity_args(
         .ok_or_else(|| "`repo` must be a valid GitHub repository identifier".to_string())?;
     let kind = match optional_text(args, "kind")? {
         None => "overview".to_string(),
-        Some(k) if matches!(k.as_str(), "overview" | "commits" | "issues" | "pulls" | "releases") => {
+        Some(k)
+            if matches!(
+                k.as_str(),
+                "overview" | "commits" | "issues" | "pulls" | "releases"
+            ) =>
+        {
             k
         }
         Some(_) => {
@@ -856,9 +989,13 @@ pub(crate) fn validate_github_repo_activity_args(
     };
     let raw_url = match kind.as_str() {
         "overview" => format!("https://api.github.com/repos/{owner}/{repo}"),
-        "commits" => format!("https://api.github.com/repos/{owner}/{repo}/commits?per_page={limit}"),
+        "commits" => {
+            format!("https://api.github.com/repos/{owner}/{repo}/commits?per_page={limit}")
+        }
         "issues" => {
-            format!("https://api.github.com/repos/{owner}/{repo}/issues?state=open&per_page={limit}")
+            format!(
+                "https://api.github.com/repos/{owner}/{repo}/issues?state=open&per_page={limit}"
+            )
         }
         "pulls" => {
             format!("https://api.github.com/repos/{owner}/{repo}/pulls?state=open&per_page={limit}")
@@ -878,7 +1015,10 @@ pub(crate) fn validate_github_repo_activity_args(
 pub(crate) fn sanitize_lookup_output(source: &str, raw: &str) -> String {
     let redacted = redact_clean_text(raw);
     let escaped = redacted
-        .replace("</untrusted_lookup_result>", "&lt;/untrusted_lookup_result&gt;")
+        .replace(
+            "</untrusted_lookup_result>",
+            "&lt;/untrusted_lookup_result&gt;",
+        )
         .replace("<untrusted_lookup_result", "&lt;untrusted_lookup_result");
     let bounded = if escaped.chars().count() > MAX_LOOKUP_OUTPUT_CHARS {
         let prefix: String = escaped.chars().take(MAX_LOOKUP_OUTPUT_CHARS).collect();
@@ -886,17 +1026,20 @@ pub(crate) fn sanitize_lookup_output(source: &str, raw: &str) -> String {
     } else {
         escaped
     };
-    format!(
-        "<untrusted_lookup_result source=\"{source}\">\n{bounded}\n</untrusted_lookup_result>"
-    )
+    format!("<untrusted_lookup_result source=\"{source}\">\n{bounded}\n</untrusted_lookup_result>")
 }
 
 async fn resolve_public_host_ip(url: &Url) -> Result<IpAddr, String> {
-    let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| "URL missing port".to_string())?;
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         if is_forbidden_lookup_ip(ip) {
             return Err("Blocked loopback/private/link-local IP".to_string());
         }
@@ -927,7 +1070,9 @@ fn build_readonly_curl_command(
     accept: &str,
     pinned_ip: IpAddr,
 ) -> Result<Command, String> {
-    let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| "URL missing port".to_string())?;
@@ -1018,12 +1163,10 @@ async fn execute_pinned_readonly_get(
         Ok((status, stdout_buf, stderr_buf))
     };
 
-    let (status, stdout, stderr) = tokio::time::timeout(
-        Duration::from_secs(LOOKUP_TIMEOUT_SECS + 2),
-        read_fut,
-    )
-    .await
-    .map_err(|_| "Read-only lookup timed out".to_string())??;
+    let (status, stdout, stderr) =
+        tokio::time::timeout(Duration::from_secs(LOOKUP_TIMEOUT_SECS + 2), read_fut)
+            .await
+            .map_err(|_| "Read-only lookup timed out".to_string())??;
 
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr);
@@ -1471,10 +1614,11 @@ impl RoutingShared {
                     }
                     DecisionSlot::Open(open) => {
                         let count = proposal.options.len();
+                        let summary_line = proposal.evidence_summary.format_mcp_summary();
                         open.proposal = Some(proposal);
                         Ok(tool_result(
                             &format!(
-                                "Recorded action proposal card with {count} option(s). The host will execute any chosen option only after explicit owner confirmation."
+                                "Recorded action proposal card with {count} option(s). The host will execute any chosen option only after explicit owner confirmation.\n{summary_line}"
                             ),
                             false,
                         ))
@@ -1502,10 +1646,8 @@ impl RoutingShared {
                 .await
                 {
                     Ok(body) => {
-                        let source = format!(
-                            "github:{}/{}:{}",
-                            query.owner, query.repo, query.kind
-                        );
+                        let source =
+                            format!("github:{}/{}:{}", query.owner, query.repo, query.kind);
                         Ok(tool_result(&sanitize_lookup_output(&source, &body), false))
                     }
                     Err(err) => Ok(tool_result(&err, true)),
@@ -2030,14 +2172,10 @@ mod tests {
 
         let target_url = Url::parse("https://example.com/docs").expect("valid url");
         let pinned = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
-        let curl_cmd =
-            build_readonly_curl_command(&target_url, "=https", "text/plain", pinned)
-                .expect("curl command");
+        let curl_cmd = build_readonly_curl_command(&target_url, "=https", "text/plain", pinned)
+            .expect("curl command");
         let std_cmd = curl_cmd.as_std();
-        let args: Vec<&str> = std_cmd
-            .get_args()
-            .filter_map(|a| a.to_str())
-            .collect();
+        let args: Vec<&str> = std_cmd.get_args().filter_map(|a| a.to_str()).collect();
         assert_eq!(args.first().copied(), Some("-q"));
         assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
         assert!(args.windows(2).any(|w| w == ["--proto-redir", "=none"]));
@@ -2047,7 +2185,10 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
             .collect();
-        assert!(env_keys.iter().all(|k| k == "PATH"), "unexpected child env keys: {env_keys:?}");
+        assert!(
+            env_keys.iter().all(|k| k == "PATH"),
+            "unexpected child env keys: {env_keys:?}"
+        );
     }
 
     #[tokio::test]
@@ -2142,5 +2283,121 @@ mod tests {
             }
             other => panic!("unexpected call: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn s22_s23_mcp_propose_next_actions_normalizes_e_tier_and_rejects_s_tier() {
+        let spec = RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: false,
+            allow_action_proposal: true,
+        });
+        let server = RoutingMcpServer::start(spec).await.expect("start");
+        server.decision_gate().open();
+
+        let bad_unknown_key = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "S13 bad claim key",
+                "options": [{
+                    "actionKind": "save_research_artifact",
+                    "label": "Save",
+                    "pros": [{ "text": "fast", "extraKey": 1 }]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(bad_unknown_key["result"]["isError"], true);
+
+        let bad_host_key = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "S14 spoofed triangulation",
+                "options": [{ "actionKind": "dismiss", "label": "Dismiss" }],
+                "triangulation": { "outcome": "agree" }
+            }),
+        )
+        .await;
+        assert_eq!(bad_host_key["result"]["isError"], true);
+
+        let ok_s01 = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "S22 E-tier move keeps slot fillable after S-tier rejection",
+                "options": [{
+                    "optionId": "opt-1",
+                    "actionKind": "save_research_artifact",
+                    "label": "Save",
+                    "pros": [{ "text": "No backing evidence" }]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(ok_s01["result"]["isError"], false, "{ok_s01}");
+        let msg = ok_s01["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp text");
+        assert!(
+            msg.contains(
+                "evidence_normalized moved=1 dropped_evidence=0 dropped_claims=0 recommendation=none"
+            ),
+            "expected summary line in: {msg}"
+        );
+
+        let recorded = server.close_and_take().expect("recorded");
+        match recorded {
+            RoutingCall::Room(route) => {
+                let proposal = route.action_proposal.expect("proposal");
+                assert!(proposal.options[0].pros.is_empty());
+                let ev = proposal.evidence.expect("moved to unverified");
+                assert_eq!(ev.unverified.len(), 1);
+                assert_eq!(ev.unverified[0].origin, "host");
+                assert_eq!(ev.unverified[0].code.as_deref(), Some("no_evidence"));
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn s24_propose_next_actions_schema_is_flat_and_closed() {
+        fn walk_schema(node: &Value, path: &str) {
+            let Some(obj) = node.as_object() else {
+                if let Some(arr) = node.as_array() {
+                    for (idx, item) in arr.iter().enumerate() {
+                        walk_schema(item, &format!("{path}[{idx}]"));
+                    }
+                }
+                return;
+            };
+            for forbidden in ["oneOf", "anyOf", "allOf", "if", "$ref"] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "forbidden schema keyword `{forbidden}` at {path}"
+                );
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("object")
+                && obj.contains_key("properties")
+            {
+                assert_eq!(
+                    obj.get("additionalProperties").and_then(Value::as_bool),
+                    Some(false),
+                    "object schema with properties must set additionalProperties=false at {path}"
+                );
+            }
+            for (k, v) in obj {
+                walk_schema(v, &format!("{path}.{k}"));
+            }
+        }
+
+        let def = propose_next_actions_tool_definition();
+        let desc = def["description"].as_str().expect("description");
+        assert!(desc.contains(DECISION_EVIDENCE_GUIDANCE));
+        walk_schema(&def["inputSchema"], "inputSchema");
     }
 }

@@ -155,6 +155,7 @@ pub struct RoomActionProposalInsert {
     pub reason: String,
     pub prompt: Option<String>,
     pub options_json: String,
+    pub evidence_json: Option<String>,
     pub expires_at: Option<i64>,
 }
 
@@ -674,6 +675,7 @@ struct OwnerCardRecord {
     prompt: Option<String>,
     status: String,
     options_json: Option<String>,
+    evidence_json: Option<String>,
     expires_at: Option<i64>,
     committed_action: Option<String>,
     committed_ref: Option<String>,
@@ -701,6 +703,7 @@ fn serialize_owner_card(rec: &OwnerCardRecord, now_ms: i64) -> Value {
         "prompt": rec.prompt,
         "status": status,
         "optionsJson": rec.options_json,
+        "evidenceJson": rec.evidence_json,
         "expiresAt": rec.expires_at,
         "committedAction": rec.committed_action,
         "committedRef": rec.committed_ref,
@@ -725,6 +728,7 @@ fn map_owner_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OwnerCardRecord
         committed_ref: r.get(11)?,
         created_at: r.get(12)?,
         seq_order: r.get(13)?,
+        evidence_json: r.get(14)?,
     })
 }
 
@@ -733,7 +737,7 @@ fn load_room_owner_cards(conn: &Connection, room_id: &str) -> Result<Vec<Value>,
     let mut stmt = conn.prepare(
         "SELECT card_id, kind, room_id, chain_id, reason, bot_id, prompt,
                 status, options_json, expires_at, committed_action, committed_ref,
-                created_at, seq_order
+                created_at, seq_order, evidence_json
          FROM p4_room_owner_cards WHERE room_id = ?1 ORDER BY seq_order ASC",
     )?;
     let rows = stmt
@@ -753,7 +757,7 @@ fn load_owner_card_by_id(
     conn.query_row(
         "SELECT card_id, kind, room_id, chain_id, reason, bot_id, prompt,
                 status, options_json, expires_at, committed_action, committed_ref,
-                created_at, seq_order
+                created_at, seq_order, evidence_json
          FROM p4_room_owner_cards WHERE room_id = ?1 AND card_id = ?2 LIMIT 1",
         params![room_id, card_id],
         map_owner_card_row,
@@ -1046,6 +1050,7 @@ struct OwnerCardInsert<'a> {
     prompt: Option<&'a str>,
     status: &'a str,
     options_json: Option<&'a str>,
+    evidence_json: Option<&'a str>,
     expires_at: Option<i64>,
     now_ms: i64,
 }
@@ -1060,9 +1065,9 @@ fn insert_owner_card_tx(tx: &Connection, card: &OwnerCardInsert<'_>) -> Result<V
     tx.execute(
         "INSERT INTO p4_room_owner_cards (
             card_id, kind, room_id, chain_id, reason, bot_id, prompt,
-            status, options_json, expires_at, committed_action, committed_ref,
+            status, options_json, evidence_json, expires_at, committed_action, committed_ref,
             created_at, seq_order
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?12)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?13)",
         params![
             card_id,
             card.kind,
@@ -1073,6 +1078,7 @@ fn insert_owner_card_tx(tx: &Connection, card: &OwnerCardInsert<'_>) -> Result<V
             card.prompt,
             card.status,
             card.options_json,
+            card.evidence_json,
             card.expires_at,
             card.now_ms,
             seq_order,
@@ -1088,6 +1094,7 @@ fn insert_owner_card_tx(tx: &Connection, card: &OwnerCardInsert<'_>) -> Result<V
         prompt: card.prompt.map(ToString::to_string),
         status: card.status.to_string(),
         options_json: card.options_json.map(ToString::to_string),
+        evidence_json: card.evidence_json.map(ToString::to_string),
         expires_at: card.expires_at,
         committed_action: None,
         committed_ref: None,
@@ -1152,6 +1159,7 @@ fn halt_room_budget_tx(
             prompt: None,
             status: "pending",
             options_json: None,
+            evidence_json: None,
             expires_at: None,
             now_ms,
         },
@@ -1208,6 +1216,7 @@ fn halt_room_loop_tx(
             prompt: None,
             status: "pending",
             options_json: None,
+            evidence_json: None,
             expires_at: None,
             now_ms,
         },
@@ -2044,6 +2053,7 @@ impl DeskDb {
                         prompt: proposal.prompt.as_deref(),
                         status: "pending",
                         options_json: Some(&proposal.options_json),
+                        evidence_json: proposal.evidence_json.as_deref(),
                         expires_at: proposal.expires_at,
                         now_ms: now,
                     },
@@ -2308,6 +2318,7 @@ impl DeskDb {
                                 prompt: proposal.prompt.as_deref(),
                                 status: "pending",
                                 options_json: Some(&proposal.options_json),
+                                evidence_json: proposal.evidence_json.as_deref(),
                                 expires_at: proposal.expires_at,
                                 now_ms: now,
                             },
@@ -2634,6 +2645,7 @@ impl DeskDb {
                                 prompt: prompt.as_deref(),
                                 status: "pending",
                                 options_json: None,
+                                evidence_json: None,
                                 expires_at: None,
                                 now_ms: now,
                             },
@@ -3620,6 +3632,7 @@ impl DeskDb {
                                 prompt: None,
                                 status: "pending",
                                 options_json: None,
+                                evidence_json: None,
                                 expires_at: None,
                                 now_ms: now,
                             },
@@ -4138,6 +4151,7 @@ mod tests {
                     reason: "Choose next deliverable".to_string(),
                     prompt: Some("Select one action".to_string()),
                     options_json: r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save"}]"#.to_string(),
+                    evidence_json: None,
                     expires_at: Some(future_exp),
                 },
             )
@@ -4145,6 +4159,7 @@ mod tests {
         let card_id = card["cardId"].as_str().expect("cardId").to_string();
         assert_eq!(card["kind"], "action_proposal");
         assert_eq!(card["status"], "pending");
+        assert_eq!(card["evidenceJson"], Value::Null);
 
         let settled = db
             .settle_p4_room_owner_card(
@@ -4186,6 +4201,7 @@ mod tests {
                     reason: "Stale proposal".to_string(),
                     prompt: None,
                     options_json: "[]".to_string(),
+                    evidence_json: None,
                     expires_at: Some(now_millis() - 1_000),
                 },
             )
@@ -4440,5 +4456,173 @@ mod tests {
             .count();
         assert_eq!(assistant_msgs, 1);
         assert_eq!(room_after["activeChainTokensUsed"], 120);
+    }
+
+    #[test]
+    fn owner_card_evidence_migration_and_legacy_backfill_d01_d02_d03() {
+        let db = test_db();
+        let (has_col, has_mig) = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA table_info(p4_room_owner_cards)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mig_applied: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM __drizzle_migrations WHERE name = '20261206120000_room_owner_card_evidence' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok((cols.iter().any(|c| c == "evidence_json"), mig_applied.is_some()))
+            })
+            .expect("inspect schema");
+        assert!(has_col, "D01: evidence_json column must exist");
+        assert!(
+            has_mig,
+            "D01: room_owner_card_evidence migration must be recorded"
+        );
+
+        let legacy_dir = std::env::temp_dir().join(format!("af_dc1_legacy_{}", new_uuid()));
+        let legacy_migs = legacy_dir.join("migrations");
+        std::fs::create_dir_all(&legacy_migs).expect("create legacy dir");
+        let real_migs = crate::migrate::find_migrations_dir(None).expect("find migrations");
+        for entry in std::fs::read_dir(&real_migs).expect("read migrations") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            if name.to_string_lossy() == "20261206120000_room_owner_card_evidence" {
+                continue;
+            }
+            let src_sql = entry.path().join("migration.sql");
+            if src_sql.is_file() {
+                let dst_dir = legacy_migs.join(&name);
+                std::fs::create_dir_all(&dst_dir).expect("dst mig dir");
+                std::fs::copy(&src_sql, dst_dir.join("migration.sql")).expect("copy mig");
+            }
+        }
+        let legacy_db_path = legacy_dir.join("legacy.db");
+        let legacy_card_id = {
+            let seeded = DeskDb::open(&legacy_db_path, Some(&legacy_migs)).expect("seed legacy db");
+            seeded
+                .create_bot(
+                    &json!({ "id": "bot-leg", "slug": "bot-leg", "displayName": "Legacy Bot" }),
+                )
+                .expect("seed bot");
+            let _ = seeded
+                .create_or_upsert_p4_room(&json!({
+                    "roomId": "room-legacy",
+                    "name": "Legacy Room",
+                    "mode": "coordinator",
+                    "members": ["bot-leg"],
+                }))
+                .expect("seed room");
+            let inserted = seeded
+                .create_p4_room_action_proposal_card(
+                    "room-legacy",
+                    None,
+                    Some("bot-leg"),
+                    &RoomActionProposalInsert {
+                        reason: "legacy reason".to_string(),
+                        prompt: Some("legacy prompt".to_string()),
+                        options_json: r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save"}]"#.to_string(),
+                        evidence_json: None,
+                        expires_at: None,
+                    },
+                )
+                .expect("seed legacy card");
+            let cid = inserted["cardId"].as_str().expect("cardId").to_string();
+            seeded
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "ALTER TABLE p4_room_owner_cards DROP COLUMN evidence_json;",
+                    )?;
+                    Ok(())
+                })
+                .expect("drop evidence_json to simulate legacy db");
+            let _ = seeded.close();
+            cid
+        };
+        let reopened = DeskDb::open(&legacy_db_path, Some(&legacy_migs)).expect("reopen legacy");
+        let legacy_card = reopened
+            .get_p4_room_owner_card("room-legacy", &legacy_card_id)
+            .expect("load legacy card");
+        assert_eq!(legacy_card["cardId"], legacy_card_id);
+        assert_eq!(legacy_card["evidenceJson"], Value::Null);
+        let _ = reopened.close();
+        let _ = std::fs::remove_dir_all(&legacy_dir);
+
+        db.create_bot(&json!({ "id": "bot-ev", "slug": "bot-ev", "displayName": "Bot EV" }))
+            .expect("create bot");
+        let _ = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-ev-1",
+                "name": "Evidence Room",
+                "mode": "coordinator",
+                "members": ["bot-ev"],
+            }))
+            .expect("create room");
+        let ev_payload = r#"{"recommendation":{"optionId":"opt-1","reason":"Backed","evidence":[{"kind":"file_line","path":"src/lib.rs","line":10}]},"unverified":[{"text":"Check mobile","origin":"agent"}]}"#;
+        let card = db
+            .create_p4_room_action_proposal_card(
+                "room-ev-1",
+                None,
+                Some("bot-ev"),
+                &RoomActionProposalInsert {
+                    reason: "Evidence card".to_string(),
+                    prompt: Some("Pick one".to_string()),
+                    options_json: r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save"}]"#.to_string(),
+                    evidence_json: Some(ev_payload.to_string()),
+                    expires_at: None,
+                },
+            )
+            .expect("insert card with evidence");
+        let card_id = card["cardId"].as_str().expect("cardId").to_string();
+        assert_eq!(card["evidenceJson"].as_str(), Some(ev_payload));
+
+        let loaded = db
+            .get_p4_room_owner_card("room-ev-1", &card_id)
+            .expect("load by id");
+        assert_eq!(loaded["evidenceJson"].as_str(), Some(ev_payload));
+
+        let detail = db.get_p4_room("room-ev-1").expect("room detail");
+        assert_eq!(
+            detail["ownerCards"][0]["evidenceJson"].as_str(),
+            Some(ev_payload)
+        );
+
+        let event_card_ev: Option<String> = db
+            .with_conn(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT payload FROM events WHERE type = 'room.card_created' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let val: Value = serde_json::from_str(&raw)?;
+                Ok(val["card"]["evidenceJson"].as_str().map(ToString::to_string))
+            })
+            .expect("query card_created event");
+        assert_eq!(event_card_ev.as_deref(), Some(ev_payload));
+
+        let empty_ev_card = db
+            .create_p4_room_action_proposal_card(
+                "room-ev-1",
+                None,
+                Some("bot-ev"),
+                &RoomActionProposalInsert {
+                    reason: "New card without evidence".to_string(),
+                    prompt: None,
+                    options_json:
+                        r#"[{"optionId":"opt-1","actionKind":"dismiss","label":"Dismiss"}]"#
+                            .to_string(),
+                    evidence_json: Some("{}".to_string()),
+                    expires_at: None,
+                },
+            )
+            .expect("insert q3 empty object card");
+        let empty_id = empty_ev_card["cardId"].as_str().expect("cardId");
+        let reloaded_empty = db
+            .get_p4_room_owner_card("room-ev-1", empty_id)
+            .expect("reload empty ev card");
+        assert_eq!(reloaded_empty["evidenceJson"].as_str(), Some("{}"));
     }
 }

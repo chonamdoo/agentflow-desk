@@ -13,6 +13,7 @@ pub mod capability;
 pub mod chat_attachments;
 pub mod computer_use;
 pub mod config;
+pub mod decision_evidence;
 pub mod disk_guard;
 pub mod event_hub;
 pub mod factory;
