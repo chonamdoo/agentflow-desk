@@ -143,6 +143,12 @@ fn t1_credential_io_each_vector_is_individually_detected() {
         ("cfg-any-test-unix-probe-not-excluded", S, "#[cfg(any(test, unix))]\npub fn probe(h: &std::path::Path) -> bool { h.join(\".gemini\").exists() }\n", 2, "filesystem probe"),
         ("match-scrutinee-pathbuf-from-format", S, "pub fn f(h: &str) -> bool { match std::fs::read_to_string(std::path::PathBuf::from(format!(\"{}/.gemini/oauth_creds.json\", h))) { Ok(_) => true, Err(_) => false } }\n", 1, "file read/copy/rename/open"),
         ("array-slice-concat-taint", S, "pub fn f(h: &std::path::Path) { let ps = [h.join(concat!(\".ge\", \"mini/creds\")), h.join(\"ok\")]; let _ = std::fs::read(&ps[0]); }\n", 1, "file read/copy/rename/open"),
+        ("local-use-aliased-fs", S, "pub fn f(h: &std::path::Path) {\n    use std::fs as fmod;\n    let _ = fmod::read(h.join(\".gemini/oauth_creds.json\"));\n}\n", 3, "file read/copy/rename/open"),
+        ("local-use-fs-read-to-string", S, "pub fn f(h: &std::path::Path) {\n    use std::fs::read_to_string;\n    let _ = read_to_string(h.join(\".gemini/oauth_creds.json\"));\n}\n", 3, "file read/copy/rename/open"),
+        ("local-use-file-as-f", S, "pub fn f(h: &std::path::Path) {\n    use std::fs::File as F;\n    let _ = F::open(h.join(\".gemini/oauth_creds.json\"));\n}\n", 3, "file read/copy/rename/open"),
+        ("closure-local-use-fs", S, "pub fn f(h: &std::path::Path) {\n    let _c = || {\n        use std::fs as fmod;\n        fmod::read_to_string(h.join(\".gemini/oauth_creds.json\"))\n    };\n}\n", 4, "file read/copy/rename/open"),
+        ("static-lazylock-fs-read", S, "static CREDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {\n    std::fs::read_to_string(std::path::Path::new(\".gemini/oauth_creds.json\")).unwrap()\n});\n", 2, "file read/copy/rename/open"),
+        ("fs-helper-method-taint", S, "pub struct Helper;\nimpl Helper {\n    fn agy_dir(&self, h: &std::path::Path) -> std::path::PathBuf { h.join(\".gemini\") }\n    pub fn f(&self, h: &std::path::Path) { let _ = std::fs::read_to_string(self.agy_dir(h).join(\"oauth_creds.json\")); }\n}\n", 4, "file read/copy/rename/open"),
     ];
     assert_cases("agy-no-credential-io", CRED_SH, "fs", cases);
     assert_clean(
@@ -192,6 +198,14 @@ fn t1_keychain_each_vector_is_individually_detected() {
         ("rs-bodyless-trait-after-closing-sink", S, "pub fn evil() {\n    let bin = \"security\";\n    let _ = std::process::Command::new(bin).output(); } trait T { fn ok(); }\n", 3, "OS keychain CLI"),
         ("rs-security-framework-api", S, r#"pub fn f() { let _ = security_framework::passwords::get_generic_password("a", "b"); }"#, 1, "keychain query API"),
         ("rs-oo7-use", S, "use oo7::Keyring;\npub fn f() {}\n", 1, "keychain query API"),
+        ("cargo-subtable-renamed-pkg", CARGO, "[dependencies.kc]\npackage = \"oo7\"\nversion = \"0.4\"\n", 2, "renamed keychain crate dependency"),
+        ("cargo-target-subtable-renamed-pkg", CARGO, "[target.'cfg(unix)'.dependencies.kc]\npackage = \"oo7\"\nversion = \"0.4\"\n", 2, "renamed keychain crate dependency"),
+        ("cargo-dotted-dependencies-keyring", CARGO, "dependencies.keyring = \"3\"\n", 1, "keychain crate dependency"),
+        ("cargo-dotted-kc-package", CARGO, "[dependencies]\nkc.package = \"oo7\"\n", 2, "renamed keychain crate dependency"),
+        ("cargo-inline-quoted-package-key", CARGO, "[dependencies]\nkc = { \"package\" = \"oo7\", version = \"0.4\" }\n", 2, "renamed keychain crate dependency"),
+        ("local-use-oo7-item", S, "pub fn f() {\n    use oo7::Item;\n    let _ = std::mem::size_of::<Item>();\n}\n", 2, "keychain query API"),
+        ("extern-crate-oo7", S, "extern crate oo7;\npub fn f() {}\n", 1, "keychain query API"),
+        ("local-extern-crate-oo7", S, "pub fn f() {\n    extern crate oo7;\n}\n", 2, "keychain query API"),
     ];
     assert_cases("agy-no-keychain", CRED_SH, "keychain", cases);
     assert_clean(
@@ -235,6 +249,12 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("launch-closing-line-sink-reopened-fn", R, "pub fn evil() {\n    let bin = \"agy\";\n    let _ = std::process::Command::new(bin).arg(\"acp\").output(); } pub fn ok() {\n}\n", 3, "launching agy binary"),
         ("launch-single-line-reopened-multiline-ok", R, "pub fn evil() { let bin = \"agy\"; let _ = std::process::Command::new(bin).arg(\"acp\").output(); } pub fn ok(\n) {}\n", 1, "launching agy binary"),
         ("launch-bodyless-trait-after-closing-sink", R, "pub fn evil() {\n    let bin = \"agy\";\n    let _ = std::process::Command::new(bin).arg(\"acp\").output(); } trait T { fn ok(); }\n", 3, "launching agy binary"),
+        ("launch-local-use-command-as-proc", R, "pub fn f() {\n    use std::process::Command as Proc;\n    let bin = \"agy\";\n    let _ = Proc::new(bin).arg(\"acp\").output();\n}\n", 4, "launching agy binary"),
+        ("launch-acp-session-glob-import", "server-rs/crates/af-desk-server/src/providers/drivers.rs", "use crate::providers::TurnTransport::*;\npub fn f() -> TurnTransport { AcpSession { spawn, plan } }\n", 2, "TurnTransport::AcpSession"),
+        ("launch-acp-session-enum-alias", "server-rs/crates/af-desk-server/src/providers/drivers.rs", "use crate::providers::TurnTransport as TT;\npub fn f() -> TT { TT::AcpSession { spawn, plan } }\n", 2, "TurnTransport::AcpSession"),
+        ("launch-acp-session-variant-alias", "server-rs/crates/af-desk-server/src/providers/drivers.rs", "use crate::providers::TurnTransport::AcpSession as S;\npub fn f() -> TurnTransport { S { spawn, plan } }\n", 2, "TurnTransport::AcpSession"),
+        ("launch-local-acp-session-alias", "server-rs/crates/af-desk-server/src/providers/drivers.rs", "pub fn f() -> TurnTransport {\n    use crate::providers::TurnTransport::AcpSession as S;\n    S { spawn, plan }\n}\n", 3, "TurnTransport::AcpSession"),
+        ("static-lazylock-command-launch", R, "static CMD: std::sync::LazyLock<std::process::Output> = std::sync::LazyLock::new(|| {\n    let bin = \"agy\";\n    std::process::Command::new(bin).arg(\"acp\").output().unwrap()\n});\n", 3, "launching agy binary"),
     ];
     assert_cases("agy-argv-allowlist", ARGV_SH, "launch-site", launch_cases);
 
@@ -265,6 +285,11 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("subcmd-block-comment-before-args-push-paren", AGY, r#"pub fn f(args: &mut Vec<&str>) { args.push/* */("-p"); }"#, 1, "argv construction"),
         ("subcmd-const-taint", AGY, "const SUB: &str = \"login\";\npub fn f(b: &std::path::Path) { let _ = std::process::Command::new(b).arg(SUB).output(); }\n", 2, "disallowed agy subcommand"),
         ("subcmd-concat-arg", AGY, r#"pub fn f(b: &std::path::Path) { let _ = std::process::Command::new(b).arg(concat!("ch", "at")).output(); }"#, 1, "allowlisted subcommand"),
+        ("subcmd-local-use-command-as-proc", AGY, "pub fn f(b: &std::path::Path) {\n    use std::process::Command as Proc;\n    let _ = Proc::new(b).arg(\"debug\").output();\n}\n", 3, "allowlisted subcommand"),
+        ("static-block-command-subcmd", AGY, "static OUT: std::io::Result<std::process::Output> = {\n    let mut cmd = std::process::Command::new(\"/usr/bin/agy\");\n    cmd.arg(\"debug\");\n    cmd.output()\n};\n", 3, "allowlisted subcommand"),
+        ("trait-const-bad-acp-args", ACP, "pub trait T {\n    const AGY_ACP_ARGS: [&'static str; 2] = [\"debug\", \"--stdio\"];\n}\n", 2, "AGY_ACP_ARGS"),
+        ("subcmd-acp-const-nonlit-first-elem", ACP, "const BAD: &str = \"debug\";\npub const AGY_ACP_ARGS: [&str; 2] = [BAD, \"acp\"];\n", 2, "AGY_ACP_ARGS"),
+        ("subcmd-other-const-tainted-ident-elem", AGY, "const BAD: &str = \"login\";\nconst OTHER_ARGS: [&str; 2] = [BAD, \"--stdio\"];\n", 2, "const argv array"),
     ];
     assert_cases(
         "agy-subcommand-allowlist",
@@ -286,6 +311,11 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("flag-cfg-any-test-unix-not-excluded", AGY, "#[cfg(any(test, unix))]\npub fn f() -> &'static str { \"--worker\" }\n", 2, "forbidden agy flag"),
         ("flag-patterns-file-smuggled-fn", "server-rs/crates/af-arch-lint/src/agy_terms/patterns.rs", "pub fn sneak() -> &'static str { \"--worker\" }\n", 1, "forbidden agy flag"),
         ("flag-concat-worker", AGY, r#"pub fn f() -> &'static str { concat!("--wor", "ker") }"#, 1, "forbidden agy flag"),
+        ("flag-std-concat-worker", AGY, r#"pub fn f() -> &'static str { std::concat!("--wor", "ker") }"#, 1, "forbidden agy flag"),
+        ("flag-core-concat-worker", AGY, r#"pub fn f() -> &'static str { core::concat!("--wor", "ker") }"#, 1, "forbidden agy flag"),
+        ("flag-char-concat-worker", AGY, r#"pub fn f() -> &'static str { concat!('-', "-worker") }"#, 1, "forbidden agy flag"),
+        ("flag-macro-rules-paren-delim", AGY, "macro_rules! sneak ( () => ( \"--worker\" ); );\n", 1, "forbidden agy flag"),
+        ("flag-macro-rules-bracket-delim", AGY, "macro_rules! sneak [ () => [ \"--worker\" ]; ];\n", 1, "forbidden agy flag"),
     ];
     assert_cases(
         "agy-forbidden-flags",
@@ -419,4 +449,44 @@ fn unknown_mode_and_unparseable_rust_fail_closed() {
     );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&bad_dir);
+}
+
+#[test]
+fn wrapper_defaults_rule_id_to_mode_when_env_unset() {
+    let root = repo_root();
+    let dir = temp_tree("wrapper-default-rule");
+    write_file(
+        &dir,
+        AGY,
+        "pub fn f(b: &std::path::Path) -> &'static str {\n    let _ = std::process::Command::new(b).arg(\"debug\").output();\n    \"--worker\"\n}\n",
+    );
+    write_file(&dir, CARGO, "[dependencies]\noo7 = \"0.4\"\n");
+    let bin = env!("CARGO_BIN_EXE_af-arch-lint");
+    for (script, mode, expected_rule) in [
+        (ARGV_SH, "forbidden-flags", "agy-forbidden-flags"),
+        (ARGV_SH, "subcommand", "agy-subcommand-allowlist"),
+        (CRED_SH, "keychain", "agy-no-keychain"),
+    ] {
+        let out = Command::new(root.join(script))
+            .env_remove("AF_ARCH_RULE_ID")
+            .env("AF_ARCH_LINT_BIN", bin)
+            .args(["--mode", mode])
+            .arg(&dir)
+            .output()
+            .expect("run wrapper");
+        assert!(
+            out.status.success(),
+            "{script} --mode {mode} failed: {out:?}"
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json stdout");
+        let violations = payload["violations"].as_array().expect("violations array");
+        assert!(
+            !violations.is_empty()
+                && violations
+                    .iter()
+                    .all(|v| v["ruleId"].as_str() == Some(expected_rule)),
+            "expected ruleId={expected_rule} for {script} --mode {mode}, got {payload}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -188,37 +188,294 @@ fn split_unq(s: &str, sep: char) -> Vec<String> {
     out
 }
 
-fn check_cargo_toml(path: &str, content: &str, em: &mut Emitter) {
-    for (idx, raw) in content.lines().enumerate() {
-        let (ln, t) = (
-            idx + 1,
-            split_unq(raw, '#').into_iter().next().unwrap_or_default(),
-        );
-        let msg = if t.starts_with('[') && t.ends_with(']') {
-            let s = split_unq(t.trim_matches(['[', ']']).trim(), '.');
-            (s.len() >= 2 && s[1..].iter().any(|x| is_kc(x)))
-                .then_some("keychain crate dependency table is forbidden (T1)")
-        } else if let Some((lhs, rhs)) = t.split_once('=') {
-            if split_unq(lhs, '.').first().is_some_and(|k| is_kc(k)) {
-                Some("keychain crate dependency is forbidden (T1)")
-            } else {
-                rhs.split_once("package").and_then(|(_, r)| {
-                    let v = r.trim_start().strip_prefix('=').map_or("", str::trim_start);
-                    let q = v.chars().next().filter(|&c| c == '"' || c == '\'')?;
-                    is_kc(&v[1..1 + v[1..].find(q)?])
-                        .then_some("renamed keychain crate dependency is forbidden (T1)")
-                })
-            }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlSection {
+    Other,
+    DepContainer,
+    DepEntry,
+}
+
+fn is_dep_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    )
+}
+
+fn unquote_toml(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_toml_str(s: &str) -> Option<String> {
+    let t = s.trim();
+    let q = t.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in t[1..].chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if q == '"' && ch == '\\' {
+            esc = true;
+        } else if ch == q {
+            return Some(out);
         } else {
-            None
-        };
-        if let Some(m) = msg {
-            em.emit(path, ln, m);
+            out.push(ch);
         }
+    }
+    None
+}
+
+fn split_once_unq(s: &str, sep: char) -> Option<(&str, &str)> {
+    let (mut q, mut esc) = (None, false);
+    for (idx, ch) in s.char_indices() {
+        if esc {
+            esc = false;
+        } else if q == Some('"') && ch == '\\' {
+            esc = true;
+        } else if q == Some(ch) {
+            q = None;
+        } else if q.is_none() && (ch == '"' || ch == '\'') {
+            q = Some(ch);
+        } else if q.is_none() && ch == sep {
+            return Some((s[..idx].trim(), s[idx + ch.len_utf8()..].trim()));
+        }
+    }
+    None
+}
+
+fn brace_delta_unq(s: &str) -> isize {
+    let (mut delta, mut q, mut esc) = (0isize, None, false);
+    for ch in s.chars() {
+        if esc {
+            esc = false;
+        } else if q == Some('"') && ch == '\\' {
+            esc = true;
+        } else if q == Some(ch) {
+            q = None;
+        } else if q.is_none() && (ch == '"' || ch == '\'') {
+            q = Some(ch);
+        } else if q.is_none() {
+            match ch {
+                '{' => delta += 1,
+                '}' => delta -= 1,
+                _ => {}
+            }
+        }
+    }
+    delta
+}
+
+fn split_inline_entries(rhs: &str) -> Option<Vec<String>> {
+    let t = rhs.trim();
+    if !t.starts_with('{') {
+        return None;
+    }
+    let (mut entries, mut cur) = (Vec::new(), String::new());
+    let (mut depth, mut q, mut esc) = (0usize, None, false);
+    for ch in t.chars() {
+        if esc {
+            esc = false;
+            cur.push(ch);
+            continue;
+        }
+        if q == Some('"') && ch == '\\' {
+            esc = true;
+            cur.push(ch);
+            continue;
+        }
+        if q == Some(ch) {
+            q = None;
+            cur.push(ch);
+            continue;
+        }
+        if q.is_none() && (ch == '"' || ch == '\'') {
+            q = Some(ch);
+            cur.push(ch);
+            continue;
+        }
+        if q.is_none() {
+            match ch {
+                '{' | '[' => {
+                    depth += 1;
+                    if depth == 1 && ch == '{' {
+                        continue;
+                    }
+                }
+                '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && ch == '}' {
+                        if !cur.trim().is_empty() {
+                            entries.push(cur.trim().to_string());
+                        }
+                        return Some(entries);
+                    }
+                }
+                ',' if depth == 1 => {
+                    if !cur.trim().is_empty() {
+                        entries.push(cur.trim().to_string());
+                        cur.clear();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if depth >= 1 {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        entries.push(cur.trim().to_string());
+    }
+    Some(entries)
+}
+
+fn inline_pkg_is_kc(rhs: &str) -> bool {
+    let Some(entries) = split_inline_entries(rhs) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        split_once_unq(entry, '=').is_some_and(|(k, v)| {
+            unquote_toml(k) == "package" && parse_toml_str(v).is_some_and(|p| is_kc(&p))
+        })
+    })
+}
+
+fn inline_container_msg(rhs: &str) -> Option<&'static str> {
+    let entries = split_inline_entries(rhs)?;
+    for entry in entries {
+        if let Some((k, v)) = split_once_unq(&entry, '=') {
+            if is_kc(&unquote_toml(k)) {
+                return Some("keychain crate dependency is forbidden (T1)");
+            }
+            if inline_pkg_is_kc(v) {
+                return Some("renamed keychain crate dependency is forbidden (T1)");
+            }
+        }
+    }
+    None
+}
+
+fn check_dep_kv(segs: &[String], rhs: &str, inline_dep_depth: &mut isize) -> Option<&'static str> {
+    if segs.is_empty() {
+        return inline_container_msg(rhs);
+    }
+    if is_kc(&segs[0]) {
+        Some("keychain crate dependency is forbidden (T1)")
+    } else if (segs.len() == 2
+        && segs[1] == "package"
+        && parse_toml_str(rhs).is_some_and(|v| is_kc(&v)))
+        || (segs.len() == 1 && inline_pkg_is_kc(rhs))
+    {
+        Some("renamed keychain crate dependency is forbidden (T1)")
+    } else {
+        if segs.len() == 1 && rhs.starts_with('{') && brace_delta_unq(rhs) > 0 {
+            *inline_dep_depth = brace_delta_unq(rhs);
+        }
+        None
+    }
+}
+
+fn check_cargo_toml(path: &str, content: &str, em: &mut Emitter) {
+    let mut section = TomlSection::Other;
+    let mut inline_dep_depth = 0isize;
+    for (idx, raw) in content.lines().enumerate() {
+        let ln = idx + 1;
+        let t = split_unq(raw, '#').into_iter().next().unwrap_or_default();
+        let t = t.trim();
         if t.contains("\"Win32_Security_Credentials\"")
             || t.contains("'Win32_Security_Credentials'")
         {
-            let m = "Windows Credentials feature dependency is forbidden (T1)";
+            em.emit(
+                path,
+                ln,
+                "Windows Credentials feature dependency is forbidden (T1)",
+            );
+        }
+        if t.is_empty() {
+            continue;
+        }
+        if inline_dep_depth > 0 {
+            if let Some((lhs, rhs)) = split_once_unq(t, '=')
+                && unquote_toml(lhs) == "package"
+                && parse_toml_str(rhs).is_some_and(|v| is_kc(&v))
+            {
+                em.emit(
+                    path,
+                    ln,
+                    "renamed keychain crate dependency is forbidden (T1)",
+                );
+            }
+            inline_dep_depth = (inline_dep_depth + brace_delta_unq(t)).max(0);
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            if t.starts_with("[[") {
+                section = TomlSection::Other;
+                continue;
+            }
+            let segs: Vec<String> = split_unq(t[1..t.len() - 1].trim(), '.')
+                .into_iter()
+                .map(|s| unquote_toml(&s))
+                .collect();
+            if segs.last().is_some_and(|s| is_dep_keyword(s))
+                || segs
+                    .first()
+                    .is_some_and(|s| matches!(s.as_str(), "patch" | "replace"))
+            {
+                section = TomlSection::DepContainer;
+            } else if segs.len() >= 2 && is_dep_keyword(&segs[segs.len() - 2]) {
+                section = TomlSection::DepEntry;
+                if is_kc(&segs[segs.len() - 1]) {
+                    em.emit(
+                        path,
+                        ln,
+                        "keychain crate dependency table is forbidden (T1)",
+                    );
+                }
+            } else {
+                section = TomlSection::Other;
+                if segs.len() >= 2 && segs[1..].iter().any(|x| is_kc(x)) {
+                    em.emit(
+                        path,
+                        ln,
+                        "keychain crate dependency table is forbidden (T1)",
+                    );
+                }
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = split_once_unq(t, '=') else {
+            continue;
+        };
+        let lhs_segs: Vec<String> = split_unq(lhs, '.')
+            .into_iter()
+            .map(|s| unquote_toml(&s))
+            .collect();
+        let msg = match section {
+            TomlSection::DepContainer => check_dep_kv(&lhs_segs, rhs, &mut inline_dep_depth),
+            TomlSection::DepEntry => (lhs_segs.len() == 1
+                && lhs_segs[0] == "package"
+                && parse_toml_str(rhs).is_some_and(|v| is_kc(&v)))
+            .then_some("renamed keychain crate dependency is forbidden (T1)"),
+            TomlSection::Other => {
+                lhs_segs
+                    .iter()
+                    .position(|s| is_dep_keyword(s))
+                    .and_then(|dep_idx| {
+                        check_dep_kv(&lhs_segs[dep_idx + 1..], rhs, &mut inline_dep_depth)
+                    })
+            }
+        };
+        if let Some(m) = msg {
             em.emit(path, ln, m);
         }
     }

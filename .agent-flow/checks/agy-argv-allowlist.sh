@@ -13,10 +13,12 @@ while [ "$#" -gt 0 ]; do
 done
 case "$mode" in launch-site|subcommand|forbidden-flags) ;; *) echo "agy-argv-allowlist.sh: unknown --mode '$mode'" >&2; exit 2 ;; esac
 target="${1:-.}"
-rule_id="${AF_ARCH_RULE_ID:-agy-argv-allowlist}"
-[ -n "${AF_ARCH_LINT_BIN:-}" ] && [ -x "$AF_ARCH_LINT_BIN" ] && exec "$AF_ARCH_LINT_BIN" agy-check --group argv --rule "$rule_id" --mode "$mode" "$target"
+set -- agy-check --group argv --mode "$mode"
+[ -n "${AF_ARCH_RULE_ID:-}" ] && set -- "$@" --rule "$AF_ARCH_RULE_ID"
+set -- "$@" "$target"
+[ -n "${AF_ARCH_LINT_BIN:-}" ] && [ -x "$AF_ARCH_LINT_BIN" ] && exec "$AF_ARCH_LINT_BIN" "$@"
 target_root="${CARGO_TARGET_DIR:-$repo_root/server-rs/target}"
 for bin in "$target_root/debug/af-arch-lint" "$target_root/release/af-arch-lint"; do
-  [ -x "$bin" ] && exec "$bin" agy-check --group argv --rule "$rule_id" --mode "$mode" "$target"
+  [ -x "$bin" ] && exec "$bin" "$@"
 done
-exec cargo run --quiet --locked --manifest-path "$repo_root/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint -- agy-check --group argv --rule "$rule_id" --mode "$mode" "$target"
+exec cargo run --quiet --locked --manifest-path "$repo_root/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint -- "$@"

@@ -104,13 +104,29 @@ fn mac_exprs(mac: &Macro) -> Option<Vec<Expr>> {
     let p = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
     Some(p.parse2(mac.tokens.clone()).ok()?.into_iter().collect())
 }
+fn is_concat_path(p: &Path) -> bool {
+    let s = segs(p);
+    s == ["concat"] || s == ["std", "concat"] || s == ["core", "concat"]
+}
+fn concat_elem(e: &Expr) -> Option<(String, usize)> {
+    match unwrap_e(e) {
+        Expr::Lit(l) => match &l.lit {
+            Lit::Char(c) => Some((c.value().to_string(), ln(c.span()))),
+            Lit::Int(i) => Some((i.base10_digits().to_string(), ln(i.span()))),
+            Lit::Bool(b) => Some((b.value.to_string(), ln(b.span()))),
+            _ => lit_str(&l.lit),
+        },
+        Expr::Macro(m) => eval_concat(&m.mac),
+        _ => None,
+    }
+}
 fn eval_concat(mac: &Macro) -> Option<(String, usize)> {
-    if !mac.path.is_ident("concat") {
+    if !is_concat_path(&mac.path) {
         return None;
     }
     let (mut out, mut line) = (String::new(), None);
     for e in &mac_exprs(mac)? {
-        let (s, l) = expr_str(e)?;
+        let (s, l) = concat_elem(e)?;
         line.get_or_insert(l);
         out.push_str(&s);
     }
@@ -182,8 +198,30 @@ struct Imports {
     aliases: BTreeMap<String, &'static str>,
     fs_wild: bool,
     agy_consts: BTreeSet<String>,
-    acp_imp: bool,
+    const_strs: BTreeMap<String, String>,
     kc_uses: Vec<usize>,
+}
+struct ImpChain<'a> {
+    base: &'a Imports,
+    frames: &'a [Imports],
+}
+impl<'a> ImpChain<'a> {
+    fn iter(&self) -> impl Iterator<Item = &Imports> {
+        self.frames.iter().rev().chain(std::iter::once(self.base))
+    }
+    fn alias(&self, name: &str) -> Option<&'static str> {
+        self.iter().find_map(|i| i.aliases.get(name).copied())
+    }
+    fn fs_wild(&self) -> bool {
+        self.iter().any(|i| i.fs_wild)
+    }
+    fn has_agy_const(&self, name: &str) -> bool {
+        self.iter().any(|i| i.agy_consts.contains(name))
+    }
+    fn const_str(&self, name: &str) -> Option<&str> {
+        self.iter()
+            .find_map(|i| i.const_strs.get(name).map(String::as_str))
+    }
 }
 fn is_fs_pfx(p: &[String]) -> bool {
     matches!(p, [a] if a == "fs")
@@ -201,16 +239,32 @@ fn fs_op(n: &str) -> Option<&'static str> {
         None
     }
 }
-fn walk_use(pfx: &mut Vec<String>, t: &UseTree, line: usize, out: &mut Imports) {
+fn walk_use(
+    pfx: &mut Vec<String>,
+    t: &UseTree,
+    line: usize,
+    base: &ImpChain<'_>,
+    out: &mut Imports,
+) {
+    let has_alias = |out: &Imports, k: &str, tag: &str| {
+        out.aliases.get(k) == Some(&tag) || base.alias(k) == Some(tag)
+    };
+    let is_tt = |out: &Imports, x: &str| x == "TurnTransport" || has_alias(out, x, "tt");
+    let is_fs =
+        |out: &Imports, p: &[String]| is_fs_pfx(p) || (p.len() == 1 && has_alias(out, &p[0], "fs"));
     let reg = |orig: &str, alias: &str, out: &mut Imports| {
         if pfx.is_empty() && is_kc(orig) {
             out.kc_uses.push(line);
         }
+        if orig == "TurnTransport" || (orig == "self" && pfx.last().is_some_and(|x| is_tt(out, x)))
+        {
+            out.aliases.insert(alias.into(), "tt");
+        }
+        if orig == "AcpSession" && pfx.last().is_some_and(|x| is_tt(out, x)) {
+            out.aliases.insert(alias.into(), "acp");
+        }
         if matches!(orig, "Command" | "CommandBuilder") && alias != orig {
             out.aliases.insert(alias.into(), "cmd");
-        }
-        if orig == "AcpSession" && pfx.last().map(String::as_str) == Some("TurnTransport") {
-            out.acp_imp = true;
         }
         if orig.contains("AGY") && (alias != orig || orig.contains("BIN")) {
             out.agy_consts.insert(alias.into());
@@ -218,7 +272,7 @@ fn walk_use(pfx: &mut Vec<String>, t: &UseTree, line: usize, out: &mut Imports) 
         if orig == "fs" && alias != "fs" && is_fs_pfx(&[pfx.as_slice(), &["fs".into()]].concat()) {
             out.aliases.insert(alias.into(), "fs");
         }
-        if is_fs_pfx(pfx)
+        if is_fs(out, pfx)
             && let Some(tag) = match orig {
                 "self" if alias != "self" => Some("fs"),
                 "File" => Some("file"),
@@ -236,23 +290,32 @@ fn walk_use(pfx: &mut Vec<String>, t: &UseTree, line: usize, out: &mut Imports) 
                 out.kc_uses.push(line);
             }
             pfx.push(s);
-            walk_use(pfx, &p.tree, line, out);
+            walk_use(pfx, &p.tree, line, base, out);
             pfx.pop();
         }
-        UseTree::Group(g) => g.items.iter().for_each(|i| walk_use(pfx, i, line, out)),
-        UseTree::Glob(_) if is_fs_pfx(pfx) => out.fs_wild = true,
+        UseTree::Group(g) => g
+            .items
+            .iter()
+            .for_each(|i| walk_use(pfx, i, line, base, out)),
+        UseTree::Glob(_) => {
+            if is_fs(out, pfx) {
+                out.fs_wild = true;
+            }
+            if pfx.last().is_some_and(|x| is_tt(out, x)) {
+                out.aliases.insert("AcpSession".into(), "acp");
+            }
+        }
         UseTree::Name(n) => reg(&n.ident.to_string(), &n.ident.to_string(), out),
         UseTree::Rename(r) => reg(&r.ident.to_string(), &r.rename.to_string(), out),
-        UseTree::Glob(_) => {}
     }
 }
-fn is_cmd_new(s: &[String], imp: &Imports) -> bool {
+fn is_cmd_new(s: &[String], imp: &ImpChain<'_>) -> bool {
     s.len() >= 2
         && s.last().map(String::as_str) == Some("new")
         && (matches!(s[s.len() - 2].as_str(), "Command" | "CommandBuilder")
-            || imp.aliases.get(&s[s.len() - 2]) == Some(&"cmd"))
+            || imp.alias(&s[s.len() - 2]) == Some("cmd"))
 }
-fn spawn_arg<'a>(call: &'a ExprCall, imp: &Imports) -> Option<Option<&'a Expr>> {
+fn spawn_arg<'a>(call: &'a ExprCall, imp: &ImpChain<'_>) -> Option<Option<&'a Expr>> {
     let Expr::Path(p) = call.func.as_ref() else {
         return None;
     };
@@ -262,7 +325,7 @@ fn spawn_arg<'a>(call: &'a ExprCall, imp: &Imports) -> Option<Option<&'a Expr>> 
             .is_some_and(|x| in_words("posix_spawn execvp execve execv", x)))
     .then(|| call.args.first())
 }
-fn spawn_root(mut e: &Expr, imp: &Imports, skip_arg: bool) -> (bool, Option<String>) {
+fn spawn_root(mut e: &Expr, imp: &ImpChain<'_>, skip_arg: bool) -> (bool, Option<String>) {
     loop {
         e = unwrap_e(e);
         match e {
@@ -276,13 +339,13 @@ fn spawn_root(mut e: &Expr, imp: &Imports, skip_arg: bool) -> (bool, Option<Stri
         }
     }
 }
-fn classify_fs(s: &[String], imp: &Imports) -> Option<&'static str> {
+fn classify_fs(s: &[String], imp: &ImpChain<'_>) -> Option<&'static str> {
     let last = s.last()?.as_str();
     let prev = (s.len() >= 2).then(|| s[s.len() - 2].as_str());
     if s.iter().any(|x| x == "fs_extra") {
         return Some("read");
     }
-    match (prev, prev.and_then(|p| imp.aliases.get(p).copied()), last) {
+    match (prev, prev.and_then(|p| imp.alias(p)), last) {
         (Some("WalkDir" | "OpenOptions"), _, "new")
         | (Some("glob"), _, "glob")
         | (Some("Connection"), _, "open")
@@ -294,11 +357,9 @@ fn classify_fs(s: &[String], imp: &Imports) -> Option<&'static str> {
         }
         (Some("fs"), _, _) | (_, Some("fs"), _) => fs_op(last),
         (None, _, _) => imp
-            .aliases
-            .get(last)
-            .copied()
+            .alias(last)
             .filter(|k| matches!(*k, "read" | "write" | "probe"))
-            .or_else(|| imp.fs_wild.then(|| fs_op(last)).flatten()),
+            .or_else(|| imp.fs_wild().then(|| fs_op(last)).flatten()),
         _ => None,
     }
 }
@@ -397,6 +458,7 @@ fn tainted(mode: AgyCheckMode, f: &Facts, cs: &BTreeSet<String>, fns: &BTreeSet<
                 || f.calls
                     .iter()
                     .any(|c| c.last().is_some_and(|l| fns.contains(l)))
+                || f.methods.iter().any(|(m, _)| fns.contains(m))
                 || j("profiles")
                 || ((f.strs.iter().any(|x| x.0.eq_ignore_ascii_case(".config"))
                     || f.ids.iter().any(|i| i == "config_dir"))
@@ -414,31 +476,80 @@ fn tainted(mode: AgyCheckMode, f: &Facts, cs: &BTreeSet<String>, fns: &BTreeSet<
         ForbiddenFlags => false,
     }
 }
-fn collect_top(items: &[Item], skip_t: bool, imp: &mut Imports, cf: &mut Vec<(String, Facts)>) {
-    let push = |cf: &mut Vec<(String, Facts)>, a: &[Attribute], id: &Ident, e: &Expr| {
+fn resolve_str_with<'a>(
+    e: &Expr,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> Option<(String, usize)> {
+    expr_str(e)
+        .or_else(|| expr_id(e).and_then(|id| lookup(&id).map(|v| (v.to_string(), ln(e.span())))))
+}
+fn collect_top(
+    items: &[Item],
+    skip_t: bool,
+    imp: &mut Imports,
+    cf: &mut Vec<(String, Facts)>,
+    ce: &mut Vec<(String, Expr)>,
+) {
+    let push = |cf: &mut Vec<(String, Facts)>,
+                ce: Option<&mut Vec<(String, Expr)>>,
+                a: &[Attribute],
+                id: &Ident,
+                e: &Expr| {
         if !(skip_t && has_cfg_test(a)) && id != "_" {
             cf.push((id.to_string(), scan_e(e)));
+            if let Some(ce) = ce {
+                ce.push((id.to_string(), e.clone()));
+            }
         }
     };
     for item in items {
         match item {
             Item::Mod(m) if !(skip_t && has_cfg_test(&m.attrs)) => {
                 if let Some((_, sub)) = &m.content {
-                    collect_top(sub, skip_t, imp, cf);
+                    collect_top(sub, skip_t, imp, cf, ce);
                 }
             }
             Item::Impl(im) if !(skip_t && has_cfg_test(&im.attrs)) => {
                 for ii in &im.items {
                     if let ImplItem::Const(c) = ii {
-                        push(cf, &c.attrs, &c.ident, &c.expr);
+                        push(cf, Some(ce), &c.attrs, &c.ident, &c.expr);
+                    }
+                }
+            }
+            Item::Trait(tr) if !(skip_t && has_cfg_test(&tr.attrs)) => {
+                for ti in &tr.items {
+                    if let TraitItem::Const(c) = ti
+                        && let Some((_, e)) = &c.default
+                    {
+                        push(cf, Some(ce), &c.attrs, &c.ident, e);
                     }
                 }
             }
             Item::Use(u) if !(skip_t && has_cfg_test(&u.attrs)) => {
-                walk_use(&mut Vec::new(), &u.tree, ln(u.use_token.span), imp)
+                let mut cur = Imports::default();
+                let chain = ImpChain {
+                    base: imp,
+                    frames: &[],
+                };
+                walk_use(
+                    &mut Vec::new(),
+                    &u.tree,
+                    ln(u.use_token.span),
+                    &chain,
+                    &mut cur,
+                );
+                imp.aliases.extend(cur.aliases);
+                imp.fs_wild |= cur.fs_wild;
+                imp.agy_consts.extend(cur.agy_consts);
+                imp.kc_uses.extend(cur.kc_uses);
             }
-            Item::Const(c) => push(cf, &c.attrs, &c.ident, &c.expr),
-            Item::Static(s) => push(cf, &s.attrs, &s.ident, &s.expr),
+            Item::ExternCrate(ec) if !(skip_t && has_cfg_test(&ec.attrs)) => {
+                if is_kc(&ec.ident.to_string()) {
+                    imp.kc_uses.push(ln(ec.extern_token.span));
+                }
+            }
+            Item::Const(c) => push(cf, Some(ce), &c.attrs, &c.ident, &c.expr),
+            Item::Static(s) => push(cf, None, &s.attrs, &s.ident, &s.expr),
             _ => {}
         }
     }
@@ -450,6 +561,7 @@ struct Scope {
     in_test: bool,
     ret_path: bool,
     emitted: bool,
+    tainted_const: bool,
     sinks: [Option<usize>; 7],
     pending: BTreeSet<String>,
     facts: Facts,
@@ -457,8 +569,8 @@ struct Scope {
 
 pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &mut Emitter) {
     let skip_t = mode != Fs && mode != Keychain;
-    let (mut imp, mut cf) = (Imports::default(), Vec::new());
-    collect_top(&file.items, skip_t, &mut imp, &mut cf);
+    let (mut imp, mut cf, mut ce) = (Imports::default(), Vec::new(), Vec::new());
+    collect_top(&file.items, skip_t, &mut imp, &mut cf, &mut ce);
     if mode == Keychain {
         imp.kc_uses
             .iter()
@@ -481,6 +593,18 @@ pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &
             consts.len() > b
         } {}
     }
+    while {
+        let b = imp.const_strs.len();
+        for (n, e) in &ce {
+            if !imp.const_strs.contains_key(n)
+                && let Some((v, _)) =
+                    resolve_str_with(e, |id| imp.const_strs.get(id).map(String::as_str))
+            {
+                imp.const_strs.insert(n.clone(), v);
+            }
+        }
+        imp.const_strs.len() > b
+    } {}
     let mut w = Walker {
         mode,
         path,
@@ -490,6 +614,7 @@ pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &
         test_d: 0,
         claude_d: 0,
         field: None,
+        block_imps: Vec::new(),
         scopes: Vec::new(),
         done: Vec::new(),
     };
@@ -502,7 +627,7 @@ pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &
                 if !f.in_test
                     && f.ret_path
                     && !path_fns.contains(&f.name)
-                    && tainted(mode, &f.facts, &consts, &path_fns)
+                    && (f.tainted_const || tainted(mode, &f.facts, &consts, &path_fns))
                 {
                     path_fns.insert(f.name.clone());
                 }
@@ -513,7 +638,7 @@ pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &
     let nb: fn(u8) -> bool = |b| !b.is_ascii_alphanumeric() && b != b'_';
     let ws: fn(u8) -> bool = |b| b.is_ascii_whitespace();
     for s in w.done {
-        let t = tainted(mode, &s.facts, &consts, &path_fns);
+        let t = s.tainted_const || tainted(mode, &s.facts, &consts, &path_fns);
         let mut emit = |l: Option<usize>, m: &str| {
             if let Some(ln) = l {
                 em.emit(path, ln, m);
@@ -575,11 +700,81 @@ struct Walker<'a> {
     test_d: usize,
     claude_d: usize,
     field: Option<String>,
+    block_imps: Vec<Imports>,
     scopes: Vec<Scope>,
     done: Vec<Scope>,
 }
 
 impl Walker<'_> {
+    fn imp_chain(&self) -> ImpChain<'_> {
+        ImpChain {
+            base: self.imp,
+            frames: &self.block_imps,
+        }
+    }
+    fn has_const(&self, id: &str) -> bool {
+        self.consts.contains(id) || self.imp_chain().has_agy_const(id)
+    }
+    fn push_block_frame(&mut self, items: Vec<&Item>) {
+        self.block_imps.push(Imports::default());
+        let mut kc = Vec::new();
+        for item in items {
+            match item {
+                Item::Use(u) if !self.skip(&u.attrs) => {
+                    let mut cur = Imports::default();
+                    let chain = self.imp_chain();
+                    walk_use(
+                        &mut Vec::new(),
+                        &u.tree,
+                        ln(u.use_token.span),
+                        &chain,
+                        &mut cur,
+                    );
+                    kc.extend(cur.kc_uses.iter().copied());
+                    if let Some(top) = self.block_imps.last_mut() {
+                        top.aliases.extend(cur.aliases);
+                        top.fs_wild |= cur.fs_wild;
+                        top.agy_consts.extend(cur.agy_consts);
+                        top.kc_uses.extend(cur.kc_uses);
+                    }
+                }
+                Item::ExternCrate(ec) if !self.skip(&ec.attrs) => {
+                    if is_kc(&ec.ident.to_string()) {
+                        let line = ln(ec.extern_token.span);
+                        kc.push(line);
+                        if let Some(top) = self.block_imps.last_mut() {
+                            top.kc_uses.push(line);
+                        }
+                    }
+                }
+                Item::Const(c) if !self.skip(&c.attrs) && c.ident != "_" => {
+                    let name = c.ident.to_string();
+                    let val = {
+                        let chain = self.imp_chain();
+                        resolve_str_with(&c.expr, |id| chain.const_str(id)).map(|(v, _)| v)
+                    };
+                    let f = scan_e(&c.expr);
+                    let is_tainted = self.mode != ForbiddenFlags
+                        && (tainted(self.mode, &f, self.consts, &BTreeSet::new())
+                            || f.ids.iter().any(|i| self.has_const(i)));
+                    if let Some(top) = self.block_imps.last_mut() {
+                        if let Some(v) = val {
+                            top.const_strs.insert(name.clone(), v);
+                        }
+                        if is_tainted {
+                            top.agy_consts.insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.mode == Keychain {
+            for l in kc {
+                self.emit(l, MSG_KC_API);
+            }
+        }
+    }
     fn emit(&mut self, l: usize, m: &str) {
         self.em.emit(self.path, l, m);
     }
@@ -618,7 +813,7 @@ impl Walker<'_> {
                 ret_path,
                 ..Scope::default()
             });
-            visit::visit_block(w, b);
+            w.visit_block(b);
             if let Some(s) = w.scopes.pop() {
                 w.done.push(s);
             }
@@ -689,21 +884,47 @@ impl Walker<'_> {
         let Expr::Array(arr) = unwrap_e(expr) else {
             return;
         };
-        let elems: Vec<_> = arr.elems.iter().filter_map(expr_str).collect();
-        if let Some((first, l)) = elems.first() {
-            if name == "AGY_ACP_ARGS" && first != "acp" {
-                self.emit(*l, MSG_ACP_ARGS);
+        let resolved: Vec<_> = {
+            let imp = self.imp_chain();
+            arr.elems
+                .iter()
+                .map(|el| {
+                    let s = resolve_str_with(el, |id| imp.const_str(id));
+                    let tainted_id = expr_id(el)
+                        .is_some_and(|id| self.consts.contains(&id) || imp.has_agy_const(&id));
+                    (s, ln(el.span()), tainted_id)
+                })
+                .collect()
+        };
+        if resolved.is_empty() {
+            if name == "AGY_ACP_ARGS" {
+                self.emit(ln(arr.span()), MSG_ACP_ARGS);
+            } else if name.starts_with("AGY_") && name.ends_with("_ARGS") {
+                self.emit(ln(arr.span()), MSG_CONST_SUBCMD);
+            }
+            return;
+        }
+        if let Some((first, fln, _)) = resolved.first() {
+            let line = first.as_ref().map_or(*fln, |x| x.1);
+            if name == "AGY_ACP_ARGS" && first.as_ref().is_none_or(|(v, _)| v != "acp") {
+                self.emit(line, MSG_ACP_ARGS);
             } else if name.starts_with("AGY_")
                 && name.ends_with("_ARGS")
                 && name != "AGY_ACP_ARGS"
-                && !in_words(ALLOWLISTED_SUBCMDS, first)
+                && first
+                    .as_ref()
+                    .is_none_or(|(v, _)| !in_words(ALLOWLISTED_SUBCMDS, v))
             {
-                self.emit(*l, MSG_CONST_SUBCMD);
+                self.emit(line, MSG_CONST_SUBCMD);
             }
         }
-        for (v, l) in &elems {
-            if in_words(DISALLOWED_SUBCMDS, &v.to_ascii_lowercase()) {
-                self.emit(*l, MSG_SUBCMD_CONST);
+        for (s, eln, tainted_id) in &resolved {
+            if let Some((v, l)) = s {
+                if in_words(DISALLOWED_SUBCMDS, &v.to_ascii_lowercase()) {
+                    self.emit(*l, MSG_SUBCMD_CONST);
+                }
+            } else if *tainted_id {
+                self.emit(*eln, MSG_SUBCMD_CONST);
             }
         }
     }
@@ -716,14 +937,22 @@ impl Walker<'_> {
         if let Some(sc) = self.scopes.last_mut() {
             sc.facts.calls.push(s.clone());
         }
+        let (fs_cls, is_cmd, sp_arg) = {
+            let imp = self.imp_chain();
+            (
+                classify_fs(&s, &imp),
+                is_cmd_new(&s, &imp),
+                spawn_arg(call, &imp),
+            )
+        };
         match self.mode {
             Fs => {
                 let in_t = self.scopes.last().is_some_and(|x| x.in_test);
-                match classify_fs(&s, self.imp) {
+                match fs_cls {
                     Some("read") => self.mark(R, line),
                     Some("write") => self.mark(W, line),
                     Some("probe") if !in_t => self.mark(P, line),
-                    _ if is_cmd_new(&s, self.imp) => {
+                    _ if is_cmd => {
                         self.mark(C, line);
                         if let Some((b, _)) = call.args.first().and_then(expr_str)
                             && in_words(DIRECT_CHILD_FS_BINS, &bin_base(&b))
@@ -734,11 +963,11 @@ impl Walker<'_> {
                     _ => {}
                 }
             }
-            Keychain if is_cmd_new(&s, self.imp) => {
+            Keychain if is_cmd => {
                 let kc = |a: &Expr| {
                     expr_str(a).is_some_and(|x| {
                         matches!(bin_base(&x.0).as_str(), "security" | "secret-tool")
-                    }) || expr_id(a).is_some_and(|id| self.consts.contains(&id))
+                    }) || expr_id(a).is_some_and(|id| self.has_const(&id))
                 };
                 if call.args.first().is_some_and(kc) {
                     self.emit_mark(line, MSG_KC_CLI);
@@ -747,7 +976,7 @@ impl Walker<'_> {
                 }
             }
             LaunchSite if !ok_launch(self.path) => {
-                if let Some(arg) = spawn_arg(call, self.imp) {
+                if let Some(arg) = sp_arg {
                     let agy = |a: &Expr| {
                         let tail = match unwrap_e(a) {
                             Expr::Path(p) => p.path.segments.last().map(|x| x.ident.to_string()),
@@ -758,7 +987,7 @@ impl Walker<'_> {
                             _ => None,
                         };
                         expr_str(a).is_some_and(|x| bin_base(&x.0) == "agy")
-                            || expr_id(a).is_some_and(|id| self.consts.contains(&id))
+                            || expr_id(a).is_some_and(|id| self.has_const(&id))
                             || tail.is_some_and(|n| n.to_ascii_lowercase().contains("agy"))
                     };
                     if arg.is_some_and(agy) {
@@ -811,7 +1040,7 @@ impl Walker<'_> {
                     f.strs
                         .iter()
                         .any(|s| bin_base(&s.0) == "agy" || is_agy_shell(&s.0))
-                        || f.ids.iter().any(|id| self.consts.contains(id))
+                        || f.ids.iter().any(|id| self.has_const(id))
                 });
                 if hit {
                     self.emit_mark(line, MSG_LAUNCH_WRAP);
@@ -819,7 +1048,7 @@ impl Walker<'_> {
             }
             Subcommand if ok_sub(self.path) => {
                 if is_arg {
-                    let (is_sp, rid) = spawn_root(&call.receiver, self.imp, true);
+                    let (is_sp, rid) = spawn_root(&call.receiver, &self.imp_chain(), true);
                     let pend = rid.is_some_and(|id| {
                         self.scopes
                             .last_mut()
@@ -864,7 +1093,7 @@ impl Walker<'_> {
         if self.mode == Fs
             && self.test_d > 0
             && mac.path.is_ident("assert")
-            && safe_assert(mac, self.imp)
+            && safe_assert(mac, &self.imp_chain())
         {
             return;
         }
@@ -873,7 +1102,10 @@ impl Walker<'_> {
         } else if mac.path.is_ident("macro_rules") {
             for tt in mac.tokens.clone() {
                 if let TokenTree::Group(g) = tt
-                    && g.delimiter() == Delimiter::Brace
+                    && matches!(
+                        g.delimiter(),
+                        Delimiter::Brace | Delimiter::Parenthesis | Delimiter::Bracket
+                    )
                 {
                     self.scan_tokens(g.stream());
                 }
@@ -896,16 +1128,32 @@ impl Walker<'_> {
             if self.mode == Keychain && (in_words(KEYCHAIN_API_IDENTS, &id) || is_kc(&id)) {
                 self.emit(l, MSG_KC_API);
             }
+            let hc = self.has_const(&id);
             if let Some(s) = self.scopes.last_mut() {
+                if hc {
+                    s.tainted_const = true;
+                }
                 s.facts.ids.push(id);
             }
         }
     }
     fn on_const(&mut self, a: &[Attribute], id: &Ident, ty: &Type, e: &Expr) {
-        if !self.skip(a) {
-            self.check_const(&id.to_string(), ty, e);
-            self.visit_expr(e);
-        }
+        self.with_td(a, |w| {
+            w.check_const(&id.to_string(), ty, e);
+            let push_scope = w.scopes.is_empty();
+            if push_scope {
+                w.scopes.push(Scope {
+                    name: id.to_string(),
+                    in_test: w.test_d > 0,
+                    ret_path: false,
+                    ..Scope::default()
+                });
+            }
+            w.visit_expr(e);
+            if push_scope && let Some(s) = w.scopes.pop() {
+                w.done.push(s);
+            }
+        });
     }
 }
 
@@ -922,7 +1170,7 @@ fn safe_insert(call: &ExprMethodCall) -> bool {
     });
     ff.strs.len() == 1 && ff.strs[0].0.eq_ignore_ascii_case("agy_home") && !cred
 }
-fn safe_assert(mac: &Macro, imp: &Imports) -> bool {
+fn safe_assert(mac: &Macro, imp: &ImpChain<'_>) -> bool {
     let Some(es) = mac_exprs(mac) else {
         return false;
     };
@@ -939,9 +1187,31 @@ fn safe_assert(mac: &Macro, imp: &Imports) -> bool {
 }
 
 impl<'ast> Visit<'ast> for Walker<'_> {
+    fn visit_block(&mut self, b: &'ast Block) {
+        let items: Vec<&Item> = b
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Item(it) => Some(it),
+                _ => None,
+            })
+            .collect();
+        self.push_block_frame(items);
+        visit::visit_block(self, b);
+        self.block_imps.pop();
+    }
     fn visit_item(&mut self, item: &'ast Item) {
         match item {
-            Item::Mod(m) => self.with_td(&m.attrs, |w| visit::visit_item_mod(w, m)),
+            Item::Mod(m) => self.with_td(&m.attrs, |w| {
+                let nested = !w.block_imps.is_empty();
+                if nested && let Some((_, sub)) = &m.content {
+                    w.push_block_frame(sub.iter().collect());
+                }
+                visit::visit_item_mod(w, m);
+                if nested && m.content.is_some() {
+                    w.block_imps.pop();
+                }
+            }),
             Item::Impl(im) => self.with_td(&im.attrs, |w| visit::visit_item_impl(w, im)),
             Item::Trait(tr) if self.skip(&tr.attrs) => {}
             Item::Const(c) => self.on_const(&c.attrs, &c.ident, &c.ty, &c.expr),
@@ -968,12 +1238,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         }
     }
     fn visit_trait_item(&mut self, item: &'ast TraitItem) {
-        if let TraitItem::Fn(f) = item {
-            if let Some(b) = &f.default {
-                self.enter_fn(&f.sig, &f.attrs, b);
+        match item {
+            TraitItem::Fn(f) => {
+                if let Some(b) = &f.default {
+                    self.enter_fn(&f.sig, &f.attrs, b);
+                }
             }
-        } else {
-            visit::visit_trait_item(self, item);
+            TraitItem::Const(c) => {
+                if let Some((_, e)) = &c.default {
+                    self.on_const(&c.attrs, &c.ident, &c.ty, e);
+                }
+            }
+            _ => visit::visit_trait_item(self, item),
         }
     }
     fn visit_arm(&mut self, arm: &'ast Arm) {
@@ -1018,7 +1294,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             }
             if let Pat::Ident(pi) = pat
                 && !has_arg
-                && spawn_root(&init.expr, self.imp, false).0
+                && spawn_root(&init.expr, &self.imp_chain(), false).0
                 && let Some(s) = self.scopes.last_mut()
             {
                 s.pending.insert(pi.ident.to_string());
@@ -1058,7 +1334,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         if self.mode == Keychain && in_words(KEYCHAIN_API_IDENTS, &n) {
             self.emit(ln(seg.ident.span()), MSG_KC_API);
         }
+        let hc = self.has_const(&n);
         if let Some(s) = self.scopes.last_mut() {
+            if hc {
+                s.tainted_const = true;
+            }
             s.facts.ids.push(n);
         }
         visit::visit_path_segment(self, seg);
@@ -1093,10 +1373,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             Expr::Macro(m) => return self.visit_macro(&m.mac, false),
             Expr::Struct(es) if self.mode == LaunchSite && self.path != PROVIDERS_AGY_PATH => {
                 let s = segs(&es.path);
+                let imp = self.imp_chain();
                 if (s.len() >= 2
-                    && s[s.len() - 2] == "TurnTransport"
+                    && (s[s.len() - 2] == "TurnTransport"
+                        || imp.alias(&s[s.len() - 2]) == Some("tt"))
                     && s[s.len() - 1] == "AcpSession")
-                    || (self.imp.acp_imp && s == ["AcpSession"])
+                    || (s.len() == 1 && imp.alias(&s[0]) == Some("acp"))
                 {
                     self.emit(ln(es.path.span()), MSG_ACP_SESSION);
                 }
