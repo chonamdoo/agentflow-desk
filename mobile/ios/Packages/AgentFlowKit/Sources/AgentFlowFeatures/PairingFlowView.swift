@@ -498,58 +498,156 @@ public struct PairingFlowView: View {
 
 /// Devices the connected Desk knows about, with revoke.
 struct DeviceListSection: View {
-    private func pushLine(_ state: ConnectionState) -> String? {
-        guard let push = state.serverPush else { return nil }
+    let connection: ConnectionStore
+
+    var body: some View {
+        DeviceListSectionView(slice: DeviceListSlice(state: connection.state))
+            .equatable()
+            .id("device-list-section")
+            .onAppear { connection.send(.loadDevices) }
+    }
+}
+
+public struct DeviceRowModel: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let scopeLabel: String?
+    public let lastSeenAt: Date?
+    public let isCurrent: Bool
+
+    public init(id: String, title: String, scopeLabel: String?, lastSeenAt: Date?, isCurrent: Bool) {
+        self.id = id
+        self.title = title
+        self.scopeLabel = scopeLabel
+        self.lastSeenAt = lastSeenAt
+        self.isCurrent = isCurrent
+    }
+
+    public init(device: PairedDevice) {
+        self.id = device.id
+        self.title = device.isCurrent ? "이 기기 · \(device.label)" : device.label
+        self.scopeLabel = device.scopeLabel
+        self.lastSeenAt = device.lastSeenAt
+        self.isCurrent = device.isCurrent
+    }
+}
+
+public struct DeviceListSlice: Sendable, Equatable {
+    public let devices: [DeviceRowModel]
+    public let devicesError: String?
+    public let pushNotice: String?
+
+    public init(devices: [DeviceRowModel], devicesError: String?, pushNotice: String?) {
+        self.devices = devices
+        self.devicesError = devicesError
+        self.pushNotice = pushNotice
+    }
+
+    public init(state: ConnectionState) {
+        self.devices = state.devices.map(DeviceRowModel.init)
+        self.devicesError = state.devicesError
+        self.pushNotice = Self.pushLine(serverPush: state.serverPush, registration: state.pushRegistration)
+    }
+
+    static func pushLine(serverPush: ServerPushStatus?, registration: PushRegistrationStatus) -> String? {
+        guard let push = serverPush else { return nil }
         if !push.apns { return "이 Desk는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
-        switch state.pushRegistration {
+        switch registration {
         case .registered: return "푸시 주소를 Desk에 등록했습니다."
         case .failed(let message): return "푸시 주소를 등록하지 못했습니다: \(message)"
         case .notRegistered: return "이 기기의 푸시 주소는 아직 Desk에 등록되지 않았습니다."
         }
     }
+}
 
-    @Environment(\.colorScheme) private var colorScheme
-    let connection: ConnectionStore
+struct DeviceListSectionView: View, Equatable {
+    let slice: DeviceListSlice
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.slice == rhs.slice
+    }
 
     var body: some View {
+        DeviceListSectionContent(slice: slice)
+    }
+}
+
+private struct DeviceListSectionContent: View {
+    @Environment(\.colorScheme) private var colorScheme
+    #if DEBUG
+    @Environment(\.settingsBodyObserver) private var bodyObserver
+    #endif
+    let slice: DeviceListSlice
+
+    var body: some View {
+        #if DEBUG
+        let _ = bodyObserver?.onEvaluate("device-list")
+        #endif
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let state = connection.state
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             SectionHeading(text: "이 데스크톱에 연결된 기기")
-            if let error = state.devicesError {
+            if let error = slice.devicesError {
                 RefusalNoticeBanner(title: "기기 목록을 불러오지 못했습니다", detail: error)
-            } else if state.devices.isEmpty {
+            } else if slice.devices.isEmpty {
                 EmptyStateCard(title: "기기 목록이 비어 있습니다", detail: "서버가 알려 준 기기가 없습니다.")
             }
-            ForEach(state.devices) { device in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(device.isCurrent ? "이 기기 · \(device.label)" : device.label)
-                            .font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                        if let scope = device.scopeLabel {
-                            Text(scope)
-                                .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
-                        }
-                        if let lastSeenAt = device.lastSeenAt {
-                            Text("마지막 접속 \(RelativeAge.label(from: lastSeenAt, now: Date()))")
-                                .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if device.isCurrent {
-                        KindTag("현재")
-                    }
-                }
-                .padding(AgentFlowSpace.u3)
-                .agentFlowCard()
+            ForEach(slice.devices) { row in
+                DeviceRowView(row: row)
+                    .equatable()
             }
-            if let push = pushLine(state) {
+            if let push = slice.pushNotice {
                 Text(push)
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             }
             Text("이 기기는 설정에서 연결을 해제할 수 있습니다. 다른 기기는 데스크톱에서만 해제할 수 있습니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
-        .onAppear { connection.send(.loadDevices) }
+    }
+}
+
+private struct DeviceRowView: View, Equatable {
+    let row: DeviceRowModel
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row
+    }
+
+    var body: some View {
+        DeviceRowContent(row: row)
+    }
+}
+
+private struct DeviceRowContent: View {
+    @Environment(\.colorScheme) private var colorScheme
+    #if DEBUG
+    @Environment(\.settingsBodyObserver) private var bodyObserver
+    #endif
+    let row: DeviceRowModel
+
+    var body: some View {
+        #if DEBUG
+        let _ = bodyObserver?.onEvaluate("device-row:\(row.id)")
+        #endif
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title)
+                    .font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                if let scope = row.scopeLabel {
+                    Text(scope)
+                        .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                }
+                if let lastSeenAt = row.lastSeenAt {
+                    Text("마지막 접속 \(RelativeAge.label(from: lastSeenAt, now: Date()))")
+                        .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                }
+            }
+            Spacer(minLength: 0)
+            if row.isCurrent {
+                KindTag("현재")
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .agentFlowCard()
     }
 }
