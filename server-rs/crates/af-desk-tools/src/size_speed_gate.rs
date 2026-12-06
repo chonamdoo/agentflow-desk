@@ -248,6 +248,11 @@ pub struct LeaderMcpMeasurements {
 }
 
 fn check_le_f64(scope: &str, metric: &str, actual: f64, budget: f64) -> Result<(), String> {
+    if !actual.is_finite() || !budget.is_finite() || actual < 0.0 || budget < 0.0 {
+        return Err(format!(
+            "{scope} FAIL: {metric} invalid timing ({actual} ms vs budget {budget} ms)"
+        ));
+    }
     if actual > budget {
         return Err(format!(
             "{scope} FAIL: {metric} {actual:.4} ms > budget {budget:.4} ms"
@@ -299,12 +304,18 @@ pub fn validate_leader_mcp_measurements(
     check_le_u64("mcp-gate", "RSS", m.rss_kib, b.rss_kib)?;
     if b.require_faster_than_bun_startup
         && let Some(bun_ms) = bun_startup_p50_ms
-        && m.init_p50_ms >= bun_ms
     {
-        return Err(format!(
-            "mcp-gate FAIL: initialize p50 {:.4} ms >= bun --version p50 {:.4} ms",
-            m.init_p50_ms, bun_ms
-        ));
+        if !bun_ms.is_finite() || bun_ms <= 0.0 {
+            return Err(format!(
+                "mcp-gate FAIL: invalid bun --version p50 ({bun_ms} ms)"
+            ));
+        }
+        if !m.init_p50_ms.is_finite() || m.init_p50_ms >= bun_ms {
+            return Err(format!(
+                "mcp-gate FAIL: initialize p50 {:.4} ms >= bun --version p50 {:.4} ms",
+                m.init_p50_ms, bun_ms
+            ));
+        }
     }
     Ok(())
 }
@@ -1304,7 +1315,7 @@ mod tests {
         };
         assert!(validate_server_measurements(&srv_ok, &budgets.server).is_ok());
 
-        let mut srv_bad = srv_ok;
+        let mut srv_bad = srv_ok.clone();
         srv_bad.idle_rss_kib = 24_577;
         assert!(validate_server_measurements(&srv_bad, &budgets.server).is_err());
 
@@ -1318,6 +1329,34 @@ mod tests {
         };
         assert!(validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(4.0)).is_ok());
         assert!(validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(3.1)).is_err());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(
+                check_le_f64("server-gate", "cold start p50", bad, 200.0).is_err(),
+                "actual={bad} must fail closed"
+            );
+            assert!(
+                check_le_f64("server-gate", "cold start p50", 10.0, bad).is_err(),
+                "budget={bad} must fail closed"
+            );
+            let mut bad_mcp = mcp_ok.clone();
+            bad_mcp.init_p50_ms = bad;
+            assert!(
+                validate_leader_mcp_measurements(&bad_mcp, &budgets.leader_mcp, Some(4.0)).is_err(),
+                "init_p50_ms={bad} must fail closed"
+            );
+            assert!(
+                validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(bad)).is_err(),
+                "bun_startup_p50_ms={bad} must fail closed"
+            );
+        }
+        assert!(
+            validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(0.0)).is_err(),
+            "bun_startup_p50_ms=0.0 must fail closed"
+        );
+        let mut nan_srv = srv_ok;
+        nan_srv.cold_p50_ms = f64::NAN;
+        assert!(validate_server_measurements(&nan_srv, &budgets.server).is_err());
     }
 
     #[test]

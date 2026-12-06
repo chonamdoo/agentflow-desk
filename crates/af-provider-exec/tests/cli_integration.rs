@@ -1258,16 +1258,108 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
         .expect("run strict-vs-js with missing runtimes");
     assert!(!missing.status.success());
 
+    let expected_digest = sha256::digest_hex(&vec![b'a'; 4096]);
+    let mut env_map = BTreeMap::new();
+    env_map.insert("PATH".to_string(), "/usr/bin".to_string());
+    for idx in 0..20 {
+        env_map.insert(format!("XDG_VAR_{idx}"), format!("value_{idx}"));
+    }
+    for idx in 0..10 {
+        env_map.insert(format!("SVC_{idx}_API_KEY"), format!("secret_{idx}"));
+        env_map.insert(format!("SVC_{idx}_TOKEN"), format!("tok_{idx}"));
+    }
+    let allow = BTreeSet::from(["SVC_0_API_KEY".to_string()]);
+    let strip = BTreeSet::from(["XDG_VAR_0".to_string()]);
+    let expected_env = env::sanitize_to_json_string(&env_map, &allow, &strip);
+
+    let rpc_sample = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hello"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
+        "\n"
+    );
+    let mut rpc_buf = Vec::new();
+    let mut rpc_cursor = Cursor::new(rpc_sample.as_bytes());
+    rpc::frame_stream(&mut rpc_cursor, &mut rpc_buf, rpc::DEFAULT_MAX_LINE_BYTES).expect("rpc");
+    let expected_rpc = String::from_utf8(rpc_buf).expect("utf8");
+
+    let skill_dir = dir.join("skill-expected");
+    fs::create_dir_all(skill_dir.join("references")).expect("mkdir skill");
+    let skill_bytes = b"# Benchmark Skill\nRuns deterministic checks.\n";
+    let ref_bytes = b"Reference checklist contents for benchmark.\n";
+    fs::write(skill_dir.join("SKILL.md"), skill_bytes).expect("write skill");
+    fs::write(skill_dir.join("references/guide.md"), ref_bytes).expect("write ref");
+    let manifest_json = format!(
+        r#"{{"resources":[{{"uri":"SKILL.md","digest":"sha256:{}","size":{}}},{{"uri":"references/guide.md","digest":"sha256:{}","size":{}}}]}}"#,
+        sha256::digest_hex(skill_bytes),
+        skill_bytes.len(),
+        sha256::digest_hex(ref_bytes),
+        ref_bytes.len()
+    );
+    let mut expected_skill = String::new();
+    skill_manifest::verify_skill_manifest_write_json(
+        &skill_dir,
+        &manifest_json,
+        &mut expected_skill,
+    )
+    .expect("skill");
+
+    let mut expected_redact = String::new();
+    mcp_redact::redact_mcp_target_write_json(
+        r#"{"capability":"io.modelcontextprotocol/files","event":"upload","bytes":2048,"status_class":"2xx","code":"ok","url":"https://storage.example.com/upload?sig=secret","headers":{"Authorization":"Bearer tok"},"requestState":"state"}"#,
+        &mut expected_redact,
+    )
+    .expect("redact");
+
+    let mut expected_step = String::new();
+    envelope::subscription_step_write_json(
+        r#"{"state":"open","event":"abort"}"#,
+        &mut expected_step,
+    )
+    .expect("step");
+
+    let provider_sha = sha256::digest_hex(b"#!/bin/sh\nexit 0\n");
+    let lock_json_template = format!(
+        r#"{{"af_canonical_path":"$CANON_ROOT/af","af_path":"$AF_BENCH_LOCK_ROOT/af","canonical_path":"$CANON_ROOT/claude","declared_path":"$AF_BENCH_LOCK_ROOT/claude","ok":true,"provider":"claude","schema":1,"sha256":"{provider_sha}","verified":true}}"#
+    );
+    let escaped_lock_template = JsonValue::string(&lock_json_template).to_json_string();
+    let escaped_lock_escaped_vars = escaped_lock_template
+        .replace("$CANON_ROOT", "${CANON_ROOT}")
+        .replace("$AF_BENCH_LOCK_ROOT", "${AF_BENCH_LOCK_ROOT}");
+
+    let make_fake_js = |timing_ms: &str, drop_step_output: bool, corrupt_env: bool| {
+        let env_out = if corrupt_env {
+            "\"{}\"".to_string()
+        } else {
+            JsonValue::string(&expected_env).to_json_string()
+        };
+        let step_entry = if drop_step_output {
+            String::new()
+        } else {
+            format!(
+                r#","subscription_step":{}"#,
+                JsonValue::string(&expected_step).to_json_string()
+            )
+        };
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\n  exit 0\nfi\nCANON_ROOT=\"$(cd \"$AF_BENCH_LOCK_ROOT\" && pwd -P)\"\ncat <<EOF\n{{\"timings\":{{\"sha256\":{timing_ms},\"sanitize_env\":{timing_ms},\"frame_rpc\":{timing_ms},\"verify_lock\":{timing_ms},\"verify_skill_manifest\":{timing_ms},\"redact_mcp_target\":{timing_ms},\"subscription_step\":{timing_ms}}},\"outputs\":{{\"sha256\":{},\"sanitize_env\":{env_out},\"frame_rpc\":{},\"verify_lock\":{escaped_lock_escaped_vars},\"verify_skill_manifest\":{},\"redact_mcp_target\":{}{step_entry}}}}}\nEOF\n",
+            JsonValue::string(&expected_digest).to_json_string(),
+            JsonValue::string(&expected_rpc).to_json_string(),
+            JsonValue::string(&expected_skill).to_json_string(),
+            JsonValue::string(&expected_redact).to_json_string(),
+        )
+    };
+
     let fake_bin = dir.join("bin");
     fs::create_dir_all(&fake_bin).expect("mkdir bin");
-    let expected_digest = sha256::digest_hex(&vec![b'a'; 4096]);
-    let fast_js = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\nelse\n  echo '{{\"total_ms\":0.0001,\"digest\":\"{expected_digest}\"}}'\nfi\n"
-    );
+    let path_env = format!("{}:/bin:/usr/bin", fake_bin.display());
+
+    let fast_js = make_fake_js("0.0001", false, false);
     for prog in ["bun", "node"] {
         write_executable(&fake_bin.join(prog), fast_js.as_bytes());
     }
-    let path_env = format!("{}:/bin:/usr/bin", fake_bin.display());
     let fail_out = Command::new(bench_bin_path())
         .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
         .arg(&repo_root)
@@ -1284,9 +1376,41 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
         Some("bench_regression")
     );
 
-    let slow_js = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\nelse\n  echo '{{\"total_ms\":99999.0,\"digest\":\"{expected_digest}\"}}'\nfi\n"
+    let missing_entry_js = make_fake_js("99999.0", true, false);
+    for prog in ["bun", "node"] {
+        write_executable(&fake_bin.join(prog), missing_entry_js.as_bytes());
+    }
+    let missing_entry_out = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
+        .arg(&repo_root)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run strict-vs-js with missing hotpath entry");
+    assert!(!missing_entry_out.status.success());
+    let missing_entry_stderr = String::from_utf8_lossy(&missing_entry_out.stderr);
+    assert!(
+        missing_entry_stderr.contains("subscription_step"),
+        "stderr={missing_entry_stderr}"
     );
+
+    let bad_parity_js = make_fake_js("99999.0", false, true);
+    for prog in ["bun", "node"] {
+        write_executable(&fake_bin.join(prog), bad_parity_js.as_bytes());
+    }
+    let bad_parity_out = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
+        .arg(&repo_root)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run strict-vs-js with parity mismatch");
+    assert!(!bad_parity_out.status.success());
+    let bad_parity_stderr = String::from_utf8_lossy(&bad_parity_out.stderr);
+    assert!(
+        bad_parity_stderr.contains("parity mismatch"),
+        "stderr={bad_parity_stderr}"
+    );
+
+    let slow_js = make_fake_js("99999.0", false, false);
     for prog in ["bun", "node"] {
         write_executable(&fake_bin.join(prog), slow_js.as_bytes());
     }
@@ -1308,6 +1432,29 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
     assert!(obj.contains_key("bun"));
     assert!(obj.contains_key("node"));
     assert!(obj.contains_key("comparison"));
+    let cmp_obj = obj
+        .get("comparison")
+        .and_then(JsonValue::as_object)
+        .expect("comparison");
+    for rt in ["bun", "node"] {
+        let rt_cmp = cmp_obj
+            .get(rt)
+            .and_then(JsonValue::as_object)
+            .expect("rt cmp");
+        assert_eq!(rt_cmp.get("parity_verified"), Some(&JsonValue::Bool(true)));
+        for key in [
+            "sha256_speedup_x",
+            "sanitize_env_speedup_x",
+            "frame_rpc_speedup_x",
+            "verify_lock_speedup_x",
+            "verify_skill_manifest_speedup_x",
+            "redact_mcp_target_speedup_x",
+            "subscription_step_speedup_x",
+            "startup_speedup_x",
+        ] {
+            assert!(rt_cmp.contains_key(key), "missing {rt} {key}");
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
