@@ -160,21 +160,60 @@ fn has_parent_dir_component(path: &std::path::Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-fn is_subdir_canonically_within_worktree(wt: &str, candidate_cwd: &str) -> bool {
+fn resolve_subdir_within_worktree(wt: &str, candidate_cwd: &str) -> Option<String> {
     let cwd_path = std::path::Path::new(candidate_cwd);
     if !cwd_path.is_absolute() || has_parent_dir_component(cwd_path) {
-        return false;
+        return None;
     }
-    let Ok(canon_wt) = std::fs::canonicalize(wt) else {
-        return false;
-    };
-    let Ok(canon_cwd) = std::fs::canonicalize(cwd_path) else {
-        return false;
-    };
-    canon_cwd.is_dir() && canon_cwd != canon_wt && canon_cwd.starts_with(&canon_wt)
+    let canon_wt = std::fs::canonicalize(wt).ok()?;
+    let canon_cwd = std::fs::canonicalize(cwd_path).ok()?;
+    if !canon_cwd.is_dir() || canon_cwd == canon_wt {
+        return None;
+    }
+    let rel = canon_cwd.strip_prefix(&canon_wt).ok()?;
+    let rel_count = rel
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    if rel_count == 0 {
+        return None;
+    }
+    let norm_comps: Vec<std::path::Component<'_>> = cwd_path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if norm_comps.len() <= rel_count {
+        return None;
+    }
+    let split_idx = norm_comps.len() - rel_count;
+    let mut cwd_root = std::path::PathBuf::new();
+    for comp in &norm_comps[..split_idx] {
+        cwd_root.push(comp.as_os_str());
+    }
+    if std::fs::canonicalize(&cwd_root).ok().as_ref() != Some(&canon_wt) {
+        return None;
+    }
+    let mut cur = cwd_root;
+    for comp in &norm_comps[split_idx..] {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    Some(
+        std::path::Path::new(wt)
+            .join(rel)
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
-fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
+/// Returns `true` when `cwd` matches or resides inside `worktree`, either lexically or canonically on disk.
+pub fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
     if worktree_paths_match(worktree, cwd) {
         return true;
     }
@@ -185,7 +224,13 @@ fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
         return false;
     };
     let cwd_path = std::path::Path::new(&kc);
-    !has_parent_dir_component(cwd_path) && cwd_path.starts_with(std::path::Path::new(&kwt))
+    if !has_parent_dir_component(cwd_path) && cwd_path.starts_with(std::path::Path::new(&kwt)) {
+        return true;
+    }
+    match (std::fs::canonicalize(&kwt), std::fs::canonicalize(&kc)) {
+        (Ok(canon_wt), Ok(canon_cwd)) => canon_cwd.starts_with(&canon_wt),
+        _ => false,
+    }
 }
 
 /// Returns `true` when a stored session `cwd` is blank or the relative `"."` placeholder that should defer to the session's project path.
@@ -203,9 +248,9 @@ pub fn resolve_session_cwd_from_project(
     let trimmed_cwd = session_cwd.trim();
     if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
         if !is_placeholder_session_cwd(trimmed_cwd)
-            && is_subdir_canonically_within_worktree(wt, trimmed_cwd)
+            && let Some(rebased) = resolve_subdir_within_worktree(wt, trimmed_cwd)
         {
-            return trimmed_cwd.to_string();
+            return rebased;
         }
         return wt.to_string();
     }
@@ -4650,6 +4695,127 @@ mod tests {
         let (forked_removed, _) = db.fork_session(&sess.id, &json!({})).unwrap();
         assert_eq!(forked_removed.cwd, proj_s);
         assert_eq!(forked_removed.worktree_path, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_rejects_external_symlink_rebases_alias_and_matches_canonical_prefix() {
+        let base = std::env::temp_dir().join(format!("af-db-f5a-sym-{}", super::new_uuid()));
+        let wt = base.join("wt");
+        let wt_sub = wt.join("packages/sub");
+        let proj_dir = base.join("proj");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let ext_link = base.join("ext-link");
+        std::os::unix::fs::symlink(&wt_sub, &ext_link).unwrap();
+        let ext_parent = base.join("ext-parent");
+        std::os::unix::fs::symlink(wt.join("packages"), &ext_parent).unwrap();
+        let inner_link = wt.join("inner-link");
+        std::os::unix::fs::symlink(&wt_sub, &inner_link).unwrap();
+        let alias_wt = base.join("alias_wt");
+        std::os::unix::fs::symlink(&wt, &alias_wt).unwrap();
+
+        let wt_s = wt.to_string_lossy().to_string();
+        let wt_sub_s = wt_sub.to_string_lossy().to_string();
+        let proj_s = proj_dir.to_string_lossy().to_string();
+        let ext_link_s = ext_link.to_string_lossy().to_string();
+        let ext_parent_sub_s = ext_parent.join("sub").to_string_lossy().to_string();
+        let inner_link_s = inner_link.to_string_lossy().to_string();
+        let alias_wt_s = alias_wt.to_string_lossy().to_string();
+        let alias_sub_s = alias_wt.join("packages/sub").to_string_lossy().to_string();
+        let canon_wt_sub_s = std::fs::canonicalize(&wt_sub)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &ext_link_s, Some(&proj_s)),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &ext_parent_sub_s, Some(&proj_s)),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &inner_link_s, Some(&proj_s)),
+            wt_s
+        );
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({ "name": "f5a-sym-proj", "path": proj_s }))
+            .unwrap();
+        let (ext_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": ext_link_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        assert_eq!(ext_sess.cwd, wt_s);
+
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &alias_sub_s, Some(&proj_s)),
+            wt_sub_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &canon_wt_sub_s, Some(&proj_s)),
+            wt_sub_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &alias_wt_s, Some(&proj_s)),
+            wt_s
+        );
+
+        assert!(super::worktree_path_covers_cwd(&wt_s, &alias_sub_s));
+        assert!(super::worktree_path_covers_cwd(&wt_s, &canon_wt_sub_s));
+
+        let (legacy_alias_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": wt_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET cwd = ?1 WHERE id = ?2",
+                rusqlite::params![alias_sub_s, legacy_alias_sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.mark_session_worktree_removed(&legacy_alias_sess.id)
+            .unwrap();
+        let (forked_legacy, _) = db.fork_session(&legacy_alias_sess.id, &json!({})).unwrap();
+        assert_eq!(forked_legacy.cwd, proj_s);
+        assert_eq!(forked_legacy.worktree_path, None);
+
+        let (rebased_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": alias_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        assert_eq!(rebased_sess.cwd, wt_sub_s);
+        assert!(super::worktree_path_covers_cwd(&wt_s, &rebased_sess.cwd));
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(super::worktree_path_covers_cwd(&wt_s, &rebased_sess.cwd));
+        db.mark_session_worktree_removed(&rebased_sess.id).unwrap();
+        let (forked_rebased, _) = db.fork_session(&rebased_sess.id, &json!({})).unwrap();
+        assert_eq!(forked_rebased.cwd, proj_s);
+        assert_eq!(forked_rebased.worktree_path, None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

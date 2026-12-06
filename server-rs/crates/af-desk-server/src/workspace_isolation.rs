@@ -15,6 +15,8 @@ static WORKSPACE_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()
 pub const DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STAGED_RO_ATTACHMENT_FILES: usize = 16;
 const MAX_STAGED_RO_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_GITDIR_FILE_BYTES: u64 = 8192;
+const GITDIR_READ_LIMIT: u64 = 4096;
 
 pub struct WorkspaceWriteLease {
     _guard: OwnedMutexGuard<()>,
@@ -215,10 +217,21 @@ fn has_git_worktree_marker(dir: &Path) -> bool {
     if meta.is_dir() {
         return marker.join("HEAD").is_file() || marker.join("objects").is_dir();
     }
-    if meta.is_file() {
-        return fs::read_to_string(&marker)
-            .map(|content| content.trim_start().starts_with("gitdir:"))
-            .unwrap_or(false);
+    if meta.is_file() && meta.len() <= MAX_GITDIR_FILE_BYTES {
+        let Ok(file) = fs::File::open(&marker) else {
+            return false;
+        };
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, GITDIR_READ_LIMIT), &mut buf)
+            .is_err()
+        {
+            return false;
+        }
+        let trimmed = buf.trim_ascii_start();
+        let Some(rest) = trimmed.strip_prefix(b"gitdir:") else {
+            return false;
+        };
+        return !rest.trim_ascii().is_empty();
     }
     false
 }
@@ -226,6 +239,9 @@ fn has_git_worktree_marker(dir: &Path) -> bool {
 pub fn canonical_workspace_lease_key(cwd: &Path) -> PathBuf {
     let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     for ancestor in canonical.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
         if has_git_worktree_marker(ancestor) {
             return fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
         }
@@ -746,6 +762,63 @@ mod tests {
         drop(repo_lease);
         sub_waiter.await.expect("sub waiter");
         assert!(sub_acquired.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_workspace_lease_key_handles_git_marker_edge_cases() {
+        let base = std::env::temp_dir().join(format!(
+            "afdesk-ws-marker-edge-{}",
+            af_desk_db::write::new_uuid()
+        ));
+
+        let empty_git_dir_repo = base.join("empty-git-dir");
+        let empty_git_dir_sub = empty_git_dir_repo.join("sub");
+        fs::create_dir_all(empty_git_dir_repo.join(".git")).expect("empty .git dir");
+        fs::create_dir_all(&empty_git_dir_sub).expect("sub");
+        assert_eq!(
+            canonical_workspace_lease_key(&empty_git_dir_sub),
+            fs::canonicalize(&empty_git_dir_sub).unwrap()
+        );
+
+        let non_gitdir_file_repo = base.join("non-gitdir-file");
+        let non_gitdir_file_sub = non_gitdir_file_repo.join("sub");
+        fs::create_dir_all(&non_gitdir_file_sub).expect("sub");
+        fs::write(non_gitdir_file_repo.join(".git"), "not a gitdir pointer\n")
+            .expect("non-gitdir .git file");
+        assert_eq!(
+            canonical_workspace_lease_key(&non_gitdir_file_sub),
+            fs::canonicalize(&non_gitdir_file_sub).unwrap()
+        );
+
+        let empty_gitdir_target_repo = base.join("empty-gitdir-target");
+        let empty_gitdir_target_sub = empty_gitdir_target_repo.join("sub");
+        fs::create_dir_all(&empty_gitdir_target_sub).expect("sub");
+        fs::write(empty_gitdir_target_repo.join(".git"), "gitdir:   \n")
+            .expect("empty gitdir target");
+        assert_eq!(
+            canonical_workspace_lease_key(&empty_gitdir_target_sub),
+            fs::canonicalize(&empty_gitdir_target_sub).unwrap()
+        );
+
+        let oversized_gitdir_repo = base.join("oversized-gitdir");
+        let oversized_gitdir_sub = oversized_gitdir_repo.join("sub");
+        fs::create_dir_all(&oversized_gitdir_sub).expect("sub");
+        let mut oversized = b"gitdir: /tmp/target\n".to_vec();
+        oversized.resize(9000, b'a');
+        fs::write(oversized_gitdir_repo.join(".git"), oversized).expect("oversized .git");
+        assert_eq!(
+            canonical_workspace_lease_key(&oversized_gitdir_sub),
+            fs::canonicalize(&oversized_gitdir_sub).unwrap()
+        );
+
+        let cwd_repo_root = canonical_workspace_lease_key(Path::new("."));
+        assert!(has_git_worktree_marker(&cwd_repo_root));
+        assert_eq!(
+            canonical_workspace_lease_key(Path::new("missing/sub")),
+            PathBuf::from("missing/sub")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
