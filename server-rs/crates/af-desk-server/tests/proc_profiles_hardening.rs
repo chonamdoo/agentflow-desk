@@ -550,13 +550,17 @@ async fn stdout_1mib_and_stderr_64kib_caps_drain_pipes_without_deadlock_over_htt
     let cli_body = "#!/bin/sh\n\
 set -eu\n\
 case \"$*\" in\n\
+  *\"flood-err\"*)\n\
+    python3 -c 'import sys; sys.stdout.buffer.write(b\"Z\" * 1100000); sys.stderr.buffer.write(b\"E\" * 100000); sys.stdout.buffer.flush(); sys.stderr.buffer.flush()'\n\
+    exit 2\n\
+    ;;\n\
   *\"flood-ok\"*)\n\
     python3 -c 'import sys; sys.stdout.buffer.write(b\"X\" * 1300000); sys.stderr.buffer.write(b\"Y\" * 100000); sys.stdout.buffer.flush(); sys.stderr.buffer.flush()'\n\
     exit 0\n\
     ;;\n\
-  *\"flood-err\"*)\n\
-    python3 -c 'import sys; sys.stdout.buffer.write(b\"Z\" * 1100000); sys.stderr.buffer.write(b\"E\" * 100000); sys.stdout.buffer.flush(); sys.stderr.buffer.flush()'\n\
-    exit 2\n\
+  *)\n\
+    echo 'unexpected fake provider prompt' >&2\n\
+    exit 9\n\
     ;;\n\
 esac\n";
     let fixture = Fixture::start("pipe-caps", cli_body).await;
@@ -592,6 +596,17 @@ esac\n";
     assert_eq!(status, StatusCode::OK);
     let snap_err = fixture.wait_session_idle(&session_id, 2).await;
     assert_eq!(snap_err["turns"][1]["status"], "failed");
+    let err_msg = snap_err["turns"][1]["error"]["message"]
+        .as_str()
+        .expect("flood-err error message");
+    assert!(
+        !err_msg.contains("unexpected fake provider prompt"),
+        "turn 2 must hit flood-err branch: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("EEEE"),
+        "flood-err stderr must surface in turn error: {err_msg}"
+    );
 
     let korean_cap = finalize_capped_stream_bytes(
         "가".repeat(40_000).as_bytes(),
