@@ -511,6 +511,8 @@ pub enum VisionPolicyError {
     Vision(#[from] VisionError),
     #[error("Invalid Vision protected path rule: {0}")]
     InvalidProtectedPaths(#[from] VisionProtectedPathError),
+    #[error("A non-empty VISION.md document is required")]
+    VisionRequired,
 }
 
 impl VisionPolicyError {
@@ -520,6 +522,7 @@ impl VisionPolicyError {
             Self::InvalidProtectedPaths(_) => {
                 (StatusCode::BAD_REQUEST, "invalid_vision_protected_paths")
             }
+            Self::VisionRequired => (StatusCode::CONFLICT, "vision_required"),
         }
     }
 }
@@ -570,6 +573,9 @@ pub fn evaluate_project_diff_gates(
         input.configured_vision_path,
         input.base_limits,
     )?;
+    if !(resolved.vision_exists && resolved.vision_non_empty) {
+        return Err(VisionPolicyError::VisionRequired);
+    }
     let gate_policy = GatePolicy::default();
     Ok(evaluate_gates(&GateEvalInput {
         base_sha: input.base_sha,
@@ -811,6 +817,18 @@ mod tests {
         assert_eq!(
             err.http_status_and_code(),
             (StatusCode::BAD_REQUEST, "invalid_vision_protected_paths")
+        );
+        fs::write(root.join(".agent-flow/VISION.md"), "  \n\t ").expect("write empty");
+        assert_eq!(
+            check("src/ok.rs").expect_err("whitespace-only vision must fail closed"),
+            VisionPolicyError::VisionRequired
+        );
+        fs::remove_file(root.join(".agent-flow/VISION.md")).expect("remove vision");
+        let missing_err = check("src/ok.rs").expect_err("missing vision must fail closed");
+        assert_eq!(missing_err, VisionPolicyError::VisionRequired);
+        assert_eq!(
+            missing_err.http_status_and_code(),
+            (StatusCode::CONFLICT, "vision_required")
         );
         let _ = fs::remove_dir_all(&root);
     }

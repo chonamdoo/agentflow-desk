@@ -69,6 +69,7 @@ pub fn is_protected_paths_heading(heading: &str) -> bool {
         "unprotected",
         "non-protected",
         "non protected",
+        "not-protected",
         "not protected",
     ]
     .iter()
@@ -129,7 +130,12 @@ pub fn parse_vision_protected_paths(
             continue;
         }
         let hashes = cleaned.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
+        if (1..=6).contains(&hashes)
+            && cleaned
+                .as_bytes()
+                .get(hashes)
+                .is_none_or(|&b| matches!(b, b' ' | b'\t'))
+        {
             in_protected = is_protected_paths_heading(cleaned[hashes..].trim());
             continue;
         }

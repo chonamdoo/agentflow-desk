@@ -1369,22 +1369,24 @@ async fn vision_put_and_autonomy_enable_validate_vision_protected_paths_fail_clo
     let vis_url = format!("/api/projects/{pid}/vision");
     let auto_url = format!("/api/projects/{pid}/autonomy");
     let enable_body = json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 20.0 } });
+    async fn put(port: u16, token: &str, url: &str, body: Value) -> (StatusCode, Value) {
+        http_req(port, token, Method::PUT, url, Some(body)).await
+    }
+    fn assert_err(res: (StatusCode, Value), status: StatusCode, code: &str) {
+        assert_eq!(
+            (res.0, res.1["error"]["code"].as_str()),
+            (status, Some(code))
+        );
+    }
 
-    let (st, body) = http_req(
+    let r = put(
         port,
         token,
-        Method::PUT,
         &vis_url,
-        Some(json!({ "vision": "# 수정 금지 경로\n- ../outside/**\n" })),
+        json!({ "vision": "# 수정 금지 경로\n- ../outside/**\n" }),
     )
     .await;
-    assert_eq!(
-        (st, body["error"]["code"].as_str()),
-        (
-            StatusCode::BAD_REQUEST,
-            Some("invalid_vision_protected_paths")
-        )
-    );
+    assert_err(r, StatusCode::BAD_REQUEST, "invalid_vision_protected_paths");
     assert!(!repo.join(".agent-flow/VISION.md").exists());
 
     fs::create_dir_all(repo.join(".agent-flow")).expect("mkdir .agent-flow");
@@ -1392,36 +1394,31 @@ async fn vision_put_and_autonomy_enable_validate_vision_protected_paths_fail_clo
         repo.join(".agent-flow/VISION.md"),
         "# Protected Paths\n- {auth,billing}/**\n",
     )
-    .expect("seed malformed");
-    let (st, body) = http_req(
-        port,
-        token,
-        Method::PUT,
-        &auto_url,
-        Some(enable_body.clone()),
-    )
-    .await;
-    assert_eq!(
-        (st, body["error"]["code"].as_str()),
-        (
-            StatusCode::BAD_REQUEST,
-            Some("invalid_vision_protected_paths")
-        )
-    );
+    .expect("seed");
+    let r = put(port, token, &auto_url, enable_body.clone()).await;
+    assert_err(r, StatusCode::BAD_REQUEST, "invalid_vision_protected_paths");
 
-    let (st, _) = http_req(
-        port,
-        token,
-        Method::PUT,
-        &vis_url,
-        Some(json!({ "vision": "# 목표\n- 안전\n\n# 수정 금지 경로\n- auth/**\n\n# Protected Paths\n- `billing/**`\n" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, ok_auto) = http_req(port, token, Method::PUT, &auto_url, Some(enable_body)).await;
+    let valid =
+        "# 목표\n- 안전\n\n# 수정 금지 경로\n- auth/**\n\n# Protected Paths\n- `billing/**`\n";
+    assert_eq!(
+        put(port, token, &vis_url, json!({ "vision": valid }))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st, ok_auto) = put(port, token, &auto_url, enable_body).await;
     assert_eq!(
         (st, ok_auto["mode"].as_str()),
         (StatusCode::OK, Some("software_factory"))
+    );
+
+    for empty_doc in ["", "   \n\t "] {
+        let r = put(port, token, &vis_url, json!({ "vision": empty_doc })).await;
+        assert_err(r, StatusCode::CONFLICT, "vision_required");
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join(".agent-flow/VISION.md")).expect("read"),
+        valid
     );
 
     srv.shutdown().await;

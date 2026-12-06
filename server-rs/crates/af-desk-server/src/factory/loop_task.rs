@@ -34,7 +34,7 @@ use crate::factory::ports::{
     PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use crate::factory::vision::{
-    DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, evaluate_project_diff_gates,
+    DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError, evaluate_project_diff_gates,
     resolve_project_effective_limits,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
@@ -1870,6 +1870,13 @@ impl FactorySupervisor {
         ) {
             Err(err) => {
                 record_error(ctx.last_error, err.to_string());
+                fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+            }
+            Ok(resolved) if !(resolved.vision_exists && resolved.vision_non_empty) => {
+                record_error(
+                    ctx.last_error,
+                    VisionPolicyError::VisionRequired.to_string(),
+                );
                 fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
             }
             Ok(_) => {

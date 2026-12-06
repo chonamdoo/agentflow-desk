@@ -781,6 +781,11 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
         Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
     };
+    if content.trim().is_empty()
+        && loop_task::parse_autonomy_mode(&project.autonomy_mode).is_autonomous_factory()
+    {
+        return vision_policy_error_response(VisionPolicyError::VisionRequired, ctx);
+    }
     let doc = match write_project_vision(
         Path::new(&project.path),
         &project.vision_path,

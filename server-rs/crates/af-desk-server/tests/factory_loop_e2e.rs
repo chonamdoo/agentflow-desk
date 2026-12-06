@@ -1959,42 +1959,47 @@ async fn put_vision(env: &BuildEnv, vision: &str) -> (StatusCode, Value) {
     .await
 }
 
+fn assert_held_protected_reason(row: &FactoryItemStateRow) {
+    assert!(matches!(
+        &row.state.data,
+        StageData::Held {
+            reason: HeldReason::ProtectedPath,
+            ..
+        }
+    ));
+    assert!(row.state.protected_touched);
+}
+
+fn seed_diff(env: &BuildEnv, num: u64, ch: &str, path: &str) {
+    let sha = ch.repeat(40);
+    seed_gates_item(env, num, &sha);
+    env.af
+        .set_diff(&env.pid, "main", &sha, Ok(single_file_patch(path)));
+}
+
+fn assert_no_diff_calls(env: &BuildEnv) {
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Diff { .. }))
+    );
+}
+
 #[tokio::test]
 async fn vision_protected_paths_korean_and_english_headings_block_matching_diffs() {
     let env = BuildEnv::new("vision-prot-ko", json!({ "dailyBudgetUsd": 20.0 })).await;
-    assert_eq!(
-        put_vision(
-            &env,
-            "# 목표\n- 안전한 자동 개발\n\n# 수정 금지 경로\n- auth/**\n"
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-
-    let (sha_blocked, sha_ok) = ("1".repeat(40), "2".repeat(40));
-    for (num, sha, path) in [
-        (801, &sha_blocked, "auth/login.rs"),
-        (802, &sha_ok, "src/ok.rs"),
-    ] {
-        seed_gates_item(&env, num, sha);
-        env.af
-            .set_diff(&env.pid, "main", sha, Ok(single_file_patch(path)));
-    }
+    let ko = "# 목표\n- 안전한 자동 개발\n\n# 수정 금지 경로\n- auth/**\n";
+    assert_eq!(put_vision(&env, ko).await.0, StatusCode::OK);
+    seed_diff(&env, 801, "1", "auth/login.rs");
+    seed_diff(&env, 802, "2", "src/ok.rs");
     let _ = env.pass().await;
     assert_held_protected(&env.item(801), "auth/login.rs");
     assert_gates_passed(&env.item(802));
 
     let en_vision = "# Goals\n- Safe automation\n\n# Protected Paths\n- `billing/**`\n";
     assert_eq!(put_vision(&env, en_vision).await.0, StatusCode::OK);
-    let sha_en = "3".repeat(40);
-    seed_gates_item(&env, 803, &sha_en);
-    env.af.set_diff(
-        &env.pid,
-        "main",
-        &sha_en,
-        Ok(single_file_patch("billing/invoice.rs")),
-    );
+    seed_diff(&env, 803, "3", "billing/invoice.rs");
     let _ = env.pass().await;
     assert_held_protected(&env.item(803), "billing/invoice.rs");
     env.finish().await;
@@ -2007,15 +2012,8 @@ async fn vision_protected_paths_merge_with_defaults_and_limits_without_dropping_
         json!({ "dailyBudgetUsd": 20.0, "protectedPaths": ["infra/prod/**"] }),
     )
     .await;
-    assert_eq!(
-        put_vision(
-            &env,
-            "# 목표\n- 병합 검증\n\n## 수정 금지 경로\n- `auth/**`\n"
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    let ko = "# 목표\n- 병합 검증\n\n## 수정 금지 경로\n- `auth/**`\n";
+    assert_eq!(put_vision(&env, ko).await.0, StatusCode::OK);
 
     let cases: [(u64, &str, &str, bool); 4] = [
         (811, "a", ".github/workflows/ci.yml", true),
@@ -2024,10 +2022,7 @@ async fn vision_protected_paths_merge_with_defaults_and_limits_without_dropping_
         (814, "d", "src/ok.rs", false),
     ];
     for (num, ch, path, _) in cases {
-        let sha = ch.repeat(40);
-        seed_gates_item(&env, num, &sha);
-        env.af
-            .set_diff(&env.pid, "main", &sha, Ok(single_file_patch(path)));
+        seed_diff(&env, num, ch, path);
     }
 
     let _ = env.pass().await;
@@ -2059,47 +2054,44 @@ async fn vision_protected_paths_symlink_and_malformed_rules_fail_closed() {
     fs::remove_file(repo_dir.join(".agent-flow/VISION.md")).expect("remove vision");
     symlink(&secret_file, repo_dir.join(".agent-flow/VISION.md")).expect("symlink vision");
 
-    let seed_ok_diff = |num: u64, sha: &str| {
-        seed_gates_item(&env, num, sha);
-        env.af
-            .set_diff(&env.pid, "main", sha, Ok(single_file_patch("src/ok.rs")));
-    };
-    seed_ok_diff(821, &"4".repeat(40));
+    seed_diff(&env, 821, "4", "src/ok.rs");
     let _ = env.pass().await;
-    let sym_item = env.item(821);
-    assert!(matches!(
-        &sym_item.state.data,
-        StageData::Held {
-            reason: HeldReason::ProtectedPath,
-            ..
-        }
-    ));
-    assert!(sym_item.state.protected_touched);
-    assert!(
-        !env.af
-            .calls()
-            .iter()
-            .any(|c| matches!(c, AfCallRecord::Diff { .. }))
-    );
+    assert_held_protected_reason(&env.item(821));
+    assert_no_diff_calls(&env);
 
     fs::remove_file(repo_dir.join(".agent-flow/VISION.md")).expect("unlink symlink");
     fs::write(
         repo_dir.join(".agent-flow/VISION.md"),
         "# 수정 금지 경로\n- ../escape/**\n",
     )
-    .expect("write malformed disk vision");
-    seed_ok_diff(822, &"5".repeat(40));
+    .expect("write malformed");
+    seed_diff(&env, 822, "5", "src/ok.rs");
     let _ = env.pass().await;
-    assert!(matches!(
-        &env.item(822).state.data,
-        StageData::Held {
-            reason: HeldReason::ProtectedPath,
-            ..
-        }
-    ));
+    assert_held_protected_reason(&env.item(822));
 
     env.finish().await;
     let _ = fs::remove_dir_all(&outside_dir);
+}
+
+#[tokio::test]
+async fn vision_missing_or_empty_at_gates_and_empty_put_while_autonomous_fail_closed() {
+    let env = BuildEnv::new("vision-missing-empty", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let (st_empty, empty_body) = put_vision(&env, "  \n\t ").await;
+    assert_eq!(st_empty, StatusCode::CONFLICT);
+    assert_eq!(empty_body["error"]["code"], "vision_required");
+
+    let vision_file = env.root.join("repo/.agent-flow/VISION.md");
+    fs::write(&vision_file, "   \n\t ").expect("write whitespace vision");
+    seed_diff(&env, 841, "6", "src/ok.rs");
+    let _ = env.pass().await;
+    assert_held_protected_reason(&env.item(841));
+
+    fs::remove_file(&vision_file).expect("delete vision");
+    seed_diff(&env, 842, "7", "src/ok.rs");
+    let _ = env.pass().await;
+    assert_held_protected_reason(&env.item(842));
+    assert_no_diff_calls(&env);
+    env.finish().await;
 }
 
 #[tokio::test]
@@ -2133,38 +2125,34 @@ async fn vision_protected_paths_real_git_diff_and_http_vision_put_e2e() {
             .arg(&repo_dir)
             .args(args)
             .output()
-            .expect("run git");
+            .expect("git");
         assert!(out.status.success(), "git {:?} failed", args);
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let commit_file = |rel: &str, body: &str, msg: &str| {
+        let p = repo_dir.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, body).expect("write");
+        git(&["add", rel]);
+        git(&["commit", "-m", msg]);
     };
     git(&["init", "-b", "main"]);
     git(&["config", "user.name", "Factory Test"]);
     git(&["config", "user.email", "factory-test@example.invalid"]);
-    fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
-    fs::write(repo_dir.join("src/lib.rs"), "pub fn init() {}\n").expect("write lib.rs");
-    git(&["add", "src/lib.rs"]);
-    git(&["commit", "-m", "initial"]);
+    commit_file("src/lib.rs", "pub fn init() {}\n", "initial");
 
     git(&["checkout", "-b", "feat-auth-touch"]);
-    fs::create_dir_all(repo_dir.join("auth")).expect("mkdir auth");
-    fs::write(repo_dir.join("auth/login.rs"), "pub fn login() {}\n").expect("write login.rs");
-    git(&["add", "auth/login.rs"]);
-    git(&["commit", "-m", "touch auth"]);
+    commit_file("auth/login.rs", "pub fn login() {}\n", "touch auth");
     let auth_sha = git(&["rev-parse", "HEAD"]);
 
     git(&["checkout", "main"]);
     git(&["checkout", "-b", "feat-ok-touch"]);
-    fs::write(repo_dir.join("src/ok.rs"), "pub fn ok() {}\n").expect("write ok.rs");
-    git(&["add", "src/ok.rs"]);
-    git(&["commit", "-m", "touch ok"]);
+    commit_file("src/ok.rs", "pub fn ok() {}\n", "touch ok");
     let ok_sha = git(&["rev-parse", "HEAD"]);
     git(&["checkout", "main"]);
 
-    let (st, put_body) = put_vision(
-        &env,
-        "# 목표\n- 실전 git diff 검증\n\n# 수정 금지 경로\n- auth/**\n",
-    )
-    .await;
+    let ko = "# 목표\n- 실전 git diff 검증\n\n# 수정 금지 경로\n- auth/**\n";
+    let (st, put_body) = put_vision(&env, ko).await;
     assert_eq!(st, StatusCode::OK, "{put_body}");
     assert_eq!(put_body["path"], ".agent-flow/VISION.md");
 
