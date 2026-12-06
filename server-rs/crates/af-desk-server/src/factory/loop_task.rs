@@ -211,6 +211,7 @@ struct PassWorkCtx<'a> {
     limits: &'a FactoryLimits,
     now: Timestamp,
     now_rfc3339: &'a str,
+    gh_repo: Option<&'a RepoRef>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
@@ -222,6 +223,13 @@ enum StartCallResult {
     Stopped(PassReport),
     Continued,
     StopStartingMore,
+}
+
+enum IssueBodyResolution {
+    Ready(Option<String>),
+    SkipItem,
+    StopStartingMore,
+    Stopped(PassReport),
 }
 
 impl PassProgress {
@@ -975,6 +983,7 @@ impl FactorySupervisor {
                     limits: &limits,
                     now,
                     now_rfc3339: &now_rfc3339,
+                    gh_repo: None,
                     observed_issues: &empty_issues,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
@@ -1419,6 +1428,8 @@ impl FactorySupervisor {
         let mut board_dirty = false;
         let mut start_throttled = false;
 
+        let gh_repo = repo.as_ref().filter(|_| viewer_login.is_some());
+
         if let Some(board) = board_snapshot.as_ref() {
             let mut work_ctx = PassWorkCtx {
                 project_id,
@@ -1429,6 +1440,7 @@ impl FactorySupervisor {
                 limits: &limits,
                 now,
                 now_rfc3339: &now_rfc3339,
+                gh_repo,
                 observed_issues: &observed_issues,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
@@ -1534,6 +1546,7 @@ impl FactorySupervisor {
                 limits: &limits,
                 now,
                 now_rfc3339: &now_rfc3339,
+                gh_repo,
                 observed_issues: &observed_issues,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
@@ -2066,6 +2079,10 @@ impl FactorySupervisor {
             return Ok(StartCallResult::Continued);
         }
 
+        if !ctx.worker.attached {
+            return Ok(StartCallResult::StopStartingMore);
+        }
+
         if start_throttled || board.has_other_queued_request(&origin, &req_id) {
             return Ok(StartCallResult::Continued);
         }
@@ -2097,6 +2114,15 @@ impl FactorySupervisor {
         else {
             return Ok(StartCallResult::Continued);
         };
+        let issue_body = match self
+            .resolve_issue_body_before_start(ctx, row.state.issue.number)
+            .await?
+        {
+            IssueBodyResolution::Ready(body) => body,
+            IssueBodyResolution::SkipItem => return Ok(StartCallResult::Continued),
+            IssueBodyResolution::StopStartingMore => return Ok(StartCallResult::StopStartingMore),
+            IssueBodyResolution::Stopped(report) => return Ok(StartCallResult::Stopped(report)),
+        };
         if is_queued {
             if let Some(report) = self.mid_pass_stop(ctx).await? {
                 return Ok(StartCallResult::Stopped(report));
@@ -2108,60 +2134,94 @@ impl FactorySupervisor {
                 return Ok(StartCallResult::Continued);
             }
         }
-        self.invoke_af_start_for_initiated_row(
-            ctx,
-            row,
-            planned_origin,
-            planned_req_id,
-            planned_title,
-        )
-        .await
+        let req = StartRequest {
+            request_id: planned_req_id,
+            origin: planned_origin,
+            title: planned_title,
+            issue_body,
+            provider: af_coding_provider(ctx.project.default_provider.as_deref()),
+            composition: None,
+        };
+        self.invoke_af_start_for_initiated_row(ctx, row, req).await
+    }
+
+    async fn resolve_issue_body_before_start(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        issue_number: u64,
+    ) -> Result<IssueBodyResolution, String> {
+        if let Some(snap) = ctx.observed_issues.get(&issue_number) {
+            if snap.state == IssueState::Closed {
+                return Ok(IssueBodyResolution::SkipItem);
+            }
+            return Ok(IssueBodyResolution::Ready(Some(snap.body.clone())));
+        }
+        let Some(repo_ref) = ctx.gh_repo else {
+            return Ok(IssueBodyResolution::Ready(None));
+        };
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(IssueBodyResolution::Stopped(report));
+        }
+        ctx.progress.gh_calls_attempted = true;
+        match self
+            .await_cancellable(ctx.entry, self.ports.github.issue(repo_ref, issue_number))
+            .await?
+        {
+            Ok(snap) if snap.state == IssueState::Closed => Ok(IssueBodyResolution::SkipItem),
+            Ok(snap) => Ok(IssueBodyResolution::Ready(Some(snap.body))),
+            Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+                self.clear_viewer_login_cache();
+                record_error(ctx.last_error, err.to_string());
+                Ok(IssueBodyResolution::StopStartingMore)
+            }
+            Err(PortError::NotFound(_)) => Ok(IssueBodyResolution::Ready(None)),
+            Err(err) => {
+                record_error(ctx.last_error, err.to_string());
+                Ok(IssueBodyResolution::StopStartingMore)
+            }
+        }
     }
 
     async fn invoke_af_start_for_initiated_row(
         &self,
         ctx: &mut PassWorkCtx<'_>,
         row: &mut FactoryItemStateRow,
-        origin: String,
-        request_id: String,
-        title: String,
+        req: StartRequest,
     ) -> Result<StartCallResult, String> {
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(StartCallResult::Stopped(report));
         }
-        let req = StartRequest {
-            request_id,
-            origin,
-            title,
-            issue_body: ctx
-                .observed_issues
-                .get(&row.state.issue.number)
-                .map(|snap| snap.body.clone()),
-            provider: af_coding_provider(ctx.project.default_provider.as_deref()),
-            composition: None,
-        };
         match self
             .await_cancellable(ctx.entry, self.ports.af.start(ctx.project_ref, req))
             .await?
         {
             Ok(StartOutcome::Accepted { run }) => {
                 *ctx.board_dirty = true;
-                self.notify_attach_start(&ctx.project_ref.repo_path);
                 if self
                     .apply_row_event(ctx, row, ItemEvent::StartAccepted { run: run.0 })
                     .await?
                 {
                     ctx.progress.builds_started = ctx.progress.builds_started.saturating_add(1);
                 }
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                self.notify_attach_start(&ctx.project_ref.repo_path);
                 Ok(StartCallResult::Continued)
             }
             Ok(StartOutcome::Transient { code }) => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
                 let _ = self
                     .apply_row_event(ctx, row, ItemEvent::StartDeferred { code })
                     .await?;
                 Ok(StartCallResult::StopStartingMore)
             }
             Ok(StartOutcome::Refused { code }) => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
                 let _ = self
                     .apply_row_event(ctx, row, ItemEvent::StartRefused { code })
                     .await?;
@@ -2583,11 +2643,12 @@ fn observe_board_for_unattached(
 }
 
 fn af_coding_provider(raw: Option<&str>) -> Option<String> {
-    use crate::providers::SupportedProvider;
-    match SupportedProvider::from_id(raw?).ok()? {
-        p @ (SupportedProvider::Claude | SupportedProvider::Codex) => Some(p.id().to_string()),
-        SupportedProvider::Agy => None,
-    }
+    let provider = crate::providers::SupportedProvider::from_id(raw?).ok()?;
+    provider
+        .descriptor()
+        .capabilities
+        .af_coding_delegation
+        .then(|| provider.id().to_string())
 }
 
 fn recompute_loop_counts(loop_state: &mut LoopState, items: &[FactoryItemStateRow]) {
@@ -3276,7 +3337,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_pass_step8_enforces_batch_limit_eligibility_and_never_calls_af_start() {
+    async fn run_pass_step8_enforces_batch_limit_eligibility_and_starts_one_build() {
         let base_ts = 1_764_892_800;
         let h = setup_harness(
             "step8-batch",
@@ -4673,5 +4734,200 @@ mod tests {
                 .filter(|c| matches!(c, GithubCall::ListIssues { .. }))
                 .count();
         assert_eq!(list_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn r2_queued_item_outside_observed_issues_fetches_issue_body_and_skips_closed() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "r2-issue-body-fallback",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let _ = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("prime lastIntakeAt");
+
+        let mut open_snap = sample_issue(401, "maintainer", "Queued outside window", base_ts - 500);
+        open_snap.updated_at = base_ts - 500;
+        open_snap.body = "Detailed body from github.issue fallback".to_string();
+        h.gh.upsert_issue(&h.repo_ref, open_snap.clone());
+
+        let q401 = admit_issue(
+            "q-401",
+            open_snap.to_issue_ref(&h.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-401".to_string()),
+        )
+        .expect("admit 401");
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &q401,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-401".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 401");
+
+        h.gh.clear_calls();
+        h.af.clear_calls();
+        h.clock.advance(120);
+        let r1 = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("pass with open fallback");
+        assert_eq!(r1.builds_started, 1);
+        assert!(
+            h.gh.calls()
+                .iter()
+                .any(|c| matches!(c, GithubCall::Issue { number: 401, .. }))
+        );
+        let starts: Vec<_> =
+            h.af.calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    AfCallRecord::Start { request, .. } => Some(request),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0].issue_body.as_deref(),
+            Some("Detailed body from github.issue fallback")
+        );
+
+        let h2 = setup_harness(
+            "r2-issue-closed-fallback",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let _ = h2
+            .supervisor
+            .run_pass(&h2.project_id, PassTrigger::Tick)
+            .await
+            .expect("prime h2");
+        let mut closed_snap =
+            sample_issue(402, "maintainer", "Closed outside window", base_ts - 500);
+        closed_snap.updated_at = base_ts - 500;
+        closed_snap.state = IssueState::Closed;
+        h2.gh.upsert_issue(&h2.repo_ref, closed_snap.clone());
+        let q402 = admit_issue(
+            "q-402",
+            closed_snap.to_issue_ref(&h2.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-402".to_string()),
+        )
+        .expect("admit 402");
+        h2.db
+            .insert_factory_item_from_issue(
+                &h2.project_id,
+                &q402,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-402".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .expect("insert 402");
+        h2.gh.clear_calls();
+        h2.af.clear_calls();
+        h2.clock.advance(120);
+        let r2 = h2
+            .supervisor
+            .run_pass(&h2.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("pass with closed fallback");
+        assert_eq!(r2.builds_started, 0);
+        assert!(
+            h2.gh
+                .calls()
+                .iter()
+                .any(|c| matches!(c, GithubCall::Issue { number: 402, .. }))
+        );
+        assert!(
+            !h2.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let row402 = h2
+            .db
+            .get_factory_item_state(&h2.project_id, "q-402")
+            .expect("get 402")
+            .expect("402 exists");
+        assert_eq!(row402.state.stage(), ItemStage::Queued);
+
+        h2.gh.set_issue_error(Some(PortError::GhUnauthenticated(
+            "token expired".to_string(),
+        )));
+        h2.gh.clear_calls();
+        h2.af.clear_calls();
+        h2.clock.advance(10);
+        let r3 = h2
+            .supervisor
+            .run_pass(&h2.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("pass with unauth issue error");
+        assert_eq!(r3.builds_started, 0);
+        assert!(
+            !h2.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        assert!(h2.supervisor.cached_viewer_login(h2.clock.now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn r2_detached_worker_never_initiates_or_starts_queued_item() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "r2-detached-worker-gate",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let detached_attach = AfAttachSupervisor::new(
+            h.root.join("home"),
+            HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            None,
+            shutdown_rx,
+            crate::features::af_cli::attach::AfAttachConfig::default(),
+        );
+        h.supervisor.set_attach_supervisor(Some(detached_attach));
+        h.gh.upsert_issue(
+            &h.repo_ref,
+            sample_issue(501, "maintainer", "Blocked while detached", base_ts + 10),
+        );
+
+        let r = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass while detached");
+        assert!(!r.worker.attached);
+        assert_eq!(r.intaken_queued, 1);
+        assert_eq!(r.builds_started, 0);
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let items = h.db.list_factory_item_states(&h.project_id).expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state.stage(), ItemStage::Queued);
     }
 }

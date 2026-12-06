@@ -8,7 +8,7 @@ use af_desk_server::boot_hold::{
     is_boot_hold_blocked_autonomy_mode, is_boot_hold_blocked_start_path,
 };
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::{spawn_server, spawn_server_with_attach_config};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -784,9 +784,10 @@ async fn worker_status() {
     let repo = root.join("repo");
     fs::create_dir_all(repo.join(".git")).expect("mkdir git");
     let token = "df-worker-status-token-0123456789ab";
-    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
-        .await
-        .expect("spawn server");
+    let srv =
+        spawn_server_with_attach_config(test_config(&root, token, HostMode::Normal), None, None)
+            .await
+            .expect("spawn server");
     let port = srv.port();
     let attached = json!({ "attached": true, "reason": "" });
     let detached = json!({ "attached": false, "reason": "no_autonomous_worker_attached" });
