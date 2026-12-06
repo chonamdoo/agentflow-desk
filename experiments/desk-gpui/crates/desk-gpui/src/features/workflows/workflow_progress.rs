@@ -143,6 +143,11 @@ pub(crate) struct WorkflowProgress<'a> {
 }
 
 impl WorkflowRecords {
+    pub(crate) fn has_project(&self, pid: &str) -> bool {
+        self.projects
+            .iter()
+            .any(|p| p.id == pid && p.archived_at.is_none())
+    }
     pub(crate) fn project_mode(&self, pid: &str) -> Option<&str> {
         self.projects
             .iter()

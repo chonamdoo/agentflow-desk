@@ -10814,10 +10814,10 @@ impl DeskApp {
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned);
             let limits = snap_proj.and_then(|p| p.factory_limits.clone());
-            let has_snapshot = state.snapshot.is_some();
+            let has_snap_proj = snap_proj.is_some();
             self.factory_incidents_pane.update(cx, |pane, cx| {
                 pane.sync_project_context(pid, pname, cx);
-                if has_snapshot {
+                if has_snap_proj {
                     pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
                 }
             });
@@ -11406,6 +11406,9 @@ impl DeskApp {
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
                 let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|p| self.workflow_records.has_project(p));
                 let mode = pid
                     .as_deref()
                     .and_then(|p| self.workflow_records.project_mode(p));
@@ -11415,7 +11418,9 @@ impl DeskApp {
                     .cloned();
                 self.factory_incidents_pane.update(cx, |pane, cx| {
                     pane.set_context(client, pid, pname, mode, cx);
-                    pane.sync_snapshot_autonomy(mode, limits, cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode, limits, cx);
+                    }
                 });
                 self.factory_incidents_pane
                     .read(cx)

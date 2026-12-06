@@ -17,13 +17,17 @@ mod ui_components;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use desk_protocol::{
-    FactoryItemRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    IncidentRecordEntry, IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
+    DeskClient, DeskConfig, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
+    FactoryProjectState, FactoryScorecard, IncidentRecordEntry, IncidentsStoreResponse,
+    KillSwitchResponse, ScorecardParticipantRow,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, EntityInputHandler,
@@ -196,6 +200,178 @@ fn measure_direct_children(
     );
     let children = direct_slot.borrow().clone();
     (outer, children)
+}
+
+fn run_autonomy_http_wiring_checks(
+    rt: &Arc<Runtime>,
+    factory_stop: &gpui::Entity<FactoryStopControl>,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (put_tx, put_rx) = mpsc::channel::<(String, serde_json::Value)>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = val.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body_bytes);
+            }
+            if method == "PUT" && path.ends_with("/autonomy") {
+                let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                    .unwrap_or(serde_json::Value::Null);
+                let _ = put_tx.send((path.clone(), parsed));
+            }
+            let resp_body = if path.ends_with("/autonomy") {
+                r#"{"projectId":"p1","state":"idle","loop":{},"updatedAt":"2026-12-06T00:00:00Z"}"#
+            } else if path.ends_with("/incidents") {
+                r#"{"incidents":[],"drafts":{}}"#
+            } else {
+                r#"{}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let client = DeskClient::new(
+        DeskConfig::new(format!("http://{addr}"), "test-token-fb1-wiring-0123456789")
+            .expect("desk config"),
+    )
+    .expect("desk client");
+
+    let unloaded_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    unloaded_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            None,
+            cx,
+        );
+        p.save_daily_budget(cx);
+    });
+    if let Ok((path, body)) = put_rx.recv_timeout(Duration::from_millis(200)) {
+        failures.push(format!(
+            "unloaded pane sent unexpected PUT autonomy ({path}): {body}"
+        ));
+    }
+
+    let gated_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    gated_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            Some("manual"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(Some("manual"), None, cx);
+        p.update_autonomy(FactoryAutonomyMode::SoftwareFactory, cx);
+    });
+    if let Ok((path, body)) = put_rx.recv_timeout(Duration::from_millis(200)) {
+        failures.push(format!(
+            "gated factory mode sent unexpected PUT autonomy without saved budget ({path}): {body}"
+        ));
+    }
+
+    let full_limits = json!({
+        "dailyBudgetUsd": 25.0,
+        "trustedAuthors": ["alice"],
+        "protectedPaths": ["secrets/**"],
+        "intakeBatchLimit": 5
+    });
+
+    let save_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    save_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            Some("manual"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(Some("manual"), Some(full_limits.clone()), cx);
+        p.save_daily_budget(cx);
+    });
+    match put_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok((path, body)) => {
+            if path != "/api/projects/p1/autonomy" {
+                failures.push(format!("save_daily_budget unexpected path: {path}"));
+            }
+            if body["mode"] != "manual"
+                || body["limits"]["dailyBudgetUsd"] != json!(25.0)
+                || body["limits"]["trustedAuthors"] != json!(["alice"])
+                || body["limits"]["protectedPaths"] != json!(["secrets/**"])
+                || body["limits"]["intakeBatchLimit"] != json!(5)
+            {
+                failures.push(format!(
+                    "save_daily_budget did not preserve full limits over HTTP: {body}"
+                ));
+            }
+        }
+        Err(_) => failures.push("save_daily_budget did not send PUT autonomy".to_string()),
+    }
+
+    let mode_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    mode_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            Some("manual"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(Some("manual"), Some(full_limits), cx);
+        p.update_autonomy(FactoryAutonomyMode::SoftwareFactory, cx);
+    });
+    match put_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok((path, body)) => {
+            if path != "/api/projects/p1/autonomy" {
+                failures.push(format!("update_autonomy unexpected path: {path}"));
+            }
+            if body["mode"] != "software_factory"
+                || body["limits"]["dailyBudgetUsd"] != json!(25.0)
+                || body["limits"]["trustedAuthors"] != json!(["alice"])
+                || body["limits"]["protectedPaths"] != json!(["secrets/**"])
+                || body["limits"]["intakeBatchLimit"] != json!(5)
+            {
+                failures.push(format!(
+                    "update_autonomy did not send full limits with budget over HTTP: {body}"
+                ));
+            }
+        }
+        Err(_) => failures.push("update_autonomy did not send PUT autonomy".to_string()),
+    }
 }
 
 fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
@@ -1095,6 +1271,8 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             );
         }
     }
+
+    run_autonomy_http_wiring_checks(&rt, &factory_stop, cx, &mut failures);
 
     failures
 }

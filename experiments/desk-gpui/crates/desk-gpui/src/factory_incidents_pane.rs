@@ -179,6 +179,21 @@ pub fn can_save_daily_budget(
     }
 }
 
+pub fn can_submit_daily_budget(
+    input_state: DailyBudgetInputState,
+    mode: Option<FactoryAutonomyMode>,
+    has_loaded_limits: bool,
+    busy: bool,
+) -> bool {
+    let Some(mode) = mode else {
+        return false;
+    };
+    if !has_loaded_limits {
+        return false;
+    }
+    can_save_daily_budget(input_state, mode, busy)
+}
+
 pub fn is_autonomy_mode_button_enabled(
     mode: FactoryAutonomyMode,
     saved_daily_budget_usd: Option<f64>,
@@ -1464,7 +1479,7 @@ impl FactoryIncidentsPane {
             .filter(|v| v.is_object())
     }
 
-    fn effective_autonomy_mode(&self) -> FactoryAutonomyMode {
+    fn resolved_autonomy_mode(&self) -> Option<FactoryAutonomyMode> {
         self.autonomy_mode
             .as_deref()
             .and_then(FactoryAutonomyMode::parse)
@@ -1476,7 +1491,10 @@ impl FactoryIncidentsPane {
                     .and_then(Value::as_str)
                     .and_then(FactoryAutonomyMode::parse)
             })
-            .unwrap_or(FactoryAutonomyMode::Assisted)
+    }
+
+    fn has_loaded_limits_context(&self) -> bool {
+        self.has_snapshot_limits || self.factory_limits.is_some() || self.factory_state.is_some()
     }
 
     /// Seeds fixture state for deterministic layout and unit tests.
@@ -1684,7 +1702,7 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn update_autonomy(&mut self, mode: FactoryAutonomyMode, cx: &mut Context<Self>) {
+    pub(crate) fn update_autonomy(&mut self, mode: FactoryAutonomyMode, cx: &mut Context<Self>) {
         if !is_autonomy_mode_button_enabled(mode, self.saved_daily_budget_usd(), self.busy) {
             return;
         }
@@ -1738,11 +1756,18 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn save_daily_budget(&mut self, cx: &mut Context<Self>) {
-        let mode = self.effective_autonomy_mode();
+    pub(crate) fn save_daily_budget(&mut self, cx: &mut Context<Self>) {
+        let Some(mode) = self.resolved_autonomy_mode() else {
+            return;
+        };
         let raw_input = self.daily_budget_input_text().to_string();
         let input_state = parse_daily_budget_input(&raw_input);
-        if !can_save_daily_budget(input_state, mode, self.busy) {
+        if !can_submit_daily_budget(
+            input_state,
+            Some(mode),
+            self.has_loaded_limits_context(),
+            self.busy,
+        ) {
             return;
         }
         let next_budget = match input_state {
@@ -2630,9 +2655,14 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let current_mode = self.effective_autonomy_mode();
+        let current_mode = self.resolved_autonomy_mode();
         let input_state = parse_daily_budget_input(self.daily_budget_input_text());
-        let can_save = can_save_daily_budget(input_state, current_mode, self.busy);
+        let can_save = can_submit_daily_budget(
+            input_state,
+            current_mode,
+            self.has_loaded_limits_context(),
+            self.busy,
+        );
         let (save_bg, save_fg) = primary_action_style(palette, can_save);
 
         let mut save_button = div()
@@ -5525,6 +5555,24 @@ mod tests {
         assert!(!super::can_save_daily_budget(
             super::DailyBudgetInputState::Empty,
             super::FactoryAutonomyMode::DarkFactory,
+            false
+        ));
+        assert!(!super::can_submit_daily_budget(
+            super::DailyBudgetInputState::Valid(25.0),
+            None,
+            true,
+            false
+        ));
+        assert!(!super::can_submit_daily_budget(
+            super::DailyBudgetInputState::Valid(25.0),
+            Some(super::FactoryAutonomyMode::Manual),
+            false,
+            false
+        ));
+        assert!(super::can_submit_daily_budget(
+            super::DailyBudgetInputState::Valid(25.0),
+            Some(super::FactoryAutonomyMode::Manual),
+            true,
             false
         ));
         assert_eq!(super::format_daily_budget_input(Some(25.0)), "25");
