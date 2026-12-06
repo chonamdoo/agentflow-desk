@@ -1,0 +1,569 @@
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::fs::{self, File};
+use std::net::SocketAddr;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::time::{Instant, sleep, timeout};
+use url::{Host, Url};
+
+use crate::fake_cli::{
+    FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord, SUPPORTED_PROVIDERS,
+    read_invocations_jsonl,
+};
+
+pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
+pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
+pub const FORBIDDEN_ENV_PREFIXES: &str = "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_";
+pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
+pub const POSIX_UTILITY_ALLOWLIST: &str =
+    "sh cat sed sleep env mkdir rmdir rm dirname basename kill";
+pub const PROFILE_ENV_KEYS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME"];
+const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
+const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1";
+const PROXY_KEYS: &str = "HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy";
+static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxError {
+    InvalidUrl(String),
+    UnsupportedScheme(String),
+    NonLoopbackHost(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunnerPaths {
+    pub server_bin: PathBuf,
+    pub runner_bin: PathBuf,
+    pub migrations_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SandboxLaunchConfig {
+    pub label: String,
+    pub paths: RunnerPaths,
+    pub stubbed_providers: BTreeMap<String, FakeProviderSpec>,
+    pub fake_script: Vec<FakeScriptRule>,
+    pub extra_parent_env: Vec<(String, String)>,
+    pub audit_child_env: bool,
+}
+
+impl SandboxLaunchConfig {
+    pub fn minimal(
+        label: impl Into<String>,
+        paths: &RunnerPaths,
+        stubbed_providers: BTreeMap<String, FakeProviderSpec>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            paths: paths.clone(),
+            stubbed_providers,
+            ..Self::default()
+        }
+    }
+}
+
+struct TempRootGuard(PathBuf);
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn s(e: impl Display) -> String {
+    e.to_string()
+}
+
+fn write_mode(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), String> {
+    fs::write(path, data).map_err(s)?;
+    if let Some(m) = mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(m)).map_err(s)?;
+    }
+    Ok(())
+}
+
+pub fn has_forbidden_env_prefix(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    FORBIDDEN_ENV_PREFIXES
+        .split_ascii_whitespace()
+        .any(|p| u.starts_with(p))
+}
+
+pub fn is_allowed_child_env_key(key: &str) -> bool {
+    ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&key)
+        || PROFILE_ENV_KEYS.contains(&key)
+        || ALLOWED_CHILD_ENV.split_ascii_whitespace().any(|k| k == key)
+}
+
+pub fn build_sanitized_server_env(
+    parent_env: impl IntoIterator<Item = (String, String)>,
+    extra: &[(String, String)],
+    root: &Path,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (k, v) in parent_env.into_iter().chain(extra.iter().cloned()) {
+        if ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&k.as_str()) && !has_forbidden_env_prefix(&k) {
+            env.insert(k, v);
+        }
+    }
+    let r = root.display();
+    for (k, v) in [
+        ("PATH", format!("{r}/bin")),
+        ("HOME", format!("{r}/home")),
+        ("AFDESK_DATA_DIR", format!("{r}/data")),
+        ("AFDESK_ISOLATED_BIN_DIR", format!("{r}/bin")),
+        ("XDG_CONFIG_HOME", format!("{r}/home/.config")),
+        ("XDG_CACHE_HOME", format!("{r}/home/.cache")),
+        ("XDG_DATA_HOME", format!("{r}/home/.local/share")),
+    ] {
+        env.insert(k.into(), v);
+    }
+    for pair in FIXED_SERVER_ENV.split_ascii_whitespace() {
+        if let Some((k, v)) = pair.split_once('=') {
+            env.insert(k.into(), v.into());
+        }
+    }
+    for k in PROXY_KEYS.split_ascii_whitespace() {
+        env.insert(k.into(), CLOSED_LOOPBACK_PROXY_URL.into());
+    }
+    env
+}
+
+pub fn validate_loopback_url(raw_url: &str) -> Result<Url, SandboxError> {
+    let u = Url::parse(raw_url).map_err(|_| SandboxError::InvalidUrl(raw_url.into()))?;
+    if !matches!(u.scheme(), "http" | "ws") {
+        return Err(SandboxError::UnsupportedScheme(u.scheme().into()));
+    }
+    let ok = match u.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !ok {
+        return Err(SandboxError::NonLoopbackHost(
+            u.host_str().unwrap_or_default().into(),
+        ));
+    }
+    Ok(u)
+}
+
+pub async fn loopback_http(
+    method: Method,
+    raw_url: &str,
+    auth_token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), SandboxError> {
+    let u = validate_loopback_url(raw_url)?;
+    let host = u.host_str().unwrap_or("127.0.0.1");
+    let port = u.port_or_known_default().unwrap_or(80);
+    let err = || SandboxError::InvalidUrl(raw_url.into());
+    let sock = match u.host() {
+        Some(Host::Ipv4(ip)) => TcpStream::connect(SocketAddr::from((ip, port)))
+            .await
+            .map_err(|_| err())?,
+        Some(Host::Ipv6(ip)) => TcpStream::connect(SocketAddr::from((ip, port)))
+            .await
+            .map_err(|_| err())?,
+        Some(Host::Domain(_)) => TcpStream::connect(("localhost", port))
+            .await
+            .map_err(|_| err())?,
+        None => return Err(err()),
+    };
+    let hs = hyper::client::conn::http1::handshake(TokioIo::new(sock)).await;
+    let (mut tx, conn) = hs.map_err(|_| err())?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let uri = u
+        .query()
+        .map_or_else(|| u.path().into(), |q| format!("{}?{q}", u.path()));
+    let raw = body
+        .and_then(|v| serde_json::to_vec(&v).ok())
+        .unwrap_or_default();
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", format!("{host}:{port}"))
+        .header("content-type", "application/json");
+    if let Some(tok) = auth_token {
+        b = b.header("authorization", format!("Bearer {tok}"));
+    }
+    let req = b.body(Full::new(Bytes::from(raw))).map_err(|_| err())?;
+    let res = tx.send_request(req).await.map_err(|_| err())?;
+    let st = res.status();
+    let bytes = res
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| err())?
+        .to_bytes();
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+    Ok((st, val))
+}
+
+fn validate_label(label: &str) -> Result<(), String> {
+    let ok = !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok {
+        return Err(format!("invalid sandbox label: {label}"));
+    }
+    Ok(())
+}
+
+fn validate_stubbed_providers(
+    providers: &BTreeMap<String, FakeProviderSpec>,
+) -> Result<(), String> {
+    for p in providers.keys() {
+        if !SUPPORTED_PROVIDERS.contains(&p.as_str()) {
+            return Err(format!("unsupported stubbed provider: {p}"));
+        }
+    }
+    Ok(())
+}
+
+fn sh_quote(val: &str) -> String {
+    format!("'{}'", val.replace('\'', "'\\''"))
+}
+
+pub struct OutOfProcessSandbox {
+    pub root: PathBuf,
+    pub base_url: String,
+    child: Option<Child>,
+    _root_guard: TempRootGuard,
+}
+
+impl OutOfProcessSandbox {
+    pub fn path(&self, sub: &str) -> PathBuf {
+        self.root.join(sub)
+    }
+
+    pub async fn start(cfg: SandboxLaunchConfig) -> Result<Self, String> {
+        validate_label(&cfg.label)?;
+        validate_stubbed_providers(&cfg.stubbed_providers)?;
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "af-j-l1-{}-{}-{seq}-{ns}",
+            cfg.label,
+            std::process::id()
+        ));
+        let guard = TempRootGuard(root.clone());
+        for sub in ["lock", "data", "home", "bin", "fake", "repos/main"] {
+            fs::create_dir_all(root.join(sub)).map_err(s)?;
+        }
+        let (bin, fake) = (root.join("bin"), root.join("fake"));
+        for util in POSIX_UTILITY_ALLOWLIST.split_ascii_whitespace() {
+            let dst = ["/bin", "/usr/bin"]
+                .into_iter()
+                .map(|d| Path::new(d).join(util))
+                .find(|p| p.is_file());
+            symlink(
+                dst.ok_or_else(|| format!("missing POSIX '{util}'"))?,
+                bin.join(util),
+            )
+            .map_err(s)?;
+        }
+        let state = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: cfg.stubbed_providers.clone(),
+            audit_env: cfg.audit_child_env,
+        };
+        write_mode(
+            &fake.join("state.json"),
+            &serde_json::to_vec(&state).map_err(s)?,
+            None,
+        )?;
+        write_mode(
+            &fake.join("fake-script.json"),
+            &serde_json::to_vec(&cfg.fake_script).map_err(s)?,
+            None,
+        )?;
+        let (rq, sq) = (
+            sh_quote(&cfg.paths.runner_bin.display().to_string()),
+            sh_quote(&fake.display().to_string()),
+        );
+        for p in cfg.stubbed_providers.keys() {
+            let sh = format!(
+                "#!/bin/sh\nexec {rq} fake-cli --provider {} --state-dir {sq} -- \"$@\"\n",
+                sh_quote(p)
+            );
+            write_mode(&bin.join(p), sh.as_bytes(), Some(0o755))?;
+        }
+        let tok_file = root.join("install-token");
+        write_mode(
+            &tok_file,
+            format!("{SANDBOX_TOKEN}\n").as_bytes(),
+            Some(0o600),
+        )?;
+        let stderr_path = root.join("server.stderr");
+        let env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, &root);
+        let mut cmd = Command::new(&cfg.paths.server_bin);
+        let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
+        cmd.env_clear()
+            .envs(&env)
+            .args(base_flags.split_ascii_whitespace());
+        for (f, v) in [
+            ("--token-file", tok_file),
+            ("--lock-home", root.join("lock")),
+            ("--data-dir", root.join("data")),
+            ("--migrations-dir", cfg.paths.migrations_dir),
+        ] {
+            cmd.arg(f).arg(v);
+        }
+        cmd.arg("--instance-id").arg(format!("journey-l1-{seq}"));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(File::create(&stderr_path).map_err(s)?));
+        let mut child = cmd.kill_on_drop(true).spawn().map_err(s)?;
+        let mut rdr = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        let ready = timeout(Duration::from_secs(10), async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if rdr.read_line(&mut line).await.map_err(s)? == 0 {
+                    return Err("af-desk-server exited before ready".to_string());
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                    && v["ready"] == true
+                    && v["port"].as_u64().unwrap_or(0) > 0
+                    && let Some(u) = v["url"].as_str()
+                {
+                    return Ok(u.to_string());
+                }
+            }
+        })
+        .await;
+        let base_url = match ready {
+            Ok(Ok(u)) => u,
+            other => {
+                let _ = child.kill().await;
+                let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+                return Err(format!("server start failed ({other:?}): {err}"));
+            }
+        };
+        if let Err(e) = validate_loopback_url(&base_url) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("non-loopback: {e:?}"));
+        }
+        tokio::spawn(async move {
+            let mut l = String::new();
+            while rdr.read_line(&mut l).await.unwrap_or(0) > 0 {
+                l.clear();
+            }
+        });
+        Ok(Self {
+            root,
+            base_url,
+            child: Some(child),
+            _root_guard: guard,
+        })
+    }
+
+    pub fn read_invocations(&self) -> Result<Vec<InvocationRecord>, String> {
+        read_invocations_jsonl(&self.path("fake/invocations.jsonl"))
+    }
+
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
+        let url = format!("{}{path}", self.base_url);
+        loopback_http(method, &url, Some(SANDBOX_TOKEN), body)
+            .await
+            .map_err(|e| format!("req {path}: {e:?}"))
+    }
+
+    pub async fn wait_for_session_terminal(&self, sid: &str) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let path = format!("/api/sessions/{sid}/snapshot");
+        loop {
+            let (st, snap) = self.request(Method::GET, &path, None).await?;
+            if st != StatusCode::OK {
+                return Err(format!("snapshot {sid}: {st} {snap}"));
+            }
+            let st_s = snap["session"]["status"].as_str().unwrap_or("");
+            let busy = snap["turns"].as_array().is_some_and(|ts| {
+                ts.iter().any(|t| {
+                    matches!(
+                        t["status"].as_str(),
+                        Some("running" | "starting" | "queued")
+                    )
+                })
+            });
+            if st_s != "running" && st_s != "starting" && !busy {
+                return Ok(snap);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout session {sid}"));
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(mut c) = self.child.take() {
+            if let Some(pid) = c.id().filter(|&pid| pid > 1) {
+                let _ = Command::new(self.path("bin/kill"))
+                    .args(["-TERM", &pid.to_string()])
+                    .output()
+                    .await;
+            }
+            if timeout(Duration::from_secs(3), c.wait()).await.is_err() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+        }
+    }
+}
+
+impl Drop for OutOfProcessSandbox {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            if let Some(pid) = c.id().filter(|&pid| pid > 1) {
+                let _ = std::process::Command::new(self.path("bin/kill"))
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+            let wait_bounded = |child: &mut Child, max_ms: u64| -> bool {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(max_ms) {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+            };
+            if !wait_bounded(&mut c, 500) {
+                let _ = c.start_kill();
+                let _ = wait_bounded(&mut c, 500);
+            }
+        }
+    }
+}
+
+pub fn find_repo_root() -> Option<PathBuf> {
+    let mut cur = std::env::current_dir().ok()?;
+    while !cur.join("server-rs/crates/af-desk-db/migrations").is_dir() {
+        if !cur.pop() {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+pub fn resolve_default_paths(
+    server_ov: Option<&Path>,
+    mig_ov: Option<&Path>,
+) -> Result<RunnerPaths, String> {
+    let runner_bin = std::env::current_exe().map_err(s)?;
+    let name = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
+    let env_b = std::env::var("AFDESK_SERVER_BIN").ok();
+    let env_p = env_b.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let explicit = server_ov
+        .map(Path::to_path_buf)
+        .or_else(|| env_p.map(PathBuf::from));
+    let root = find_repo_root();
+    let server_bin = if let Some(p) = explicit {
+        p.is_file().then_some(p).ok_or("missing server binary")?
+    } else {
+        let sib = runner_bin.parent().map(|d| d.join(&name));
+        let tgt = std::env::var("CARGO_TARGET_DIR")
+            .ok()
+            .map(|d| PathBuf::from(d).join("debug").join(&name));
+        let rep = root
+            .as_ref()
+            .map(|r| r.join("server-rs/target/debug").join(&name));
+        [sib, tgt, rep]
+            .into_iter()
+            .flatten()
+            .find(|p| p.is_file())
+            .ok_or("af-desk-server not found")?
+    };
+    let mig = mig_ov
+        .map(Path::to_path_buf)
+        .or_else(|| root.map(|r| r.join("server-rs/crates/af-desk-db/migrations")));
+    let migrations_dir = mig
+        .filter(|p| p.is_dir())
+        .ok_or("migrations dir not found")?;
+    Ok(RunnerPaths {
+        server_bin,
+        runner_bin,
+        migrations_dir,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv6Addr;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn start_rejects_invalid_label_and_unknown_stubbed_provider() {
+        for bad in ["", "../escape", "a/b", "bad label", "a.b"] {
+            assert!(validate_label(bad).is_err(), "label should fail: {bad}");
+            let cfg = SandboxLaunchConfig::minimal(bad, &RunnerPaths::default(), BTreeMap::new());
+            assert!(OutOfProcessSandbox::start(cfg).await.is_err());
+        }
+        assert!(validate_label("ok_label-01").is_ok());
+
+        let bad_providers = BTreeMap::from([("../evil".into(), FakeProviderSpec::default())]);
+        assert!(validate_stubbed_providers(&bad_providers).is_err());
+        let cfg =
+            SandboxLaunchConfig::minimal("valid-label", &RunnerPaths::default(), bad_providers);
+        assert!(OutOfProcessSandbox::start(cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_http_connects_to_ipv6_loopback_without_bracket_error() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind [::1]");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+        let url = format!("http://[::1]:{port}/api/health");
+        let (st, val) = loopback_http(Method::GET, &url, None, None)
+            .await
+            .expect("ipv6 loopback http");
+        srv.await.expect("join");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(val["ok"], true);
+    }
+}

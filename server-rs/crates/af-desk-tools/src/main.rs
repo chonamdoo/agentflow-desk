@@ -9,7 +9,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         let _ = writeln!(stderr, "Usage: af-desk-tools <subcommand> [args...]");
         let _ = writeln!(
             stderr,
-            "Subcommands: gen-third-party-notices, gen-ts-contracts"
+            "Subcommands: gen-third-party-notices, gen-ts-contracts, journey"
         );
         return 2;
     };
@@ -18,11 +18,12 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             af_desk_tools::third_party_notices::run_cli(rest, stdout, stderr)
         }
         "gen-ts-contracts" => af_desk_tools::ts_contracts::run_cli(rest, stdout, stderr),
+        "journey" => af_desk_tools::journey::run_cli(rest, stderr),
         "-h" | "--help" => {
             let _ = writeln!(stdout, "Usage: af-desk-tools <subcommand> [args...]");
             let _ = writeln!(
                 stdout,
-                "Subcommands: gen-third-party-notices, gen-ts-contracts"
+                "Subcommands: gen-third-party-notices, gen-ts-contracts, journey"
             );
             0
         }
@@ -30,7 +31,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let _ = writeln!(stderr, "ERROR: unknown subcommand: {other}");
             let _ = writeln!(
                 stderr,
-                "Subcommands: gen-third-party-notices, gen-ts-contracts"
+                "Subcommands: gen-third-party-notices, gen-ts-contracts, journey"
             );
             2
         }

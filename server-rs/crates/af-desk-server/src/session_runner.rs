@@ -26,7 +26,7 @@ use crate::agent_instructions::{
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
     resolve_workspace_auto_skills_injection, skill_receipt_set_fingerprint,
 };
-use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
 use crate::bot_chat_runner::{
     BOT_COMPACTION_TOKEN_THRESHOLD, BotChatOrigin, BotChatRuntime, execute_bot_turn,
@@ -2888,13 +2888,8 @@ async fn resolve_session_account_isolation_with_agy_home(
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
     let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
-        let (home_dir, env_agy_home) = match isolated_home {
-            Some(home) => (home.to_path_buf(), None),
-            None => (
-                resolve_user_home_dir(data_dir),
-                std::env::var("AGY_HOME").ok(),
-            ),
-        };
+        let (home_dir, env_agy_home) =
+            drivers::resolve_agy_home_and_env_with_isolated_home(isolated_home, data_dir);
         resolve_agy_account_env(
             data_dir,
             &home_dir,

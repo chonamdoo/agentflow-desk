@@ -180,6 +180,47 @@ pub(crate) struct TurnHandles<'a> {
     pub cancel_rx: Option<oneshot::Receiver<()>>,
 }
 
+pub const AFDESK_TEST_ENV_VAR: &str = "AFDESK_TEST";
+pub const AFDESK_ISOLATED_BIN_DIR_ENV_VAR: &str = "AFDESK_ISOLATED_BIN_DIR";
+const ISOLATED_PASSTHROUGH_KEYS: &str = "HOME AFDESK_DATA_DIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy TMPDIR LANG LC_ALL";
+
+fn is_isolated_passthrough_env_key(key: &str) -> bool {
+    ISOLATED_PASSTHROUGH_KEYS
+        .split_ascii_whitespace()
+        .any(|k| k == key)
+}
+
+pub(crate) fn resolve_isolated_bin_dir(
+    test_flag: Option<&str>,
+    raw_dir: Option<&str>,
+) -> Option<PathBuf> {
+    if test_flag.map(str::trim) != Some("1") {
+        return None;
+    }
+    raw_dir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn apply_isolated_env_clear(cmd: &mut Command) {
+    cmd.env_clear();
+    for (k, v) in std::env::vars() {
+        if is_isolated_passthrough_env_key(&k) {
+            cmd.env(k, v);
+        }
+    }
+}
+
+pub(crate) fn isolated_bin_dir_from_env() -> Option<PathBuf> {
+    resolve_isolated_bin_dir(
+        std::env::var(AFDESK_TEST_ENV_VAR).ok().as_deref(),
+        std::env::var(AFDESK_ISOLATED_BIN_DIR_ENV_VAR)
+            .ok()
+            .as_deref(),
+    )
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 pub struct TestProviderExecEnv {
@@ -204,17 +245,27 @@ pub(crate) fn test_provider_home_dir(_state: &Batch3State) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn resolve_agy_home_and_env_with_isolated_home(
+    isolated_home: Option<&Path>,
+    data_dir: &Path,
+) -> (PathBuf, Option<String>) {
+    if let Some(home) = isolated_home {
+        return (home.to_path_buf(), None);
+    }
+    let env_agy_home = if isolated_bin_dir_from_env().is_some() {
+        None
+    } else {
+        std::env::var("AGY_HOME").ok()
+    };
+    (resolve_user_home_dir(data_dir), env_agy_home)
+}
+
 pub(crate) fn resolve_provider_agy_home_and_env(
     state: &Batch3State,
     data_dir: &Path,
 ) -> (PathBuf, Option<String>) {
-    if let Some(isolated_home) = test_provider_home_dir(state) {
-        return (isolated_home, None);
-    }
-    (
-        resolve_user_home_dir(data_dir),
-        std::env::var("AGY_HOME").ok(),
-    )
+    let isolated_home = test_provider_home_dir(state);
+    resolve_agy_home_and_env_with_isolated_home(isolated_home.as_deref(), data_dir)
 }
 
 /// Resolved provider binary, enriched `PATH`, and working directory for spawning a turn.
@@ -272,9 +323,12 @@ impl ProviderCli {
         let path = test_exec_env
             .as_ref()
             .map(|e| e.bin_dir.display().to_string())
+            .or_else(|| isolated_bin_dir_from_env().map(|d| d.display().to_string()))
             .unwrap_or_else(|| build_enriched_path(Some(&home_dir), env_path.as_deref()));
         #[cfg(not(any(test, feature = "test-support")))]
-        let path = build_enriched_path(Some(&home_dir), env_path.as_deref());
+        let path = isolated_bin_dir_from_env()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| build_enriched_path(Some(&home_dir), env_path.as_deref()));
         Ok(Self {
             binary,
             path,
@@ -297,6 +351,13 @@ impl ProviderCli {
         };
         #[cfg(not(any(test, feature = "test-support")))]
         let strip_prefixes: &[String] = &[];
+        #[cfg(any(test, feature = "test-support"))]
+        let used_test_exec_env = self.test_exec_env.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let used_test_exec_env = false;
+        if !used_test_exec_env && isolated_bin_dir_from_env().is_some() {
+            apply_isolated_env_clear(&mut cmd);
+        }
         cmd.env("PATH", &self.path);
         for key in &spec.env_remove {
             cmd.env_remove(key);
@@ -1203,7 +1264,6 @@ pub(crate) fn resolve_binary_for_name(
     None
 }
 
-#[cfg(any(test, feature = "test-support"))]
 fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     let candidate = dir.join(bin_name);
     is_executable_file(&candidate).then_some(candidate)
@@ -1232,6 +1292,9 @@ pub(crate) fn resolve_test_or_system_binary(
     {
         return resolve_in_exclusive_dir(&exec_env.bin_dir, bin_name);
     }
+    if let Some(isolated_dir) = isolated_bin_dir_from_env() {
+        return resolve_in_exclusive_dir(&isolated_dir, bin_name);
+    }
     if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
         let trimmed = override_bin.trim();
         if !trimmed.is_empty() {
@@ -1252,6 +1315,9 @@ pub fn probe_installed_provider_binary(
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
+    if let Some(isolated_dir) = isolated_bin_dir_from_env() {
+        return resolve_in_exclusive_dir(&isolated_dir, provider.descriptor().binary_name);
+    }
     resolve_binary_for_name(
         provider.descriptor().binary_name,
         home_dir,
@@ -1281,6 +1347,9 @@ pub fn resolve_provider_binary_with_system_dirs(
     env_path: Option<&str>,
     system_dirs: &[&Path],
 ) -> Option<PathBuf> {
+    if let Some(isolated_dir) = isolated_bin_dir_from_env() {
+        return resolve_in_exclusive_dir(&isolated_dir, provider.descriptor().binary_name);
+    }
     if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
         let trimmed = override_bin.trim();
         if !trimmed.is_empty() {
@@ -3237,5 +3306,105 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_isolated_bin_dir_requires_test_flag_and_non_empty_dir() {
+        assert_eq!(resolve_isolated_bin_dir(None, Some("/tmp/bin")), None);
+        assert_eq!(resolve_isolated_bin_dir(Some("0"), Some("/tmp/bin")), None);
+        assert_eq!(resolve_isolated_bin_dir(Some("1"), None), None);
+        assert_eq!(resolve_isolated_bin_dir(Some("1"), Some("   ")), None);
+        let got = resolve_isolated_bin_dir(Some("1"), Some("/tmp/isolated-bin"));
+        assert_eq!(got, Some(PathBuf::from("/tmp/isolated-bin")));
+    }
+
+    #[test]
+    fn isolated_mode_suppresses_host_agy_home_and_enforces_binary_isolation() {
+        if std::env::var_os("AFDESK_DRIVERS_ISOLATION_CHILD").is_none() {
+            let root =
+                std::env::temp_dir().join(format!("af-drivers-iso-{}", uuid::Uuid::new_v4()));
+            let iso_bin = root.join("iso-bin");
+            std::fs::create_dir_all(&iso_bin).expect("iso_bin");
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "providers::drivers::stream_terminal_tests::isolated_mode_suppresses_host_agy_home_and_enforces_binary_isolation",
+                    "--nocapture",
+                ])
+                .env("AFDESK_DRIVERS_ISOLATION_CHILD", "1")
+                .env(AFDESK_TEST_ENV_VAR, "1")
+                .env(AFDESK_ISOLATED_BIN_DIR_ENV_VAR, &iso_bin)
+                .env("AGY_HOME", "/host/forbidden/agy")
+                .env("AFDESK_TEST_PROVIDER_BIN", "/host/forbidden/claude")
+                .output()
+                .expect("spawn child test");
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let iso_bin = PathBuf::from(
+            std::env::var(AFDESK_ISOLATED_BIN_DIR_ENV_VAR).expect("isolated bin dir"),
+        );
+        let root = iso_bin.parent().expect("root");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let decoy_local = home_dir.join(".local/bin");
+        let decoy_sys = root.join("sys-bin");
+        let decoy_path = root.join("path-bin");
+        for d in [&data_dir, &decoy_local, &decoy_sys, &decoy_path] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        for d in [&decoy_local, &decoy_sys, &decoy_path] {
+            let p = d.join("claude");
+            std::fs::write(&p, "#!/bin/sh\necho decoy\n").expect("decoy");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        }
+
+        let (_, direct_env_agy) = resolve_agy_home_and_env_with_isolated_home(None, &data_dir);
+        assert_eq!(direct_env_agy, None);
+        let state = Batch3State::default();
+        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&state, &data_dir);
+        assert_eq!(provider_env_agy, None);
+
+        let path_str = decoy_path.display().to_string();
+        assert_eq!(
+            resolve_provider_binary_with_system_dirs(
+                SupportedProvider::Claude,
+                Some(&home_dir),
+                Some(&path_str),
+                &[decoy_sys.as_path()],
+            ),
+            None
+        );
+
+        let allowed = iso_bin.join("claude");
+        std::fs::write(&allowed, "#!/bin/sh\necho ok\n").expect("allowed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        assert_eq!(
+            resolve_provider_binary_with_system_dirs(
+                SupportedProvider::Claude,
+                Some(&home_dir),
+                Some(&path_str),
+                &[decoy_sys.as_path()],
+            ),
+            Some(allowed)
+        );
     }
 }
