@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::str::FromStr;
+use std::time::Duration;
 
 use http::Method;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::time::{Instant, sleep};
 
-use crate::fake_cli::InvocationRecord;
+use crate::fake_cli::{AfInvocationRecord, InvocationRecord};
 use crate::local_sites::LocalSitesHarness;
 use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig};
 use crate::schema::LocalSiteKind::{self, LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures};
 use crate::schema::{
-    FakeProviderSpec, JourneySpec, JourneyTier, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert,
-    StepTier,
+    AfRecordingAssert, FakeProviderSpec, JourneySpec, JourneyTier, RecordingAssert,
+    SUPPORTED_PROVIDERS, SiteAssert, StepTier,
 };
 use crate::ws_db::{WsClientPool, check_db_assert};
 
@@ -36,13 +38,26 @@ fn subst_str(raw: &str, vars: &BTreeMap<String, String>) -> String {
     out
 }
 
-fn subst_val(val: &Value, vars: &BTreeMap<String, String>) -> Value {
+fn subst_val(
+    val: &Value,
+    vars: &BTreeMap<String, String>,
+    jvars: &BTreeMap<String, Value>,
+) -> Value {
     match val {
-        Value::String(s) => Value::String(subst_str(s, vars)),
-        Value::Array(a) => Value::Array(a.iter().map(|v| subst_val(v, vars)).collect()),
+        Value::String(s) => {
+            if let Some(key) = s.strip_prefix('$')
+                && !key.contains('$')
+                && let Some(jv) = jvars.get(key)
+                && (jv.is_number() || jv.is_boolean())
+            {
+                return jv.clone();
+            }
+            Value::String(subst_str(s, vars))
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|v| subst_val(v, vars, jvars)).collect()),
         Value::Object(m) => Value::Object(
             m.iter()
-                .map(|(k, v)| (k.clone(), subst_val(v, vars)))
+                .map(|(k, v)| (k.clone(), subst_val(v, vars, jvars)))
                 .collect(),
         ),
         other => other.clone(),
@@ -64,10 +79,17 @@ fn check_recording(
             .last()
             .ok_or_else(|| format!("{step}: no invocations"))?,
     };
+    let resolved_provider = e.provider.as_deref().map(|v| subst_str(v, vars));
+    let resolved_model = e.model.as_deref().map(|v| subst_str(v, vars));
+    let resolved_effort = e.effort.as_deref().map(|v| subst_str(v, vars));
     for (k, w, g) in [
-        ("provider", e.provider.as_deref(), Some(r.provider.as_str())),
-        ("model", e.model.as_deref(), r.model.as_deref()),
-        ("effort", e.effort.as_deref(), r.effort.as_deref()),
+        (
+            "provider",
+            resolved_provider.as_deref(),
+            Some(r.provider.as_str()),
+        ),
+        ("model", resolved_model.as_deref(), r.model.as_deref()),
+        ("effort", resolved_effort.as_deref(), r.effort.as_deref()),
     ] {
         if w.is_some_and(|x| g != Some(x)) {
             return Err(format!("{step}: {k} {w:?} != {g:?}"));
@@ -90,9 +112,10 @@ fn check_recording(
         ("instructions", instr, &e.instructions_contains, true),
         ("instructions", instr, &e.instructions_not_contains, false),
         ("prompt", &r.prompt_text, &e.prompt_contains, true),
+        ("prompt", &r.prompt_text, &e.prompt_not_contains, false),
     ] {
         if let Some(b) = miss(ns, hay, want) {
-            return Err(format!("{step}: {lbl} '{b}'"));
+            return Err(format!("{step}: {lbl} '{b}' (want={want})"));
         }
     }
     if e.resume_token_present
@@ -111,6 +134,48 @@ fn check_recording(
     let mut d_it = e.readable_dirs_contains.iter().map(|d| subst_str(d, vars));
     if let Some(d) = d_it.find(|s| !has_any(&r.readable_dirs, s)) {
         return Err(format!("{step}: missing dir '{d}'"));
+    }
+    Ok(())
+}
+
+fn check_af_recording(
+    step: &str,
+    recs: &[AfInvocationRecord],
+    e: &AfRecordingAssert,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let r = match e.invocation_order {
+        Some(o) => recs
+            .iter()
+            .find(|r| r.seq == o)
+            .ok_or_else(|| format!("{step}: af seq {o}"))?,
+        None => recs
+            .last()
+            .ok_or_else(|| format!("{step}: no af invocations"))?,
+    };
+    for (k, w, g) in [
+        ("command", e.command.as_deref(), Some(r.command.as_str())),
+        (
+            "composition",
+            e.composition.as_deref(),
+            r.composition.as_deref(),
+        ),
+        ("provider", e.provider.as_deref(), r.provider.as_deref()),
+        ("model", e.model.as_deref(), r.model.as_deref()),
+        ("effort", e.effort.as_deref(), r.effort.as_deref()),
+    ] {
+        if let Some(raw) = w {
+            let exp = subst_str(raw, vars);
+            if g != Some(exp.as_str()) {
+                return Err(format!("{step}: af {k} '{exp}' != {g:?}"));
+            }
+        }
+    }
+    for needle in &e.argv_contains {
+        let exp = subst_str(needle, vars);
+        if !r.argv.iter().any(|a| a.contains(&exp)) {
+            return Err(format!("{step}: af argv missing '{exp}' in {:?}", r.argv));
+        }
     }
     Ok(())
 }
@@ -148,6 +213,7 @@ fn build_cfg(
     let mut cfg = SandboxLaunchConfig::minimal(label, paths, provs);
     if let Some(s) = spec {
         cfg.fake_script = s.fixtures.fake_script.clone();
+        cfg.fake_af = s.fixtures.fake_af;
         cfg.git_repos = s.fixtures.git_repos.clone();
     }
     cfg
@@ -171,6 +237,7 @@ pub async fn run_journey_t0(
         );
     }
     let mut ws = WsClientPool::connect_all(sb.port, &spec.clients).await?;
+    let mut jvars = BTreeMap::new();
     let mut executed = 0usize;
 
     let res = async {
@@ -181,11 +248,26 @@ pub async fn run_journey_t0(
             executed += 1;
             let mut last = Value::Null;
             if let Some(api) = &step.api {
+                if let Some(target_n) = api.wait_invocations {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if sb.read_invocations()?.len() >= target_n {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "{}: timeout waiting for {target_n} invocations",
+                                step.id
+                            ));
+                        }
+                        sleep(Duration::from_millis(15)).await;
+                    }
+                }
                 ws.drain();
                 let m = Method::from_str(&api.method.to_ascii_uppercase())
                     .map_err(|e| e.to_string())?;
                 let path = subst_str(&api.path, &vars);
-                let body = api.body.as_ref().map(|b| subst_val(b, &vars));
+                let body = api.body.as_ref().map(|b| subst_val(b, &vars, &jvars));
                 let (st, resp) = if path.starts_with("http://") {
                     sb.request_url(m, &path, body, false)
                         .await
@@ -196,42 +278,74 @@ pub async fn run_journey_t0(
                 let code = st.as_u16();
                 if code != api.expect_status {
                     return Err(format!(
-                        "{}: status {code} != {}",
+                        "{}: status {code} != {} ({resp})",
                         step.id, api.expect_status
                     ));
                 }
                 for (ptr, want) in &api.expect_json {
                     let got = resp.pointer(ptr).cloned().unwrap_or(Value::Null);
-                    if got != subst_val(want, &vars) {
+                    if got != subst_val(want, &vars, &jvars) {
                         return Err(format!("{}: json '{ptr}' got {got}", step.id));
                     }
                 }
-                if api.wait_terminal.as_deref() == Some("session") {
-                    let sid = resp["sessionId"].as_str().ok_or("missing sessionId")?;
-                    let _ = sb.wait_for_session_terminal(sid).await?;
+                match api.wait_terminal.as_deref() {
+                    Some("session") => {
+                        let sid = resp["sessionId"].as_str().ok_or("missing sessionId")?;
+                        let _ = sb.wait_for_session_terminal(sid).await?;
+                    }
+                    Some("bot") => {
+                        let bid = resp["botId"].as_str().ok_or("missing botId")?;
+                        let cid = resp["conversationId"]
+                            .as_str()
+                            .ok_or("missing conversationId")?;
+                        let mid = resp["assistantMessage"]["messageId"]
+                            .as_str()
+                            .ok_or("missing assistantMessage.messageId")?;
+                        let _ = sb.wait_for_bot_terminal(bid, cid, mid).await?;
+                    }
+                    Some("room") => {
+                        let rid = resp["roomId"].as_str().ok_or("missing roomId")?;
+                        let _ = sb.wait_for_room_terminal(rid).await?;
+                    }
+                    _ => {}
                 }
                 last = resp;
             }
             for (k, ptr) in &step.save {
-                let s = last
+                let v = last
                     .pointer(ptr)
-                    .and_then(Value::as_str)
-                    .ok_or("save not string")?;
-                vars.insert(format!("VAR_{}", k.to_ascii_uppercase()), s.into());
+                    .ok_or_else(|| format!("{}: save '{ptr}' missing", step.id))?;
+                let vk = format!("VAR_{}", k.to_ascii_uppercase());
+                let sv = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(_) | Value::Bool(_) => v.to_string(),
+                    _ => return Err(format!("{}: save '{ptr}' unsupported type", step.id)),
+                };
+                vars.insert(vk.clone(), sv);
+                jvars.insert(vk, v.clone());
             }
             for w in &step.ws_assert {
-                ws.wait_for_event(&w.client, &w.event_type, w.within_ms)
+                let mut peq = BTreeMap::new();
+                for (pk, pv) in &w.payload_eq {
+                    peq.insert(pk.clone(), subst_val(pv, &vars, &jvars));
+                }
+                ws.wait_for_event(&w.client, &w.event_type, w.within_ms, &peq)
                     .await?;
             }
             if let Some(fa) = &step.fake_assert {
-                check_recording(&step.id, &sb.read_invocations()?, &fa.recording, &vars)?;
+                if let Some(rec) = &fa.recording {
+                    check_recording(&step.id, &sb.read_invocations()?, rec, &vars)?;
+                }
+                if let Some(af_rec) = &fa.af_recording {
+                    check_af_recording(&step.id, &sb.read_af_invocations()?, af_rec, &vars)?;
+                }
             }
             for db in &step.db_assert {
                 let mut res_db = db.clone();
                 res_db
                     .where_eq
                     .values_mut()
-                    .for_each(|v| *v = subst_val(v, &vars));
+                    .for_each(|v| *v = subst_val(v, &vars, &jvars));
                 check_db_assert(&sb.db_path(), &res_db)?;
             }
             if let Some(sa) = &step.site_assert {

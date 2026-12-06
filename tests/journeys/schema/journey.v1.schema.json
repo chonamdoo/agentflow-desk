@@ -15,7 +15,8 @@
         "gitRepos": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["name"], "properties": { "name": { "type": "string", "minLength": 1 }, "initialFiles": { "type": "object", "additionalProperties": { "type": "string" } } } } },
         "localSites": { "type": "array", "items": { "enum": ["local-fake-blog", "local-fake-editor", "local-research-fixtures"] } },
         "fakeProviders": { "type": "object", "additionalProperties": false, "properties": { "claude": { "$ref": "#/$defs/fakeProvider" }, "codex": { "$ref": "#/$defs/fakeProvider" }, "agy": { "$ref": "#/$defs/fakeProvider" } } },
-        "fakeScript": { "type": "array", "items": { "type": "object" } }
+        "fakeScript": { "type": "array", "items": { "type": "object" } },
+        "fakeAf": { "type": "boolean" }
       }
     },
     "clients": { "type": "array", "items": { "type": "string", "minLength": 1 } },

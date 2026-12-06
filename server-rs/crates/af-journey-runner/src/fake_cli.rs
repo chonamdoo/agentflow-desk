@@ -40,6 +40,7 @@ pub struct FakeScriptRule {
     pub response_text: Option<String>,
     pub file_path: Option<String>,
     pub file_content: Option<String>,
+    pub delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +68,19 @@ pub struct InvocationRecord {
     pub mcp_targets: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfInvocationRecord {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub command: String,
+    pub composition: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub argv: Vec<String>,
+}
+
 struct CliCtx<'a> {
     dir: &'a Path,
     cfg: &'a FakeCliStateConfig,
@@ -87,6 +101,17 @@ fn fvals(args: &[String], flag: &str) -> Vec<String> {
 }
 
 pub fn read_invocations_jsonl(path: &Path) -> Result<Vec<InvocationRecord>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(s)?;
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(s))
+        .collect()
+}
+
+pub fn read_af_invocations_jsonl(path: &Path) -> Result<Vec<AfInvocationRecord>, String> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
@@ -229,7 +254,7 @@ fn rel_acct(provider: &str, sandbox_root: &str) -> Option<String> {
 }
 
 impl CliCtx<'_> {
-    fn record(&self, mut rec: InvocationRecord) -> Result<(u64, FakeAction, String), String> {
+    fn record(&self, mut rec: InvocationRecord) -> Result<(u64, FakeAction, String, u64), String> {
         let lock = self.dir.join("seq.lock");
         let mut locked = false;
         for _ in 0..400 {
@@ -271,14 +296,18 @@ impl CliCtx<'_> {
                     .is_none_or(|n| rec.prompt_text.contains(n))
         });
         let ok_msg = || "journey fake ok".to_string();
-        let (act, reply) = match matched {
-            Some(r) => (r.action, r.response_text.clone().unwrap_or_else(ok_msg)),
+        let (act, reply, delay_ms) = match matched {
+            Some(r) => (
+                r.action,
+                r.response_text.clone().unwrap_or_else(ok_msg),
+                r.delay_ms.unwrap_or(0),
+            ),
             None => {
                 let sp = self.cfg.providers.get(&rec.provider);
                 let txt = sp
                     .and_then(|x| x.response_text.clone())
                     .unwrap_or_else(ok_msg);
-                (sp.map_or(FakeAction::Ok, |x| x.mode), txt)
+                (sp.map_or(FakeAction::Ok, |x| x.mode), txt, 0)
             }
         };
         if let Some(r) = matched
@@ -293,7 +322,7 @@ impl CliCtx<'_> {
                 r.file_content.as_deref().unwrap_or(""),
             )?;
         }
-        Ok((seq, act, reply))
+        Ok((seq, act, reply, delay_ms))
     }
 }
 
@@ -357,7 +386,10 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         mcp_targets: fvals(args, "--mcp-config"),
         ..InvocationRecord::default()
     };
-    let (seq, act, reply) = ctx.record(rec)?;
+    let (seq, act, reply, delay_ms) = ctx.record(rec)?;
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
     emit(false, seq, act, &reply)
 }
 
@@ -393,7 +425,10 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         mcp_targets: mcp,
         ..InvocationRecord::default()
     };
-    let (seq, act, reply) = ctx.record(rec)?;
+    let (seq, act, reply, delay_ms) = ctx.record(rec)?;
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
     emit(true, seq, act, &reply)
 }
 
@@ -480,7 +515,10 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     mcp_targets: mcp.clone(),
                     ..InvocationRecord::default()
                 };
-                let (_, act, reply) = ctx.record(rec)?;
+                let (_, act, reply, delay_ms) = ctx.record(rec)?;
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
                 if matches!(act, FakeAction::FailExit17 | FakeAction::Fail429RateLimit) {
                     let (exit, code, msg) = if act == FakeAction::FailExit17 {
                         (17, -32000, "simulated failure")
@@ -505,6 +543,187 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         rpc(&mut out, id, "result", res)?;
     }
     Ok(0)
+}
+
+fn record_af_invocation(dir: &Path, mut rec: AfInvocationRecord) -> Result<(), String> {
+    let lock = dir.join("af-seq.lock");
+    let mut locked = false;
+    for _ in 0..400 {
+        if fs::create_dir(&lock).is_ok() {
+            locked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !locked {
+        return Err("timed out acquiring af-seq.lock".into());
+    }
+    let res = (|| -> Result<(), String> {
+        let sf = dir.join("af-seq.txt");
+        let prev = fs::read_to_string(&sf).ok();
+        let next = prev.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
+        fs::write(&sf, next.to_string()).map_err(s)?;
+        rec.seq = next;
+        rec.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let line = serde_json::to_string(&rec).map_err(s)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("af-invocations.jsonl"))
+            .map_err(s)?;
+        writeln!(f, "{line}").map_err(s)
+    })();
+    let _ = fs::remove_dir(&lock);
+    res
+}
+
+fn parse_decl_nodes(yaml: &str) -> (String, String, Vec<Value>) {
+    let mut id = "custom".to_string();
+    let mut entry = "plan".to_string();
+    let mut nodes = Vec::new();
+    let mut in_nodes = false;
+    for line in yaml.lines() {
+        let trim = line.trim();
+        if trim.is_empty() || trim.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_nodes = false;
+            if let Some(v) = trim.strip_prefix("id:") {
+                id = v.trim().to_string();
+            } else if let Some(v) = trim.strip_prefix("entry:") {
+                entry = v.trim().to_string();
+            } else if trim == "nodes:" {
+                in_nodes = true;
+            }
+        } else if in_nodes && let Some((name, rest)) = trim.split_once(':') {
+            let kind = rest
+                .split("kind:")
+                .nth(1)
+                .and_then(|r| r.split([',', '}']).next())
+                .map_or("agent_step", str::trim);
+            let params = if kind == "done" {
+                json!({"disposition": "pr"})
+            } else {
+                json!({})
+            };
+            nodes.push(json!({
+                "name": name.trim(),
+                "kind": kind,
+                "phase": Value::Null,
+                "scope": "run",
+                "collector": false,
+                "params": params
+            }));
+        }
+    }
+    if nodes.is_empty() {
+        nodes.push(json!({"name": "plan", "kind": "plan", "phase": "planned", "scope": "run", "collector": false, "params": {}}));
+        nodes.push(json!({"name": "done", "kind": "done", "phase": Value::Null, "scope": "run", "collector": false, "params": {"disposition": "pr"}}));
+    }
+    (id, entry, nodes)
+}
+
+pub fn run_fake_af_main(args: &[String]) -> i32 {
+    let run = || -> Result<i32, String> {
+        let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let (head, cli) = (&args[..sep], args.get(sep + 1..).unwrap_or(&[]));
+        let dir = PathBuf::from(fval(head, "--state-dir").ok_or("missing --state-dir")?);
+        let raw = fs::read(dir.join("state.json")).map_err(s)?;
+        let cfg: FakeCliStateConfig = serde_json::from_slice(&raw).map_err(s)?;
+        let cli_vec: Vec<String> = cli.to_vec();
+        let cmd = cli.first().map(String::as_str).unwrap_or("");
+        match cmd {
+            "state-root" => {
+                let sr = PathBuf::from(&cfg.sandbox_root).join("af-state");
+                println!("{}", json!({"resolved": sr.display().to_string()}));
+                Ok(0)
+            }
+            "host" if cli.get(1).map(String::as_str) == Some("id") => {
+                println!("0190a1b2-c3d4-7e5f-8a9b-00000000f00d");
+                Ok(0)
+            }
+            "decl"
+                if cli.get(1).map(String::as_str) == Some("check")
+                    && cli.get(2).map(String::as_str) == Some("composition") =>
+            {
+                let file = cli.get(3).ok_or("missing composition path")?;
+                let yaml = fs::read_to_string(file).map_err(s)?;
+                let (id, entry, nodes) = parse_decl_nodes(&yaml);
+                record_af_invocation(
+                    &dir,
+                    AfInvocationRecord {
+                        command: "decl check composition".into(),
+                        composition: Some(id.clone()),
+                        argv: cli_vec,
+                        ..AfInvocationRecord::default()
+                    },
+                )?;
+                if yaml.contains("INVALID_YAML") {
+                    println!(
+                        "{}",
+                        json!({"ok":false,"digest":"0000000000000000000000000000000000000000000000000000000000000000","errors":[{"code":"V02","message":"invalid composition yaml"}]})
+                    );
+                    return Ok(2);
+                }
+                let digest = "a".repeat(64);
+                println!(
+                    "{}",
+                    json!({"ok":true,"digest":digest,"digest_expanded":"exp1","fuel_bound":nodes.len(),"expanded":{"id":id,"version":1,"entry":entry,"nodes":nodes,"edges":[]},"errors":[]})
+                );
+                Ok(0)
+            }
+            "start" => {
+                let comp = fval(cli, "--composition");
+                let prov = fval(cli, "--provider");
+                let model = fval(cli, "--model");
+                let effort = fval(cli, "--effort");
+                let req = fval(cli, "--request-id")
+                    .unwrap_or_else(|| "0190a1b2-c3d4-4e5f-8a9b-000000000001".into());
+                let origin = fval(cli, "--origin").unwrap_or_else(|| "desk:1".into());
+                let run_id = "0190a1b2-c3d4-7e5f-8a9b-000000000001";
+                let wt = PathBuf::from(&cfg.sandbox_root).join("af-wt");
+                record_af_invocation(
+                    &dir,
+                    AfInvocationRecord {
+                        command: "start".into(),
+                        composition: comp,
+                        provider: prov,
+                        model,
+                        effort,
+                        argv: cli_vec,
+                        ..AfInvocationRecord::default()
+                    },
+                )?;
+                println!("{}", json!({"requested":req,"origin":origin,"run":run_id}));
+                println!(
+                    "{}",
+                    json!({"run":run_id,"branch":"af/journey-run","worktree":wt.display().to_string()})
+                );
+                Ok(0)
+            }
+            "status" => {
+                if cli.iter().any(|a| a == "--all") {
+                    println!(r#"{{"schema":"af-board/1","projects":[],"global":{{}}}}"#);
+                } else {
+                    println!(r#"{{"schema":"af-board/1","runs":[],"cards":[]}}"#);
+                }
+                Ok(0)
+            }
+            "doctor" | "board" => {
+                println!(r#"{{"ok":true}}"#);
+                Ok(0)
+            }
+            other => Err(format!("unsupported fake-af subcommand: {other}")),
+        }
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("fake-af error: {e}");
+        1
+    })
 }
 
 #[cfg(test)]
@@ -645,5 +864,66 @@ mod tests {
             serde_json::from_str::<FakeAction>(r#""fail_429_rate_limit""#).expect("de"),
             FakeAction::Fail429RateLimit
         );
+    }
+
+    #[test]
+    fn run_fake_af_records_decl_check_and_start() {
+        let root = temp_root("fake-af");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::new(),
+            audit_env: false,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+        let yaml_path = root.join("flow.yaml");
+        fs::write(
+            &yaml_path,
+            "id: j3-flow\nversion: 1\nkind: graph\nentry: plan\nnodes:\n  plan: {kind: plan}\n  done: {kind: done, disposition: pr}\n",
+        )
+        .expect("write yaml");
+        let sd = state_dir.display().to_string();
+        let yp = yaml_path.display().to_string();
+        let decl_args: Vec<String> = [
+            "--state-dir",
+            sd.as_str(),
+            "--",
+            "decl",
+            "check",
+            "composition",
+            yp.as_str(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(run_fake_af_main(&decl_args), 0);
+        let start_args: Vec<String> = [
+            "--state-dir",
+            sd.as_str(),
+            "--",
+            "start",
+            "--composition",
+            "j3-flow",
+            "--provider",
+            "claude",
+            "run",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(run_fake_af_main(&start_args), 0);
+        let recs =
+            read_af_invocations_jsonl(&state_dir.join("af-invocations.jsonl")).expect("read");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].command, "decl check composition");
+        assert_eq!(recs[0].composition.as_deref(), Some("j3-flow"));
+        assert_eq!(recs[1].command, "start");
+        assert_eq!(recs[1].provider.as_deref(), Some("claude"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

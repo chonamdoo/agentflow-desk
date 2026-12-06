@@ -50,6 +50,7 @@ pub struct FixturesSpec {
     pub local_sites: Vec<LocalSiteKind>,
     pub fake_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
+    pub fake_af: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ pub struct ApiStep {
     pub body: Option<Value>,
     pub expect_status: u16,
     pub wait_terminal: Option<String>,
+    pub wait_invocations: Option<usize>,
     pub expect_json: BTreeMap<String, Value>,
 }
 
@@ -69,6 +71,8 @@ pub struct WsAssert {
     pub client: String,
     pub event_type: String,
     pub within_ms: u64,
+    #[serde(default)]
+    pub payload_eq: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,15 +86,29 @@ pub struct RecordingAssert {
     pub instructions_contains: Vec<String>,
     pub instructions_not_contains: Vec<String>,
     pub prompt_contains: Vec<String>,
+    pub prompt_not_contains: Vec<String>,
     pub resume_token_present: Option<bool>,
     pub sandbox_flags_contains: Vec<String>,
     pub readable_dirs_contains: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct AfRecordingAssert {
+    pub invocation_order: Option<u64>,
+    pub command: Option<String>,
+    pub composition: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub argv_contains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct FakeAssert {
-    pub recording: RecordingAssert,
+    pub recording: Option<RecordingAssert>,
+    pub af_recording: Option<AfRecordingAssert>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -216,7 +234,9 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 m.as_str(),
                 "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
             ) && (a.path.starts_with('/') || a.path.starts_with('$'))
-                && a.wait_terminal.as_deref().is_none_or(|w| w == "session");
+                && a.wait_terminal
+                    .as_deref()
+                    .is_none_or(|w| matches!(w, "session" | "bot" | "room"));
             if !ok {
                 return Err(format!("step '{}' invalid api spec", st.id));
             }
@@ -300,5 +320,13 @@ mod tests {
         let mut z = base_doc();
         z["steps"][0]["dbAssert"][0] = json!({"table": "turns", "minRows": 0, "maxRows": 0});
         assert!(chk(z).is_ok());
+        for wt in ["session", "bot", "room"] {
+            let mut d = base_doc();
+            d["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": wt});
+            assert!(chk(d).is_ok(), "{wt}");
+        }
+        let mut bad_wt = base_doc();
+        bad_wt["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "invalid"});
+        assert!(chk(bad_wt).is_err());
     }
 }
