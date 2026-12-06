@@ -118,3 +118,24 @@ Fix defects at the highest feasible enforcement tier instead of masking codebase
 
 - Separate feature changes, dead-code removal, and newly introduced lint/CI rules into distinct atomic PRs.
 - Keep diffs focused on one concern so reviews converge within `MAX_REVIEW_ROUNDS = 3` and any change can be reverted cleanly without entangling unrelated behavior.
+
+## 8. Definition of Done & PR Acceptance Evidence (`ADR-0029` G4)
+
+Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029-end-to-end-wiring-gates.md) §2.4 (G4) and attach reproducible execution evidence via [`.github/pull_request_template.md`](.github/pull_request_template.md) and [`design/SPEC/IMPLEMENTER-GUIDE.md`](design/SPEC/IMPLEMENTER-GUIDE.md) §4:
+
+- **Mandatory Real Journey Test for User-Visible Features:**
+  - Any PR that adds or modifies user-visible behavior must include and pass a journey test built on `server-rs/crates/af-journey-runner` (or invoked via `af-desk-tools journey` in `server-rs/crates/af-desk-tools`) that launches a real `af-desk-server` process (isolated temporary `AFDESK_HOME` and ephemeral loopback port) and exercises a real client path:
+    - **Web:** Playwright E2E against real `af-desk-server` (`pnpm --dir app run e2e`, which builds the web bundle and runs `app/apps/web/playwright.config.ts` / `app/apps/web/e2e/`).
+    - **GPUI & Mobile:** a real-server journey test driving the real `af-desk-server` process (via `af-journey-runner` / `af-desk-tools journey` or live `af-desk-server` E2E against the client path).
+  - **Client UI / Layout / Capability-Gating Checks (Complementary UI Proof, Not a Real-Server Journey):**
+    - Offline UI/layout and capability-gating checks—such as `sh tools/gallery-gate.sh` (GPUI layout and `snapshot.capabilities` gating per [`docs/adr/0026-gpui-screen-gallery-and-layout-gate.md`](docs/adr/0026-gpui-screen-gallery-and-layout-gate.md) and [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029-end-to-end-wiring-gates.md) §2.1), Android Robolectric UI render tests (`./mobile/android/gradlew -p mobile/android :app:testDebugUnitTest`), and iOS XCTest UI checks (`mobile/ios/AgentFlow.xcodeproj` / `swift test` in `mobile/ios/Packages/AgentFlowKit`)—verify client rendering and capability-gated hidden/disabled controls (`docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md`), but **do not** launch `af-desk-server` and therefore never substitute for a real-server journey test on user-visible feature changes.
+- **Fake / Stub Boundary (External Only):**
+  - Fakes and stubs (such as offline provider binaries via `af-journey-runner fake-cli` or synthetic external service fixtures) are permitted **only** for external provider CLIs and external services.
+  - Journey and acceptance tests must **never** mock, stub, or replace our own `af-desk-server` or our own client (`desk-gpui`, `app/apps/web`, `mobile/android`, `mobile/ios`).
+- **Mocked Own-Server Unit Tests Are Non-Acceptance:**
+  - Unit and client integration tests that mock our own `af-desk-server` or transport—such as `experiments/desk-gpui/crates/desk-protocol/tests/protocol_integration.rs` (`MockServerState`), `experiments/desk-gpui/crates/desk-gpui/tests/factory_incidents_layout.rs` (mock `TcpListener`), Android `Fake*Repo` suites under `mobile/android/app/src/test/`, and iOS `Mock*URLProtocol` suites under `mobile/ios/Packages/AgentFlowKit/Tests/`—remain permitted solely as auxiliary checks for pure logic and boundary conditions (`docs/adr/0029-end-to-end-wiring-gates.md` §2.4).
+  - These mocked-server suites must be reported only in the auxiliary non-acceptance section of [`.github/pull_request_template.md`](.github/pull_request_template.md) and **never** count as acceptance evidence for feature completion.
+- **Required PR Evidence & Review Blocking Rule:**
+  - Fill in every applicable section of [`.github/pull_request_template.md`](.github/pull_request_template.md) with exact executed commands and observed outputs (real-server journey test output, complementary UI/capability-gating proof, auxiliary unit/boundary checks, disable-to-fail mutation proof when introducing a gate/invariant, and local `sh tools/lint-diff.sh --staged` + `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root . --config .agent-flow/arch-rules.toml --base origin/main`).
+  - Checks that could not run must be listed explicitly as unexecuted with reason (`NOT RUN (<reason>)` / `미실행(<사유>)`); unexecuted checks are never treated as passing.
+  - Reviewers must raise a `BLOCKING` finding if a PR changing user-visible behavior submits only mocked-server unit tests or offline UI checks without a real-server + real-client journey test (or verified capability gating).
