@@ -1004,12 +1004,82 @@ async fn handle_session_switch_account(
             );
         }
     };
+    let model = match body.get("model") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => Some(Value::String(s.clone())),
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_model",
+                "model must be a string or null",
+            );
+        }
+    };
+    let lock = ctx.state.session_lock(&sid);
+    let lock_guard = lock.lock().await;
+    if ctx
+        .state
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains_key(&sid))
+    {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "turn_running",
+            "A turn is already active",
+        );
+    }
+    let effort = if body.get("effort").is_some() || body.get("model").is_some() {
+        let sid_pre = sid.clone();
+        let current = match run_db(ctx.db, move |db| db.get_session(&sid_pre)).await {
+            Ok(s) => s,
+            Err(err) => return db_error_response(err, &b1),
+        };
+        let eff_provider = normalize_session_provider_id(&current.provider)
+            .unwrap_or_else(|| current.provider.clone());
+        let eff_model = match model.as_ref() {
+            Some(Value::Null) => None,
+            Some(Value::String(raw_m)) => Some(raw_m.trim())
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string),
+            _ => current.model.clone(),
+        };
+        match body.get("effort") {
+            Some(v) if v.is_null() => Some(Value::Null),
+            Some(_) => {
+                match ctx.validate_default_turn_effort(&body, &eff_provider, eff_model.as_deref()) {
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(n)) => {
+                        Some(Value::String(n))
+                    }
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Clear) => Some(Value::Null),
+                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Unchanged) => None,
+                    Err(err) => return db_error_response(err, &b1),
+                }
+            }
+            None if current.effort.as_deref().is_some_and(|e| {
+                ctx.validate_default_turn_effort(
+                    &json!({ "effort": e }),
+                    &eff_provider,
+                    eff_model.as_deref(),
+                )
+                .is_err()
+            }) =>
+            {
+                Some(Value::Null)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let input = crate::account_failover::ManualSwitchInput {
         account_id,
         auto_switch_on_limit,
         backup_account_ids: body.get("backupAccountIds").cloned(),
-        model: body.get("model").cloned(),
-        effort: body.get("effort").cloned(),
+        model,
+        effort,
     };
     let data_dir = ctx.data_dir.to_path_buf();
     let sid_db = sid.clone();
@@ -1022,6 +1092,7 @@ async fn handle_session_switch_account(
         Err(err) => return db_error_response(err, &b1),
     };
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    drop(lock_guard);
     let turn = if let Some(prompt) = retry_prompt {
         match dispatch_session_turn_action(
             ctx,

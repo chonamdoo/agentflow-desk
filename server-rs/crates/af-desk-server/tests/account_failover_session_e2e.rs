@@ -430,6 +430,11 @@ async fn session_opt_in_on_switches_reseeds_emits_failover_and_keeps_cli_files_i
     let c2_args_after = fs::read_to_string(logs.join("claude-acc-c2.args.log")).unwrap();
     let second_line = c2_args_after.lines().nth(1).unwrap();
     assert!(second_line.contains("--resume s-acc-c2"), "{second_line}");
+    assert!(
+        !second_line.contains("remember alpha-secret"),
+        "{second_line}"
+    );
+    assert!(!second_line.contains("claude-acc-c1-ok"), "{second_line}");
 
     assert!(fx.events().iter().any(|ev| {
         ev.event_type == "provider.failover"
@@ -551,6 +556,23 @@ async fn session_class_b_kill_switch_disables_auto_rotation() {
             && ev.session_id.as_deref() == Some(sid.as_str())
             && ev.payload["allBackupsLimited"] == false
     }));
+
+    let (untargeted_boff_st, untargeted_boff_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        untargeted_boff_st,
+        StatusCode::CONFLICT,
+        "{untargeted_boff_body}"
+    );
+    assert_eq!(
+        untargeted_boff_body["error"]["code"],
+        "no_backup_account_available"
+    );
 }
 
 #[tokio::test]
@@ -562,7 +584,28 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
         .await;
     fx.create_account("acc-c2", "claude", "claude-2", false)
         .await;
+    fx.create_account("acc-c3", "claude", "claude-3", false)
+        .await;
     fx.create_account("acc-x1", "codex", "codex-1", false).await;
+    fs::write(
+        fx.sub("data").join("secrets.json"),
+        r#"{"claude_api_key":"sk-ant-test"}"#,
+    )
+    .unwrap();
+    let (st_api, body_api) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-key",
+                "providerKind": "claude",
+                "label": "claude-api",
+                "authMode": "api_key",
+                "vaultSecretRef": "vault:claude_api_key"
+            })),
+        )
+        .await;
+    assert_eq!(st_api, StatusCode::CREATED, "{body_api}");
     let pid = fx.create_project().await;
     let sid = fx.create_session(&pid, "claude", "acc-c1").await;
 
@@ -575,6 +618,58 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
         .await;
     assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
     assert_eq!(bad_body["error"]["code"], "invalid_account_id");
+
+    let (api_key_st, api_key_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({ "accountId": "acc-key" })),
+        )
+        .await;
+    assert_eq!(api_key_st, StatusCode::BAD_REQUEST, "{api_key_body}");
+    assert_eq!(api_key_body["error"]["code"], "invalid_account_id");
+
+    let (untargeted_off_st, untargeted_off_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        untargeted_off_st,
+        StatusCode::CONFLICT,
+        "{untargeted_off_body}"
+    );
+    assert_eq!(
+        untargeted_off_body["error"]["code"],
+        "no_backup_account_available"
+    );
+
+    let (bad_effort_st, bad_effort_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({
+                "accountId": "acc-c2",
+                "autoSwitchOnLimit": true,
+                "effort": "bogus-effort"
+            })),
+        )
+        .await;
+    assert_eq!(bad_effort_st, StatusCode::BAD_REQUEST, "{bad_effort_body}");
+    assert_eq!(bad_effort_body["error"]["code"], "invalid_effort");
+    assert!(!fx.sub("data").join("settings.json").exists());
+
+    let (bad_model_st, bad_model_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({ "accountId": "acc-c2", "model": 123 })),
+        )
+        .await;
+    assert_eq!(bad_model_st, StatusCode::BAD_REQUEST, "{bad_model_body}");
+    assert_eq!(bad_model_body["error"]["code"], "invalid_model");
 
     let (empty_st, empty_body) = fx
         .api(
@@ -644,6 +739,158 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
     );
     assert_eq!(
         settings["providers"]["accountFailover"]["claude"]["backupAccountIds"],
-        json!(["acc-c2", "acc-c1"])
+        json!([])
     );
+
+    let (backups_only_st, backups_only_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({
+                "accountId": "acc-c1",
+                "backupAccountIds": ["acc-c1", "acc-c2"]
+            })),
+        )
+        .await;
+    assert_eq!(backups_only_st, StatusCode::OK, "{backups_only_body}");
+    assert_eq!(backups_only_body["autoSwitchOnLimit"], true);
+    let (_, settings2) = fx.api(Method::GET, "/api/settings", None).await;
+    assert_eq!(
+        settings2["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!(["acc-c1", "acc-c2"])
+    );
+
+    let (outside_st, outside_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({ "accountId": "acc-c3" })),
+        )
+        .await;
+    assert_eq!(outside_st, StatusCode::BAD_REQUEST, "{outside_body}");
+    assert_eq!(outside_body["error"]["code"], "invalid_account_id");
+}
+
+#[tokio::test]
+async fn session_switch_account_rejects_active_turn_and_backup_cancel_preserves_files_and_usage() {
+    let fx = ChildFixture::start("sess-cancel", &[]).await;
+    let logs = fx.sub("cli-logs");
+    let bin = fx.sub("bin");
+    let backup_started = fx.sub("backup-started");
+    let release_backup = fx.sub("release-backup");
+    let l = logs.display();
+    let bs = backup_started.display();
+    let rb = release_backup.display();
+    let proj_file = fx.sub("proj").join("backup-edit.txt");
+    let pf = proj_file.display();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\nif [ \"$id\" = \"acc-c1\" ]; then\n  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n  exit 0\nfi\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"usage\":{{\"input_tokens\":12,\"output_tokens\":7}},\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":7}},\"content\":[{{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Edit\",\"input\":{{\"file_path\":\"{pf}\"}}}}]}}}}'\nprintf 'hello' > \"{pf}\"\nprintf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"w1\"}}]}}}}'\ntouch \"{bs}\"\ni=0\nwhile [ ! -f \"{rb}\" ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i+1))\ndone\n"
+        ),
+    );
+    fx.create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    fx.create_account("acc-c2", "claude", "claude-2", false)
+        .await;
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2"] }
+            }
+        }
+    }))
+    .await;
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-c1").await;
+
+    let (send_st, send_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "start failover" })),
+        )
+        .await;
+    assert_eq!(send_st, StatusCode::OK, "{send_body}");
+
+    tokio::time::timeout(TIMEOUT, async {
+        while !backup_started.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("backup attempt started");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (busy_st, busy_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({ "accountId": "acc-c1" })),
+        )
+        .await;
+    assert_eq!(busy_st, StatusCode::CONFLICT, "{busy_body}");
+    assert_eq!(busy_body["error"]["code"], "turn_running");
+
+    let (stop_st, stop_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(stop_st, StatusCode::OK, "{stop_body}");
+    fs::write(&release_backup, b"1").unwrap();
+
+    let after_cancel = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let detail = fx.wait_session_idle_after(&sid, 1).await;
+            let has_cancelled_files = detail["items"].as_array().is_some_and(|items| {
+                items.iter().any(|it| {
+                    it["item"]["kind"] == "assistant_message"
+                        && it["item"]["status"] == "cancelled"
+                        && it["item"]["fileEvidence"]["files"]
+                            .as_array()
+                            .is_some_and(|arr| !arr.is_empty())
+                })
+            });
+            if has_cancelled_files {
+                return detail;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("cancelled backup fileEvidence persisted");
+    assert_eq!(after_cancel["session"]["status"], "idle");
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    let backup_usage_hits = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let hits: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ?1 AND account_id = 'acc-c2' AND input_tokens = 12 AND output_tokens = 7",
+                        [&sid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("usage_ledger query");
+            if hits == 1 {
+                return hits;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("backup usage persisted");
+    assert_eq!(backup_usage_hits, 1);
+
+    let (ok_sw_st, ok_sw_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({ "accountId": "acc-c2" })),
+        )
+        .await;
+    assert_eq!(ok_sw_st, StatusCode::OK, "{ok_sw_body}");
 }

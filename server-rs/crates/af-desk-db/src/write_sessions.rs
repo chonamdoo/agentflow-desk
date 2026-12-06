@@ -2153,6 +2153,10 @@ impl DeskDb {
                      WHERE id = ?1",
                     params![sid, effective_resume, now],
                 )?;
+                if identity_matches {
+                    let reseed_key = format!("session_account_reseed:{sid}");
+                    tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&reseed_key])?;
+                }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -2192,6 +2196,7 @@ impl DeskDb {
                 )?;
                 Ok(json!({
                     "ok": true,
+                    "identityMatches": identity_matches,
                     "seq": seq,
                     "sessionId": sid,
                     "threadId": tid,
@@ -2634,6 +2639,17 @@ impl DeskDb {
                 let trimmed = acct.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             }))
+        })
+    }
+
+    pub fn has_active_session_turn(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let active: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
+                [session_id],
+                |row| row.get(0),
+            )?;
+            Ok(active)
         })
     }
 
@@ -4415,5 +4431,90 @@ mod tests {
         })
         .unwrap();
         assert!(db.has_session_account_reseed(&session.id).unwrap());
+    }
+
+    #[test]
+    fn complete_session_turn_clears_reseed_only_when_identity_matches_and_not_skipped() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "cwd": "/tmp/ws"
+            }))
+            .expect("create session");
+        db.update_session(&session.id, &json!({ "accountId": "acc-c2" }))
+            .unwrap();
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+
+        let turn1 = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t1" }))
+            .unwrap();
+        let tid = turn1["threadId"].as_str().unwrap().to_string();
+        let t1_id = turn1["turnId"].as_str().unwrap().to_string();
+        db.append_session_turn_message(&session.id, "interrupt", &json!({}))
+            .unwrap();
+        let skipped = db
+            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
+                session_id: &session.id,
+                thread_id: &tid,
+                turn_id: &t1_id,
+                assistant_text: "late",
+                resume_token: Some("tok-c2"),
+                file_evidence: None,
+                expected_provider: Some("claude"),
+                expected_account_id: Some(Some("acc-c2")),
+            })
+            .unwrap();
+        assert_eq!(skipped["ok"], false);
+        assert_eq!(skipped["skipped"], true);
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+
+        let turn2 = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t2" }))
+            .unwrap();
+        let t2_id = turn2["turnId"].as_str().unwrap().to_string();
+        db.update_session(&session.id, &json!({ "accountId": "acc-c3" }))
+            .unwrap();
+        let mismatched = db
+            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
+                session_id: &session.id,
+                thread_id: &tid,
+                turn_id: &t2_id,
+                assistant_text: "stale",
+                resume_token: Some("tok-c2"),
+                file_evidence: None,
+                expected_provider: Some("claude"),
+                expected_account_id: Some(Some("acc-c2")),
+            })
+            .unwrap();
+        assert_eq!(mismatched["ok"], true);
+        assert_eq!(mismatched["identityMatches"], false);
+        assert!(db.has_session_account_reseed(&session.id).unwrap());
+        assert_eq!(db.get_session(&session.id).unwrap().resume_token, None);
+
+        let turn3 = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t3" }))
+            .unwrap();
+        let t3_id = turn3["turnId"].as_str().unwrap().to_string();
+        let matched = db
+            .complete_session_turn_with_params(super::CompleteSessionTurnParams {
+                session_id: &session.id,
+                thread_id: &tid,
+                turn_id: &t3_id,
+                assistant_text: "ok",
+                resume_token: Some("tok-c3"),
+                file_evidence: None,
+                expected_provider: Some("claude"),
+                expected_account_id: Some(Some("acc-c3")),
+            })
+            .unwrap();
+        assert_eq!(matched["ok"], true);
+        assert_eq!(matched["identityMatches"], true);
+        assert!(!db.has_session_account_reseed(&session.id).unwrap());
+        assert_eq!(
+            db.get_session(&session.id).unwrap().resume_token.as_deref(),
+            Some("tok-c3")
+        );
     }
 }
