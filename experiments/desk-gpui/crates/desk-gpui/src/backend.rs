@@ -1127,6 +1127,21 @@ fn build_from_discovered(
     })))
 }
 
+pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> StartSessionRequest {
+    StartSessionRequest {
+        project_id: submit.project_id,
+        provider: submit.provider,
+        model: submit.model,
+        effort: submit.effort,
+        account_id: submit.account_id,
+        purpose: None,
+        title: None,
+        text: Some(submit.text),
+        attachments: Vec::new(),
+        create_worktree: None,
+    }
+}
+
 impl BackendController {
     pub fn new(runtime: Arc<Runtime>, ui_tx: async_channel::Sender<BackendMsg>) -> Self {
         let client_slot = Arc::new(Mutex::new(None));
@@ -2007,18 +2022,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let req = StartSessionRequest {
-                project_id: submit.project_id,
-                provider: submit.provider,
-                model: submit.model,
-                effort: submit.effort,
-                account_id: submit.account_id,
-                purpose: None,
-                title: None,
-                text: Some(submit.text),
-                attachments: Vec::new(),
-                create_worktree: None,
-            };
+            let req = build_new_session_start_request(submit);
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
             if matches!(
                 res,
@@ -11867,5 +11871,211 @@ Idle: 2
             sent_json,
             serde_json::json!({ "project": "proj-1", "card": "card:42" })
         );
+    }
+
+    #[test]
+    fn new_session_modal_submit_wires_all_fields_without_worktree_mode() {
+        use crate::model_picker::{ModelSelection, PickerModelOption, PickerProvider};
+        use crate::new_session_modal::{NewSessionState, ProjectOption};
+        use desk_protocol::{
+            AccountAuthState, AccountQuotaSnapshot, HostCompatibility, ProfileIsolation,
+            ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
+            ProviderAccountWithStatus,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut state = NewSessionState::default();
+        state.sync_options(
+            vec![ProjectOption {
+                id: "p1".to_string(),
+                name: "Demo".to_string(),
+            }],
+            vec!["claude".to_string()],
+        );
+        state.sync_picker_providers(vec![PickerProvider {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![PickerModelOption {
+                id: "opus".to_string(),
+                label: "Claude Opus".to_string(),
+                resolved_id: None,
+                description: None,
+                efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                default_effort: Some("medium".to_string()),
+                is_default: true,
+            }],
+        }]);
+        state.sync_accounts(vec![ProviderAccountWithStatus {
+            account: ProviderAccount {
+                id: "acc-1".to_string(),
+                provider_kind: "claude".to_string(),
+                label: "Primary".to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: ProfileIsolation::HostDefault,
+                profile_dir: None,
+                vault_secret_ref: None,
+                endpoint_url: None,
+                enabled: true,
+                priority: 0,
+                default_model: None,
+                default_effort: None,
+                created_at: "2026-12-06T00:00:00Z".to_string(),
+                updated_at: "2026-12-06T00:00:00Z".to_string(),
+                archived_at: None,
+            },
+            status: ProviderAccountStatus {
+                account_id: "acc-1".to_string(),
+                auth_state: AccountAuthState::Ready,
+                account_email: None,
+                login_expires_at: None,
+                quota_snapshot: AccountQuotaSnapshot {
+                    windows: Vec::new(),
+                    worst_remaining_percent: None,
+                    status: "ok".to_string(),
+                    resets_at: None,
+                },
+                cooldown_until: None,
+                last_checked_at: None,
+                host_compatibility: HostCompatibility::LocalAndCloud,
+                error_message: None,
+            },
+        }]);
+        state.select_model(ModelSelection {
+            provider: "claude".to_string(),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+        });
+        state.cycle_account();
+        state
+            .composer
+            .replace_text_in_range(None, "작업 폴더에서 새 대화 시작");
+
+        let submit = state.build_submit().expect("submit payload");
+        let built_req = build_new_session_start_request(submit.clone());
+        assert_eq!(built_req.project_id.as_deref(), Some("p1"));
+        assert_eq!(built_req.provider.as_deref(), Some("claude"));
+        assert_eq!(built_req.model.as_deref(), Some("opus"));
+        assert_eq!(built_req.effort.as_deref(), Some("high"));
+        assert_eq!(built_req.account_id.as_deref(), Some("acc-1"));
+        assert_eq!(
+            built_req.text.as_deref(),
+            Some("작업 폴더에서 새 대화 시작")
+        );
+        assert_eq!(built_req.create_worktree, None);
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+        let base_url = runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req_log = Arc::clone(&req_log);
+                    tokio::spawn(async move {
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end: Option<usize> = None;
+                        let mut content_length: usize = 0;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((name, value)) = line.split_once(':')
+                                        && name.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        let first_line = raw.lines().next().unwrap_or("").to_string();
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        req_log.lock().expect("log").push((first_line.clone(), body));
+                        let (status, payload) = if first_line.starts_with("POST /api/sessions ") {
+                            ("201 Created", r#"{"status":"started","sessionId":"sess-1"}"#)
+                        } else if first_line.starts_with("GET /api/snapshot ") {
+                            (
+                                "200 OK",
+                                r#"{"seq":1,"serverVersion":"1","generatedAt":"2026-12-06T00:00:00Z","settings":{},"projects":[],"sessions":[],"inbox":[],"runner":{"state":"connected"}}"#,
+                            )
+                        } else {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"error":{"code":"unexpected_endpoint","message":"forbidden"}}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        backend.start_session(submit);
+
+        let mut started_ok = false;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline && !started_ok {
+                if let Ok(Ok(BackendMsg::SessionStarted(res))) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    assert!(matches!(res, Ok(StartSessionOutcome::Started { .. })));
+                    started_ok = true;
+                }
+            }
+        });
+        assert!(started_ok, "expected BackendMsg::SessionStarted");
+
+        let logged = requests.lock().expect("log");
+        let post_calls: Vec<&(String, String)> = logged
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /api/sessions "))
+            .collect();
+        assert_eq!(post_calls.len(), 1);
+        let sent_json: serde_json::Value = serde_json::from_str(&post_calls[0].1).unwrap();
+        assert_eq!(sent_json["projectId"], "p1");
+        assert_eq!(sent_json["provider"], "claude");
+        assert_eq!(sent_json["model"], "opus");
+        assert_eq!(sent_json["effort"], "high");
+        assert_eq!(sent_json["accountId"], "acc-1");
+        assert_eq!(sent_json["input"]["text"], "작업 폴더에서 새 대화 시작");
+        assert_eq!(sent_json["workspace"], serde_json::json!({}));
     }
 }
