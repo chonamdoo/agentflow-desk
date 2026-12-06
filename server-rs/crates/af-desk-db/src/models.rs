@@ -3,6 +3,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectExecution {
@@ -30,6 +37,8 @@ pub struct ProjectRecord {
     pub kill_switch: bool,
     pub timezone: Option<String>,
     pub agent_ci_env: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_or_null")]
+    pub no_comment_policy: bool,
     pub execution: ProjectExecution,
     pub pinned: bool,
     pub sort_order: i64,

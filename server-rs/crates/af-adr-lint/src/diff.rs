@@ -265,7 +265,14 @@ pub fn load_source_tree_rs_files(
         DiffSource::Staged => {
             if let Ok(list) = run_git(
                 repo_root,
-                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-files",
+                    "-z",
+                    "--",
+                    dir_rel,
+                ],
             ) {
                 let paths: Vec<String> = list
                     .split('\0')
@@ -278,7 +285,14 @@ pub fn load_source_tree_rs_files(
         DiffSource::Base(_) => {
             if let Ok(list) = run_git(
                 repo_root,
-                &["-c", "core.quotepath=false", "ls-files", "-z", "--", dir_rel],
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-files",
+                    "-z",
+                    "--",
+                    dir_rel,
+                ],
             ) {
                 for raw_path in list.split('\0').filter(|p| p.ends_with(".rs")) {
                     let full = repo_root.join(raw_path);
@@ -299,8 +313,7 @@ pub fn load_source_tree_rs_files(
             }
         }
         DiffSource::Range(range) => {
-            let right_ref = range_right_ref(repo_root, range)
-                .unwrap_or_else(|| "HEAD".to_string());
+            let right_ref = range_right_ref(repo_root, range).unwrap_or_else(|| "HEAD".to_string());
             if let Ok(list) = run_git(
                 repo_root,
                 &[
@@ -466,7 +479,7 @@ fn load_disk_rs_files(
     }
 }
 
-fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {
+pub(crate) fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -> bool {
     let lines: Vec<&str> = content.split('\n').map(strip_cr).collect();
     for (line_no, expected) in file_diff.added_lines() {
         let Some(actual) = line_no.checked_sub(1).and_then(|idx| lines.get(idx)) else {

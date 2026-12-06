@@ -318,12 +318,13 @@ impl ServerState {
         }
         self.executed_startup_steps
             .push(StartupStep::SpawnAfAttachLoop);
-        let supervisor = AfAttachSupervisor::new(
+        let supervisor = AfAttachSupervisor::new_with_db(
             dir.clone(),
             self.host_state.mode_handle(),
             self.publish_credential.clone(),
             self.shutdown_tx.subscribe(),
             attach_cfg,
+            self.db.clone(),
         );
         supervisor.spawn_loop();
         if let Some(db) = self.db.clone() {

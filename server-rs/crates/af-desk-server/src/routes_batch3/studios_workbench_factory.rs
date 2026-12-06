@@ -949,17 +949,17 @@ async fn append_untracked_files_to_diff(
     workdir: &Path,
     diff_text: &mut String,
     files: &mut Vec<Value>,
-) {
+) -> bool {
     let Ok(out) = run_git(
         workdir,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
     .await
     else {
-        return;
+        return false;
     };
     if !out.status.success() {
-        return;
+        return false;
     }
     let existing_paths: std::collections::HashSet<String> = files
         .iter()
@@ -971,19 +971,33 @@ async fn append_untracked_files_to_diff(
         .collect();
     let workdir_owned = workdir.to_path_buf();
     let stdout = out.stdout;
-    let Ok((extra_diff, extra_files)) = tokio::task::spawn_blocking(move || {
+    let Ok((extra_diff, extra_files, untracked_truncated)) = tokio::task::spawn_blocking(move || {
         let mut seen = existing_paths;
         let mut patch_buf = String::new();
         let mut added_files = Vec::new();
         let mut added_count = 0usize;
+        let mut truncated = false;
         for raw_rel in stdout.split(|b| *b == 0) {
-            if raw_rel.is_empty() || added_count >= MAX_UNTRACKED_DIFF_FILES {
-                break;
+            if raw_rel.is_empty() {
+                continue;
             }
             let Ok(rel_path) = std::str::from_utf8(raw_rel) else {
                 continue;
             };
             if seen.contains(rel_path) {
+                continue;
+            }
+            if added_count >= MAX_UNTRACKED_DIFF_FILES {
+                if af_adr_lint::lexer::Language::from_path(rel_path).is_none() {
+                    continue;
+                }
+                let full_path = workdir_owned.join(rel_path);
+                if std::fs::symlink_metadata(&full_path)
+                    .is_ok_and(|meta| meta.file_type().is_file())
+                {
+                    truncated = true;
+                    break;
+                }
                 continue;
             }
             let full_path = workdir_owned.join(rel_path);
@@ -996,6 +1010,9 @@ async fn append_untracked_files_to_diff(
             added_count += 1;
             seen.insert(rel_path.to_string());
             let (patch, additions, binary) = if meta.len() as usize > MAX_UNTRACKED_DIFF_FILE_BYTES {
+                if af_adr_lint::lexer::Language::from_path(rel_path).is_some() {
+                    truncated = true;
+                }
                 (
                     format!(
                         "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary files /dev/null and b/{rel_path} differ\n"
@@ -1043,11 +1060,11 @@ async fn append_untracked_files_to_diff(
                 "patch": patch,
             }));
         }
-        (patch_buf, added_files)
+        (patch_buf, added_files, truncated)
     })
     .await
     else {
-        return;
+        return false;
     };
     if !extra_diff.is_empty() {
         if !diff_text.is_empty() && !diff_text.ends_with('\n') {
@@ -1056,6 +1073,7 @@ async fn append_untracked_files_to_diff(
         diff_text.push_str(&extra_diff);
     }
     files.extend(extra_files);
+    untracked_truncated
 }
 
 async fn historical_diff(
@@ -1077,13 +1095,23 @@ async fn historical_diff(
     };
     let sid = session_id.to_owned();
     let tid = turn_id.map(str::to_owned);
-    let evidence = match run_db(ctx.db, move |db| {
-        db.historical_file_evidence(&sid, tid.as_deref())
+    let (evidence, no_comment_policy) = match run_db(ctx.db, move |db| {
+        let evidence = db.historical_file_evidence(&sid, tid.as_deref())?;
+        let policy_on = if evidence.is_some() {
+            db.get_session(&sid)
+                .ok()
+                .and_then(|s| s.project_id)
+                .and_then(|pid| db.get_project(&pid).ok())
+                .is_some_and(|p| p.no_comment_policy)
+        } else {
+            false
+        };
+        Ok((evidence, policy_on))
     })
     .await
     {
-        Ok(Some(evidence)) => evidence,
-        Ok(None) => {
+        Ok((Some(evidence), policy_on)) => (evidence, policy_on),
+        Ok((None, _)) => {
             let (code, message) = if turn_id.is_some() {
                 (
                     "turn_file_evidence_unavailable",
@@ -1099,12 +1127,26 @@ async fn historical_diff(
         }
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
-    let files = evidence["files"]
+    let files: Vec<Value> = evidence["files"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(applied_diff_file)
         .collect();
+    let comment_policy = if no_comment_policy {
+        let input_truncated = evidence["truncated"] == true
+            || evidence["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|record| record["state"] == "applied" && record["patchTruncated"] == true);
+        Some(crate::comment_policy::check_historical_diff(
+            &files,
+            input_truncated,
+        ))
+    } else {
+        None
+    };
     let scope = match turn_id {
         Some(id) => json!({ "kind": "turn", "turnId": id }),
         None => json!({ "kind": "session" }),
@@ -1112,6 +1154,11 @@ async fn historical_diff(
     let mut result = json!({ "scope": scope, "turns": [], "source": "recordedEvidence" });
     result["files"] = Value::Array(files);
     result["fileEvidence"] = evidence;
+    if let Some(report) = comment_policy
+        && let Ok(val) = serde_json::to_value(&report)
+    {
+        result["commentPolicy"] = val;
+    }
     json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
 }
 
@@ -1249,17 +1296,49 @@ async fn handle_workbench(
                 .filter(|o| o.status.success())
                 .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout), &diff_text))
                 .unwrap_or_default();
-            if include_untracked {
-                append_untracked_files_to_diff(&workdir, &mut diff_text, &mut files).await;
-            }
+            let untracked_truncated = if include_untracked {
+                append_untracked_files_to_diff(&workdir, &mut diff_text, &mut files).await
+            } else {
+                false
+            };
+            let no_comment_policy = if let Some(pid) = session.project_id.clone() {
+                run_db(ctx.db, move |db| {
+                    Ok(db
+                        .get_project(&pid)
+                        .ok()
+                        .is_some_and(|p| p.no_comment_policy))
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            let comment_policy = if no_comment_policy {
+                Some(
+                    crate::comment_policy::check_worktree_diff(
+                        &workdir,
+                        &diff_text,
+                        untracked_truncated,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
             let scope_resp = if body.get("kind").and_then(Value::as_str).is_some() {
                 body
             } else {
                 json!({ "kind": "uncommitted" })
             };
+            let mut payload = json!({ "scope": scope_resp, "diff": diff_text, "files": files });
+            if let Some(report) = comment_policy
+                && let Ok(val) = serde_json::to_value(&report)
+            {
+                payload["commentPolicy"] = val;
+            }
             Some(json_response_opts(
                 StatusCode::OK,
-                &json!({ "scope": scope_resp, "diff": diff_text, "files": files }),
+                &payload,
                 ctx.csp_host,
                 ctx.skip_csp,
             ))

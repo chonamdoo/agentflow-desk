@@ -88,6 +88,7 @@ pub struct LocalAttachState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachTarget {
     pub project_id: String,
+    pub project_path: Option<String>,
     pub card_key: String,
     pub origin: Option<String>,
     pub run: String,
@@ -134,7 +135,7 @@ impl AttachSkipReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachDecision {
-    Attach(AttachTarget),
+    Attach(Box<AttachTarget>),
     Skip {
         project_id: String,
         card_key: String,
@@ -619,8 +620,9 @@ pub fn plan_attach(
             }
 
             planned_runs.insert(run_row.run.clone());
-            decisions.push(AttachDecision::Attach(AttachTarget {
+            decisions.push(AttachDecision::Attach(Box::new(AttachTarget {
                 project_id: project.id.clone(),
+                project_path: project.path.clone(),
                 card_key: card.key.clone(),
                 origin: card.origin.clone().or_else(|| run_row.origin.clone()),
                 run: run_row.run.clone(),
@@ -630,7 +632,7 @@ pub fn plan_attach(
                 attempt_n: run_row.attempt_n.max(1),
                 fingerprint: progress_fingerprint_for_card(card, run_row),
                 exec_args,
-            }));
+            })));
         }
     }
 

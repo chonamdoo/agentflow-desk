@@ -14,11 +14,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::diff::{DiffSource, load_diff_text, load_file_content, parse_unified_diff};
+use crate::comments::collect_comment_findings;
+use crate::diff::{
+    DiffSource, FileStatus, content_matches_added_lines, load_diff_text, load_file_content,
+    parse_unified_diff,
+};
+use crate::lexer::{Language, lex_source};
 use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::rules::{RuleContext, check_file_diff, check_gallery_pending_list};
 use crate::token_baseline::check_design_tokens;
+
+pub use crate::comments::{CommentFinding, CommentLintOutcome, CommentViolationKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Violation {
@@ -130,6 +137,51 @@ pub fn lint_diff_text_with_files(
     check_rejection_test_pairing(None, &loaded_files, Some(files), &mut violations);
     finalize_violations(&mut violations);
     violations
+}
+
+pub fn lint_comments_in_diff_with_files(
+    diff_text: &str,
+    files: &BTreeMap<String, String>,
+) -> CommentLintOutcome {
+    let file_diffs = parse_unified_diff(diff_text);
+    let mut findings = Vec::new();
+    let mut used_hunk_fallback = false;
+    for file_diff in &file_diffs {
+        if matches!(file_diff.status, FileStatus::Deleted) || file_diff.is_binary {
+            continue;
+        }
+        let Some(path) = file_diff.new_path.as_deref() else {
+            continue;
+        };
+        let Some(language) = Language::from_path(path) else {
+            continue;
+        };
+        let added_lines = file_diff.added_line_numbers();
+        if added_lines.is_empty() {
+            continue;
+        }
+        if let Some(full) = files
+            .get(path)
+            .filter(|content| content_matches_added_lines(content, file_diff))
+        {
+            let lexed = lex_source(language, full);
+            collect_comment_findings(path, &lexed, &added_lines, &mut findings);
+        } else {
+            let synth = file_diff.synthesize_content();
+            if synth.is_empty() {
+                continue;
+            }
+            used_hunk_fallback = true;
+            let lexed = lex_source(language, &synth);
+            collect_comment_findings(path, &lexed, &added_lines, &mut findings);
+        }
+    }
+    findings.sort();
+    findings.dedup();
+    CommentLintOutcome {
+        findings,
+        used_hunk_fallback,
+    }
 }
 
 pub fn check_manifests_in_dir(repo_root: &Path) -> Vec<Violation> {

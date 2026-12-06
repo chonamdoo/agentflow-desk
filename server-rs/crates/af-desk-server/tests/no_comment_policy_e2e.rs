@@ -1,0 +1,1205 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::rusqlite::params;
+use af_desk_db::write::sha256_lower_hex;
+use af_desk_db::{DeskDb, ProjectExecution, ProjectRecord};
+use af_desk_server::agent_instructions::{
+    NO_COMMENT_POLICY_INSTRUCTION_BLOCK, NO_COMMENT_POLICY_SECTION_HEADER,
+    load_effective_instructions, load_effective_instructions_with_options,
+};
+use af_desk_server::comment_policy::{
+    MAX_COMMENT_POLICY_FULL_FILES, MAX_COMMENT_POLICY_VIOLATIONS, WorktreeReadLimits,
+    check_worktree_diff_with_limits,
+};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::features::af_cli::attach::{
+    build_headless_worker_argv_with_policy, resolve_attach_project_no_comment_policy,
+    resolve_project_no_comment_policy_from_db,
+};
+use af_desk_server::providers::SupportedProvider;
+use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use af_desk_server::session_runner::prepare_session_turn_context;
+use http::StatusCode;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-ncp-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    af_desk_db::test_support::migrations_dir()
+}
+
+fn run_git_ok(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("mkdir repo");
+    run_git_ok(dir, &["init"]);
+    run_git_ok(dir, &["config", "user.name", "Test User"]);
+    run_git_ok(dir, &["config", "user.email", "test@example.com"]);
+}
+
+async fn send_req(
+    port: u16,
+    method: &str,
+    path: &str,
+    json_body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = match json_body {
+        Some(v) => bytes::Bytes::from(serde_json::to_vec(v).expect("encode")),
+        None => bytes::Bytes::new(),
+    };
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if json_body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder.body(Full::new(bytes)).expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes()
+        .to_vec();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+async fn spawn_test_server(root: &Path) -> (u16, Arc<ServerState>, tokio::task::JoinHandle<()>) {
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-ncp".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-ncp".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+    (port, state, handle)
+}
+
+fn seed_session_with_history(
+    db: &DeskDb,
+    session_id: &str,
+    project_id: Option<&str>,
+    cwd: &Path,
+    turn_id: &str,
+    evidence: &Value,
+) {
+    let now = "2026-12-06T00:00:00Z";
+    let thread_id = format!("th-{session_id}");
+    let item_id = format!("it-{session_id}-{turn_id}");
+    let item_data = json!({ "fileEvidence": evidence }).to_string();
+    let cwd_str = cwd.display().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES (?1, ?2, 'agent', '{\"kind\":\"human\"}', 'Build', 'wk-ncp', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'idle', ?3, ?4, ?4)",
+            params![session_id, project_id, cwd_str, now],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+            params![session_id, thread_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'completed', ?4)",
+            params![session_id, turn_id, thread_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 'assistant_message', 'completed', ?5, ?6, ?6)",
+            params![session_id, item_id, thread_id, turn_id, item_data, now],
+        )?;
+        Ok(())
+    })
+    .expect("seed session history");
+}
+
+fn sample_project_record(
+    id: &str,
+    path: &str,
+    no_comment_policy: bool,
+    archived_at: Option<&str>,
+) -> ProjectRecord {
+    ProjectRecord {
+        id: id.to_string(),
+        kind: "local".to_string(),
+        name: id.to_string(),
+        slug: id.to_string(),
+        path: path.to_string(),
+        is_git_repo: true,
+        default_branch: None,
+        default_provider: None,
+        default_model: None,
+        default_effort: None,
+        autonomy: None,
+        autonomy_mode: "assisted".to_string(),
+        vision_path: ".agent-flow/VISION.md".to_string(),
+        factory_limits: None,
+        kill_switch: false,
+        timezone: None,
+        agent_ci_env: true,
+        no_comment_policy,
+        execution: ProjectExecution {
+            backend: "local".to_string(),
+        },
+        pinned: false,
+        sort_order: 0,
+        github: None,
+        remote_warning: None,
+        created_at: "2026-12-06T00:00:00Z".to_string(),
+        updated_at: "2026-12-06T00:00:00Z".to_string(),
+        archived_at: archived_at.map(ToString::to_string),
+    }
+}
+
+fn hash_tree(root: &Path, rel_paths: &[&str]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for rel in rel_paths {
+        let bytes = fs::read(root.join(rel)).expect("read tracked file");
+        map.insert((*rel).to_string(), sha256_lower_hex(&bytes));
+    }
+    map
+}
+
+#[tokio::test]
+async fn http_project_setting_and_off_project_behavior_remain_unchanged() {
+    let root = temp_dir("http-setting-off");
+    let repo_dir = root.join("repo");
+    init_git_repo(&repo_dir);
+    fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "pub fn base() -> i32 {\n    1\n}\n",
+    )
+    .expect("write");
+    run_git_ok(&repo_dir, &["add", "."]);
+    run_git_ok(&repo_dir, &["commit", "-m", "initial"]);
+
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "pub fn base() -> i32 {\n    // forbidden if policy were on\n    2\n}\n",
+    )
+    .expect("modify");
+
+    let (port, state, srv_task) = spawn_test_server(&root).await;
+
+    for invalid in [json!("yes"), json!(null), json!(1)] {
+        let (st, err) = send_req(
+            port,
+            "POST",
+            "/api/projects",
+            Some(&json!({
+                "path": repo_dir.display().to_string(),
+                "name": "BadProj",
+                "noCommentPolicy": invalid,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_no_comment_policy");
+    }
+
+    let (st, created) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": repo_dir.display().to_string(),
+            "name": "OffProj",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["project"]["noCommentPolicy"], json!(false));
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, snap) = send_req(port, "GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_proj = snap["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|p| p["id"] == pid)
+        .expect("project in snapshot");
+    assert_eq!(snap_proj["noCommentPolicy"], json!(false));
+
+    for invalid in [json!("true"), json!(null), json!(0)] {
+        let (st, err) = send_req(
+            port,
+            "PATCH",
+            &format!("/api/projects/{pid}"),
+            Some(&json!({ "noCommentPolicy": invalid })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "invalid_no_comment_policy");
+    }
+
+    let db = state.db.as_ref().expect("db");
+    let evidence = json!({
+        "truncated": false,
+        "files": [{
+            "path": "src/lib.rs",
+            "action": "edit",
+            "state": "applied",
+            "patch": "@@ -1,3 +1,4 @@\n pub fn base() -> i32 {\n+    // historical comment\n     2\n }\n",
+            "patchTruncated": false
+        }]
+    });
+    seed_session_with_history(db, "sess-off", Some(&pid), &repo_dir, "turn-1", &evidence);
+    seed_session_with_history(db, "sess-orphan", None, &repo_dir, "turn-orphan", &evidence);
+
+    let (st, uncommitted) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-off/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        uncommitted.get("commentPolicy").is_none(),
+        "off project uncommitted diff must omit commentPolicy: {uncommitted}"
+    );
+
+    let (st, hist_session) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-off/diff",
+        Some(&json!({ "kind": "session" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hist_session.get("commentPolicy").is_none(),
+        "off project session historical diff must omit commentPolicy: {hist_session}"
+    );
+
+    let (st, hist_turn) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-off/diff",
+        Some(&json!({ "kind": "turn", "turnId": "turn-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hist_turn.get("commentPolicy").is_none(),
+        "off project turn historical diff must omit commentPolicy: {hist_turn}"
+    );
+
+    let (st, hist_orphan) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-orphan/diff",
+        Some(&json!({ "kind": "session" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hist_orphan.get("commentPolicy").is_none(),
+        "session without project_id must treat policy as off: {hist_orphan}"
+    );
+
+    let (st, toggled_on) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "noCommentPolicy": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(toggled_on["noCommentPolicy"], json!(true));
+
+    let (st, toggled_off) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "noCommentPolicy": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(toggled_off["noCommentPolicy"], json!(false));
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn instruction_injection_is_memory_only_and_scoped_by_role_and_attach_rules() {
+    assert!(!NO_COMMENT_POLICY_INSTRUCTION_BLOCK.contains("#[allow"));
+    assert!(!NO_COMMENT_POLICY_INSTRUCTION_BLOCK.contains("#[expect"));
+    assert!(!NO_COMMENT_POLICY_INSTRUCTION_BLOCK.contains("@Suppress"));
+    assert!(NO_COMMENT_POLICY_INSTRUCTION_BLOCK.starts_with(NO_COMMENT_POLICY_SECTION_HEADER));
+
+    let root = temp_dir("instructions");
+    let data_dir = root.join("data");
+    let proj_dir = root.join("user-repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+
+    let entries_before: Vec<String> = fs::read_dir(&proj_dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    let mtime_before = fs::metadata(&proj_dir)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+
+    let off_base = load_effective_instructions(&data_dir, Some(&proj_dir));
+    let off_explicit = load_effective_instructions_with_options(&data_dir, Some(&proj_dir), false);
+    assert_eq!(off_base, off_explicit);
+    assert!(
+        !off_explicit
+            .as_deref()
+            .unwrap_or_default()
+            .contains(NO_COMMENT_POLICY_SECTION_HEADER)
+    );
+
+    let on_with_proj = load_effective_instructions_with_options(&data_dir, Some(&proj_dir), true)
+        .expect("injected instructions");
+    assert!(on_with_proj.contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK));
+
+    let on_no_proj = load_effective_instructions_with_options(&data_dir, None, true);
+    assert!(
+        !on_no_proj
+            .as_deref()
+            .unwrap_or_default()
+            .contains(NO_COMMENT_POLICY_SECTION_HEADER)
+    );
+
+    let entries_after: Vec<String> = fs::read_dir(&proj_dir)
+        .expect("read_dir after")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    let mtime_after = fs::metadata(&proj_dir)
+        .expect("meta after")
+        .modified()
+        .expect("mtime after");
+    assert_eq!(entries_before, entries_after);
+    assert_eq!(mtime_before, mtime_after);
+    assert!(!proj_dir.join(".agent-flow").exists());
+
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
+    let (proj_on, _) = db
+        .create_project(&json!({
+            "name": "PolicyOn",
+            "path": proj_dir.display().to_string(),
+            "noCommentPolicy": true,
+        }))
+        .expect("create proj on");
+    let proj_off_dir = root.join("user-repo-off");
+    fs::create_dir_all(&proj_off_dir).expect("mkdir proj off");
+    let (proj_off, _) = db
+        .create_project(&json!({
+            "name": "PolicyOff",
+            "path": proj_off_dir.display().to_string(),
+            "noCommentPolicy": false,
+        }))
+        .expect("create proj off");
+
+    let cwd_on = proj_dir.display().to_string();
+    let cwd_off = proj_off_dir.display().to_string();
+    let now = "2026-12-06T00:00:00Z";
+    for (sid, pid, role, cwd) in [
+        ("s-coding-on", &proj_on.id, "agent", &cwd_on),
+        ("s-pm-on", &proj_on.id, "pm", &cwd_on),
+        ("s-orch-on", &proj_on.id, "orchestrator", &cwd_on),
+        ("s-coding-off", &proj_off.id, "agent", &cwd_off),
+    ] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '{\"kind\":\"human\"}', 'Build', 'wk', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'idle', ?4, ?5, ?5)",
+                params![sid, pid, role, cwd, now],
+            )?;
+            Ok(())
+        })
+        .expect("insert session");
+    }
+
+    let coding_on = prepare_session_turn_context(
+        &db,
+        &data_dir,
+        &db.get_session("s-coding-on").expect("s-coding-on"),
+        &cwd_on,
+        "implement feature",
+    )
+    .await;
+    assert!(
+        coding_on
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK),
+        "coding session on enabled project must receive no-comment block"
+    );
+
+    let pm_on = prepare_session_turn_context(
+        &db,
+        &data_dir,
+        &db.get_session("s-pm-on").expect("s-pm-on"),
+        &cwd_on,
+        "plan task",
+    )
+    .await;
+    assert!(
+        pm_on
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK),
+        "PM session on enabled project must receive no-comment block"
+    );
+
+    let orch_on = prepare_session_turn_context(
+        &db,
+        &data_dir,
+        &db.get_session("s-orch-on").expect("s-orch-on"),
+        &cwd_on,
+        "orchestrate",
+    )
+    .await;
+    assert!(
+        !orch_on
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains(NO_COMMENT_POLICY_SECTION_HEADER),
+        "orchestrator role must NOT receive project no-comment block"
+    );
+
+    let coding_off = prepare_session_turn_context(
+        &db,
+        &data_dir,
+        &db.get_session("s-coding-off").expect("s-coding-off"),
+        &cwd_off,
+        "implement feature",
+    )
+    .await;
+    assert!(
+        !coding_off
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains(NO_COMMENT_POLICY_SECTION_HEADER),
+        "coding session on disabled project must NOT receive no-comment block"
+    );
+
+    let fake_bin = Path::new("/usr/bin/fake-cli");
+    let claude_off = build_headless_worker_argv_with_policy(
+        fake_bin,
+        SupportedProvider::Claude,
+        &[],
+        &proj_dir,
+        false,
+    )
+    .expect("claude off");
+    assert!(
+        !claude_off
+            .iter()
+            .any(|arg| arg.contains(NO_COMMENT_POLICY_SECTION_HEADER))
+    );
+    let claude_on = build_headless_worker_argv_with_policy(
+        fake_bin,
+        SupportedProvider::Claude,
+        &[],
+        &proj_dir,
+        true,
+    )
+    .expect("claude on");
+    let append_idx = claude_on
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .expect("claude --append-system-prompt");
+    assert!(claude_on[append_idx + 1].contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK));
+
+    let codex_off = build_headless_worker_argv_with_policy(
+        fake_bin,
+        SupportedProvider::Codex,
+        &[],
+        &proj_dir,
+        false,
+    )
+    .expect("codex off");
+    assert!(
+        !codex_off
+            .iter()
+            .any(|arg| arg.contains(NO_COMMENT_POLICY_SECTION_HEADER))
+    );
+    let codex_on = build_headless_worker_argv_with_policy(
+        fake_bin,
+        SupportedProvider::Codex,
+        &[],
+        &proj_dir,
+        true,
+    )
+    .expect("codex on");
+    assert!(
+        codex_on
+            .iter()
+            .any(|arg| arg.contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK))
+    );
+
+    let projects = vec![
+        sample_project_record("p-active-on", "/repo/a", true, None),
+        sample_project_record("p-archived-on", "/repo/archived", true, Some(now)),
+        sample_project_record("p-readded-active", "/repo/readded", true, None),
+        sample_project_record("p-readded-archived", "/repo/readded", false, Some(now)),
+        sample_project_record("p-dup-1", "/repo/dup", true, None),
+        sample_project_record("p-dup-2", "/repo/dup", false, None),
+    ];
+    assert!(resolve_attach_project_no_comment_policy(
+        &projects,
+        "p-active-on",
+        None
+    ));
+    assert!(!resolve_attach_project_no_comment_policy(
+        &projects,
+        "p-archived-on",
+        Some("/repo/a")
+    ));
+    assert!(resolve_attach_project_no_comment_policy(
+        &projects,
+        "af-board-id",
+        Some("/repo/a")
+    ));
+    assert!(!resolve_attach_project_no_comment_policy(
+        &projects,
+        "af-board-id",
+        Some("/repo/archived")
+    ));
+    assert!(resolve_attach_project_no_comment_policy(
+        &projects,
+        "af-board-id",
+        Some("/repo/readded")
+    ));
+    assert!(!resolve_attach_project_no_comment_policy(
+        &projects,
+        "af-board-id",
+        Some("/repo/dup")
+    ));
+
+    assert!(resolve_project_no_comment_policy_from_db(
+        &db,
+        &proj_on.id,
+        None
+    ));
+    assert!(resolve_project_no_comment_policy_from_db(
+        &db,
+        "af-board-unknown-id",
+        Some(&cwd_on)
+    ));
+    assert!(!resolve_project_no_comment_policy_from_db(
+        &db,
+        &proj_off.id,
+        Some(&cwd_on)
+    ));
+    assert!(!resolve_project_no_comment_policy_from_db(
+        &db,
+        "af-board-unknown-id",
+        Some(&cwd_off)
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn http_session_diff_on_checks_five_languages_exceptions_pre_existing_and_historical() {
+    let root = temp_dir("http-diff-on");
+    let repo_dir = root.join("repo");
+    init_git_repo(&repo_dir);
+    for sub in ["src", "Sources", "app"] {
+        fs::create_dir_all(repo_dir.join(sub)).expect("mkdir");
+    }
+
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "// pre-existing rust comment\npub fn base() -> i32 {\n    1\n}\n",
+    )
+    .expect("write rs");
+    fs::write(
+        repo_dir.join("src/app.ts"),
+        "// pre-existing ts comment\nexport function base(): number {\n  return 1;\n}\n",
+    )
+    .expect("write ts");
+    fs::write(
+        repo_dir.join("src/Main.kt"),
+        "// pre-existing kt comment\nclass Main {\n    fun base(): Int = 1\n}\n",
+    )
+    .expect("write kt");
+    fs::write(
+        repo_dir.join("Sources/App.swift"),
+        "// pre-existing swift comment\npublic func base() -> Int { 1 }\n",
+    )
+    .expect("write swift");
+    fs::write(
+        repo_dir.join("app/core.py"),
+        "# pre-existing py comment\ndef base() -> int:\n    return 1\n",
+    )
+    .expect("write py");
+    run_git_ok(&repo_dir, &["add", "."]);
+    run_git_ok(&repo_dir, &["commit", "-m", "seed five languages"]);
+
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        concat!(
+            "// pre-existing rust comment\n",
+            "// SPDX-License-Identifier: MIT\n",
+            "// rustfmt::skip\n",
+            "/// Public doc.\n",
+            "pub fn base() -> i32 {\n",
+            "    // new rust explain\n",
+            "    2\n",
+            "}\n",
+        ),
+    )
+    .expect("edit rs");
+    fs::write(
+        repo_dir.join("src/app.ts"),
+        concat!(
+            "// pre-existing ts comment\n",
+            "// prettier-ignore\n",
+            "/** Public TS doc. */\n",
+            "export function base(): number {\n",
+            "  // @ts-ignore\n",
+            "  return 2;\n",
+            "}\n",
+        ),
+    )
+    .expect("edit ts");
+    fs::write(
+        repo_dir.join("src/Main.kt"),
+        concat!(
+            "// pre-existing kt comment\n",
+            "class Main {\n",
+            "    // new kt explain\n",
+            "    fun base(): Int = 2\n",
+            "}\n",
+        ),
+    )
+    .expect("edit kt");
+    fs::write(
+        repo_dir.join("Sources/App.swift"),
+        concat!(
+            "// pre-existing swift comment\n",
+            "/// Public Swift doc.\n",
+            "public func base() -> Int {\n",
+            "    // swiftlint:disable force_cast\n",
+            "    2\n",
+            "}\n",
+        ),
+    )
+    .expect("edit swift");
+    fs::write(
+        repo_dir.join("app/core.py"),
+        concat!(
+            "# pre-existing py comment\n",
+            "# SPDX-License-Identifier: MIT\n",
+            "def base() -> int:\n",
+            "    \"\"\"Public Python docstring.\"\"\"\n",
+            "    # new py explain\n",
+            "    return 2  # noqa: E501\n",
+        ),
+    )
+    .expect("edit py");
+    fs::write(
+        repo_dir.join("app/untracked.py"),
+        "def extra() -> int:\n    return 1  # type: ignore\n",
+    )
+    .expect("write untracked py");
+
+    let tracked_paths = [
+        "src/lib.rs",
+        "src/app.ts",
+        "src/Main.kt",
+        "Sources/App.swift",
+        "app/core.py",
+        "app/untracked.py",
+    ];
+    let hashes_before = hash_tree(&repo_dir, &tracked_paths);
+
+    let (port, state, srv_task) = spawn_test_server(&root).await;
+    let (st, created) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": repo_dir.display().to_string(),
+            "name": "OnProj",
+            "noCommentPolicy": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let db = state.db.as_ref().expect("db");
+    let evidence_clean_trunc = json!({
+        "truncated": false,
+        "files": [{
+            "path": "src/lib.rs",
+            "action": "edit",
+            "state": "applied",
+            "patch": "@@ -1,3 +1,4 @@\n pub fn base() -> i32 {\n+    // recorded turn explain\n     2\n }\n",
+            "patchTruncated": false
+        }]
+    });
+    let evidence_truncated = json!({
+        "truncated": true,
+        "files": [{
+            "path": "app/core.py",
+            "action": "edit",
+            "state": "applied",
+            "patch": "@@ -1,2 +1,3 @@\n def base():\n+    # recorded py explain\n     return 2\n",
+            "patchTruncated": false
+        }]
+    });
+    seed_session_with_history(
+        db,
+        "sess-on",
+        Some(&pid),
+        &repo_dir,
+        "turn-clean",
+        &evidence_clean_trunc,
+    );
+    seed_session_with_history(
+        db,
+        "sess-trunc",
+        Some(&pid),
+        &repo_dir,
+        "turn-trunc",
+        &evidence_truncated,
+    );
+
+    let (st, resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-on/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let policy = &resp["commentPolicy"];
+    assert_eq!(policy["checked"], json!(true));
+    assert_eq!(policy["truncated"], json!(false));
+    assert_eq!(policy["partialContext"], json!(false));
+
+    let violations = policy["violations"].as_array().expect("violations array");
+    let actual: Vec<(String, u64, String)> = violations
+        .iter()
+        .map(|v| {
+            (
+                v["file"].as_str().expect("file").to_string(),
+                v["line"].as_u64().expect("line"),
+                v["kind"].as_str().expect("kind").to_string(),
+            )
+        })
+        .collect();
+    let expected = vec![
+        (
+            "Sources/App.swift".to_string(),
+            4u64,
+            "lint_suppression".to_string(),
+        ),
+        (
+            "app/core.py".to_string(),
+            5u64,
+            "explanatory_comment".to_string(),
+        ),
+        (
+            "app/core.py".to_string(),
+            6u64,
+            "lint_suppression".to_string(),
+        ),
+        (
+            "app/untracked.py".to_string(),
+            2u64,
+            "lint_suppression".to_string(),
+        ),
+        (
+            "src/Main.kt".to_string(),
+            3u64,
+            "explanatory_comment".to_string(),
+        ),
+        (
+            "src/app.ts".to_string(),
+            5u64,
+            "lint_suppression".to_string(),
+        ),
+        (
+            "src/lib.rs".to_string(),
+            6u64,
+            "explanatory_comment".to_string(),
+        ),
+    ];
+    assert_eq!(actual, expected, "unexpected violations: {policy}");
+    assert_eq!(policy["totalCount"], json!(expected.len()));
+
+    assert_eq!(
+        hashes_before,
+        hash_tree(&repo_dir, &tracked_paths),
+        "commentPolicy check must be strictly read-only"
+    );
+    assert!(
+        !root.join("data/af-calls.jsonl").exists(),
+        "diff check must never invoke af CLI"
+    );
+
+    let (st, hist_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-on/diff",
+        Some(&json!({ "kind": "turn", "turnId": "turn-clean" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hist_policy = &hist_resp["commentPolicy"];
+    assert_eq!(hist_policy["checked"], json!(true));
+    assert_eq!(hist_policy["partialContext"], json!(true));
+    assert_eq!(hist_policy["truncated"], json!(false));
+    assert_eq!(hist_policy["totalCount"], json!(1));
+    assert_eq!(hist_policy["violations"][0]["file"], "src/lib.rs");
+    assert_eq!(hist_policy["violations"][0]["line"], 2);
+    assert_eq!(hist_policy["violations"][0]["kind"], "explanatory_comment");
+
+    let (st, hist_trunc_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-trunc/diff",
+        Some(&json!({ "kind": "session" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hist_trunc_policy = &hist_trunc_resp["commentPolicy"];
+    assert_eq!(hist_trunc_policy["checked"], json!(true));
+    assert_eq!(hist_trunc_policy["partialContext"], json!(true));
+    assert_eq!(hist_trunc_policy["truncated"], json!(true));
+    assert_eq!(hist_trunc_policy["totalCount"], json!(1));
+    assert_eq!(hist_trunc_policy["violations"][0]["file"], "app/core.py");
+
+    let (st, from_ref_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-on/diff",
+        Some(&json!({ "kind": "fromRef", "fromRef": "HEAD" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let from_ref_policy = &from_ref_resp["commentPolicy"];
+    assert_eq!(from_ref_policy["checked"], json!(true));
+    assert_eq!(from_ref_policy["partialContext"], json!(false));
+    assert_eq!(from_ref_policy["truncated"], json!(false));
+    assert_eq!(from_ref_policy["totalCount"], json!(6));
+
+    let clean_repo = root.join("clean-repo");
+    init_git_repo(&clean_repo);
+    fs::create_dir_all(clean_repo.join("src")).expect("mkdir clean src");
+    fs::write(clean_repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write clean");
+    run_git_ok(&clean_repo, &["add", "."]);
+    run_git_ok(&clean_repo, &["commit", "-m", "clean base"]);
+    fs::write(
+        clean_repo.join("src/lib.rs"),
+        "// SPDX-License-Identifier: MIT\n/// Public API.\npub fn v() -> i32 { 2 }\n",
+    )
+    .expect("edit clean");
+    let (st, clean_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": clean_repo.display().to_string(),
+            "name": "CleanOnProj",
+            "noCommentPolicy": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let clean_pid = clean_proj["project"]["id"]
+        .as_str()
+        .expect("clean pid")
+        .to_string();
+    seed_session_with_history(
+        db,
+        "sess-clean-on",
+        Some(&clean_pid),
+        &clean_repo,
+        "turn-clean-0",
+        &json!({ "truncated": false, "files": [] }),
+    );
+    let (st, clean_diff) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-clean-on/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clean_diff["commentPolicy"]["checked"], json!(true));
+    assert_eq!(clean_diff["commentPolicy"]["violations"], json!([]));
+    assert_eq!(clean_diff["commentPolicy"]["totalCount"], json!(0));
+    assert_eq!(clean_diff["commentPolicy"]["truncated"], json!(false));
+    assert_eq!(clean_diff["commentPolicy"]["partialContext"], json!(false));
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn worktree_diff_enforces_symlink_fifo_read_bounds_and_violation_cap() {
+    let root = temp_dir("bounds");
+    let workdir = root.join("worktree");
+    let outside = root.join("outside");
+    fs::create_dir_all(workdir.join("src")).expect("mkdir src");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(outside.join("secret.rs"), "pub fn secret() {}\n").expect("write outside");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        symlink(&outside, workdir.join("linked_dir")).expect("symlink ancestor");
+        symlink(outside.join("secret.rs"), workdir.join("src/leaf_link.rs")).expect("symlink leaf");
+
+        let fifo_path = workdir.join("src/pipe.rs");
+        let mkfifo_status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(mkfifo_status.success(), "mkfifo failed");
+
+        let symlink_and_fifo_diff = concat!(
+            "diff --git a/linked_dir/secret.rs b/linked_dir/secret.rs\n",
+            "--- a/linked_dir/secret.rs\n",
+            "+++ b/linked_dir/secret.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn secret() {}\n",
+            "+// escaped ancestor comment\n",
+            "diff --git a/src/leaf_link.rs b/src/leaf_link.rs\n",
+            "--- a/src/leaf_link.rs\n",
+            "+++ b/src/leaf_link.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn secret() {}\n",
+            "+// escaped leaf comment\n",
+            "diff --git a/src/pipe.rs b/src/pipe.rs\n",
+            "--- /dev/null\n",
+            "+++ b/src/pipe.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+pub fn pipe() {\n",
+            "+    // fifo fallback comment\n",
+        );
+
+        let report = check_worktree_diff_with_limits(
+            &workdir,
+            symlink_and_fifo_diff,
+            false,
+            WorktreeReadLimits::default(),
+        );
+        assert!(report.checked);
+        assert!(report.partial_context);
+        assert!(!report.truncated);
+        assert_eq!(report.total_count, 3);
+    }
+
+    let mut diff_257 = String::new();
+    for idx in 0..=MAX_COMMENT_POLICY_FULL_FILES {
+        let rel = format!("src/f_{idx:03}.rs");
+        let body = if idx == MAX_COMMENT_POLICY_FULL_FILES {
+            "pub fn last() {\n    // 257th file comment\n}\n".to_string()
+        } else {
+            format!("pub fn f_{idx}() -> usize {{ {idx} }}\n")
+        };
+        fs::write(workdir.join(&rel), &body).expect("write file");
+        let lines: Vec<&str> = body.lines().collect();
+        diff_257.push_str(&format!(
+            "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n",
+            lines.len()
+        ));
+        for line in lines {
+            diff_257.push('+');
+            diff_257.push_str(line);
+            diff_257.push('\n');
+        }
+    }
+    let report_257 =
+        check_worktree_diff_with_limits(&workdir, &diff_257, false, WorktreeReadLimits::default());
+    assert!(report_257.checked);
+    assert!(
+        report_257.partial_context,
+        "257th file must fall back to hunk synthesis and set partialContext"
+    );
+    assert!(
+        report_257.truncated,
+        "exceeding MAX_COMMENT_POLICY_FULL_FILES must set truncated"
+    );
+    assert_eq!(report_257.total_count, 1);
+    assert_eq!(
+        report_257.violations[0].file,
+        format!("src/f_{:03}.rs", MAX_COMMENT_POLICY_FULL_FILES)
+    );
+
+    let budget_a = workdir.join("src/budget_a.rs");
+    let budget_b = workdir.join("src/budget_b.rs");
+    let body_a = "pub fn a() {}\n".to_string();
+    let body_b = "pub fn b() {\n    // over cumulative budget comment\n}\n".to_string();
+    fs::write(&budget_a, &body_a).expect("write budget_a");
+    fs::write(&budget_b, &body_b).expect("write budget_b");
+    let budget_diff = concat!(
+        "diff --git a/src/budget_a.rs b/src/budget_a.rs\n",
+        "--- /dev/null\n+++ b/src/budget_a.rs\n@@ -0,0 +1,1 @@\n+pub fn a() {}\n",
+        "diff --git a/src/budget_b.rs b/src/budget_b.rs\n",
+        "--- /dev/null\n+++ b/src/budget_b.rs\n@@ -0,0 +1,3 @@\n",
+        "+pub fn b() {\n+    // over cumulative budget comment\n+}\n",
+    );
+    let report_budget = check_worktree_diff_with_limits(
+        &workdir,
+        budget_diff,
+        false,
+        WorktreeReadLimits {
+            max_file_bytes: 1024,
+            max_total_bytes: body_a.len() as u64,
+            max_full_files: 10,
+            max_violations: MAX_COMMENT_POLICY_VIOLATIONS,
+        },
+    );
+    assert!(report_budget.partial_context);
+    assert!(report_budget.truncated);
+    assert_eq!(report_budget.total_count, 1);
+
+    let single_oversize = workdir.join("src/single_oversize.rs");
+    let oversize_body = "pub fn big() {\n    // over single file byte limit\n}\n";
+    fs::write(&single_oversize, oversize_body).expect("write single_oversize");
+    let oversize_diff = concat!(
+        "diff --git a/src/single_oversize.rs b/src/single_oversize.rs\n",
+        "--- /dev/null\n+++ b/src/single_oversize.rs\n@@ -0,0 +1,3 @@\n",
+        "+pub fn big() {\n+    // over single file byte limit\n+}\n",
+    );
+    let report_single_limit = check_worktree_diff_with_limits(
+        &workdir,
+        oversize_diff,
+        false,
+        WorktreeReadLimits {
+            max_file_bytes: 16,
+            max_total_bytes: 1024,
+            max_full_files: 10,
+            max_violations: MAX_COMMENT_POLICY_VIOLATIONS,
+        },
+    );
+    assert!(report_single_limit.partial_context);
+    assert!(report_single_limit.truncated);
+    assert_eq!(report_single_limit.total_count, 1);
+
+    let mut many_body = String::from("pub fn many() {\n");
+    let total_violations = MAX_COMMENT_POLICY_VIOLATIONS + 5;
+    for i in 0..total_violations {
+        many_body.push_str(&format!("    // violation {i}\n"));
+    }
+    many_body.push_str("}\n");
+    fs::write(workdir.join("src/many.rs"), &many_body).expect("write many");
+    let many_lines: Vec<&str> = many_body.lines().collect();
+    let mut many_diff = format!(
+        "diff --git a/src/many.rs b/src/many.rs\n--- /dev/null\n+++ b/src/many.rs\n@@ -0,0 +1,{} @@\n",
+        many_lines.len()
+    );
+    for line in many_lines {
+        many_diff.push('+');
+        many_diff.push_str(line);
+        many_diff.push('\n');
+    }
+    let report_many =
+        check_worktree_diff_with_limits(&workdir, &many_diff, false, WorktreeReadLimits::default());
+    assert!(report_many.checked);
+    assert!(!report_many.partial_context);
+    assert!(report_many.truncated);
+    assert_eq!(report_many.total_count, total_violations);
+    assert_eq!(report_many.violations.len(), MAX_COMMENT_POLICY_VIOLATIONS);
+
+    let _ = fs::remove_dir_all(&root);
+}
