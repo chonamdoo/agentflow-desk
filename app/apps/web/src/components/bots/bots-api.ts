@@ -1662,7 +1662,9 @@ export async function fetchBotRoomDetail(
       ? payload.messages.map((entry) => normalizeRoomMessageRow(entry, base.roomId || roomId))
       : undefined);
   const fallbackOwnerCards =
-    base.ownerCards === undefined ? parseRoomOwnerCardsBoundary(payload.ownerCards) : null;
+    base.ownerCards === undefined && !base.ownerCardsParseError && inner !== payload
+      ? parseRoomOwnerCardsBoundary(payload.ownerCards)
+      : null;
   const ownerCards = base.ownerCards ?? fallbackOwnerCards?.cards;
   const ownerCardsParseError = base.ownerCardsParseError ?? fallbackOwnerCards?.error ?? null;
   return {
@@ -1819,8 +1821,10 @@ export async function commitRoomCard(
     }
     const body = readRecord(await res.json().catch(() => null)) ?? {};
     const execution = readRecord(body.execution);
-    const rawCardRecord = readRecord(body.card);
-    const parsedCard = rawCardRecord ? RoomOwnerCardWireSchema.safeParse(rawCardRecord) : null;
+    const parsedCard =
+      body.card !== undefined && body.card !== null
+        ? RoomOwnerCardWireSchema.safeParse(body.card)
+        : null;
     if (parsedCard && !parsedCard.success) {
       console.error("[bots-api] invalid committed room card payload", parsedCard.error.issues);
     }

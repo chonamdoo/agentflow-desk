@@ -1,4 +1,4 @@
-import type { DiffScope } from "@codeden/contracts";
+import { type DiffScope, Id, Timestamp } from "@codeden/contracts";
 import {
   keepPreviousData,
   QueryClient,
@@ -136,21 +136,38 @@ export const DecisionEvidenceEnvelopeSchema = z
   })
   .passthrough();
 
+const RoomCardUpdatedPayloadSchema = z
+  .object({
+    roomId: z.string().min(1),
+    cardId: z.string().min(1).optional(),
+    card: RoomOwnerCardWireSchema,
+  })
+  .strict();
+
+const RoomCardInvalidatedPayloadSchema = z
+  .object({
+    roomId: z.string().min(1),
+    cardId: z.string().min(1),
+  })
+  .strict();
+
 export const RoomCardRealtimeEventSchema = z.discriminatedUnion("type", [
   z
     .object({
+      seq: z.int().positive(),
+      sessionId: Id.nullable(),
       type: z.literal("room.card_updated"),
-      seq: z.int().positive().optional(),
-      roomId: z.string().min(1),
-      card: RoomOwnerCardWireSchema,
+      payload: RoomCardUpdatedPayloadSchema,
+      ts: Timestamp,
     })
     .strict(),
   z
     .object({
+      seq: z.int().positive(),
+      sessionId: Id.nullable(),
       type: z.literal("room.card_invalidated"),
-      seq: z.int().positive().optional(),
-      roomId: z.string().min(1),
-      cardId: z.string().min(1),
+      payload: RoomCardInvalidatedPayloadSchema,
+      ts: Timestamp,
     })
     .strict(),
 ]);
@@ -259,6 +276,33 @@ function upsertRoomCardStructurally(
   };
 }
 
+function rollbackRoomCardStructurally(
+  prev: RoomCardsCacheEntry | undefined,
+  cardId: string,
+  previousCard: RoomOwnerCard | undefined,
+): RoomCardsCacheEntry | undefined {
+  if (!prev) return prev;
+  const idx = prev.cards.findIndex((c) => c.cardId === cardId);
+  if (previousCard) {
+    if (idx >= 0) {
+      if (prev.cards[idx] === previousCard) return prev;
+      return {
+        ...prev,
+        cards: prev.cards.map((c, i) => (i === idx ? previousCard : c)),
+      };
+    }
+    return {
+      ...prev,
+      cards: [...prev.cards, previousCard],
+    };
+  }
+  if (idx < 0) return prev;
+  return {
+    ...prev,
+    cards: prev.cards.filter((c) => c.cardId !== cardId),
+  };
+}
+
 function isRoomCardRealtimeEnvelope(raw: unknown): boolean {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
   const t = (raw as { type?: unknown }).type;
@@ -273,10 +317,12 @@ export function applyRoomCardRealtimeEvent(
   const parsed = RoomCardRealtimeEventSchema.safeParse(raw);
   if (!parsed.success) {
     console.error("[decision-queries] invalid room card realtime event", parsed.error.issues);
-    const maybeRoomId =
-      typeof (raw as { roomId?: unknown }).roomId === "string"
-        ? ((raw as { roomId: string }).roomId || "").trim()
-        : "";
+    const rawPayload = (raw as { payload?: unknown }).payload;
+    const payloadObj =
+      typeof rawPayload === "object" && rawPayload !== null && !Array.isArray(rawPayload)
+        ? (rawPayload as { roomId?: unknown })
+        : null;
+    const maybeRoomId = typeof payloadObj?.roomId === "string" ? payloadObj.roomId.trim() : "";
     if (maybeRoomId) {
       queryClient.setQueryData<RoomCardsCacheEntry>(
         decisionKeys.roomCards(maybeRoomId),
@@ -290,14 +336,16 @@ export function applyRoomCardRealtimeEvent(
   }
   const event = parsed.data;
   if (event.type === "room.card_updated") {
-    const nextCard = event.card as unknown as RoomOwnerCard;
-    queryClient.setQueryData<RoomCardsCacheEntry>(decisionKeys.roomCards(event.roomId), (prev) =>
-      upsertRoomCardStructurally(prev, nextCard, event.seq),
+    const nextCard = event.payload.card as unknown as RoomOwnerCard;
+    queryClient.setQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards(event.payload.roomId),
+      (prev) => upsertRoomCardStructurally(prev, nextCard, event.seq),
     );
     return { handled: true, seq: event.seq };
   }
   void queryClient.invalidateQueries({
-    queryKey: decisionKeys.roomCard(event.roomId, event.cardId),
+    queryKey: decisionKeys.roomCards(event.payload.roomId),
+    exact: true,
   });
   return { handled: true, seq: event.seq };
 }
@@ -354,16 +402,14 @@ export function useRoomDecisionCards(
 
 export function useRoomDecisionCard(roomId: string, cardId: string): RoomOwnerCard | null {
   const queryClient = useDecisionQueryClient();
-  const { data } = useQuery(
+  const { data } = useQuery<RoomCardsCacheEntry, Error, RoomOwnerCard | null>(
     {
       queryKey: decisionKeys.roomCards(roomId),
-      queryFn: () =>
-        queryClient.getQueryData<RoomCardsCacheEntry>(decisionKeys.roomCards(roomId)) ??
-        EMPTY_ROOM_CARDS_ENTRY,
-      enabled: roomId.length > 0 && cardId.length > 0,
+      enabled: false,
       staleTime: DECISION_ROOM_CARDS_CACHE.staleTime,
       gcTime: DECISION_ROOM_CARDS_CACHE.gcTime,
-      select: (entry) => entry.cards.find((c) => c.cardId === cardId) ?? null,
+      select: (entry) =>
+        roomId && cardId ? (entry.cards.find((c) => c.cardId === cardId) ?? null) : null,
     },
     queryClient,
   );
@@ -400,7 +446,7 @@ export function useCommitRoomCardMutation(opts: {
   readonly onReconciled?: (
     vars: CommitRoomCardVariables,
     result: Extract<CommitRoomCardResult, { readonly ok: true }>,
-    settledCard: RoomOwnerCard,
+    settledCard: RoomOwnerCard | null,
   ) => void;
   readonly onFailed?: (
     vars: CommitRoomCardVariables,
@@ -422,6 +468,7 @@ export function useCommitRoomCardMutation(opts: {
         const key = decisionKeys.roomCards(vars.roomId);
         await queryClient.cancelQueries({ queryKey: key });
         const previousCache = queryClient.getQueryData<RoomCardsCacheEntry>(key);
+        const previousCard = previousCache?.cards.find((c) => c.cardId === vars.card.cardId);
         const actionKind = vars.payload.actionKind ?? vars.card.committedAction ?? "";
         const optimisticCard: RoomOwnerCard = {
           ...vars.card,
@@ -434,11 +481,14 @@ export function useCommitRoomCardMutation(opts: {
           );
         }
         opts.onOptimistic?.(vars.roomId, vars.card.cardId, optimisticCard);
-        return { previousCache, previousCard: vars.card };
+        return { previousCard, hadCache: previousCache !== undefined };
       },
       onError: (err, vars, ctx) => {
-        if (ctx?.previousCache !== undefined) {
-          queryClient.setQueryData(decisionKeys.roomCards(vars.roomId), ctx.previousCache);
+        if (ctx?.hadCache) {
+          queryClient.setQueryData<RoomCardsCacheEntry>(
+            decisionKeys.roomCards(vars.roomId),
+            (prev) => rollbackRoomCardStructurally(prev, vars.card.cardId, ctx.previousCard),
+          );
         }
         opts.onRollback?.(vars.roomId, vars.card.cardId, ctx?.previousCard);
         if (err instanceof RoomCardCommitError) {
@@ -450,8 +500,8 @@ export function useCommitRoomCardMutation(opts: {
           });
         }
       },
-      onSuccess: (result, vars) => {
-        const resolvedAction = result.committedAction || vars.payload.actionKind || "";
+      onSuccess: (result, vars, ctx) => {
+        const key = decisionKeys.roomCards(vars.roomId);
         const parsedServerCard = result.card
           ? RoomOwnerCardWireSchema.safeParse(result.card)
           : null;
@@ -461,6 +511,17 @@ export function useCommitRoomCardMutation(opts: {
             parsedServerCard.error.issues,
           );
         }
+        if (result.alreadySettled && !parsedServerCard?.success) {
+          if (ctx?.hadCache) {
+            queryClient.setQueryData<RoomCardsCacheEntry>(key, (prev) =>
+              rollbackRoomCardStructurally(prev, vars.card.cardId, ctx.previousCard),
+            );
+          }
+          opts.onRollback?.(vars.roomId, vars.card.cardId, ctx?.previousCard);
+          opts.onReconciled?.(vars, result, null);
+          return;
+        }
+        const resolvedAction = result.committedAction || vars.payload.actionKind || "";
         const settledCard: RoomOwnerCard = parsedServerCard?.success
           ? (parsedServerCard.data as unknown as RoomOwnerCard)
           : {
@@ -469,7 +530,6 @@ export function useCommitRoomCardMutation(opts: {
               committedAction: resolvedAction || vars.card.committedAction,
               committedRef: result.committedRef ?? vars.card.committedRef,
             };
-        const key = decisionKeys.roomCards(vars.roomId);
         if (queryClient.getQueryData<RoomCardsCacheEntry>(key)) {
           queryClient.setQueryData<RoomCardsCacheEntry>(key, (prev) =>
             upsertRoomCardStructurally(prev, settledCard),
@@ -482,7 +542,8 @@ export function useCommitRoomCardMutation(opts: {
         opts.onReleased?.(vars.card.cardId);
         if (!result?.card) {
           void queryClient.invalidateQueries({
-            queryKey: decisionKeys.roomCard(vars.roomId, vars.card.cardId),
+            queryKey: decisionKeys.roomCards(vars.roomId),
+            exact: true,
           });
         }
       },

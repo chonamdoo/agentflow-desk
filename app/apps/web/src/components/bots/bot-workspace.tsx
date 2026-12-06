@@ -1741,6 +1741,12 @@ export function BotWorkspace({
     onReconciled: (vars, result, settledCard) => {
       const { roomId, card, payload } = vars;
       if (result.alreadySettled) {
+        if (settledCard) {
+          setOptimisticCardsByRoomId((prev) => ({
+            ...prev,
+            [roomId]: { ...(prev[roomId] ?? {}), [card.cardId]: settledCard },
+          }));
+        }
         const settledNotice = "이미 처리된 제안 카드입니다.";
         setCardFeedbackById((prev) => ({
           ...prev,
@@ -1753,10 +1759,12 @@ export function BotWorkspace({
       }
 
       const resolvedAction = result.committedAction || payload.actionKind || "";
-      setOptimisticCardsByRoomId((prev) => ({
-        ...prev,
-        [roomId]: { ...(prev[roomId] ?? {}), [card.cardId]: settledCard },
-      }));
+      if (settledCard) {
+        setOptimisticCardsByRoomId((prev) => ({
+          ...prev,
+          [roomId]: { ...(prev[roomId] ?? {}), [card.cardId]: settledCard },
+        }));
+      }
 
       if (resolvedAction === "continue_with_bot") {
         const paramBotId =

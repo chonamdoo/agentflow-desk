@@ -8,6 +8,7 @@ import {
   EventEnvelope as EventEnvelopeSchema,
   GITHUB_EVENT_TYPES,
   isAgentEnvelope,
+  type RawEventEnvelope,
   type Snapshot,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
@@ -132,7 +133,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   });
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
 
-  const apply = (raw: unknown) => {
+  const apply = (raw: RawEventEnvelope) => {
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
     if (roomCardUpdate.handled) {
       if (roomCardUpdate.seq !== undefined && roomCardUpdate.seq > conn().seq) {

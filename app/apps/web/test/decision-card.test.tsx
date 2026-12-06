@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { DiffScope, Session, Snapshot, UiServerMessage } from "@codeden/contracts";
+import { type DiffScope, type Session, type Snapshot, UiServerMessage } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { memo, type ReactNode } from "react";
@@ -9,6 +9,8 @@ import { BotWorkspace, type RoomOwnerCard } from "@/components/bots/bot-workspac
 import {
   type CommitRoomCardPayload,
   type CommitRoomCardResult,
+  commitRoomCard,
+  fetchBotRoomDetail,
   normalizeRoomSummary,
 } from "@/components/bots/bots-api";
 import {
@@ -29,6 +31,7 @@ import type { SessionDiffResult } from "@/lib/api/client";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  applyRoomCardRealtimeEvent,
   CommentPolicyReportSchema,
   DECISION_ROOM_CARDS_CACHE,
   DecisionEvidenceEnvelopeSchema,
@@ -786,13 +789,22 @@ const CardSubscriber = memo(function CardSubscriber({
 function RoomCardsProbe({
   roomId,
   fetcher,
+  testId = "probe-reason",
 }: {
   readonly roomId: string;
   readonly fetcher: () => Promise<readonly RoomOwnerCard[]>;
+  readonly testId?: string;
 }) {
   const q = useRoomDecisionCards(roomId, fetcher);
-  return <div data-testid="probe-reason">{q.data?.cards[0]?.reason ?? "loading"}</div>;
+  return <div data-testid={testId}>{q.data?.cards[0]?.reason ?? "loading"}</div>;
 }
+
+const parseWsMessage = (raw: unknown): UiServerMessage => {
+  const parsed = UiServerMessage.safeParse(raw);
+  expect(parsed.success).toBe(true);
+  if (!parsed.success) throw new Error(parsed.error.message);
+  return parsed.data;
+};
 
 describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
   it("DL-1: Zod 4 schemas accept server fixtures and reject hostile/malformed inputs with error state + log", async () => {
@@ -850,12 +862,87 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     ).toBe(true);
     expect(
       RoomCardRealtimeEventSchema.safeParse({
+        seq: 4,
+        sessionId: null,
+        type: "room.card_updated",
+        payload: {
+          roomId: "room-z1",
+          cardId: validCardFixture.cardId,
+          card: validCardFixture,
+        },
+        ts: "2026-12-06T00:00:00.000Z",
+      }).success,
+    ).toBe(true);
+    expect(
+      RoomCardRealtimeEventSchema.safeParse({
+        seq: 5,
+        sessionId: null,
+        type: "room.card_invalidated",
+        payload: {
+          roomId: "room-z1",
+          cardId: validCardFixture.cardId,
+        },
+        ts: "2026-12-06T00:00:01.000Z",
+      }).success,
+    ).toBe(true);
+    expect(
+      RoomCardRealtimeEventSchema.safeParse({
         type: "room.card_updated",
         seq: 4,
         roomId: "room-z1",
         card: validCardFixture,
       }).success,
-    ).toBe(true);
+    ).toBe(false);
+
+    const errQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const badRealtimeRes = applyRoomCardRealtimeEvent(errQueryClient, {
+      seq: 6,
+      sessionId: null,
+      type: "room.card_updated",
+      payload: { roomId: "room-rt-err", card: "corrupt-card" },
+      ts: "2026-12-06T00:00:02.000Z",
+    });
+    expect(badRealtimeRes.handled).toBe(true);
+    expect(badRealtimeRes.seq).toBeUndefined();
+    expect(
+      errQueryClient.getQueryData<RoomCardsCacheEntry>(decisionKeys.roomCards("room-rt-err"))
+        ?.parseError,
+    ).toBeTruthy();
+
+    errSpy.mockClear();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          roomId: "room-flat-bad",
+          name: "평탄 오류 룸",
+          ownerCards: "corrupt-owner-cards",
+        }),
+      ),
+    );
+    const flatDetail = await fetchBotRoomDetail("room-flat-bad");
+    expect(flatDetail?.ownerCardsParseError).toBeTruthy();
+    expect(errSpy).toHaveBeenCalledTimes(1);
+
+    errSpy.mockClear();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "committed",
+          committedAction: "save_research_artifact",
+          card: "corrupt-non-object-card",
+        }),
+      ),
+    );
+    const badCommitRes = await commitRoomCard("room-flat-bad", "card-z1", {
+      actionKind: "save_research_artifact",
+    });
+    expect(badCommitRes.ok).toBe(true);
+    if (badCommitRes.ok) {
+      expect(badCommitRes.card).toBeNull();
+    }
+    expect(errSpy).toHaveBeenCalledTimes(1);
 
     const badCardsRes = parseRoomOwnerCardsBoundary("corrupt-not-array");
     expect(badCardsRes.cards).toBeUndefined();
@@ -934,7 +1021,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     expect(emptyTitle.parentElement?.className).not.toContain("h-full");
   });
 
-  it("DL-2: realtime room.card_updated updates only target card, preserves sibling referential identity & 0 sibling re-renders, and dedupes echo", async () => {
+  it("DL-2: realtime room.card_updated updates only target card, preserves sibling referential identity & 0 sibling re-renders, dedupes echo, and refetches on room.card_invalidated", async () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -969,12 +1056,12 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
         createdAt: 1_700_000_000_001,
         seqOrder: 2,
       };
-      seedRoomCardsCache(queryClient, "room-rt", [cardA, cardB]);
-      const beforeEntry = queryClient.getQueryData<RoomCardsCacheEntry>(
-        decisionKeys.roomCards("room-rt"),
-      );
-      const beforeB = beforeEntry?.cards[1];
-      expect(beforeB).toBe(cardB);
+      let roomFetchCount = 0;
+      const roomFetcher = async (): Promise<readonly RoomOwnerCard[]> => {
+        roomFetchCount += 1;
+        if (roomFetchCount === 1) return [cardA, cardB];
+        return [{ ...cardA, reason: "재조회 완료", status: "dismissed" }, cardB];
+      };
 
       let rendersA = 0;
       let rendersB = 0;
@@ -987,13 +1074,23 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
 
       render(
         <QueryClientProvider client={queryClient}>
+          <RoomCardsProbe roomId="room-rt" fetcher={roomFetcher} />
           <CardSubscriber roomId="room-rt" cardId="card-a" onRender={countA} />
           <CardSubscriber roomId="room-rt" cardId="card-b" onRender={countB} />
         </QueryClientProvider>,
       );
 
-      expect(screen.getByTestId("sub-card-a").textContent).toBe("pending");
-      expect(screen.getByTestId("sub-card-b").textContent).toBe("pending");
+      await waitFor(() => {
+        expect(roomFetchCount).toBe(1);
+        expect(screen.getByTestId("probe-reason").textContent).toBe("카드 A");
+        expect(screen.getByTestId("sub-card-a").textContent).toBe("pending");
+        expect(screen.getByTestId("sub-card-b").textContent).toBe("pending");
+      });
+      const beforeEntry = queryClient.getQueryData<RoomCardsCacheEntry>(
+        decisionKeys.roomCards("room-rt"),
+      );
+      const beforeB = beforeEntry?.cards[1];
+      expect(beforeB?.cardId).toBe("card-b");
       const baselineRendersA = rendersA;
       const baselineRendersB = rendersB;
 
@@ -1003,18 +1100,24 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
         committedAction: "save_research_artifact",
       };
       const nextSeq = snapshot.seq + 1;
-      act(() => {
-        push({
-          type: "events",
-          events: [
-            {
-              type: "room.card_updated",
-              seq: nextSeq,
+      const updateMsg = parseWsMessage({
+        type: "events",
+        events: [
+          {
+            seq: nextSeq,
+            sessionId: null,
+            type: "room.card_updated",
+            payload: {
               roomId: "room-rt",
+              cardId: "card-a",
               card: updatedCardA,
             },
-          ],
-        } as unknown as UiServerMessage);
+            ts: "2026-12-06T00:00:00.000Z",
+          },
+        ],
+      });
+      act(() => {
+        push(updateMsg);
       });
 
       await waitFor(() => {
@@ -1027,49 +1130,52 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
       expect(afterEntry?.cards[1]).toBe(beforeB);
       expect(rendersA).toBeGreaterThan(baselineRendersA);
       expect(rendersB).toBe(baselineRendersB);
+      expect(roomFetchCount).toBe(1);
 
       const rendersAfterUpdateA = rendersA;
       act(() => {
-        push({
-          type: "events",
-          events: [
-            {
-              type: "room.card_updated",
-              seq: nextSeq,
-              roomId: "room-rt",
-              card: updatedCardA,
-            },
-          ],
-        } as unknown as UiServerMessage);
+        push(updateMsg);
       });
       expect(queryClient.getQueryData<RoomCardsCacheEntry>(decisionKeys.roomCards("room-rt"))).toBe(
         afterEntry,
       );
       expect(rendersA).toBe(rendersAfterUpdateA);
+      expect(roomFetchCount).toBe(1);
 
       const invSpy = vi.spyOn(queryClient, "invalidateQueries");
-      act(() => {
-        push({
-          type: "events",
-          events: [
-            {
-              type: "room.card_invalidated",
-              seq: nextSeq + 1,
+      const invalidateMsg = parseWsMessage({
+        type: "events",
+        events: [
+          {
+            seq: nextSeq + 1,
+            sessionId: null,
+            type: "room.card_invalidated",
+            payload: {
               roomId: "room-rt",
               cardId: "card-a",
             },
-          ],
-        } as unknown as UiServerMessage);
+            ts: "2026-12-06T00:00:01.000Z",
+          },
+        ],
+      });
+      act(() => {
+        push(invalidateMsg);
+      });
+      await waitFor(() => {
+        expect(roomFetchCount).toBe(2);
+        expect(screen.getByTestId("probe-reason").textContent).toBe("재조회 완료");
+        expect(screen.getByTestId("sub-card-a").textContent).toBe("dismissed");
       });
       expect(invSpy).toHaveBeenCalledWith({
-        queryKey: decisionKeys.roomCard("room-rt", "card-a"),
+        queryKey: decisionKeys.roomCards("room-rt"),
+        exact: true,
       });
     } finally {
       stop();
     }
   });
 
-  it("DL-3: seq gap resync and socket reconnect trigger full refetch for realtime-backed decision queries", async () => {
+  it("DL-3: seq gap resync and socket reconnect trigger full refetch without useRoomDecisionCard poisoning shared queryFn", async () => {
     const { snapshot, client, push } = await liveClient();
     let emitConn: (state: "connecting" | "open" | "closed") => void = () => {};
     let getSnapshotCount = 0;
@@ -1088,6 +1194,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     });
     expect(DECISION_ROOM_CARDS_CACHE.staleTime).toBe(Number.POSITIVE_INFINITY);
 
+    const statusByFetch = ["pending", "committed", "dismissed"] as const;
     let roomFetchCount = 0;
     const roomFetcher = async (): Promise<readonly RoomOwnerCard[]> => {
       roomFetchCount += 1;
@@ -1098,7 +1205,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
           roomId: "room-gap",
           chainId: "c1",
           reason: `fetch-${roomFetchCount}`,
-          status: "pending",
+          status: statusByFetch[Math.min(roomFetchCount - 1, statusByFetch.length - 1)],
           optionsJson: "[]",
           evidenceJson: "{}",
           createdAt: 1_700_000_000_000,
@@ -1106,19 +1213,45 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
         },
       ];
     };
+    let room2FetchCount = 0;
+    const room2Fetcher = async (): Promise<readonly RoomOwnerCard[]> => {
+      room2FetchCount += 1;
+      return [
+        {
+          cardId: "card-gap-2",
+          kind: "action_proposal",
+          roomId: "room-gap-2",
+          chainId: "c2",
+          reason: `room2-fetch-${room2FetchCount}`,
+          status: statusByFetch[Math.min(room2FetchCount - 1, statusByFetch.length - 1)],
+          optionsJson: "[]",
+          evidenceJson: "{}",
+          createdAt: 1_700_000_000_010,
+          seqOrder: 1,
+        },
+      ];
+    };
+    const noopRender = () => {};
 
     const stop = startRealtime(client, queryClient);
     try {
       render(
         <QueryClientProvider client={queryClient}>
+          <CardSubscriber roomId="room-gap" cardId="card-gap" onRender={noopRender} />
           <RoomCardsProbe roomId="room-gap" fetcher={roomFetcher} />
+          <RoomCardsProbe roomId="room-gap-2" fetcher={room2Fetcher} testId="probe-reason-2" />
+          <CardSubscriber roomId="room-gap-2" cardId="card-gap-2" onRender={noopRender} />
         </QueryClientProvider>,
       );
 
       await waitFor(() => {
         expect(getSnapshotCount).toBe(1);
         expect(roomFetchCount).toBe(1);
+        expect(room2FetchCount).toBe(1);
         expect(screen.getByTestId("probe-reason").textContent).toBe("fetch-1");
+        expect(screen.getByTestId("sub-card-gap").textContent).toBe("pending");
+        expect(screen.getByTestId("probe-reason-2").textContent).toBe("room2-fetch-1");
+        expect(screen.getByTestId("sub-card-gap-2").textContent).toBe("pending");
       });
 
       act(() => {
@@ -1127,25 +1260,34 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
       await waitFor(() => {
         expect(getSnapshotCount).toBeGreaterThanOrEqual(2);
         expect(roomFetchCount).toBeGreaterThanOrEqual(2);
+        expect(room2FetchCount).toBeGreaterThanOrEqual(2);
+        expect(screen.getByTestId("probe-reason").textContent).toBe("fetch-2");
+        expect(screen.getByTestId("sub-card-gap").textContent).toBe("committed");
+        expect(screen.getByTestId("sub-card-gap-2").textContent).toBe("committed");
       });
 
       act(() => {
         emitConn("open");
       });
       const fetchesBeforeReconnect = roomFetchCount;
+      const fetches2BeforeReconnect = room2FetchCount;
       act(() => {
         emitConn("closed");
         emitConn("open");
       });
       await waitFor(() => {
         expect(roomFetchCount).toBeGreaterThan(fetchesBeforeReconnect);
+        expect(room2FetchCount).toBeGreaterThan(fetches2BeforeReconnect);
+        expect(screen.getByTestId("probe-reason").textContent).toBe("fetch-3");
+        expect(screen.getByTestId("sub-card-gap").textContent).toBe("dismissed");
+        expect(screen.getByTestId("sub-card-gap-2").textContent).toBe("dismissed");
       });
     } finally {
       stop();
     }
   });
 
-  it("DL-4: optimistic room card commit updates immediately, prevents double-submit, and rolls back cache & UI on error", async () => {
+  it("DL-4: optimistic room card commit prevents double-submit, preserves concurrent sibling updates on rollback, and rolls back 409 alreadySettled without fabricating state", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -1185,7 +1327,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
         }),
     );
 
-    render(
+    const view1 = render(
       <QueryClientProvider client={queryClient}>
         <ClientProvider client={createMockClient()}>
           <BotWorkspace
@@ -1228,6 +1370,30 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     expect(optimisticCache?.cards[1]).toBe(cardSibling);
 
     act(() => {
+      applyRoomCardRealtimeEvent(queryClient, {
+        seq: 10,
+        sessionId: null,
+        type: "room.card_updated",
+        payload: {
+          roomId: "room-opt",
+          cardId: "card-sib",
+          card: {
+            ...cardSibling,
+            reason: "형제 실시간 갱신",
+            status: "committed",
+            committedAction: "save_research_artifact",
+          },
+        },
+        ts: "2026-12-06T00:00:10.000Z",
+      });
+    });
+    const siblingAfterRealtime = queryClient.getQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards("room-opt"),
+    )?.cards[1];
+    expect(siblingAfterRealtime?.reason).toBe("형제 실시간 갱신");
+    expect(siblingAfterRealtime?.status).toBe("committed");
+
+    act(() => {
       resolveCommit({ ok: false, error: "서버 저장 실패", statusCode: 500 });
     });
 
@@ -1243,7 +1409,166 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     const rolledBackCache = queryClient.getQueryData<RoomCardsCacheEntry>(
       decisionKeys.roomCards("room-opt"),
     );
+    expect(rolledBackCache?.cards[0]).toEqual(cardTarget);
     expect(rolledBackCache?.cards[0]?.status).toBe("pending");
-    expect(rolledBackCache?.cards[1]).toBe(cardSibling);
+    expect(rolledBackCache?.cards[1]).toBe(siblingAfterRealtime);
+    expect(rolledBackCache?.cards[1]?.status).toBe("committed");
+    expect(rolledBackCache?.cards[1]?.reason).toBe("형제 실시간 갱신");
+    expect(rolledBackCache?.lastSeqByCardId["card-sib"]).toBe(10);
+    view1.unmount();
+
+    const card409: RoomOwnerCard = {
+      cardId: "card-409",
+      kind: "action_proposal",
+      roomId: "room-409",
+      chainId: "c409",
+      reason: "409 충돌 테스트",
+      status: "pending",
+      optionsJson: JSON.stringify([
+        { optionId: "opt-1", actionKind: "save_research_artifact", label: "문서 저장" },
+      ]),
+      evidenceJson: "{}",
+      createdAt: 1_700_000_000_100,
+      seqOrder: 1,
+    };
+    const card409Sib: RoomOwnerCard = {
+      cardId: "card-409-sib",
+      kind: "action_proposal",
+      roomId: "room-409",
+      chainId: "c409",
+      reason: "409 형제 카드",
+      status: "pending",
+      optionsJson: "[]",
+      evidenceJson: "{}",
+      createdAt: 1_700_000_000_101,
+      seqOrder: 2,
+    };
+
+    let fetch409Count = 0;
+    let resolveRefetch409: (cards: readonly RoomOwnerCard[]) => void = () => {};
+    const roomFetcher409 = async (): Promise<readonly RoomOwnerCard[]> => {
+      fetch409Count += 1;
+      if (fetch409Count === 1) return [card409, card409Sib];
+      return new Promise<readonly RoomOwnerCard[]>((resolve) => {
+        resolveRefetch409 = resolve;
+      });
+    };
+
+    let resolveCommit409: (res: CommitRoomCardResult) => void = () => {};
+    const onCommit409 = vi.fn(
+      (_roomId: string, _cardId: string, _payload?: CommitRoomCardPayload) =>
+        new Promise<CommitRoomCardResult>((resolve) => {
+          resolveCommit409 = resolve;
+        }),
+    );
+    const onRefreshRoom = vi.fn();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={createMockClient()}>
+          <RoomCardsProbe roomId="room-409" fetcher={roomFetcher409} testId="probe-409" />
+          <BotWorkspace
+            bots={[]}
+            rooms={[
+              {
+                roomId: "room-409",
+                name: "409 룸",
+                memberCount: 1,
+                members: ["bot-1"],
+                activeChainStatus: "idle",
+                ownerCards: [card409, card409Sib],
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="room-409"
+            onDispatchTicket={vi.fn()}
+            onCommitRoomCard={onCommit409}
+            onRefreshRoom={onRefreshRoom}
+          />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(fetch409Count).toBe(1);
+    });
+    const initial409CardRef = queryClient.getQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards("room-409"),
+    )?.cards[0];
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-409-opt-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-owner-card-card-409").getAttribute("data-card-settled")).toBe(
+        "true",
+      );
+    });
+    act(() => {
+      applyRoomCardRealtimeEvent(queryClient, {
+        seq: 20,
+        sessionId: null,
+        type: "room.card_updated",
+        payload: {
+          roomId: "room-409",
+          cardId: "card-409-sib",
+          card: { ...card409Sib, reason: "409 형제 갱신", status: "committed" },
+        },
+        ts: "2026-12-06T00:00:20.000Z",
+      });
+    });
+    const sib409AfterRealtime = queryClient.getQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards("room-409"),
+    )?.cards[1];
+
+    act(() => {
+      resolveCommit409({
+        ok: true,
+        status: "already_settled",
+        committedAction: "save_research_artifact",
+        committedRef: null,
+        delegated: false,
+        afRunId: null,
+        artifactPath: null,
+        previewPath: null,
+        message: "이미 처리된 제안 카드입니다.",
+        prefill: null,
+        card: null,
+        room: null,
+        alreadySettled: true,
+      });
+    });
+
+    await waitFor(() => {
+      expect(onRefreshRoom).toHaveBeenCalledWith("room-409");
+      expect(fetch409Count).toBe(2);
+      expect(screen.getByTestId("room-owner-card-feedback-card-409").textContent).toContain(
+        "이미 처리된 제안 카드입니다.",
+      );
+      expect(screen.getByTestId("room-owner-card-card-409").getAttribute("data-card-settled")).toBe(
+        "false",
+      );
+    });
+    const cacheBeforeHydrate = queryClient.getQueryData<RoomCardsCacheEntry>(
+      decisionKeys.roomCards("room-409"),
+    );
+    expect(cacheBeforeHydrate?.cards[0]).toEqual(initial409CardRef);
+    expect(cacheBeforeHydrate?.cards[0]?.status).toBe("pending");
+    expect(cacheBeforeHydrate?.cards[1]).toBe(sib409AfterRealtime);
+    expect(cacheBeforeHydrate?.lastSeqByCardId["card-409-sib"]).toBe(20);
+
+    act(() => {
+      resolveRefetch409([
+        { ...card409, status: "dismissed", committedAction: "dismiss" },
+        sib409AfterRealtime ?? card409Sib,
+      ]);
+    });
+    await waitFor(() => {
+      const hydrated = queryClient.getQueryData<RoomCardsCacheEntry>(
+        decisionKeys.roomCards("room-409"),
+      );
+      expect(hydrated?.cards[0]?.status).toBe("dismissed");
+      expect(hydrated?.cards[0]?.committedAction).toBe("dismiss");
+    });
   });
 });

@@ -148,7 +148,10 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     onError: (e) => toast.error("Restore failed", { description: e.message }),
   });
   const files = data?.files ?? noFiles;
-  const commentPolicyBoundary = parseCommentPolicyBoundary(data?.commentPolicy);
+  const commentPolicyBoundary = useMemo(
+    () => parseCommentPolicyBoundary(data?.commentPolicy),
+    [data?.commentPolicy],
+  );
   const commentPolicy =
     commentPolicyBoundary.status === "ok" ? commentPolicyBoundary.report : undefined;
   const commentPolicyError =
