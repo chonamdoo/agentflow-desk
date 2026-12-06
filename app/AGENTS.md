@@ -1,15 +1,14 @@
-# app/: 웹 클라이언트와 러너 작업 안내
+# app/: 웹 클라이언트와 공용 패키지 작업 안내
 
-> 서버는 이 폴더에 없다. Desk 서버는 Rust `server-rs/`(`af-desk-server`, `af-desk-db`)이고, TS 서버(`apps/server`)와 TS CLI(`apps/cli`)는 `1c2b7368e`에서, Electron 데스크톱(`apps/desktop`)은 `c23a631e8`에서 지웠다. 데스크톱은 `experiments/desk-gpui/`다. 저장소 전체 규칙은 루트 `AGENTS.md`를 먼저 따른다.
+> 서버와 러너는 이 폴더에 없다. Desk 서버(임베디드 러너 허브 포함)는 Rust `server-rs/`(`af-desk-server`, `af-desk-db`)이고, TS 서버(`apps/server`)와 TS CLI(`apps/cli`)는 `1c2b7368e`에서, Electron 데스크톱(`apps/desktop`)은 `c23a631e8`에서, TS 러너(`apps/runner`)는 후속 정리에서 지웠다. 데스크톱은 `experiments/desk-gpui/`다. 저장소 전체 규칙은 루트 `AGENTS.md`를 먼저 따른다.
 
-이 파일은 `app/` 아래 남은 TypeScript 패키지(웹, 러너, 공용 패키지)를 고칠 때만 쓴다. 이전 upstream 안내와 사용자 문서는 `docs/archive-upstream/`에 보관했다. 보관본은 지금 코드와 다르므로 구현 근거로 쓰지 않는다. `docs/factory-loop.md`는 웹 앱이 번들하는 화면 안 안내라서(`apps/web/src/lib/factory-guide.ts:6`) 제자리에 둔다.
+이 파일은 `app/` 아래 남은 TypeScript 패키지(웹, 공용 패키지)를 다룰 때만 쓴다. 이전 upstream 안내와 사용자 문서는 `docs/archive-upstream/`에 보관했다. 보관본은 지금 코드와 다르므로 구현 근거로 쓰지 않는다. `docs/factory-loop.md`는 웹 앱이 번들하는 화면 안 안내라서(`apps/web/src/lib/factory-guide.ts:6`) 제자리에 둔다.
 
 ## 구성
 
 ```
 apps/
   web/        React 19 + Vite 웹 클라이언트
-  runner/     러너 프로세스: 프로바이더 세션, 이벤트 기록, 잠금 파일
 packages/
   contracts/  경계를 넘는 모든 것의 zod 스키마
   providers/  프로바이더 어댑터와 Fake 프로바이더
@@ -19,7 +18,6 @@ changes/      변경 기록 조각
 
 주요 진입점:
 - 웹 셸: `apps/web/src/components/shell/`
-- 러너: `apps/runner/src/runner.ts`(`startRunner`), 프로세스 진입 `src/main.ts`
 - 계약: `packages/contracts/src/`
 
 ## 명령

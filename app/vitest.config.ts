@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { availableParallelism, cpus, tmpdir } from "node:os";
-import { configDefaults, defineConfig } from "vitest/config";
+import { defineConfig } from "vitest/config";
 
 /**
  * Tests make temp folders under `os.tmpdir()` and compare paths the server and runner
@@ -32,45 +32,6 @@ for (const name of [
 }
 
 /**
- * Suites that drive real processes with timing-sensitive waits: Chromium, terminals, Fake
- * turns in worktrees, dev-server discovery and detached runner processes. They compete for
- * CPU and process start-up (PowerShell, netstat, tsx) and their waits time out on a loaded
- * machine, so they only run with `pnpm test:slow`, one file at a time per package.
- */
-const RUNNER_PROCESS_TESTS = [
-  "test/browser-engine.test.ts",
-  "test/browser-agent.test.ts",
-  "test/browser-native.test.ts",
-  "test/browser-dialogs.test.ts",
-  "test/browser-listeners.test.ts",
-  "test/sessions.test.ts",
-  "test/pty.test.ts",
-];
-/** Runner suites that build git worktrees and checkpoints, many per test. */
-const RUNNER_WORKTREE_TESTS = [
-  "test/workspace.test.ts",
-  "test/workspace-base.test.ts",
-  "test/workspace-detached-sha.test.ts",
-  "test/workspace-fork.test.ts",
-  "test/workspace-remove.test.ts",
-  "test/workspace-clone.test.ts",
-  "test/workspace-setup-change.test.ts",
-  "test/checkpoints.test.ts",
-];
-
-/**
- * The process-heavy suites above (a server, a runner through tsx and git worktrees per suite)
- * get timeouts that leave room for a busy machine: with Vitest's 5 s they timed out whenever
- * other builds kept the machine busy, and a saturated machine still takes up to a minute for
- * some of their tests. The test timeout stays above the harness's 60 s `waitUntil` and 90 s
- * runner-command floor, so a slow wait reports what it waited for; the suites set no lower
- * timeouts of their own. They share the pool with the fast suites: a worker limit of their own
- * would need a phase of their own after the fast suites, which made `pnpm test` 40-50% slower
- * (on a busy machine, `capWorkersWhenBusy` below limits every project instead).
- */
-const PROCESS_HEAVY = { testTimeout: 120_000, hookTimeout: 120_000 };
-
-/**
  * The other runner, server and release-script suites still start git and child processes
  * (clones, fake CLIs), which take seconds on a busy machine: more room than Vitest's 5 s default.
  */
@@ -82,38 +43,6 @@ const FAST = [
   "apps/web",
   {
     test: { name: "scripts", root: "scripts", include: ["**/*.test.mjs"], ...SPAWNS_PROCESSES },
-  },
-  {
-    test: {
-      name: "@codeden/runner",
-      root: "apps/runner",
-      exclude: [...configDefaults.exclude, ...RUNNER_PROCESS_TESTS, ...RUNNER_WORKTREE_TESTS],
-      ...SPAWNS_PROCESSES,
-    },
-  },
-  {
-    test: {
-      name: "@codeden/runner (worktrees)",
-      root: "apps/runner",
-      include: RUNNER_WORKTREE_TESTS,
-      ...PROCESS_HEAVY,
-    },
-  },
-];
-
-/**
- * The real-browser and real-process suites: slow, and the main source of flaky failures, so
- * they are opt-in (`pnpm test:slow`, i.e. `vitest run --mode slow`) and not part of CI or the
- * release. Run them when working on the browser, terminals or the runner's processes.
- */
-const SLOW = [
-  {
-    test: {
-      name: "@codeden/runner (processes)",
-      root: "apps/runner",
-      include: RUNNER_PROCESS_TESTS,
-      fileParallelism: false,
-    },
   },
 ];
 
@@ -157,12 +86,12 @@ async function checkBusy(): Promise<void> {
   console.log(`The machine is busy (${Math.round(idle * 100)}% idle): ${workers} test workers.`);
 }
 
-export default defineConfig(async ({ mode }) => {
+export default defineConfig(async () => {
   await capWorkersWhenBusy();
   return {
     test: {
       passWithNoTests: true,
-      projects: mode === "slow" ? SLOW : FAST,
+      projects: FAST,
     },
   };
 });

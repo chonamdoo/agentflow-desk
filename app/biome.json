@@ -36,14 +36,6 @@
       "trailingCommas": "all"
     }
   },
-  "overrides": [
-    {
-      "includes": ["apps/runner/test/mcp-server-test.test.ts"],
-      "linter": {
-        "rules": { "suspicious": { "noTemplateCurlyInString": "off" } }
-      }
-    }
-  ],
   "css": {
     "parser": {
       "tailwindDirectives": true
