@@ -267,12 +267,45 @@ fn format_auto_skills_prompt_section(
     (out, included_indices, any_body_truncated)
 }
 
+/// Environment variable that disables Class B optional pre-turn skill dumps when set to `"1"`.
+pub const AUTO_SKILLS_CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+
+/// Returns true when `raw` matches the canonical Class B disable toggle (`"1"`).
+pub fn is_class_b_auto_skills_disabled_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Returns true when `AFDESK_B_OFF=1` is active, bypassing Class B pre-turn stack skill injection.
+pub fn is_class_b_auto_skills_disabled() -> bool {
+    is_class_b_auto_skills_disabled_value(
+        std::env::var(AUTO_SKILLS_CLASS_B_OFF_ENV).ok().as_deref(),
+    )
+}
+
 /// Resolves stack-matched embedded skills for `workspace_dir` offline, merges owner-pinned skills without duplicates, and formats a bounded prompt section whose `loaded_receipt` matches strictly the skills included in the prompt.
 pub fn resolve_workspace_auto_skills_injection(
-    _data_dir: &Path,
+    data_dir: &Path,
     workspace_dir: &Path,
     policy: &AutoSkillsPolicy,
 ) -> Option<AutoSkillsInjection> {
+    resolve_workspace_auto_skills_injection_with_class_b_off(
+        data_dir,
+        workspace_dir,
+        policy,
+        is_class_b_auto_skills_disabled(),
+    )
+}
+
+/// Resolves stack-matched embedded skills with an explicit `class_b_off` flag so `AFDESK_B_OFF=1` bypasses the entire pre-turn `[Auto-Loaded Stack Skills]` dump (`0` bytes).
+pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
+    _data_dir: &Path,
+    workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+) -> Option<AutoSkillsInjection> {
+    if class_b_off {
+        return None;
+    }
     let has_mandatory = matches!(
         policy.task_kind,
         AutoSkillTaskKind::Coding | AutoSkillTaskKind::CodeReview
@@ -2828,6 +2861,55 @@ mod tests {
             Some(expected_fp.as_str()),
             "receipt persisted after reset marker must take effect again"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn class_b_off_env_value_accepts_only_one_and_bypasses_pre_turn_skill_dump() {
+        assert!(is_class_b_auto_skills_disabled_value(Some("1")));
+        assert!(is_class_b_auto_skills_disabled_value(Some(" 1 \n")));
+        assert!(!is_class_b_auto_skills_disabled_value(Some("0")));
+        assert!(!is_class_b_auto_skills_disabled_value(Some("true")));
+        assert!(!is_class_b_auto_skills_disabled_value(Some("false")));
+        assert!(!is_class_b_auto_skills_disabled_value(Some("")));
+        assert!(!is_class_b_auto_skills_disabled_value(None));
+
+        let root = temp_dir("class-b-off-skills");
+        let data_dir = root.join("data");
+        let rust_ws = root.join("rust-ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&rust_ws).unwrap();
+        fs::write(rust_ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let policy = AutoSkillsPolicy {
+            task_kind: AutoSkillTaskKind::Coding,
+            pinned_skill_ids: vec!["security-audit".to_string()],
+            ..AutoSkillsPolicy::default()
+        };
+
+        let enabled = resolve_workspace_auto_skills_injection_with_class_b_off(
+            &data_dir, &rust_ws, &policy, false,
+        )
+        .expect("active pre-turn skill injection when Class B enabled");
+        assert!(!enabled.prompt_section.is_empty());
+        assert!(!enabled.loaded_receipt.is_empty());
+
+        let bypassed = resolve_workspace_auto_skills_injection_with_class_b_off(
+            &data_dir, &rust_ws, &policy, true,
+        );
+        assert!(bypassed.is_none());
+
+        let review_bypassed = resolve_workspace_auto_skills_injection_with_class_b_off(
+            &data_dir,
+            &rust_ws,
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::CodeReview,
+                ..AutoSkillsPolicy::default()
+            },
+            true,
+        );
+        assert!(review_bypassed.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }
