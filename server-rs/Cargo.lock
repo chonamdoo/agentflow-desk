@@ -121,6 +121,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-leader-mcp"
+version = "0.1.0"
+dependencies = [
+ "af-redact",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "af-protocol"
 version = "0.1.0"
 dependencies = [
