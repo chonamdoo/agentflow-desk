@@ -15,9 +15,11 @@ name = "af-arch-lint"
 version = "0.1.0"
 dependencies = [
  "af-adr-lint",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
 ]
 
 [[package]]

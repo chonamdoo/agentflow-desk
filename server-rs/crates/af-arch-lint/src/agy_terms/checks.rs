@@ -1,0 +1,1118 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{
+    Arm, Attribute, Block, Expr, ExprCall, ExprField, ExprGroup, ExprMethodCall, ExprParen,
+    ExprReference, FieldValue, File, GenericArgument, Ident, ImplItem, Item, Lit, Local, Macro,
+    Member, Pat, PatPath, PatReference, PatTuple, PatType, Path, PathArguments, PathSegment,
+    ReturnType, Stmt, TraitItem, Type, TypeGroup, TypeParen, TypeReference, UseTree,
+};
+
+use super::AgyCheckMode::*;
+use super::patterns::*;
+use super::{AgyCheckMode, Emitter, has_cfg_test, in_words, is_kc};
+
+const R: usize = 0;
+const W: usize = 1;
+const P: usize = 2;
+const D: usize = 3;
+const C: usize = 4;
+const WR: usize = 5;
+const AR: usize = 6;
+
+fn ln(s: Span) -> usize {
+    s.start().line.max(1)
+}
+fn ln_at(st: usize, t: &str, off: usize) -> usize {
+    st + t[..off.min(t.len())].matches('\n').count()
+}
+fn segs(p: &Path) -> Vec<String> {
+    p.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+fn ok_launch(p: &str) -> bool {
+    p == PROVIDERS_AGY_PATH || p == AGY_ACP_PATH
+}
+fn ok_sub(p: &str) -> bool {
+    ok_launch(p) || p == AGY_USAGE_PROBE_PATH || p == AGY_MODEL_DISCOVERY_PATH
+}
+fn bin_base(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let b = low.rsplit(['/', '\\']).next().unwrap_or(&low);
+    b.strip_suffix(".exe").unwrap_or(b).to_string()
+}
+fn unwrap_e(mut e: &Expr) -> &Expr {
+    while let Expr::Group(ExprGroup { expr, .. })
+    | Expr::Paren(ExprParen { expr, .. })
+    | Expr::Reference(ExprReference { expr, .. }) = e
+    {
+        e = expr;
+    }
+    e
+}
+fn unwrap_ty(mut ty: &Type) -> &Type {
+    while let Type::Group(TypeGroup { elem, .. })
+    | Type::Paren(TypeParen { elem, .. })
+    | Type::Reference(TypeReference { elem, .. }) = ty
+    {
+        ty = elem;
+    }
+    ty
+}
+fn type_has_path(ty: &Type) -> bool {
+    match unwrap_ty(ty) {
+        Type::Path(p) => p.path.segments.last().is_some_and(|s| {
+            let id = s.ident.to_string();
+            if in_words("PathBuf Path OsString String str AgyResolvedEnv", &id) {
+                return true;
+            }
+            if let PathArguments::AngleBracketed(ab) = &s.arguments {
+                for a in &ab.args {
+                    if let GenericArgument::Type(t) = a {
+                        if type_has_path(t) {
+                            return true;
+                        }
+                        if id == "Result" {
+                            return false;
+                        }
+                    }
+                }
+            }
+            false
+        }),
+        Type::Tuple(t) => t.elems.iter().any(type_has_path),
+        Type::Slice(s) => type_has_path(&s.elem),
+        Type::Array(a) => type_has_path(&a.elem),
+        _ => false,
+    }
+}
+fn lit_str(lit: &Lit) -> Option<(String, usize)> {
+    match lit {
+        Lit::Str(s) => Some((s.value(), ln(s.span()))),
+        Lit::ByteStr(b) => Some((
+            String::from_utf8_lossy(&b.value()).into_owned(),
+            ln(b.span()),
+        )),
+        Lit::CStr(c) => Some((c.value().to_string_lossy().into_owned(), ln(c.span()))),
+        _ => None,
+    }
+}
+fn mac_exprs(mac: &Macro) -> Option<Vec<Expr>> {
+    let p = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
+    Some(p.parse2(mac.tokens.clone()).ok()?.into_iter().collect())
+}
+fn eval_concat(mac: &Macro) -> Option<(String, usize)> {
+    if !mac.path.is_ident("concat") {
+        return None;
+    }
+    let (mut out, mut line) = (String::new(), None);
+    for e in &mac_exprs(mac)? {
+        let (s, l) = expr_str(e)?;
+        line.get_or_insert(l);
+        out.push_str(&s);
+    }
+    Some((out, line.unwrap_or_else(|| ln(mac.span()))))
+}
+fn expr_str(e: &Expr) -> Option<(String, usize)> {
+    match unwrap_e(e) {
+        Expr::Lit(l) => lit_str(&l.lit),
+        Expr::Macro(m) => eval_concat(&m.mac),
+        _ => None,
+    }
+}
+fn expr_id(e: &Expr) -> Option<String> {
+    match unwrap_e(e) {
+        Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        _ => None,
+    }
+}
+fn find_bnd(h: &str, ndl: &str, bef: fn(u8) -> bool, aft: fn(u8) -> bool) -> Option<usize> {
+    let b = h.as_bytes();
+    h.match_indices(ndl).find_map(|(s, _)| {
+        let e = s + ndl.len();
+        ((s == 0 || bef(b[s - 1])) && (e == b.len() || aft(b[e]))).then_some(s)
+    })
+}
+fn is_agy_shell(s: &str) -> bool {
+    let sep = |c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|');
+    s.contains(sep)
+        && s.to_ascii_lowercase()
+            .split(sep)
+            .any(|w| matches!(w.rsplit(['/', '\\']).next().unwrap_or(w), "agy" | "agy.exe"))
+}
+fn is_agy_cred(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    let nb: fn(u8) -> bool = |c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    l == "agy_home"
+        || l.contains("antigravity-cli")
+        || l == ".agy"
+        || [".gemini", ".config/agy", ".config\\agy"]
+            .iter()
+            .any(|t| find_bnd(&l, t, |_| true, nb).is_some())
+        || find_bnd(&l, ".agy", |c| matches!(c, b'/' | b'\\' | b' ' | b'\t'), nb).is_some()
+}
+fn kc_shell_off(s: &str) -> Option<usize> {
+    let low = s.to_ascii_lowercase();
+    for (bin, subs) in [
+        ("security", "find- dump- export show-keychain"),
+        ("secret-tool", "lookup search store"),
+    ] {
+        if let Some(i) = low.match_indices(bin).find_map(|(i, _)| {
+            let a = &low[i + bin.len()..];
+            (a.starts_with(char::is_whitespace)
+                && subs.split(' ').any(|x| a.trim_start().starts_with(x)))
+            .then_some(i)
+        }) {
+            return Some(i);
+        }
+    }
+    None
+}
+fn pat_ends(p: &Pat, suf: &[&str]) -> bool {
+    matches!(p, Pat::Path(PatPath { path, .. }) if { let s = segs(path); s.len() >= suf.len() && s[s.len() - suf.len()..].iter().zip(suf).all(|(a, b)| a == b) })
+}
+
+#[derive(Default)]
+struct Imports {
+    aliases: BTreeMap<String, &'static str>,
+    fs_wild: bool,
+    agy_consts: BTreeSet<String>,
+    acp_imp: bool,
+    kc_uses: Vec<usize>,
+}
+fn is_fs_pfx(p: &[String]) -> bool {
+    matches!(p, [a] if a == "fs")
+        || matches!(p, [a, b] if matches!(a.as_str(), "std" | "tokio" | "unix" | "windows") && b == "fs")
+        || matches!(p, [a, b, c, d] if a == "std" && b == "os" && matches!(c.as_str(), "unix" | "windows") && d == "fs")
+}
+fn fs_op(n: &str) -> Option<&'static str> {
+    if in_words(FS_READ_NAMES, n) {
+        Some("read")
+    } else if in_words(FS_WRITE_NAMES, n) {
+        Some("write")
+    } else if in_words(FS_PROBE_NAMES, n) {
+        Some("probe")
+    } else {
+        None
+    }
+}
+fn walk_use(pfx: &mut Vec<String>, t: &UseTree, line: usize, out: &mut Imports) {
+    let reg = |orig: &str, alias: &str, out: &mut Imports| {
+        if pfx.is_empty() && is_kc(orig) {
+            out.kc_uses.push(line);
+        }
+        if matches!(orig, "Command" | "CommandBuilder") && alias != orig {
+            out.aliases.insert(alias.into(), "cmd");
+        }
+        if orig == "AcpSession" && pfx.last().map(String::as_str) == Some("TurnTransport") {
+            out.acp_imp = true;
+        }
+        if orig.contains("AGY") && (alias != orig || orig.contains("BIN")) {
+            out.agy_consts.insert(alias.into());
+        }
+        if orig == "fs" && alias != "fs" && is_fs_pfx(&[pfx.as_slice(), &["fs".into()]].concat()) {
+            out.aliases.insert(alias.into(), "fs");
+        }
+        if is_fs_pfx(pfx)
+            && let Some(tag) = match orig {
+                "self" if alias != "self" => Some("fs"),
+                "File" => Some("file"),
+                "OpenOptions" => Some("oo"),
+                _ => fs_op(orig),
+            }
+        {
+            out.aliases.insert(alias.into(), tag);
+        }
+    };
+    match t {
+        UseTree::Path(p) => {
+            let s = p.ident.to_string();
+            if pfx.is_empty() && is_kc(&s) {
+                out.kc_uses.push(line);
+            }
+            pfx.push(s);
+            walk_use(pfx, &p.tree, line, out);
+            pfx.pop();
+        }
+        UseTree::Group(g) => g.items.iter().for_each(|i| walk_use(pfx, i, line, out)),
+        UseTree::Glob(_) if is_fs_pfx(pfx) => out.fs_wild = true,
+        UseTree::Name(n) => reg(&n.ident.to_string(), &n.ident.to_string(), out),
+        UseTree::Rename(r) => reg(&r.ident.to_string(), &r.rename.to_string(), out),
+        UseTree::Glob(_) => {}
+    }
+}
+fn is_cmd_new(s: &[String], imp: &Imports) -> bool {
+    s.len() >= 2
+        && s.last().map(String::as_str) == Some("new")
+        && (matches!(s[s.len() - 2].as_str(), "Command" | "CommandBuilder")
+            || imp.aliases.get(&s[s.len() - 2]) == Some(&"cmd"))
+}
+fn spawn_arg<'a>(call: &'a ExprCall, imp: &Imports) -> Option<Option<&'a Expr>> {
+    let Expr::Path(p) = call.func.as_ref() else {
+        return None;
+    };
+    let s = segs(&p.path);
+    (is_cmd_new(&s, imp)
+        || s.last()
+            .is_some_and(|x| in_words("posix_spawn execvp execve execv", x)))
+    .then(|| call.args.first())
+}
+fn spawn_root(mut e: &Expr, imp: &Imports, skip_arg: bool) -> (bool, Option<String>) {
+    loop {
+        e = unwrap_e(e);
+        match e {
+            Expr::MethodCall(mc)
+                if !skip_arg || !matches!(mc.method.to_string().as_str(), "arg" | "args") =>
+            {
+                e = &mc.receiver
+            }
+            Expr::Call(c) => return (spawn_arg(c, imp).is_some(), None),
+            _ => return (false, expr_id(e)),
+        }
+    }
+}
+fn classify_fs(s: &[String], imp: &Imports) -> Option<&'static str> {
+    let last = s.last()?.as_str();
+    let prev = (s.len() >= 2).then(|| s[s.len() - 2].as_str());
+    if s.iter().any(|x| x == "fs_extra") {
+        return Some("read");
+    }
+    match (prev, prev.and_then(|p| imp.aliases.get(p).copied()), last) {
+        (Some("WalkDir" | "OpenOptions"), _, "new")
+        | (Some("glob"), _, "glob")
+        | (Some("Connection"), _, "open")
+        | (Some("File"), _, "open" | "options")
+        | (_, Some("file"), "open" | "options")
+        | (_, Some("oo"), "new") => Some("read"),
+        (Some("File"), _, "create" | "create_new") | (_, Some("file"), "create" | "create_new") => {
+            Some("write")
+        }
+        (Some("fs"), _, _) | (_, Some("fs"), _) => fs_op(last),
+        (None, _, _) => imp
+            .aliases
+            .get(last)
+            .copied()
+            .filter(|k| matches!(*k, "read" | "write" | "probe"))
+            .or_else(|| imp.fs_wild.then(|| fs_op(last)).flatten()),
+        _ => None,
+    }
+}
+fn collect_ts(
+    tokens: TokenStream,
+    strs: &mut Vec<(String, usize)>,
+    ids: &mut Vec<(String, usize)>,
+) {
+    for tt in tokens {
+        match tt {
+            TokenTree::Group(g) => collect_ts(g.stream(), strs, ids),
+            TokenTree::Ident(id) => ids.push((id.to_string(), ln(id.span()))),
+            TokenTree::Literal(lit) => {
+                if let Ok(p) = syn::parse_str::<Lit>(&lit.to_string())
+                    && let Some((v, _)) = lit_str(&p)
+                {
+                    strs.push((v, ln(lit.span())));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Facts {
+    strs: Vec<(String, usize)>,
+    ids: Vec<String>,
+    calls: Vec<Vec<String>>,
+    methods: Vec<(String, Option<String>)>,
+    fields: Vec<String>,
+}
+impl<'ast> Visit<'ast> for Facts {
+    fn visit_lit(&mut self, l: &'ast Lit) {
+        if let Some(p) = lit_str(l) {
+            self.strs.push(p);
+        }
+    }
+    fn visit_path_segment(&mut self, s: &'ast PathSegment) {
+        self.ids.push(s.ident.to_string());
+        visit::visit_path_segment(self, s);
+    }
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        match e {
+            Expr::Field(ExprField {
+                member: Member::Named(id),
+                ..
+            }) => self.fields.push(id.to_string()),
+            Expr::Call(c) => {
+                if let Expr::Path(p) = c.func.as_ref() {
+                    self.calls.push(segs(&p.path));
+                }
+            }
+            Expr::MethodCall(c) => self.methods.push((
+                c.method.to_string(),
+                c.args.first().and_then(expr_str).map(|x| x.0),
+            )),
+            Expr::Macro(m) => {
+                if let Some(p) = eval_concat(&m.mac) {
+                    self.strs.push(p);
+                } else if let Some(es) = mac_exprs(&m.mac) {
+                    es.iter().for_each(|x| self.visit_expr(x));
+                } else if let Ok(ss) = Block::parse_within.parse2(m.mac.tokens.clone()) {
+                    ss.iter().for_each(|s| self.visit_stmt(s));
+                } else {
+                    let mut ids = Vec::new();
+                    collect_ts(m.mac.tokens.clone(), &mut self.strs, &mut ids);
+                    self.ids.extend(ids.into_iter().map(|x| x.0));
+                }
+                return;
+            }
+            _ => {}
+        }
+        visit::visit_expr(self, e);
+    }
+}
+fn scan_e(e: &Expr) -> Facts {
+    let mut f = Facts::default();
+    f.visit_expr(e);
+    f
+}
+fn tainted(mode: AgyCheckMode, f: &Facts, cs: &BTreeSet<String>, fns: &BTreeSet<String>) -> bool {
+    if f.ids.iter().any(|i| cs.contains(i)) {
+        return true;
+    }
+    let j = |arg: &str| {
+        f.methods
+            .iter()
+            .any(|(m, a)| m == "join" && a.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(arg)))
+    };
+    match mode {
+        Fs => {
+            f.strs.iter().any(|x| is_agy_cred(&x.0))
+                || f.fields.iter().any(|x| x == "agy_home")
+                || f.ids.iter().any(|i| in_words(AGY_IDENT_SOURCES, i))
+                || f.calls
+                    .iter()
+                    .any(|c| c.last().is_some_and(|l| fns.contains(l)))
+                || j("profiles")
+                || ((f.strs.iter().any(|x| x.0.eq_ignore_ascii_case(".config"))
+                    || f.ids.iter().any(|i| i == "config_dir"))
+                    && j("agy"))
+        }
+        Keychain => f
+            .strs
+            .iter()
+            .any(|x| matches!(bin_base(&x.0).as_str(), "security" | "secret-tool")),
+        LaunchSite => f.strs.iter().any(|x| bin_base(&x.0) == "agy"),
+        Subcommand => f
+            .strs
+            .iter()
+            .any(|x| in_words(DISALLOWED_SUBCMDS, &x.0.to_ascii_lowercase())),
+        ForbiddenFlags => false,
+    }
+}
+fn collect_top(items: &[Item], skip_t: bool, imp: &mut Imports, cf: &mut Vec<(String, Facts)>) {
+    let push = |cf: &mut Vec<(String, Facts)>, a: &[Attribute], id: &Ident, e: &Expr| {
+        if !(skip_t && has_cfg_test(a)) && id != "_" {
+            cf.push((id.to_string(), scan_e(e)));
+        }
+    };
+    for item in items {
+        match item {
+            Item::Mod(m) if !(skip_t && has_cfg_test(&m.attrs)) => {
+                if let Some((_, sub)) = &m.content {
+                    collect_top(sub, skip_t, imp, cf);
+                }
+            }
+            Item::Impl(im) if !(skip_t && has_cfg_test(&im.attrs)) => {
+                for ii in &im.items {
+                    if let ImplItem::Const(c) = ii {
+                        push(cf, &c.attrs, &c.ident, &c.expr);
+                    }
+                }
+            }
+            Item::Use(u) if !(skip_t && has_cfg_test(&u.attrs)) => {
+                walk_use(&mut Vec::new(), &u.tree, ln(u.use_token.span), imp)
+            }
+            Item::Const(c) => push(cf, &c.attrs, &c.ident, &c.expr),
+            Item::Static(s) => push(cf, &s.attrs, &s.ident, &s.expr),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scope {
+    name: String,
+    in_test: bool,
+    ret_path: bool,
+    emitted: bool,
+    sinks: [Option<usize>; 7],
+    pending: BTreeSet<String>,
+    facts: Facts,
+}
+
+pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &mut Emitter) {
+    let skip_t = mode != Fs && mode != Keychain;
+    let (mut imp, mut cf) = (Imports::default(), Vec::new());
+    collect_top(&file.items, skip_t, &mut imp, &mut cf);
+    if mode == Keychain {
+        imp.kc_uses
+            .iter()
+            .for_each(|&l| em.emit(path, l, MSG_KC_API));
+    }
+    let mut consts = if mode == LaunchSite {
+        imp.agy_consts.clone()
+    } else {
+        BTreeSet::new()
+    };
+    if mode != ForbiddenFlags {
+        let empty = BTreeSet::new();
+        while {
+            let b = consts.len();
+            for (n, f) in &cf {
+                if !consts.contains(n) && tainted(mode, f, &consts, &empty) {
+                    consts.insert(n.clone());
+                }
+            }
+            consts.len() > b
+        } {}
+    }
+    let mut w = Walker {
+        mode,
+        path,
+        imp: &imp,
+        consts: &consts,
+        em,
+        test_d: 0,
+        claude_d: 0,
+        field: None,
+        scopes: Vec::new(),
+        done: Vec::new(),
+    };
+    w.visit_file(file);
+    let mut path_fns = BTreeSet::new();
+    if mode == Fs {
+        while {
+            let b = path_fns.len();
+            for f in &w.done {
+                if !f.in_test
+                    && f.ret_path
+                    && !path_fns.contains(&f.name)
+                    && tainted(mode, &f.facts, &consts, &path_fns)
+                {
+                    path_fns.insert(f.name.clone());
+                }
+            }
+            path_fns.len() > b
+        } {}
+    }
+    let nb: fn(u8) -> bool = |b| !b.is_ascii_alphanumeric() && b != b'_';
+    let ws: fn(u8) -> bool = |b| b.is_ascii_whitespace();
+    for s in w.done {
+        let t = tainted(mode, &s.facts, &consts, &path_fns);
+        let mut emit = |l: Option<usize>, m: &str| {
+            if let Some(ln) = l {
+                em.emit(path, ln, m);
+            }
+        };
+        match mode {
+            Fs if t => {
+                let sfs = s.facts.strs.iter().any(|x| {
+                    let l = x.0.to_ascii_lowercase();
+                    SHELL_FS_CMDS
+                        .split(' ')
+                        .any(|c| find_bnd(&l, c, nb, ws).is_some_and(|o| o + c.len() < l.len()))
+                });
+                let td = s.facts.strs.iter().any(|x| x.0.starts_with("/tmp/"))
+                    || s.facts.ids.iter().any(|x| in_words(TEMPDIR_IDENTS, x))
+                    || s.facts
+                        .methods
+                        .iter()
+                        .any(|x| in_words(TEMPDIR_IDENTS, &x.0));
+                if s.sinks[R].is_some() {
+                    emit(s.sinks[R], MSG_FS_READ);
+                } else if sfs {
+                    emit(s.sinks[C], MSG_FS_CHILD);
+                }
+                let wm = if s.in_test {
+                    MSG_FS_TEST_WRITE
+                } else {
+                    MSG_FS_WRITE
+                };
+                emit(s.sinks[W].filter(|_| !s.in_test || !td), wm);
+                if !s.in_test {
+                    let ap = path == AGY_ACCOUNT_PATH && s.name == "is_agy_dir_initialized";
+                    let ad =
+                        ap || (path == AGY_ACCOUNT_PATH && s.name == "resolve_agy_account_env");
+                    emit(s.sinks[P].filter(|_| !ap), MSG_FS_PROBE);
+                    emit(s.sinks[D].filter(|_| !ad), MSG_FS_DIR);
+                }
+            }
+            Keychain if !s.emitted && t => emit(s.sinks[C], MSG_KC_FN),
+            LaunchSite if !s.emitted && !ok_launch(path) => {
+                if s.facts.strs.iter().any(|x| is_agy_shell(&x.0)) && s.sinks[C].is_some() {
+                    emit(s.sinks[C], MSG_LAUNCH_STR);
+                } else if t {
+                    emit(s.sinks[WR], MSG_LAUNCH);
+                }
+            }
+            Subcommand if ok_sub(path) && !s.emitted && t => emit(s.sinks[AR], MSG_SUBCMD_VAR),
+            _ => {}
+        }
+    }
+}
+
+struct Walker<'a> {
+    mode: AgyCheckMode,
+    path: &'a str,
+    imp: &'a Imports,
+    consts: &'a BTreeSet<String>,
+    em: &'a mut Emitter,
+    test_d: usize,
+    claude_d: usize,
+    field: Option<String>,
+    scopes: Vec<Scope>,
+    done: Vec<Scope>,
+}
+
+impl Walker<'_> {
+    fn emit(&mut self, l: usize, m: &str) {
+        self.em.emit(self.path, l, m);
+    }
+    fn emit_mark(&mut self, l: usize, m: &str) {
+        self.emit(l, m);
+        if let Some(s) = self.scopes.last_mut() {
+            s.emitted = true;
+        }
+    }
+    fn skip(&self, a: &[Attribute]) -> bool {
+        self.mode != Fs && self.mode != Keychain && has_cfg_test(a)
+    }
+    fn mark(&mut self, i: usize, l: usize) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.sinks[i].get_or_insert(l);
+        }
+    }
+    fn with_td(&mut self, a: &[Attribute], f: impl FnOnce(&mut Self)) {
+        if self.skip(a) {
+            return;
+        }
+        let t = usize::from(self.mode == Fs && has_cfg_test(a));
+        self.test_d += t;
+        f(self);
+        self.test_d -= t;
+    }
+    fn enter_fn(&mut self, sig: &syn::Signature, a: &[Attribute], b: &Block) {
+        self.with_td(a, |w| {
+            let name = sig.ident.to_string();
+            let ret_path = w.mode == Fs
+                && !(w.path == AGY_ACCOUNT_PATH && name == "is_agy_dir_initialized")
+                && matches!(&sig.output, ReturnType::Type(_, ty) if type_has_path(ty));
+            w.scopes.push(Scope {
+                name,
+                in_test: w.test_d > 0,
+                ret_path,
+                ..Scope::default()
+            });
+            visit::visit_block(w, b);
+            if let Some(s) = w.scopes.pop() {
+                w.done.push(s);
+            }
+        });
+    }
+    fn handle_str(&mut self, val: &str, line: usize) {
+        let low = val.to_ascii_lowercase();
+        if !(self.mode == Subcommand
+            && matches!(self.field.as_deref(), Some("login_args" | "login_command")))
+            && let Some(s) = self.scopes.last_mut()
+        {
+            s.facts.strs.push((val.into(), line));
+        }
+        match self.mode {
+            Keychain => {
+                if in_words(KEYCHAIN_SUBCMDS, &low) {
+                    self.emit(line, MSG_KC_API);
+                }
+                if let Some(off) = kc_shell_off(val) {
+                    self.emit_mark(ln_at(line, val, off), MSG_KC_CLI);
+                }
+            }
+            Subcommand => {
+                if let Some(p) = low.find(GOOGLEAPIS_HOST) {
+                    self.emit(ln_at(line, val, p), MSG_GOOGLEAPI);
+                }
+                let f = self.field.as_deref();
+                let hint = self.path == PROVIDERS_AGY_PATH
+                    && ((f == Some("command") && low == INSTALL_HINT_CMD)
+                        || (f == Some("docs_url") && low == INSTALL_HINT_DOCS));
+                if !hint
+                    && let Some(p) = low.find(ANTIGRAVITY_HOST)
+                    && (low.contains("https://") || low.contains("http://"))
+                {
+                    self.emit(ln_at(line, val, p), MSG_ANTIGRAVITY);
+                }
+            }
+            ForbiddenFlags => {
+                let nb: fn(u8) -> bool = |c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+                if let Some(off) = ALWAYS_FORBIDDEN_FLAGS
+                    .split(' ')
+                    .find_map(|f| find_bnd(val, f, nb, nb))
+                {
+                    self.emit(ln_at(line, val, off), MSG_FLAG);
+                }
+                if self.path != PROVIDERS_CLAUDE_PATH
+                    && self.claude_d == 0
+                    && let Some(off) = find_bnd(val, DANGER_SKIP_FLAG, nb, nb)
+                {
+                    self.emit(ln_at(line, val, off), MSG_DANGER);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn check_const(&mut self, name: &str, ty: &Type, expr: &Expr) {
+        if self.mode != Subcommand || !ok_sub(self.path) {
+            return;
+        }
+        let elem = match unwrap_ty(ty) {
+            Type::Array(a) => &a.elem,
+            Type::Slice(s) => &s.elem,
+            _ => return,
+        };
+        if !matches!(unwrap_ty(elem), Type::Path(p) if p.path.is_ident("str")) {
+            return;
+        }
+        let Expr::Array(arr) = unwrap_e(expr) else {
+            return;
+        };
+        let elems: Vec<_> = arr.elems.iter().filter_map(expr_str).collect();
+        if let Some((first, l)) = elems.first() {
+            if name == "AGY_ACP_ARGS" && first != "acp" {
+                self.emit(*l, MSG_ACP_ARGS);
+            } else if name.starts_with("AGY_")
+                && name.ends_with("_ARGS")
+                && name != "AGY_ACP_ARGS"
+                && !in_words(ALLOWLISTED_SUBCMDS, first)
+            {
+                self.emit(*l, MSG_CONST_SUBCMD);
+            }
+        }
+        for (v, l) in &elems {
+            if in_words(DISALLOWED_SUBCMDS, &v.to_ascii_lowercase()) {
+                self.emit(*l, MSG_SUBCMD_CONST);
+            }
+        }
+    }
+    fn handle_call(&mut self, call: &ExprCall) {
+        let line = ln(call.func.span());
+        let Expr::Path(p) = call.func.as_ref() else {
+            return;
+        };
+        let s = segs(&p.path);
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.facts.calls.push(s.clone());
+        }
+        match self.mode {
+            Fs => {
+                let in_t = self.scopes.last().is_some_and(|x| x.in_test);
+                match classify_fs(&s, self.imp) {
+                    Some("read") => self.mark(R, line),
+                    Some("write") => self.mark(W, line),
+                    Some("probe") if !in_t => self.mark(P, line),
+                    _ if is_cmd_new(&s, self.imp) => {
+                        self.mark(C, line);
+                        if let Some((b, _)) = call.args.first().and_then(expr_str)
+                            && in_words(DIRECT_CHILD_FS_BINS, &bin_base(&b))
+                        {
+                            self.mark(R, line);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Keychain if is_cmd_new(&s, self.imp) => {
+                let kc = |a: &Expr| {
+                    expr_str(a).is_some_and(|x| {
+                        matches!(bin_base(&x.0).as_str(), "security" | "secret-tool")
+                    }) || expr_id(a).is_some_and(|id| self.consts.contains(&id))
+                };
+                if call.args.first().is_some_and(kc) {
+                    self.emit_mark(line, MSG_KC_CLI);
+                } else {
+                    self.mark(C, line);
+                }
+            }
+            LaunchSite if !ok_launch(self.path) => {
+                if let Some(arg) = spawn_arg(call, self.imp) {
+                    let agy = |a: &Expr| {
+                        let tail = match unwrap_e(a) {
+                            Expr::Path(p) => p.path.segments.last().map(|x| x.ident.to_string()),
+                            Expr::Field(ExprField {
+                                member: Member::Named(id),
+                                ..
+                            }) => Some(id.to_string()),
+                            _ => None,
+                        };
+                        expr_str(a).is_some_and(|x| bin_base(&x.0) == "agy")
+                            || expr_id(a).is_some_and(|id| self.consts.contains(&id))
+                            || tail.is_some_and(|n| n.to_ascii_lowercase().contains("agy"))
+                    };
+                    if arg.is_some_and(agy) {
+                        return self.emit_mark(line, MSG_LAUNCH);
+                    }
+                    self.mark(C, line);
+                    if !arg.and_then(expr_str).is_some_and(|r| {
+                        let b = bin_base(&r.0);
+                        b != "agy" && !in_words(WRAPPER_BINS, &b)
+                    }) {
+                        self.mark(WR, line);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn handle_method(&mut self, call: &ExprMethodCall) -> bool {
+        let (m, line) = (call.method.to_string(), ln(call.method.span()));
+        if self.mode == Fs && self.test_d > 0 && m == "insert" && safe_insert(call) {
+            self.visit_expr(&call.receiver);
+            return false;
+        }
+        if let Some(s) = self.scopes.last_mut() {
+            s.facts
+                .methods
+                .push((m.clone(), call.args.first().and_then(expr_str).map(|x| x.0)));
+        }
+        let is_arg = matches!(m.as_str(), "arg" | "args");
+        match self.mode {
+            Fs => {
+                let in_t = self.scopes.last().is_some_and(|x| x.in_test);
+                let idx = match m.as_str() {
+                    "read_dir" | "read_link" | "canonicalize" => Some(R),
+                    "exists" | "try_exists" | "metadata" | "symlink_metadata" | "is_file"
+                        if !in_t =>
+                    {
+                        Some(P)
+                    }
+                    "is_dir" if !in_t => Some(D),
+                    _ => None,
+                };
+                if let Some(i) = idx {
+                    self.mark(i, line);
+                }
+            }
+            LaunchSite if !ok_launch(self.path) && is_arg => {
+                let hit = call.args.iter().any(|a| {
+                    let f = scan_e(a);
+                    f.strs
+                        .iter()
+                        .any(|s| bin_base(&s.0) == "agy" || is_agy_shell(&s.0))
+                        || f.ids.iter().any(|id| self.consts.contains(id))
+                });
+                if hit {
+                    self.emit_mark(line, MSG_LAUNCH_WRAP);
+                }
+            }
+            Subcommand if ok_sub(self.path) => {
+                if is_arg {
+                    let (is_sp, rid) = spawn_root(&call.receiver, self.imp, true);
+                    let pend = rid.is_some_and(|id| {
+                        self.scopes
+                            .last_mut()
+                            .is_some_and(|s| s.pending.remove(&id))
+                    });
+                    let first = call.args.first().and_then(|a| {
+                        expr_str(a).or_else(|| match unwrap_e(a) {
+                            Expr::Array(arr) => arr.elems.first().and_then(expr_str),
+                            Expr::Macro(mc) => {
+                                mac_exprs(&mc.mac).and_then(|v| v.first().and_then(expr_str))
+                            }
+                            _ => None,
+                        })
+                    });
+                    if (is_sp || pend)
+                        && let Some((v, l)) = first
+                        && !in_words(ALLOWLISTED_SUBCMDS, &v)
+                    {
+                        self.emit(l, MSG_SUBCMD);
+                    }
+                }
+                if is_arg
+                    || (m == "push"
+                        && expr_id(&call.receiver)
+                            .is_some_and(|id| id == "args" || id.ends_with("_args")))
+                {
+                    self.mark(AR, line);
+                    for a in &call.args {
+                        for (v, l) in scan_e(a).strs {
+                            if in_words(DISALLOWED_SUBCMDS, &v.to_ascii_lowercase()) {
+                                self.emit_mark(l, MSG_SUBCMD_ARGV);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+    fn visit_macro(&mut self, mac: &Macro, is_item: bool) {
+        if self.mode == Fs
+            && self.test_d > 0
+            && mac.path.is_ident("assert")
+            && safe_assert(mac, self.imp)
+        {
+            return;
+        }
+        if let Some((s, l)) = eval_concat(mac) {
+            self.handle_str(&s, l);
+        } else if mac.path.is_ident("macro_rules") {
+            for tt in mac.tokens.clone() {
+                if let TokenTree::Group(g) = tt
+                    && g.delimiter() == Delimiter::Brace
+                {
+                    self.scan_tokens(g.stream());
+                }
+            }
+        } else if is_item && let Ok(f) = syn::parse2::<File>(mac.tokens.clone()) {
+            self.visit_file(&f);
+        } else if let Some(es) = mac_exprs(mac) {
+            es.iter().for_each(|e| self.visit_expr(e));
+        } else if let Ok(ss) = Block::parse_within.parse2(mac.tokens.clone()) {
+            ss.iter().for_each(|s| self.visit_stmt(s));
+        } else {
+            self.scan_tokens(mac.tokens.clone());
+        }
+    }
+    fn scan_tokens(&mut self, tokens: TokenStream) {
+        let (mut strs, mut ids) = (Vec::new(), Vec::new());
+        collect_ts(tokens, &mut strs, &mut ids);
+        strs.into_iter().for_each(|(v, l)| self.handle_str(&v, l));
+        for (id, l) in ids {
+            if self.mode == Keychain && (in_words(KEYCHAIN_API_IDENTS, &id) || is_kc(&id)) {
+                self.emit(l, MSG_KC_API);
+            }
+            if let Some(s) = self.scopes.last_mut() {
+                s.facts.ids.push(id);
+            }
+        }
+    }
+    fn on_const(&mut self, a: &[Attribute], id: &Ident, ty: &Type, e: &Expr) {
+        if !self.skip(a) {
+            self.check_const(&id.to_string(), ty, e);
+            self.visit_expr(e);
+        }
+    }
+}
+
+fn safe_insert(call: &ExprMethodCall) -> bool {
+    let Some(first) = call.args.first() else {
+        return false;
+    };
+    let ff = scan_e(first);
+    let cred = call.args.iter().any(|a| {
+        scan_e(a).strs.iter().any(|s| {
+            let l = s.0.to_ascii_lowercase();
+            l.contains(".gemini") || l.contains("antigravity-cli")
+        })
+    });
+    ff.strs.len() == 1 && ff.strs[0].0.eq_ignore_ascii_case("agy_home") && !cred
+}
+fn safe_assert(mac: &Macro, imp: &Imports) -> bool {
+    let Some(es) = mac_exprs(mac) else {
+        return false;
+    };
+    let mut f = Facts::default();
+    es.iter().for_each(|e| f.visit_expr(e));
+    let io = f
+        .calls
+        .iter()
+        .any(|c| matches!(classify_fs(c, imp), Some("read" | "write")))
+        || f.methods
+            .iter()
+            .any(|m| matches!(m.0.as_str(), "read_dir" | "read_link" | "canonicalize"));
+    f.methods.iter().any(|m| m.0 == "exists") && !io
+}
+
+impl<'ast> Visit<'ast> for Walker<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        match item {
+            Item::Mod(m) => self.with_td(&m.attrs, |w| visit::visit_item_mod(w, m)),
+            Item::Impl(im) => self.with_td(&im.attrs, |w| visit::visit_item_impl(w, im)),
+            Item::Trait(tr) if self.skip(&tr.attrs) => {}
+            Item::Const(c) => self.on_const(&c.attrs, &c.ident, &c.ty, &c.expr),
+            Item::Static(s) => self.on_const(&s.attrs, &s.ident, &s.ty, &s.expr),
+            Item::Fn(f) => self.enter_fn(&f.sig, &f.attrs, &f.block),
+            Item::Macro(m) => {
+                if !self.skip(&m.attrs) {
+                    self.visit_macro(&m.mac, true);
+                }
+            }
+            _ => visit::visit_item(self, item),
+        }
+    }
+    fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+        match item {
+            ImplItem::Const(c) => self.on_const(&c.attrs, &c.ident, &c.ty, &c.expr),
+            ImplItem::Fn(f) => self.enter_fn(&f.sig, &f.attrs, &f.block),
+            ImplItem::Macro(m) => {
+                if !self.skip(&m.attrs) {
+                    self.visit_macro(&m.mac, true);
+                }
+            }
+            _ => visit::visit_impl_item(self, item),
+        }
+    }
+    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+        if let TraitItem::Fn(f) = item {
+            if let Some(b) = &f.default {
+                self.enter_fn(&f.sig, &f.attrs, b);
+            }
+        } else {
+            visit::visit_trait_item(self, item);
+        }
+    }
+    fn visit_arm(&mut self, arm: &'ast Arm) {
+        if self.skip(&arm.attrs) {
+            return;
+        }
+        let claude = self.mode == ForbiddenFlags
+            && arm.guard.is_none()
+            && ((self.path == AF_CLI_PATH
+                && matches!(&arm.pat, Pat::Tuple(PatTuple { elems, .. }) if elems.len() == 2 && pat_ends(&elems[0], &["Self", "FullBypass"]) && pat_ends(&elems[1], &["SupportedProvider", "Claude"])))
+                || (self.path == ATTACH_PLAN_PATH
+                    && pat_ends(&arm.pat, &["SupportedProvider", "Claude"])));
+        self.visit_pat(&arm.pat);
+        if let Some((_, g)) = &arm.guard {
+            self.visit_expr(g);
+        }
+        self.claude_d += usize::from(claude);
+        self.visit_expr(&arm.body);
+        self.claude_d -= usize::from(claude);
+    }
+    fn visit_local(&mut self, local: &'ast Local) {
+        if self.skip(&local.attrs) {
+            return;
+        }
+        if self.mode == Subcommand
+            && ok_sub(self.path)
+            && let Some(init) = &local.init
+        {
+            let mut pat = &local.pat;
+            while let Pat::Type(PatType { pat: p, .. })
+            | Pat::Reference(PatReference { pat: p, .. }) = pat
+            {
+                pat = p;
+            }
+            let (mut e, mut has_arg) = (&*init.expr, false);
+            while let Expr::MethodCall(mc) = unwrap_e(e) {
+                if matches!(mc.method.to_string().as_str(), "arg" | "args") {
+                    has_arg = true;
+                    break;
+                }
+                e = &mc.receiver;
+            }
+            if let Pat::Ident(pi) = pat
+                && !has_arg
+                && spawn_root(&init.expr, self.imp, false).0
+                && let Some(s) = self.scopes.last_mut()
+            {
+                s.pending.insert(pi.ident.to_string());
+            }
+        }
+        visit::visit_local(self, local);
+    }
+    fn visit_field_value(&mut self, fv: &'ast FieldValue) {
+        if self.skip(&fv.attrs) {
+            return;
+        }
+        let prev = self.field.take();
+        if let Member::Named(id) = &fv.member {
+            self.field = Some(id.to_string());
+        }
+        visit::visit_field_value(self, fv);
+        self.field = prev;
+    }
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Local(l) if self.skip(&l.attrs) => {}
+            Stmt::Macro(m) => {
+                if !self.skip(&m.attrs) {
+                    self.visit_macro(&m.mac, false);
+                }
+            }
+            _ => visit::visit_stmt(self, stmt),
+        }
+    }
+    fn visit_lit(&mut self, lit: &'ast Lit) {
+        if let Some((v, l)) = lit_str(lit) {
+            self.handle_str(&v, l);
+        }
+    }
+    fn visit_path_segment(&mut self, seg: &'ast PathSegment) {
+        let n = seg.ident.to_string();
+        if self.mode == Keychain && in_words(KEYCHAIN_API_IDENTS, &n) {
+            self.emit(ln(seg.ident.span()), MSG_KC_API);
+        }
+        if let Some(s) = self.scopes.last_mut() {
+            s.facts.ids.push(n);
+        }
+        visit::visit_path_segment(self, seg);
+    }
+    fn visit_path(&mut self, p: &'ast Path) {
+        if self.mode == Keychain && p.segments.len() >= 2 && is_kc(&p.segments[0].ident.to_string())
+        {
+            self.emit(ln(p.span()), MSG_KC_API);
+        }
+        visit::visit_path(self, p);
+    }
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        let attrs: &[Attribute] = match expr {
+            Expr::Array(x) => &x.attrs,
+            Expr::Block(x) => &x.attrs,
+            Expr::Call(x) => &x.attrs,
+            Expr::Field(x) => &x.attrs,
+            Expr::If(x) => &x.attrs,
+            Expr::Let(x) => &x.attrs,
+            Expr::Macro(x) => &x.attrs,
+            Expr::Match(x) => &x.attrs,
+            Expr::MethodCall(x) => &x.attrs,
+            Expr::Path(x) => &x.attrs,
+            Expr::Return(x) => &x.attrs,
+            Expr::Struct(x) => &x.attrs,
+            _ => &[],
+        };
+        if self.skip(attrs) {
+            return;
+        }
+        match expr {
+            Expr::Macro(m) => return self.visit_macro(&m.mac, false),
+            Expr::Struct(es) if self.mode == LaunchSite && self.path != PROVIDERS_AGY_PATH => {
+                let s = segs(&es.path);
+                if (s.len() >= 2
+                    && s[s.len() - 2] == "TurnTransport"
+                    && s[s.len() - 1] == "AcpSession")
+                    || (self.imp.acp_imp && s == ["AcpSession"])
+                {
+                    self.emit(ln(es.path.span()), MSG_ACP_SESSION);
+                }
+            }
+            Expr::Field(ExprField {
+                member: Member::Named(id),
+                ..
+            }) => {
+                if let Some(s) = self.scopes.last_mut() {
+                    s.facts.fields.push(id.to_string());
+                }
+            }
+            Expr::Call(c) => self.handle_call(c),
+            Expr::MethodCall(c) if !self.handle_method(c) => return,
+            _ => {}
+        }
+        visit::visit_expr(self, expr);
+    }
+}
