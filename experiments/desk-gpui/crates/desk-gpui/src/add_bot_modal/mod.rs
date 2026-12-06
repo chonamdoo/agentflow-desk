@@ -4268,7 +4268,7 @@ impl AddBotModal {
             .flex()
             .flex_col()
             .gap_1()
-            .px_2p5()
+            .px(px(space::S3U))
             .py(px(8.0));
 
         if matches!(
@@ -4282,7 +4282,6 @@ impl AddBotModal {
             };
             left_items = left_items.child(
                 div()
-                    .px_1p5()
                     .pt_1p5()
                     .pb_1()
                     .text_size(px(10.5))
@@ -4398,7 +4397,6 @@ impl AddBotModal {
             }
             left_items = left_items.child(
                 div()
-                    .px_1p5()
                     .pt_2p5()
                     .pb_1()
                     .text_size(px(10.5))

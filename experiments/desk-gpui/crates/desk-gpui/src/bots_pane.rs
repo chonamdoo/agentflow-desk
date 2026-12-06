@@ -114,7 +114,7 @@ actions!(
 const INSPECTOR_WIDTH_PX: f32 = 296.0;
 const COMPOSER_FONT_SIZE_PX: f32 = 13.0;
 const COMPOSER_LINE_HEIGHT_PX: f32 = 20.0;
-const COMPOSER_PAD_X_PX: f32 = 12.0;
+const COMPOSER_PAD_X_PX: f32 = 0.0;
 const COMPOSER_PAD_Y_PX: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7589,10 +7589,18 @@ impl gpui::Element for BotsComposerInputHook {
                     y += line.size(line_height).height;
                 }
                 if self.caret_visible && !self.disabled && self.selected.is_empty() {
+                    let caret_width = px(space::S0_5U);
+                    let caret_x = prepaint
+                        .caret_pos
+                        .x
+                        .min((bounds.right() - caret_width).max(bounds.left()));
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            gpui::point(prepaint.caret_pos.x, prepaint.caret_pos.y + px(1.0)),
-                            size(px(2.0), px(COMPOSER_LINE_HEIGHT_PX - 2.0)),
+                            gpui::point(
+                                caret_x,
+                                prepaint.caret_pos.y + px(crate::theme::border::HAIRLINE),
+                            ),
+                            size(caret_width, line_height - caret_width),
                         ),
                         rgb(self.palette.term_cursor),
                     ));
@@ -12038,8 +12046,8 @@ impl BotsPane {
             .child(
                 div()
                     .w_full()
-                    .px(px(4.0))
-                    .pt(px(4.0))
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S1U))
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                         this.scroll_composer_by(delta_y, cx);
@@ -12678,8 +12686,8 @@ impl BotsPane {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(4.0))
-                    .pt(px(4.0))
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S1U))
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                         this.scroll_composer_by(delta_y, cx);

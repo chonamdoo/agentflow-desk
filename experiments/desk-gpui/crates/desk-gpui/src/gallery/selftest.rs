@@ -1,4 +1,4 @@
-use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, Window, canvas, div, px};
 
 use super::registry::{DEFAULT_VIEWPORTS, Frame};
 use super::rules::{RULES, Rule};
@@ -30,6 +30,11 @@ pub const PLANTED: &[Planted] = &[
         rule: Rule::TextClipped,
         bad: clipped_bad,
         good: clipped_good,
+    },
+    Planted {
+        rule: Rule::SharedInset,
+        bad: shared_inset_bad,
+        good: shared_inset_good,
     },
 ];
 
@@ -101,6 +106,68 @@ fn clipped_good() -> AnyElement {
                 .flex()
                 .whitespace_nowrap()
                 .child(CLIP_TEXT),
+        )
+        .into_any_element()
+}
+
+fn shared_inset_bad() -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 상단 행"),
+        )
+        .child(
+            div().w_full().px(px(space::S1U)).pt(px(space::S1U)).child(
+                canvas(|_, _, _| {}, |_, _, _, _| {})
+                    .w_full()
+                    .h(px(space::S7U)),
+            ),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 하단 행"),
+        )
+        .into_any_element()
+}
+
+fn shared_inset_good() -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 상단 행"),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .pt(px(space::S3U))
+                .child(
+                    canvas(|_, _, _| {}, |_, _, _, _| {})
+                        .w_full()
+                        .h(px(space::S7U)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 하단 행"),
         )
         .into_any_element()
 }
@@ -228,10 +295,10 @@ mod tests {
 
     #[test]
     fn a_rule_dropped_from_the_list_is_reported() {
-        let rules = [Rule::WindowOverflow, Rule::TextCrush];
+        let rules = [Rule::WindowOverflow, Rule::TextCrush, Rule::TextClipped];
         assert_eq!(
             coverage_gaps(&rules, PLANTED),
-            vec!["L03 text-clipped is planted but not in the rule list".to_string()]
+            vec!["L09 shared-inset is planted but not in the rule list".to_string()]
         );
     }
 
