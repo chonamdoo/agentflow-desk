@@ -267,15 +267,12 @@ fn format_auto_skills_prompt_section(
     (out, included_indices, any_body_truncated)
 }
 
-/// Environment variable that disables Class B optional pre-turn skill dumps when set to `"1"`.
 pub const AUTO_SKILLS_CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 
-/// Returns true when `raw` matches the canonical Class B disable toggle (`"1"`).
 pub fn is_class_b_auto_skills_disabled_value(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| v.trim() == "1")
 }
 
-/// Returns true when `AFDESK_B_OFF=1` is active, bypassing Class B pre-turn stack skill injection.
 pub fn is_class_b_auto_skills_disabled() -> bool {
     is_class_b_auto_skills_disabled_value(
         std::env::var(AUTO_SKILLS_CLASS_B_OFF_ENV).ok().as_deref(),
@@ -296,7 +293,6 @@ pub fn resolve_workspace_auto_skills_injection(
     )
 }
 
-/// Resolves stack-matched embedded skills with an explicit `class_b_off` flag so `AFDESK_B_OFF=1` bypasses the entire pre-turn `[Auto-Loaded Stack Skills]` dump (`0` bytes).
 pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
     _data_dir: &Path,
     workspace_dir: &Path,
