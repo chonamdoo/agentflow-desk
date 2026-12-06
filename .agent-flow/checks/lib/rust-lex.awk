@@ -323,9 +323,10 @@ function extract_const_name(s,    tmp) {
   if (index(s, "const ") == 0 && index(s, "static ") == 0) {
     return ""
   }
-  if (match(s, /(^|[^A-Za-z0-9_])(const|static)[[:space:]]+(mut[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*/)) {
+  if (match(s, /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(const|static)[[:space:]]+(mut[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:/)) {
     tmp = substr(s, RSTART, RLENGTH)
-    sub(/^.*(const|static)[[:space:]]+(mut[[:space:]]+)?/, "", tmp)
+    sub(/^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(const|static)[[:space:]]+(mut[[:space:]]+)?/, "", tmp)
+    sub(/[[:space:]]*:$/, "", tmp)
     return tmp
   }
   return ""

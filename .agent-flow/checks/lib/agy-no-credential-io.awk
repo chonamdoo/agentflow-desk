@@ -127,10 +127,30 @@ function line_has_agy_literal(nocmt, was_in_str,    low) {
   if (index(low, ".config") > 0 && index(low, "\"agy\"") > 0 && low ~ /join[[:space:]]*\([[:space:]]*"\.config"[[:space:]]*\)[[:space:]]*\.[[:space:]]*join[[:space:]]*\([[:space:]]*"agy"[[:space:]]*\)/) {
     return 1
   }
+  if (index(low, "config_dir") > 0 && index(low, "\"agy\"") > 0 && low ~ /config_dir[[:space:]]*\([^)]*\).*join[[:space:]]*\([[:space:]]*"agy"[[:space:]]*\)/) {
+    return 1
+  }
   if (index(low, "\"profiles\"") > 0 && low ~ /join[[:space:]]*\([[:space:]]*"profiles"[[:space:]]*\)/) {
     return 1
   }
   return 0
+}
+
+function line_has_config_parent(clean, nocmt,    low) {
+  low = tolower(nocmt)
+  if (index(low, "\".config\"") > 0 || (index(clean, "config_dir") > 0 && clean ~ /config_dir[[:space:]]*\(/)) {
+    return 1
+  }
+  return 0
+}
+
+function line_has_join_agy(nocmt,    low) {
+  low = tolower(nocmt)
+  return (index(low, "\"agy\"") > 0 && low ~ /\.join[[:space:]]*\([[:space:]]*"agy"[[:space:]]*\)/)
+}
+
+function line_has_tempdir_marker(clean, nocmt) {
+  return (clean ~ /(^|[^A-Za-z0-9_])(temp_dir|tempdir|temp_root|TempDir|tempfile)([^A-Za-z0-9_]|$)/ || nocmt ~ /"\/tmp\//)
 }
 
 function line_has_agy_ident_source(code) {
@@ -268,8 +288,12 @@ function line_has_fs_probe(code) {
 
 function reset_fs_fn_acc() {
   fn_has_agy_path = 0
+  fn_has_config_parent = 0
+  fn_has_join_agy = 0
+  fn_has_tempdir = 0
   fn_read_io_line = 0
   fn_write_io_line = 0
+  fn_write_io_in_test = 0
   fn_probe_line = 0
   fn_is_dir_line = 0
   fn_has_shell_fs_cmd = 0
@@ -287,9 +311,6 @@ function reset_kc_fn_acc() {
 }
 
 function is_path_returning_fn_sig(sig) {
-  if (sig ~ /(^|[^A-Za-z0-9_])async[[:space:]]+fn[[:space:]]/) {
-    return 0
-  }
   if (sig !~ /->/) {
     return 0
   }
@@ -319,6 +340,8 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
   use_buf = ""
   pending_const = ""
   fn_sig_buf = ""
+  p1_has_cfg = 0
+  p1_has_jagy = 0
   fn_track_init(ft)
   for (i = 1; i <= nlines; i++) {
     clean = codes[i]
@@ -355,6 +378,8 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
           fn_is_path_ret[ft["name"]] = 1
         }
         fn_sig_buf = ""
+        p1_has_cfg = 0
+        p1_has_jagy = 0
       }
     } else if (!ft["pending"] && !ft["in_fn"]) {
       fn_sig_buf = ""
@@ -384,7 +409,13 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
     if (ft["in_fn"] && !in_tests[i]) {
       fn_name = ft["name"]
       if (fn_name != "" && (fn_name in fn_is_path_ret) && !is_non_path_returning_helper(path, fn_name)) {
-        if (line_has_agy_literal(nocmt, was_in_str) || line_has_agy_ident_source(clean)) {
+        if (line_has_config_parent(clean, nocmt)) {
+          p1_has_cfg = 1
+        }
+        if (line_has_join_agy(nocmt)) {
+          p1_has_jagy = 1
+        }
+        if (line_has_agy_literal(nocmt, was_in_str) || line_has_agy_ident_source(clean) || (p1_has_cfg && p1_has_jagy)) {
           agy_path_fns[fn_name] = 1
         }
       }
@@ -392,6 +423,8 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
     if (ft["closed_this_line"]) {
       fn_track_init(ft)
       fn_sig_buf = ""
+      p1_has_cfg = 0
+      p1_has_jagy = 0
     }
   }
 
@@ -436,7 +469,7 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
       lp_fn_taint = 0
     }
     lr = line_has_fs_read_copy_io(clean, nocmt)
-    lw = (!in_test && line_has_fs_write_remove_io(clean))
+    lw = line_has_fs_write_remove_io(clean)
     lpr = (!in_test && line_has_fs_probe(clean))
     lisd = (!in_test && index(clean, ".is_dir") > 0 && clean ~ fs_is_dir_re)
     lshell_spawn = has_cmd_spawn(clean)
@@ -448,7 +481,7 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
         fn_emitted_read_io = 1
       }
     }
-    if (lp && lw) {
+    if (lp && lw && !in_test) {
       emit_violation(path, i, "file write/remove on agy credential or home path is forbidden (T1)")
       if (ft["in_fn"]) {
         fn_emitted_write_io = 1
@@ -468,7 +501,16 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
     }
 
     if (ft["in_fn"]) {
-      if (lp_fn_taint && !fn_has_agy_path) {
+      if (line_has_config_parent(clean, nocmt)) {
+        fn_has_config_parent = 1
+      }
+      if (line_has_join_agy(nocmt)) {
+        fn_has_join_agy = 1
+      }
+      if (line_has_tempdir_marker(clean, nocmt)) {
+        fn_has_tempdir = 1
+      }
+      if ((lp_fn_taint || (fn_has_config_parent && fn_has_join_agy)) && !fn_has_agy_path) {
         fn_has_agy_path = 1
       }
       if (lr && !fn_read_io_line) {
@@ -476,6 +518,7 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
       }
       if (lw && !fn_write_io_line) {
         fn_write_io_line = i
+        fn_write_io_in_test = in_test
       }
       if (lpr && !fn_probe_line) {
         fn_probe_line = i
@@ -497,7 +540,7 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
         emit_violation(path, fn_has_shell_spawn_line, "child process filesystem command in function touching agy credential or home path is forbidden (T1)")
         fn_emitted_read_io = 1
       }
-      if (!fn_emitted_write_io && fn_has_agy_path && fn_write_io_line > 0) {
+      if (!fn_emitted_write_io && fn_has_agy_path && fn_write_io_line > 0 && !fn_write_io_in_test) {
         emit_violation(path, fn_write_io_line, "file write/remove in function touching agy credential or home path is forbidden (T1)")
         fn_emitted_write_io = 1
       }
@@ -510,6 +553,9 @@ function check_rs_fs(path, nlines,    i, clean, nocmt, in_test, was_in_str, in_u
         fn_emitted_is_dir = 1
       }
       if (ft["closed_this_line"]) {
+        if (!fn_emitted_write_io && fn_has_agy_path && fn_write_io_line > 0 && fn_write_io_in_test && !fn_has_tempdir) {
+          emit_violation(path, fn_write_io_line, "file write/remove on agy path in test without tempdir isolation is forbidden (T1)")
+        }
         fn_track_init(ft)
         reset_fs_fn_acc()
       }

@@ -64,7 +64,7 @@ function is_non_wrapper_static_cmd(nocmt,    low, bin) {
   if (bin == "agy") {
     return 0
   }
-  if (bin ~ /^(sh|bash|zsh|dash|fish|env|sudo|nohup|timeout|xargs|nice|ionice|sandbox-exec|cmd|powershell|pwsh)$/) {
+  if (bin ~ /^(sh|bash|zsh|dash|fish|env|sudo|nohup|timeout|xargs|nice|ionice|sandbox-exec|cmd|powershell|pwsh|tmux|screen|script|osascript|ssh|launchctl|open)$/) {
     return 0
   }
   return 1
@@ -152,7 +152,11 @@ function check_launch_site(path, nlines,    i, clean, nocmt, low_nocmt, low_code
     was_in_str = was_in_strs[i]
 
     if (path != "server-rs/crates/af-desk-server/src/providers/agy.rs") {
-      if (index(clean, "AcpSession") > 0 && clean ~ /TurnTransport::AcpSession[[:space:]]*\{/ && clean !~ /=>/) {
+      if (index(clean, "AcpSession") > 0 \
+          && clean ~ /TurnTransport::AcpSession[[:space:]]*\{/ \
+          && clean !~ /=>/ \
+          && clean !~ /(^|[^A-Za-z0-9_])let[[:space:]]+TurnTransport::AcpSession/ \
+          && clean !~ /TurnTransport::AcpSession[[:space:]]*\{[[:space:]]*\.\.[[:space:]]*\}/) {
         emit_violation(path, i, "constructing TurnTransport::AcpSession outside providers/agy.rs is forbidden (T2)")
       }
     }
@@ -216,7 +220,11 @@ function check_launch_site(path, nlines,    i, clean, nocmt, low_nocmt, low_code
           fn_cmd_is_shell_or_var = 1
         }
       }
-      if (!fn_emitted_launch && fn_cmd_is_shell_or_var && (fn_has_agy_bin_lit || fn_has_agy_shell_cmd)) {
+      if (!fn_emitted_launch && fn_any_cmd_line > 0 && fn_has_agy_shell_cmd) {
+        emit_violation(path, fn_any_cmd_line, "launching agy binary via command string outside allowlisted modules is forbidden (T2)")
+        fn_emitted_launch = 1
+      }
+      if (!fn_emitted_launch && fn_cmd_is_shell_or_var && fn_has_agy_bin_lit) {
         emit_violation(path, fn_cmd_line, "launching agy binary outside allowlisted modules is forbidden (T2)")
         fn_emitted_launch = 1
       }
@@ -232,9 +240,13 @@ function check_launch_site(path, nlines,    i, clean, nocmt, low_nocmt, low_code
   }
 }
 
-function check_subcommand_and_endpoints(path, nlines,    i, clean, nocmt, low_nocmt, was_in_str, in_agy_args_const, pending_cmd_first_arg, first_arg, tmp, allowed_install_line) {
-  in_agy_args_const = 0
+function check_subcommand_and_endpoints(path, nlines,    i, clean, nocmt, low_nocmt, was_in_str, in_str_arr_const, pending_cmd_first_arg, first_arg, tmp, allowed_install_line, fn_has_disallowed_sub, fn_cmd_arg_line, fn_emitted_sub) {
+  in_str_arr_const = 0
   pending_cmd_first_arg = 0
+  fn_has_disallowed_sub = 0
+  fn_cmd_arg_line = 0
+  fn_emitted_sub = 0
+  fn_track_init(ft)
   for (i = 1; i <= nlines; i++) {
     if (in_tests[i]) {
       continue
@@ -264,9 +276,11 @@ function check_subcommand_and_endpoints(path, nlines,    i, clean, nocmt, low_no
       continue
     }
 
-    if (index(clean, "AGY_ACP_ARGS") > 0 && clean ~ /(const|static)[[:space:]]+AGY_ACP_ARGS/) {
-      in_agy_args_const = 1
-      if (match(nocmt, /\[[[:space:]]*"[^"]*"/)) {
+    fn_track_step(ft, clean)
+
+    if (!ft["in_fn"] && extract_const_name(clean) != "" && clean ~ /\[.*&str/) {
+      in_str_arr_const = 1
+      if (index(clean, "AGY_ACP_ARGS") > 0 && match(nocmt, /\[[[:space:]]*"[^"]*"/)) {
         first_arg = substr(nocmt, RSTART, RLENGTH)
         sub(/^[^"]*"/, "", first_arg)
         sub(/"$/, "", first_arg)
@@ -275,12 +289,12 @@ function check_subcommand_and_endpoints(path, nlines,    i, clean, nocmt, low_no
         }
       }
     }
-    if (in_agy_args_const) {
+    if (in_str_arr_const) {
       if (low_nocmt ~ disallowed_agy_subcmd_re) {
-        emit_violation(path, i, "disallowed agy subcommand or non-ACP mode flag in AGY_ACP_ARGS (T2)")
+        emit_violation(path, i, "disallowed agy subcommand or non-ACP mode flag in const argv array (T2)")
       }
       if (index(clean, ";") > 0) {
-        in_agy_args_const = 0
+        in_str_arr_const = 0
       }
     }
 
@@ -304,6 +318,26 @@ function check_subcommand_and_endpoints(path, nlines,    i, clean, nocmt, low_no
 
     if ((index(clean, ".arg(") > 0 || index(clean, ".args(") > 0 || index(clean, "args.push(") > 0) && low_nocmt ~ disallowed_agy_subcmd_re) {
       emit_violation(path, i, "disallowed agy subcommand or -p/print/mode flag in argv construction (T2)")
+      fn_emitted_sub = 1
+    }
+
+    if (ft["in_fn"]) {
+      if (low_nocmt ~ disallowed_agy_subcmd_re && nocmt !~ /login_args:|login_command:/) {
+        fn_has_disallowed_sub = 1
+      }
+      if ((index(clean, ".arg(") > 0 || index(clean, ".args(") > 0 || index(clean, "args.push(") > 0) && !fn_cmd_arg_line) {
+        fn_cmd_arg_line = i
+      }
+      if (!fn_emitted_sub && fn_has_disallowed_sub && fn_cmd_arg_line > 0) {
+        emit_violation(path, fn_cmd_arg_line, "disallowed agy subcommand variable passed to argv construction (T2)")
+        fn_emitted_sub = 1
+      }
+      if (ft["closed_this_line"]) {
+        fn_track_init(ft)
+        fn_has_disallowed_sub = 0
+        fn_cmd_arg_line = 0
+        fn_emitted_sub = 0
+      }
     }
   }
 }
@@ -366,9 +400,9 @@ BEGIN {
   agy_cmd_direct_re = "(::new|(posix_spawn|execvp|execve|execv))[[:space:]]*\\([[:space:]]*\"([^\"]*[/\\\\])?agy(\\.exe)?\""
   agy_cmd_ident_re = "(command|commandbuilder)::new[[:space:]]*\\([[:space:]]*&?[[:space:]]*[a-z0-9_.:]*agy[a-z0-9_]*"
   agy_bin_lit_re = "\"([^\"]*[/\\\\])?agy(\\.exe)?\""
-  agy_shell_str_re = "\"([^\"]*[[:space:];&|/\\\\])?agy(\\.exe)?([[:space:]]+[^\"]*)?\""
-  cmd_arg_agy_re = "\\.(arg|args)[[:space:]]*\\([^)]*\"([^\"]*[/\\\\])?agy(\\.exe)?\""
-  disallowed_agy_subcmd_re = "\"(-p|--print|chat|exec|run|agent|serve|-c|--continue|--conversation|--prompt|--bare|--safe-mode|--mode)\""
+  agy_shell_str_re = "\"([^\"]*[[:space:];&|/\\\\])?agy(\\.exe)?[[:space:]]+[^\"]*\""
+  cmd_arg_agy_re = "\\.(arg|args)[[:space:]]*\\([^)]*\"([^\"]*[[:space:];&|/\\\\])?agy(\\.exe)?([[:space:]]+[^\"]*)?\""
+  disallowed_agy_subcmd_re = "\"(-p|--print|chat|exec|run|agent|serve|login|auth|-c|--continue|--conversation|--prompt|--bare|--safe-mode|--mode)\""
 
   if (mode == "") {
     mode = "launch-site"

@@ -163,6 +163,31 @@ mod tests {
             "server-rs/crates/af-desk-server/src/sample.rs",
             r#"pub fn f(h: &std::path::Path) -> bool { h.join(".gemini/antigravity-cli").exists() }"#,
         ),
+        (
+            "static-field-and-const-fn-before-const",
+            "server-rs/crates/af-desk-server/src/sample.rs",
+            "pub struct Hint { pub command: &'static str }\npub const fn n() -> usize { 1 }\nconst AGY_DIR: &str = \".gemini/antigravity-cli\";\npub fn f(h: &std::path::Path) { let _ = std::fs::read_to_string(h.join(AGY_DIR)); }\n",
+        ),
+        (
+            "multiline-config-agy-chain",
+            "server-rs/crates/af-desk-server/src/sample.rs",
+            "pub fn f(home_dir: &std::path::Path) {\n    let p = home_dir\n        .join(\".config\")\n        .join(\"agy\")\n        .join(\"credentials.json\");\n    let _ = std::fs::read_to_string(p);\n}\n",
+        ),
+        (
+            "dirs-config-dir-join-agy",
+            "server-rs/crates/af-desk-server/src/sample.rs",
+            "pub fn f() {\n    let p = dirs::config_dir().unwrap().join(\"agy\").join(\"token\");\n    let _ = std::fs::read_to_string(p);\n}\n",
+        ),
+        (
+            "async-helper-fn-taint",
+            "server-rs/crates/af-desk-server/src/sample.rs",
+            "async fn agy_dir(h: &std::path::Path) -> std::path::PathBuf { h.join(\".gemini\") }\npub async fn f(h: &std::path::Path) { let _ = std::fs::read_to_string(agy_dir(h).await.join(\"oauth_creds.json\")); }\n",
+        ),
+        (
+            "cfg-test-remove-without-tempdir",
+            "server-rs/crates/af-desk-server/src/sample.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn wipes_real_home() { let _ = std::fs::remove_dir_all(dirs::home_dir().unwrap().join(\".gemini\")); }\n}\n",
+        ),
     ];
 
     for (label, rel, body) in cases {
@@ -282,6 +307,26 @@ pub fn f() { let bin = "agy"; let _ = Proc::new(bin).arg("acp").output(); }"#,
             "server-rs/crates/af-desk-server/src/providers/examples/rogue.rs",
             r#"pub fn f() { let _ = std::process::Command::new("agy").arg("acp").output(); }"#,
         ),
+        (
+            "launch-after-static-field-const",
+            "server-rs/crates/af-desk-server/src/rogue.rs",
+            "pub struct Hint { pub command: &'static str }\nconst BIN: &str = \"agy\";\npub fn f() { let _ = std::process::Command::new(BIN).arg(\"acp\").output(); }\n",
+        ),
+        (
+            "launch-via-tmux-command-string",
+            "server-rs/crates/af-desk-server/src/rogue.rs",
+            r#"pub fn f() { let _ = std::process::Command::new("tmux").args(["new-window", "agy acp"]).spawn(); }"#,
+        ),
+        (
+            "launch-via-script-command-string",
+            "server-rs/crates/af-desk-server/src/rogue.rs",
+            r#"pub fn f() { let _ = std::process::Command::new("script").args(["-q", "/dev/null", "agy -p hi"]).output(); }"#,
+        ),
+        (
+            "launch-via-unknown-binary-with-agy-cmd-string",
+            "server-rs/crates/af-desk-server/src/rogue.rs",
+            "pub fn f() {\n    let cmd = \"agy acp --stdio\";\n    let _ = std::process::Command::new(\"custom_runner\").arg(cmd).spawn();\n}\n",
+        ),
     ];
 
     for (label, rel, body) in launch_cases {
@@ -326,6 +371,16 @@ pub fn f() { let bin = "agy"; let _ = Proc::new(bin).arg("acp").output(); }"#,
             "endpoint-antigravity-api",
             "server-rs/crates/af-desk-server/src/providers/agy.rs",
             r#"pub fn url() -> &'static str { "https://antigravity.google/api/v1/chat" }"#,
+        ),
+        (
+            "subcmd-login-var",
+            "server-rs/crates/af-desk-server/src/providers/agy.rs",
+            "pub fn f(b: &std::path::Path) {\n    let sub = \"login\";\n    let _ = std::process::Command::new(b).arg(sub).output();\n}\n",
+        ),
+        (
+            "subcmd-other-const-array",
+            "server-rs/crates/af-desk-server/src/providers/agy.rs",
+            r#"const OTHER_ARGS: [&str; 2] = ["auth", "--stdio"];"#,
         ),
     ];
 
@@ -400,4 +455,23 @@ pub fn f() { let bin = "agy"; let _ = Proc::new(bin).arg("acp").output(); }"#,
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    let clean_dir = temp_tree("launch-clean-patterns");
+    write_file(
+        &clean_dir,
+        "server-rs/crates/af-desk-server/src/helper.rs",
+        "pub fn run_ps() {\n    let _id = \"agy\";\n    let _ = std::process::Command::new(\"ps\").arg(\"-o\").output();\n}\npub fn inspect(t: TurnTransport) -> bool {\n    if let TurnTransport::AcpSession { .. } = t {\n        return true;\n    }\n    false\n}\n",
+    );
+    let clean_v = run_adapter(
+        &repo_root,
+        &clean_dir,
+        "agy-argv-allowlist",
+        ".agent-flow/checks/agy-argv-allowlist.sh",
+        "launch-site",
+    );
+    assert!(
+        clean_v.is_empty(),
+        "clean helper with bare 'agy' + ps + if-let AcpSession pattern must pass (got {clean_v:?})"
+    );
+    let _ = fs::remove_dir_all(&clean_dir);
 }
