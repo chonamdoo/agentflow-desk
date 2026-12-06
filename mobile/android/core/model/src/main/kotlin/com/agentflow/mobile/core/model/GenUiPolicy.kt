@@ -63,12 +63,19 @@ data class GenUiFormField(
     val required: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class GenUiSelectOption(
     val id: String,
     val title: String,
-    val subtitle: String,
-)
+    val subtitle: String = "",
+    val impact: List<DecisionEvidenceClaim> = emptyList(),
+    val pros: List<DecisionEvidenceClaim> = emptyList(),
+    val cons: List<DecisionEvidenceClaim> = emptyList(),
+) {
+    val claims: DecisionOptionClaims
+        get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
+}
 
 @Serializable
 data class GenUiProgressItem(
@@ -85,6 +92,7 @@ data class GenUiToggleItem(
     val enabled: Boolean,
 )
 
+@Immutable
 @Serializable
 data class GenUiPayload(
     val fields: List<GenUiFormField> = emptyList(),
@@ -98,7 +106,28 @@ data class GenUiPayload(
     val previewLive: Boolean = false,
     val toggles: List<GenUiToggleItem> = emptyList(),
     val fallbackText: String = "",
-)
+    val impact: List<DecisionEvidenceClaim> = emptyList(),
+    val pros: List<DecisionEvidenceClaim> = emptyList(),
+    val cons: List<DecisionEvidenceClaim> = emptyList(),
+    val recommendation: DecisionRecommendation? = null,
+    val unverified: List<DecisionUnverifiedItem> = emptyList(),
+    val unverifiedOverflow: Int = 0,
+    val triangulation: DecisionTriangulation? = null,
+) {
+    val blockClaims: DecisionOptionClaims
+        get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
+
+    val decisionEvidence: DecisionCardEvidence
+        get() = DecisionCardEvidence(
+            recommendation = recommendation,
+            unverified = unverified,
+            unverifiedOverflow = unverifiedOverflow,
+            triangulation = triangulation,
+        )
+
+    val hasDecisionEvidence: Boolean
+        get() = options.any { !it.claims.isEmpty } || !blockClaims.isEmpty || !decisionEvidence.isEmpty
+}
 
 @Serializable
 data class GenUiRequest(
@@ -202,7 +231,7 @@ object GenUiPolicyGate {
             botDisplayName = request.botDisplayName,
             kind = allowed,
             title = request.title,
-            payload = request.payload,
+            payload = DecisionEvidenceSanitizer.normalizeStoredPayload(request.payload),
             blockId = request.blockId,
             status = request.status,
             submitLabel = request.submitLabel,

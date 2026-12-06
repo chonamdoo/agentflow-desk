@@ -69,6 +69,9 @@ import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RoomMemberDetail
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomMessagesPage
+import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
+import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
+import com.agentflow.mobile.core.model.DecisionOptionClaims
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardOption
@@ -671,7 +674,22 @@ object DeskMappers {
         val optionsJsonRaw = obj.jsonString("optionsJson")
             ?: obj.jsonString("options_json")
             ?: (obj["options"] as? JsonArray)?.toString()
-        val parsedOptions = parseRoomOwnerCardOptions(optionsJsonRaw, obj["options"] as? JsonArray)
+        val rawOptions = parseRoomOwnerCardOptions(optionsJsonRaw, obj["options"] as? JsonArray)
+        val evidenceElem = obj["evidenceJson"] ?: obj["evidence_json"]
+        val evidenceJsonRaw = when (evidenceElem) {
+            is JsonPrimitive -> if (evidenceElem.isString) evidenceElem.contentOrNull else null
+            is JsonObject -> evidenceElem.toString()
+            else -> null
+        }
+        val (rawCardEvidence, hasEvidenceEnvelope) = DecisionEvidenceJsonParser.parseEvidenceJsonElement(evidenceElem)
+        val normalized = DecisionEvidenceSanitizer.normalizeStoredDecision(
+            optionEntries = rawOptions.map { it.optionId to it.claims },
+            blockClaims = DecisionOptionClaims(),
+            rawEvidence = rawCardEvidence,
+        )
+        val parsedOptions = rawOptions.zip(normalized.optionClaims) { option, (_, claims) ->
+            option.copy(claims = claims)
+        }
         val expiresAtRaw = obj.jsonLong("expiresAt") ?: obj.jsonLong("expires_at")
         val createdAtRaw = obj.jsonLong("createdAt") ?: obj.jsonLong("created_at") ?: 0L
         return RoomOwnerCard(
@@ -690,6 +708,9 @@ object DeskMappers {
             committedRef = (obj.jsonString("committedRef") ?: obj.jsonString("committed_ref"))?.takeIf { it.isNotBlank() },
             createdAtEpochMs = if (createdAtRaw > 0L) normalizeEpochMs(createdAtRaw) else 0L,
             seqOrder = (obj.jsonInt("seqOrder") ?: obj.jsonInt("seq_order") ?: 0),
+            evidenceJson = evidenceJsonRaw,
+            evidence = normalized.evidence,
+            hasEvidenceEnvelope = hasEvidenceEnvelope,
         )
     }
 
@@ -737,6 +758,7 @@ object DeskMappers {
                 description = item.jsonString("description")?.takeIf { it.isNotBlank() },
                 botId = (item.jsonString("botId") ?: item.jsonString("bot_id"))?.takeIf { it.isNotBlank() },
                 params = paramsMap,
+                claims = DecisionEvidenceJsonParser.parseOptionClaims(item),
             )
         }
     }

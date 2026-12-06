@@ -5,10 +5,13 @@ import com.agentflow.mobile.core.model.A2UiComponentNode
 import com.agentflow.mobile.core.model.A2UiSurface
 import com.agentflow.mobile.core.model.A2UiSurfaceValidator
 import com.agentflow.mobile.core.model.A2UiValidationResult
+import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
+import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiPayload
 import com.agentflow.mobile.core.model.GenUiPolicyGate
 import com.agentflow.mobile.core.model.GenUiRequest
+import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.GenUiStatus
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -64,13 +67,18 @@ object GenUiActivityMapper {
                 }
                 is A2UiValidationResult.Valid -> {
                     if (rawComponentType.isNullOrBlank()) {
+                        val enrichedPayload = attachDecisionEvidence(
+                            basePayload = validated.payload,
+                            content = content,
+                            payloadObj = content["payload"] as? JsonObject,
+                        )
                         return GenUiRequest(
                             id = activity.messageId,
                             botDisplayName = botDisplayName,
                             componentType = validated.kind.wireType,
                             title = content["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                                 ?: validated.title,
-                            payload = validated.payload,
+                            payload = enrichedPayload,
                             blockId = blockId,
                             status = status,
                             submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -83,9 +91,13 @@ object GenUiActivityMapper {
 
         val componentType = rawComponentType ?: return null
         val title = content["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val payload = (content["payload"] as? JsonObject)?.let {
-            runCatching { json.decodeFromJsonElement(GenUiPayload.serializer(), it) }.getOrNull()
-        } ?: GenUiPayload()
+        val payloadObj = content["payload"] as? JsonObject
+        val basePayload = decodeBasePayload(payloadObj)
+        val payload = attachDecisionEvidence(
+            basePayload = basePayload,
+            content = content,
+            payloadObj = payloadObj,
+        )
         return GenUiRequest(
             id = activity.messageId,
             botDisplayName = botDisplayName,
@@ -95,6 +107,60 @@ object GenUiActivityMapper {
             blockId = blockId,
             status = status,
             submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun decodeBasePayload(payloadObj: JsonObject?): GenUiPayload {
+        if (payloadObj == null) return GenUiPayload()
+        val excluded = setOf("options", "items", "impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation")
+        return runCatching { json.decodeFromJsonElement(GenUiPayload.serializer(), JsonObject(payloadObj.filterKeys { it !in excluded })) }
+            .getOrDefault(GenUiPayload())
+    }
+
+    private fun resolveDecisionContainer(content: JsonObject, payloadObj: JsonObject?): JsonObject? = when {
+        content["options"] is JsonArray -> content
+        payloadObj != null && (payloadObj["options"] is JsonArray || payloadObj["items"] is JsonArray) -> payloadObj
+        DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) -> content
+        DecisionEvidenceJsonParser.hasAnyEvidenceKey(payloadObj) -> payloadObj
+        else -> payloadObj ?: content
+    }
+
+    private fun parseSelectOptionsLossy(container: JsonObject?): List<GenUiSelectOption> {
+        val array = (container?.get("options") as? JsonArray) ?: (container?.get("items") as? JsonArray) ?: return emptyList()
+        return array.mapIndexedNotNull { idx, elem ->
+            val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val id = ((obj["id"] ?: obj["optionId"]) as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) ?: "opt-${idx + 1}"
+            val title = ((obj["title"] ?: obj["label"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val subtitle = ((obj["subtitle"] ?: obj["detail"] ?: obj["description"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
+            GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons)
+        }
+    }
+
+    private fun attachDecisionEvidence(basePayload: GenUiPayload, content: JsonObject, payloadObj: JsonObject?): GenUiPayload {
+        val container = resolveDecisionContainer(content, payloadObj)
+        val parsedOptions = parseSelectOptionsLossy(container)
+        val mergedOptions = when {
+            basePayload.options.isNotEmpty() && parsedOptions.isNotEmpty() -> {
+                val byId = parsedOptions.associateBy { it.id }
+                basePayload.options.map { o -> byId[o.id]?.let { o.copy(impact = it.impact, pros = it.pros, cons = it.cons) } ?: o }
+            }
+            parsedOptions.isNotEmpty() -> parsedOptions
+            else -> basePayload.options
+        }
+        val blockClaims = DecisionEvidenceJsonParser.parseOptionClaims(container)
+        val cardEvidence = DecisionEvidenceJsonParser.parseCardEvidence(container)
+        return DecisionEvidenceSanitizer.normalizeStoredPayload(
+            basePayload.copy(
+                options = mergedOptions,
+                impact = blockClaims.impact,
+                pros = blockClaims.pros,
+                cons = blockClaims.cons,
+                recommendation = cardEvidence.recommendation,
+                unverified = cardEvidence.unverified,
+                unverifiedOverflow = cardEvidence.unverifiedOverflow,
+                triangulation = cardEvidence.triangulation,
+            ),
         )
     }
 

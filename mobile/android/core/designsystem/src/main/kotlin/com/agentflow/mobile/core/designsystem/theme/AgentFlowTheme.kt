@@ -43,6 +43,10 @@ object AgentFlowRadius {
     val pill = 999.dp
 }
 
+object AgentFlowBorder {
+    val hairline = 1.dp
+}
+
 object AgentFlowDuration {
     const val dur1Ms = 120
     const val dur2Ms = 180

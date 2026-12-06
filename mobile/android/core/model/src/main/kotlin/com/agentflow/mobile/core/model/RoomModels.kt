@@ -191,6 +191,7 @@ data class RoomOwnerCardOption(
     val description: String? = null,
     val botId: String? = null,
     val params: Map<String, String> = emptyMap(),
+    val claims: DecisionOptionClaims = DecisionOptionClaims(),
 )
 
 @Immutable
@@ -211,7 +212,17 @@ data class RoomOwnerCard(
     val committedRef: String? = null,
     val createdAtEpochMs: Long = 0L,
     val seqOrder: Int = 0,
+    val evidenceJson: String? = null,
+    val evidence: DecisionCardEvidence = DecisionCardEvidence(),
+    val hasEvidenceEnvelope: Boolean = false,
 ) {
+    val evidenceState: RoomCardEvidenceState
+        get() = when {
+            options.any { !it.claims.isEmpty } || !evidence.isEmpty -> RoomCardEvidenceState.PRESENT
+            hasEvidenceEnvelope || !evidenceJson.isNullOrBlank() -> RoomCardEvidenceState.MISSING_EVIDENCE
+            else -> RoomCardEvidenceState.LEGACY
+        }
+
     fun effectiveStatus(nowMs: Long): RoomOwnerCardStatus {
         if (status != RoomOwnerCardStatus.PENDING) return status
         val expires = expiresAtEpochMs ?: return RoomOwnerCardStatus.PENDING

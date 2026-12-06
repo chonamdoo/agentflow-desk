@@ -35,6 +35,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotIdentity
@@ -58,6 +59,7 @@ fun GenUiFrame(
     onToggleChanged: (blockId: String, toggleId: String, enabled: Boolean) -> Unit = { _, _, _ -> },
     onOpenFormSheet: ((blockId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     when (result) {
         is GenUiGateResult.DegradedToProse -> {
@@ -73,7 +75,7 @@ fun GenUiFrame(
                 if (result.title.isNotBlank() && result.kind != GenUiAllowedKind.FORM) {
                     Text(result.title, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg)
                 }
-                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet)
+                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl)
             }
         }
     }
@@ -160,12 +162,18 @@ private fun AllowedBody(
     onOptionSelected: (String, String) -> Unit,
     onToggleChanged: (String, String, Boolean) -> Unit,
     onOpenFormSheet: ((String) -> Unit)?,
+    onOpenUrl: ((String) -> Unit)?,
 ) {
     val tokens = AgentFlowTokens.colors
     when (result.kind) {
         GenUiAllowedKind.FORM -> {
             val fields = result.payload.fields
             val values = formValues ?: rememberGenUiFormValues(result.id, fields)
+            if (result.payload.hasDecisionEvidence) {
+                DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
+                DecisionTriangulationSection(result.payload.triangulation, modifier = Modifier.fillMaxWidth())
+                DecisionOptionClaimsBlock(result.payload.blockClaims, Modifier.fillMaxWidth(), onOpenUrl)
+            }
             if (onOpenFormSheet != null && GenUiLayout.formPlacement(fields.size) == com.agentflow.mobile.core.model.GenUiFormPlacement.BOTTOM_SHEET) {
                 Column(
                     modifier = Modifier
@@ -186,9 +194,38 @@ private fun AllowedBody(
             } else {
                 GenUiFormFields(fields, values)
             }
+            if (result.payload.unverified.isNotEmpty() || result.payload.unverifiedOverflow > 0) {
+                DecisionUnverifiedSection(result.payload.unverified, result.payload.unverifiedOverflow, modifier = Modifier.fillMaxWidth())
+            }
         }
 
         GenUiAllowedKind.SELECT_LIST -> {
+            val payload = result.payload
+            if (payload.hasDecisionEvidence) {
+                val optionLabels = remember(payload.options) { payload.options.associate { it.id to it.title } }
+                val rec = payload.recommendation
+                val splitOptionIds = remember(payload.triangulation) { payload.triangulation?.splitOptionIds.orEmpty() }
+                DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
+                if (rec != null) DecisionRecommendationBanner(rec, optionLabels[rec.optionId], Modifier.fillMaxWidth(), onOpenUrl)
+                DecisionTriangulationSection(payload.triangulation, optionLabels, Modifier.fillMaxWidth())
+                payload.options.forEach { option ->
+                    val isRec = rec?.optionId == option.id
+                    val isSplit = option.id in splitOptionIds
+                    DecisionOptionCard(
+                        titleContent = { Text(option.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
+                        claims = option.claims,
+                        modifier = Modifier.fillMaxWidth(),
+                        emphasized = isRec || isSplit,
+                        onClick = { onOptionSelected(result.id, option.id) },
+                        supportingContent = option.subtitle.takeIf(String::isNotBlank)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
+                        trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
+                        onOpenUrl = onOpenUrl,
+                    )
+                }
+                DecisionOptionClaimsBlock(payload.blockClaims, Modifier.fillMaxWidth(), onOpenUrl)
+                DecisionUnverifiedSection(payload.unverified, payload.unverifiedOverflow, optionLabels, Modifier.fillMaxWidth())
+                return
+            }
             result.payload.options.forEach { option ->
                 Column(
                     modifier = Modifier

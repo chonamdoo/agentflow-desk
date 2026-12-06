@@ -1,6 +1,14 @@
 package com.agentflow.mobile.core.model
 
+import java.io.File
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -137,5 +145,79 @@ class GenUiPolicyGateTest {
 
         val action = A2UiActionPayload(eventName = "genui.submit")
         assertEquals("genui.submit", action.resolvedName())
+    }
+
+    @Test
+    fun decisionEvidenceSanitizerMatchesSharedUrlAndPathVectors() {
+        val vectorFile = File("../../../../design/SPEC/fixtures/decision-evidence-vectors.json")
+        assertTrue("Expected shared vectors at ${vectorFile.absolutePath}", vectorFile.exists())
+        val root = Json.parseToJsonElement(vectorFile.readText()).jsonObject
+        val urlCases = root["urlCases"]!!.jsonArray
+        assertTrue(urlCases.size >= 30)
+        for (entry in urlCases) {
+            val obj = entry.jsonObject
+            val url = obj["url"]!!.jsonPrimitive.content
+            val expected = obj["valid"]!!.jsonPrimitive.boolean
+            assertEquals("url vector mismatch: $url", expected, DecisionEvidenceSanitizer.safeExternalUrl(url) != null)
+        }
+        val pathCases = root["pathCases"]!!.jsonArray
+        assertTrue(pathCases.size >= 15)
+        for (entry in pathCases) {
+            val obj = entry.jsonObject
+            val path = obj["path"]!!.jsonPrimitive.content
+            val expected = obj["valid"]!!.jsonPrimitive.boolean
+            assertEquals("path vector mismatch: $path", expected, DecisionEvidenceSanitizer.validateFileLinePath(path) != null)
+        }
+    }
+
+    @Test
+    fun decisionCardGateNormalizesClaimsPreservesUnknownKindAndEnforcesWordingInvariants() {
+        val req = GenUiRequest(
+            id = "dc-1",
+            botDisplayName = "설계 봇",
+            componentType = "choice_list",
+            title = "아키텍처 선택",
+            payload = GenUiPayload(
+                options = listOf(
+                    GenUiSelectOption(
+                        id = "opt-1",
+                        title = "안 A",
+                        subtitle = "단일 경로",
+                        impact = listOf(DecisionEvidenceClaim("근거 없는 영향")),
+                        pros = listOf(
+                            DecisionEvidenceClaim("실측 통과", listOf(DecisionEvidenceItem(kind = "measured_value", metric = "p95", value = "12ms"))),
+                            DecisionEvidenceClaim("미래 근거", listOf(DecisionEvidenceItem(kind = "future_kind", note = "참고"))),
+                        ),
+                        cons = listOf(DecisionEvidenceClaim("위험 링크", listOf(DecisionEvidenceItem(kind = "link", url = "javascript:alert(1)")))),
+                    ),
+                ),
+                recommendation = DecisionRecommendation("missing-opt", "없는 옵션 추천", listOf(DecisionEvidenceItem(kind = "file_line", path = "a.kt", line = 1))),
+                unverified = (1..25).map { DecisionUnverifiedItem("에이전트 미확인 $it") },
+                triangulation = DecisionTriangulation(mode = "auto", independence = "same_provider", outcome = "unknown_v2"),
+            ),
+        )
+        val allowed = GenUiPolicyGate.evaluate(req) as GenUiGateResult.Allowed
+        val opt = allowed.payload.options.single()
+        assertTrue(opt.impact.isEmpty())
+        assertEquals(2, opt.pros.size)
+        assertTrue(opt.cons.isEmpty())
+        assertNull(allowed.payload.recommendation)
+        assertNull(allowed.payload.triangulation)
+        assertEquals(DecisionEvidenceSanitizer.MAX_UNVERIFIED_ITEMS, allowed.payload.unverified.size)
+        assertEquals(4, allowed.payload.unverifiedOverflow)
+
+        assertEquals("합의", TriangulationOutcome.fromWire("agree")?.labelKo)
+        assertEquals("갈림", TriangulationOutcome.fromWire("split")?.labelKo)
+        assertEquals("교차 확인 실패", TriangulationOutcome.fromWire("abstain")?.labelKo)
+        assertFalse(TriangulationOutcome.ABSTAIN.isAgreement)
+        assertNull(TriangulationOutcome.fromWire("consensus_v2"))
+        assertEquals("같은 프로바이더 확인", TriangulationIndependence.fromWire("same_provider")?.labelKo)
+        assertNull(TriangulationIndependence.fromWire("unknown_ind"))
+
+        for (label in DecisionCardCopy.allStaticLabels()) {
+            for (forbidden in DecisionCardCopy.FORBIDDEN_WORDS) {
+                assertFalse("Forbidden word '$forbidden' in '$label'", label.contains(forbidden))
+            }
+        }
     }
 }
