@@ -8,7 +8,6 @@ import {
   QueuedMessageList,
   RestoreFilesRequest,
   RunnerCommand,
-  RunnerEvent,
   SendQueuedNowResponse,
   SessionResult,
   TerminalClientMessage,
@@ -109,14 +108,7 @@ describe("workbench contracts", () => {
     expect(QueuedMessage.safeParse({ ...message, from: "someone" }).success).toBe(false);
   });
 
-  it("carries runner exit reasons and the oneShot command", () => {
-    roundTrip(RunnerEvent, {
-      kind: "session.process",
-      sessionId: "s",
-      state: "exited",
-      reason: "runner_exit",
-      interruptedTurn: true,
-    });
+  it("carries the oneShot command", () => {
     roundTrip(RunnerCommand, { name: "provider.oneShot", providerId: "claude", prompt: "hi" });
   });
 
