@@ -593,6 +593,7 @@ struct MacOsCachedState {
     last_wake_token: Option<WakeToken>,
     last_transition_awake_ms: Option<u64>,
     last_probe_awake_ms: Option<u64>,
+    last_probe_wall_ms: Option<u64>,
 }
 
 impl Default for MacOsCachedState {
@@ -604,6 +605,7 @@ impl Default for MacOsCachedState {
             last_wake_token: None,
             last_transition_awake_ms: None,
             last_probe_awake_ms: None,
+            last_probe_wall_ms: None,
         }
     }
 }
@@ -661,7 +663,7 @@ impl MacOsPowerStateProvider {
         }
     }
 
-    fn is_probe_fresh(&self, now_awake_ms: u64) -> bool {
+    fn is_probe_fresh(&self, now_awake_ms: u64, now_wall_ms: u64) -> bool {
         if self.probe_ttl_ms == 0 {
             return false;
         }
@@ -669,9 +671,13 @@ impl MacOsPowerStateProvider {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
+        let awake_fresh = guard
             .last_probe_awake_ms
-            .is_some_and(|t| now_awake_ms.saturating_sub(t) < self.probe_ttl_ms)
+            .is_some_and(|t| now_awake_ms.saturating_sub(t) < self.probe_ttl_ms);
+        let wall_fresh = guard
+            .last_probe_wall_ms
+            .is_some_and(|t| now_wall_ms.abs_diff(t) < self.probe_ttl_ms);
+        awake_fresh && wall_fresh
     }
 
     fn apply_probe_sample(
@@ -685,6 +691,7 @@ impl MacOsPowerStateProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.last_probe_awake_ms = Some(now_awake_ms);
+        guard.last_probe_wall_ms = Some(now_wall_ms);
         let Some(sample) = sample else {
             guard.dark_wake = true;
             guard.settled = false;
@@ -720,17 +727,29 @@ impl MacOsPowerStateProvider {
         guard.settled = !dark_wake && !kernel_cooling && !transition_cooling;
     }
 
+    async fn refresh_with_probe_and_clock<C, F, Fut>(&self, clock: C, probe: F)
+    where
+        C: Fn() -> (u64, u64),
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<MacOsProbeSample>>,
+    {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let (now_awake_ms, now_wall_ms) = clock();
+        if self.is_probe_fresh(now_awake_ms, now_wall_ms) {
+            return;
+        }
+        let sample = probe().await;
+        let (post_awake_ms, post_wall_ms) = clock();
+        self.apply_probe_sample(sample, post_awake_ms, post_wall_ms);
+    }
+
     async fn refresh_with_probe<F, Fut>(&self, probe: F)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Option<MacOsProbeSample>>,
     {
-        let _refresh_guard = self.refresh_lock.lock().await;
-        if self.is_probe_fresh(self.awake_now_ms()) {
-            return;
-        }
-        let sample = probe().await;
-        self.apply_probe_sample(sample, self.awake_now_ms(), self.wall_now_ms());
+        self.refresh_with_probe_and_clock(|| (self.awake_now_ms(), self.wall_now_ms()), probe)
+            .await;
     }
 
     pub async fn refresh(&self) {
@@ -1558,5 +1577,88 @@ mod tests {
         assert_eq!(uncached_max.load(Ordering::SeqCst), 1);
         assert_eq!(uncached_calls.load(Ordering::SeqCst), 3);
         assert_eq!(uncached.epoch(), 1);
+    }
+
+    #[tokio::test]
+    async fn wall_clock_sleep_jump_invalidates_probe_ttl_even_when_awake_clock_pauses() {
+        let provider = MacOsPowerStateProvider::with_settle_and_ttl(10_000, 5_000);
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+
+        let full_sample = Some(MacOsProbeSample {
+            pmset: PmsetSystemState {
+                power_state: 4,
+                has_graphics: true,
+            },
+            ioreg: IoregRootDomainState {
+                sleep_wake_uuid: Some("WAKE-1".to_string()),
+                wake_type: Some("UserActivity Assertion".to_string()),
+                system_capabilities: Some(15),
+                current_power_state: Some(4),
+            },
+            wake_time_ms: 0,
+        });
+
+        let c1 = Arc::clone(&probe_calls);
+        provider
+            .refresh_with_probe_and_clock(
+                || (1_000, 1_700_000_000_000),
+                || async move {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    full_sample
+                },
+            )
+            .await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert!(!provider.is_dark_wake());
+        assert!(provider.is_settled());
+        assert_eq!(provider.epoch(), 1);
+
+        let c2 = Arc::clone(&probe_calls);
+        provider
+            .refresh_with_probe_and_clock(
+                || (1_050, 1_700_000_000_050),
+                || async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+            )
+            .await;
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "both awake and wall clocks within TTL should coalesce"
+        );
+
+        let dark_after_sleep = Some(MacOsProbeSample {
+            pmset: PmsetSystemState {
+                power_state: 3,
+                has_graphics: false,
+            },
+            ioreg: IoregRootDomainState {
+                sleep_wake_uuid: Some("DARK-2".to_string()),
+                wake_type: Some("DarkWake from Deep Idle".to_string()),
+                system_capabilities: Some(9),
+                current_power_state: Some(3),
+            },
+            wake_time_ms: 1_700_003_600_000,
+        });
+        let c3 = Arc::clone(&probe_calls);
+        provider
+            .refresh_with_probe_and_clock(
+                || (1_100, 1_700_003_600_050),
+                || async move {
+                    c3.fetch_add(1, Ordering::SeqCst);
+                    dark_after_sleep
+                },
+            )
+            .await;
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "wall-clock sleep jump must invalidate TTL even when awake_now_ms barely moved"
+        );
+        assert!(provider.is_dark_wake());
+        assert!(!provider.is_settled());
+        assert_eq!(provider.epoch(), 2);
     }
 }
