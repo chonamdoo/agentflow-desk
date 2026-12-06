@@ -518,6 +518,7 @@ async fn handle_project_resume(
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.mark_project_resumed(&pid_notify);
                 sup.set_project_kill_switch(&pid_notify, false);
                 let is_autonomous = v["project"]["autonomyMode"]
                     .as_str()

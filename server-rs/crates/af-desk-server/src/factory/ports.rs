@@ -8,7 +8,7 @@ use af_factory_core::{
     AbortCause, BoardRunCheck, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef,
     LocalDay, PrObs, PrRef, RunDesired, Timestamp, WaitingKind,
 };
-use chrono::{Local, Utc};
+use chrono::{Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -519,7 +519,11 @@ pub struct CostSnapshot {
     pub since: Timestamp,
     pub total: CostAmount,
     #[serde(default)]
+    pub total_known_floor_usd: Option<f64>,
+    #[serde(default)]
     pub by_run_usd: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub by_run_known_floor_usd: BTreeMap<String, f64>,
 }
 
 impl CostSnapshot {
@@ -527,7 +531,9 @@ impl CostSnapshot {
         Self {
             since,
             total: CostAmount::Known { usd: 0.0 },
+            total_known_floor_usd: None,
             by_run_usd: BTreeMap::new(),
+            by_run_known_floor_usd: BTreeMap::new(),
         }
     }
 
@@ -535,7 +541,9 @@ impl CostSnapshot {
         Self {
             since,
             total: CostAmount::Known { usd },
+            total_known_floor_usd: None,
             by_run_usd,
+            by_run_known_floor_usd: BTreeMap::new(),
         }
     }
 
@@ -545,7 +553,9 @@ impl CostSnapshot {
             total: CostAmount::Unknown {
                 reason: reason.into(),
             },
+            total_known_floor_usd: None,
             by_run_usd: BTreeMap::new(),
+            by_run_known_floor_usd: BTreeMap::new(),
         }
     }
 
@@ -554,6 +564,13 @@ impl CostSnapshot {
             CostAmount::Known { usd } => Some(usd),
             CostAmount::Unknown { .. } => None,
         }
+    }
+
+    pub fn run_known_spend_usd(&self, run_id: &str) -> Option<f64> {
+        self.by_run_usd
+            .get(run_id)
+            .copied()
+            .or_else(|| self.by_run_known_floor_usd.get(run_id).copied())
     }
 }
 
@@ -666,6 +683,12 @@ pub trait AfPort: Send + Sync {
         since: Timestamp,
     ) -> PortFuture<'a, Result<CostSnapshot, PortError>>;
 
+    fn cost_run<'a>(
+        &'a self,
+        project: &'a ProjectRef,
+        run: &'a RunId,
+    ) -> PortFuture<'a, Result<CostSnapshot, PortError>>;
+
     fn start<'a>(
         &'a self,
         project: &'a ProjectRef,
@@ -696,6 +719,14 @@ pub trait AfPort: Send + Sync {
 pub trait FactoryClock: Send + Sync {
     fn now(&self) -> Timestamp;
     fn local_day(&self) -> LocalDay;
+    fn local_day_start(&self) -> Timestamp {
+        let day = self.local_day();
+        NaiveDate::parse_from_str(day.as_str(), "%Y-%m-%d")
+            .ok()
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .map(|naive| naive.and_utc().timestamp())
+            .unwrap_or_else(|| self.now())
+    }
 }
 
 pub trait InboxPort: Send + Sync {
@@ -714,6 +745,21 @@ pub trait InboxPort: Send + Sync {
     ) -> PortFuture<'a, Result<Option<InboxKind>, PortError>>;
 }
 
+pub(crate) fn local_date_start_timestamp<Tz: TimeZone>(
+    tz: &Tz,
+    date: NaiveDate,
+    fallback: Timestamp,
+) -> Timestamp {
+    for hour in 0..24 {
+        if let Some(naive) = date.and_hms_opt(hour, 0, 0)
+            && let Some(dt) = tz.from_local_datetime(&naive).earliest()
+        {
+            return dt.timestamp();
+        }
+    }
+    fallback
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -725,6 +771,11 @@ impl FactoryClock for SystemClock {
     fn local_day(&self) -> LocalDay {
         LocalDay::new(Local::now().format("%Y-%m-%d").to_string())
     }
+
+    fn local_day_start(&self) -> Timestamp {
+        let local_now = Local::now();
+        local_date_start_timestamp(&Local, local_now.date_naive(), local_now.timestamp())
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -733,12 +784,12 @@ mod fakes {
     use std::sync::Mutex;
 
     use af_factory_core::{AbortCause, CiSnapshot, InboxKind, LocalDay, Timestamp};
-    use chrono::{DateTime, FixedOffset, Utc};
+    use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 
     use super::{
         AbortOutcome, AfPort, BoardSnapshot, CostSnapshot, DoneSha, FactoryClock, GithubPort,
         InboxNotice, InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef,
-        PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
+        PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest, local_date_start_timestamp,
     };
 
     #[derive(Debug, Clone)]
@@ -817,6 +868,26 @@ mod fakes {
                 .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
                 .with_timezone(&offset);
             LocalDay::new(dt.format("%Y-%m-%d").to_string())
+        }
+
+        fn local_day_start(&self) -> Timestamp {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let offset = FixedOffset::east_opt(guard.utc_offset_seconds)
+                .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset is valid"));
+            let date = guard
+                .explicit_day
+                .as_ref()
+                .and_then(|day| NaiveDate::parse_from_str(day.as_str(), "%Y-%m-%d").ok())
+                .unwrap_or_else(|| {
+                    DateTime::<Utc>::from_timestamp(guard.now, 0)
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+                        .with_timezone(&offset)
+                        .date_naive()
+                });
+            local_date_start_timestamp(&offset, date, guard.now)
         }
     }
 
@@ -1108,6 +1179,10 @@ mod fakes {
             project_id: String,
             since: Timestamp,
         },
+        CostRun {
+            project_id: String,
+            run: RunId,
+        },
         Start {
             project_id: String,
             request: StartRequest,
@@ -1132,6 +1207,7 @@ mod fakes {
         boards: BTreeMap<String, Result<BoardSnapshot, PortError>>,
         run_done_shas: BTreeMap<String, Result<DoneSha, PortError>>,
         costs: BTreeMap<String, Result<CostSnapshot, PortError>>,
+        run_costs: BTreeMap<String, Result<CostSnapshot, PortError>>,
         start_queue: VecDeque<Result<StartOutcome, PortError>>,
         start_by_request_id: BTreeMap<String, RunId>,
         next_run_seq: u64,
@@ -1158,6 +1234,7 @@ mod fakes {
                     boards: BTreeMap::new(),
                     run_done_shas: BTreeMap::new(),
                     costs: BTreeMap::new(),
+                    run_costs: BTreeMap::new(),
                     start_queue: VecDeque::new(),
                     start_by_request_id: BTreeMap::new(),
                     next_run_seq: 0,
@@ -1199,6 +1276,14 @@ mod fakes {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.costs.insert(project_id.into(), cost);
+        }
+
+        pub fn set_run_cost(&self, run: &RunId, cost: Result<CostSnapshot, PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.run_costs.insert(run.0.clone(), cost);
         }
 
         pub fn enqueue_start(&self, outcome: Result<StartOutcome, PortError>) {
@@ -1320,6 +1405,28 @@ mod fakes {
                     .get(&project.project_id)
                     .cloned()
                     .unwrap_or_else(|| Ok(CostSnapshot::zero(since)))
+            })
+        }
+
+        fn cost_run<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<CostSnapshot, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::CostRun {
+                    project_id: project.project_id.clone(),
+                    run: run.clone(),
+                });
+                guard
+                    .run_costs
+                    .get(&run.0)
+                    .cloned()
+                    .unwrap_or_else(|| Ok(CostSnapshot::zero(0)))
             })
         }
 

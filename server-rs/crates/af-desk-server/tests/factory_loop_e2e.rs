@@ -19,9 +19,9 @@ use af_desk_server::factory::loop_task::{
 };
 use af_desk_server::factory::ports::{
     AfCallRecord, AfPort, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry,
-    BoardSnapshot, DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, GithubPort,
-    IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState, PublishOutcome,
-    RepoRef, RunId, StartOutcome, StartRequest,
+    BoardSnapshot, CostSnapshot, DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall,
+    GithubPort, IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState,
+    PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{
@@ -30,8 +30,9 @@ use af_desk_server::server::{
 };
 use af_factory_core::{
     AbortCause, CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, FactoryLimits,
-    HeldPreviousStage, HeldReason, InboxKind, ItemEvent, ItemStage, ItemState, LoopPhase, PrRef,
-    StageData, StopReason, Timestamp, TrustKind, VerifySubstage, WaitingKind, WorkType,
+    GateReport, HeldPreviousStage, HeldReason, InboxKind, ItemEvent, ItemStage, ItemState,
+    LoopPhase, PrRef, StageData, StopReason, Timestamp, TrustKind, VerifySubstage, WaitingKind,
+    WorkType,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -1414,6 +1415,7 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
              fi ;;\n\
            start) printf 'live' > '{st}'; printf '{{\"run\":\"run-s6-701\"}}\\n' ;;\n\
            publish) printf '{{\"url\":\"https://github.com/acme/demo/pull/77\",\"number\":77,\"sha\":\"{sha}\"}}\\n' ;;\n\
+           cost) printf '{{\"format\":\"af-cost/1\",\"currency\":\"USD\",\"by\":\"run\",\"summary\":{{\"calls\":0,\"usd\":0.0,\"known_usd\":0.0,\"usd_missing\":0}},\"calls\":[],\"groups\":[]}}\\n' ;;\n\
            *) exit 99 ;;\n\
          esac\n",
         log = log_file.display(),
@@ -2364,6 +2366,9 @@ case "$1" in
   publish)
     printf 'published' > "{stage}"
     printf '{{"url":"https://github.com/acme/demo/pull/101","number":101,"sha":"{sha}"}}\n'
+    ;;
+  cost)
+    printf '{{"format":"af-cost/1","currency":"USD","by":"run","summary":{{"calls":0,"usd":0.0,"known_usd":0.0,"usd_missing":0}},"calls":[],"groups":[]}}\n'
     ;;
   *)
     exit 99
@@ -3408,4 +3413,934 @@ async fn comment_policy_off_and_allowed_comments_pass_and_priority_orders_higher
     assert_eq!(p2.ready_items, 1);
     assert_eq!(env_on.item(962).state.stage(), ItemStage::Ready);
     env_on.finish().await;
+}
+
+#[tokio::test]
+async fn safety_t4_daily_budget_pauses_new_starts_lets_inflight_finish_and_clears_across_midnight()
+{
+    let root = unique_temp_dir("safety-t4");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+    let af_home = root.join("af-home");
+    fs::create_dir_all(&af_home).expect("af home");
+    let cost_mode_file = root.join("cost-mode");
+    let cost_log_file = root.join("cost-calls.log");
+    fs::write(&cost_mode_file, "exceeded").expect("write cost mode");
+    let af_bin = root.join("fake-af-t4.sh");
+    let sha = "e".repeat(40);
+    let af_script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  host)
+    printf '0190a1b2-c3d4-7e5f-8a9b-0000000000f4\n'
+    ;;
+  status)
+    if [ "${{2-}}" = "--board" ]; then
+      printf '{{"schema":"af-board/1","runs":[{{"run":"run-inflight-801","origin":"issue:801","request_id":"req-801","desired":"done","waiting":{{"kind":"none"}},"card_state":"READY_TO_MERGE"}}],"requests":[],"prs":[]}}\n'
+    else
+      printf '{{"summary":{{"schema":1,"run":"run-inflight-801","outcome":"done","run_done_event_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sha":"{sha}"}}}}\n'
+    fi
+    ;;
+  cost)
+    printf '%s\n' "$*" >> "{cost_log}"
+    MODE=$(cat "{cost_mode}")
+    if [ "$MODE" = "exceeded" ]; then
+      printf '{{"format":"af-cost/1","currency":"USD","by":"run","summary":{{"calls":2,"usd":12.5,"known_usd":12.5,"usd_missing":0}},"calls":[],"groups":[{{"key":"run-inflight-801","calls":2,"usd":12.5,"known_usd":12.5,"usd_missing":0}}]}}\n'
+    elif [ "$MODE" = "unknown" ]; then
+      printf '{{"format":"af-cost/1","currency":"USD","by":"run","summary":{{"calls":1,"usd":null,"known_usd":5.0,"usd_missing":1}},"calls":[],"groups":[]}}\n'
+    else
+      printf '{{"format":"af-cost/1","currency":"USD","by":"run","summary":{{"calls":0,"usd":-0.0,"known_usd":-0.0,"usd_missing":0}},"calls":[],"groups":[]}}\n'
+    fi
+    ;;
+  publish)
+    printf '{{"url":"https://github.com/acme/demo/pull/801","number":801,"sha":"{sha}"}}\n'
+    ;;
+  start)
+    printf '{{"run":"run-started-802"}}\n'
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"#,
+        cost_mode = cost_mode_file.display(),
+        cost_log = cost_log_file.display(),
+        sha = sha
+    );
+    fs::write(&af_bin, af_script).expect("write af");
+    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod af");
+    fs::write(
+        af_home.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+    )
+    .expect("tools lock");
+
+    let gh = Arc::new(FakeGithub::new("maintainer"));
+    let af_port: Arc<dyn AfPort> =
+        Arc::new(AfInvokerPort::new(af_home).with_state_root(root.join("af-state")));
+    let clock = Arc::new(FakeClock::with_utc_offset(1_764_946_500, 9 * 3600));
+    let ports = FactoryPorts {
+        github: gh.clone(),
+        af: af_port,
+        clock: clock.clone(),
+        inbox: Arc::new(FakeInbox::new()),
+    };
+    let env = BuildEnv::with_opts(BuildEnvOpts {
+        label: "safety-t4-env",
+        root: root.clone(),
+        gh_port: gh.clone(),
+        gh_fake: gh,
+        af_fake: Arc::new(FakeAf::new()),
+        ports,
+        clock: clock.clone(),
+        limits: json!({ "dailyBudgetUsd": 10.0, "maxConcurrentBuilds": 1 }),
+        use_db_inbox: false,
+    })
+    .await;
+
+    env.seed(
+        801,
+        StageData::Building {
+            request_id: "req-801".to_string(),
+            run: Some("run-inflight-801".to_string()),
+        },
+        "req-801",
+    );
+    env.seed(
+        802,
+        StageData::Queued {
+            request_id: "req-802".to_string(),
+            resume_required: false,
+        },
+        "req-802",
+    );
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(803, "maintainer", "Wait until midnight", 1_764_946_510),
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.phase, LoopPhase::Paused);
+    assert_eq!(p1.builds_started, 0);
+    assert_eq!(p1.intaken_queued, 0);
+    assert_eq!(p1.runs_completed, 1);
+    assert_eq!(p1.published_prs, 1);
+    assert_eq!(env.item(802).state.stage(), ItemStage::Queued);
+    assert!(
+        env.db()
+            .find_factory_item_state_by_work_key(&env.pid, "issue:acme/demo#803")
+            .expect("lookup 803")
+            .is_none()
+    );
+    let st1 = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("state1");
+    assert_eq!(st1["loop"]["state"], "paused");
+    assert_eq!(st1["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st1["loop"]["loop"]["spendToday"], 12.5);
+    assert_eq!(st1["loop"]["loop"]["currentDay"], "2025-12-05");
+
+    clock.advance(120);
+    let p2 = env.pass().await;
+    assert_eq!(p2.phase, LoopPhase::Paused);
+    assert_eq!(p2.builds_started, 0);
+    assert!(!p2.rolled_new_day);
+
+    fs::write(&cost_mode_file, "unknown").expect("set unknown cost");
+    clock.advance(600);
+    let p3 = env.pass().await;
+    assert!(p3.rolled_new_day);
+    assert_eq!(p3.intaken_queued, 1);
+    assert_eq!(p3.builds_started, 0);
+    let st3 = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("state3");
+    assert_eq!(st3["loop"]["loop"]["currentDay"], "2025-12-06");
+    assert_eq!(st3["loop"]["loop"]["spendToday"], 0.0);
+    assert_eq!(st3["loop"]["loop"]["pausedReason"], Value::Null);
+    assert_eq!(env.item(802).state.stage(), ItemStage::Queued);
+    assert_eq!(env.item(803).state.stage(), ItemStage::Queued);
+
+    fs::write(&cost_mode_file, "zero").expect("set zero cost");
+    let p4 = env.pass().await;
+    assert_eq!(p4.builds_started, 1);
+    assert_eq!(env.item(802).state.stage(), ItemStage::Building);
+    assert_eq!(env.item(803).state.stage(), ItemStage::Queued);
+
+    let cost_log = fs::read_to_string(&cost_log_file).expect("read cost log");
+    let cost_lines: Vec<&str> = cost_log.lines().collect();
+    assert!(
+        cost_lines.contains(&"cost --since 2025-12-04T15:00:00Z --by run"),
+        "expected KST 2025-12-05 midnight --since in cost calls: {cost_lines:?}"
+    );
+    assert!(
+        cost_lines.contains(&"cost --since 2025-12-05T15:00:00Z --by run"),
+        "expected KST 2025-12-06 midnight --since in cost calls: {cost_lines:?}"
+    );
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn safety_item_budget_holds_without_aborting_and_raises_high_priority_inbox() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-item-budget",
+        json!({
+            "dailyBudgetUsd": 50.0,
+            "itemBudgetUsd": 4.0,
+            "maxConcurrentBuilds": 3,
+            "maxOpenPrs": 3
+        }),
+    )
+    .await;
+    env.seed(
+        811,
+        StageData::Building {
+            request_id: "req-811".to_string(),
+            run: Some("run-811".to_string()),
+        },
+        "req-811",
+    );
+    env.seed(
+        812,
+        StageData::Building {
+            request_id: "req-812".to_string(),
+            run: Some("run-812".to_string()),
+        },
+        "req-812",
+    );
+    let sha_812 = "d".repeat(40);
+    env.set_runs(vec![
+        board_run("run-811", 811, BoardRunDesired::Done),
+        board_run("run-812", 812, BoardRunDesired::Done),
+    ]);
+    env.af
+        .set_run_done_sha(&RunId::new("run-812"), Ok(DoneSha::known(&sha_812)));
+    env.af.set_publish(
+        &RunId::new("run-812"),
+        Ok(PublishOutcome::Opened {
+            pr: PrRef {
+                number: 812,
+                url: "https://github.com/acme/demo/pull/812".to_string(),
+                head_sha: sha_812,
+            },
+        }),
+    );
+
+    let mut by_run = std::collections::BTreeMap::new();
+    by_run.insert("run-811".to_string(), 4.5);
+    by_run.insert("run-812".to_string(), 1.5);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(1_764_892_800, 6.0, by_run)),
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.runs_completed, 1);
+    assert_eq!(p1.published_prs, 1);
+    assert_eq!(p1.aborted_runs, 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort on item budget exceeded"
+    );
+    assert!(matches!(
+        env.item(811).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(812).state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            ..
+        }
+    ));
+
+    let inbox_rows = get_inbox(&env, "open").await;
+    let notice = inbox_rows
+        .iter()
+        .find(|row| row["itemId"] == "item-811")
+        .expect("high priority item_budget inbox notice");
+    assert_eq!(notice["kind"], "conflict");
+    assert_eq!(notice["priority"], "high");
+
+    let st = env.db().get_factory_project_state(&env.pid).expect("state");
+    assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 0);
+    assert_eq!(st["loop"]["loop"]["pausedReason"], Value::Null);
+    assert_eq!(st["loop"]["loop"]["spendToday"], 6.0);
+
+    env.seed(
+        813,
+        StageData::Building {
+            request_id: "req-813".to_string(),
+            run: Some("run-813".to_string()),
+        },
+        "req-813",
+    );
+    env.seed(
+        814,
+        StageData::Building {
+            request_id: "req-814".to_string(),
+            run: Some("run-814".to_string()),
+        },
+        "req-814",
+    );
+    env.set_runs(vec![
+        board_run("run-812", 812, BoardRunDesired::Live),
+        board_run("run-813", 813, BoardRunDesired::Live),
+        board_run("run-814", 814, BoardRunDesired::Live),
+    ]);
+    let mut partial_floor = std::collections::BTreeMap::new();
+    partial_floor.insert("run-813".to_string(), 4.25);
+    env.af.set_cost(
+        &env.pid,
+        Ok(af_desk_server::factory::ports::CostSnapshot {
+            since: 1_764_892_800,
+            total: af_desk_server::factory::ports::CostAmount::Unknown {
+                reason: "usd_missing".to_string(),
+            },
+            total_known_floor_usd: Some(4.25),
+            by_run_usd: std::collections::BTreeMap::new(),
+            by_run_known_floor_usd: partial_floor,
+        }),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-814"),
+        Ok(CostSnapshot::known(
+            0,
+            4.5,
+            [("run-814".to_string(), 4.5)].into_iter().collect(),
+        )),
+    );
+    env.af.clear_calls();
+    let _p2 = env.pass().await;
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort on partial-missing or cross-midnight item budget exceeded"
+    );
+    assert!(matches!(
+        env.item(813).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(814).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    assert!(env.af.calls().iter().any(|c| matches!(
+        c,
+        AfCallRecord::CostRun { run, .. } if run.0 == "run-814"
+    )));
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn safety_t2_and_t14_consecutive_failures_pause_exclude_non_failures_and_resume() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-t2-t14",
+        json!({
+            "dailyBudgetUsd": 50.0,
+            "consecutiveFailureLimit": 3,
+            "maxConcurrentBuilds": 3,
+            "maxOpenPrs": 4
+        }),
+    )
+    .await;
+
+    env.seed(
+        821,
+        StageData::Building {
+            request_id: "req-821".to_string(),
+            run: Some("run-821".to_string()),
+        },
+        "req-821",
+    );
+    env.set_runs(vec![BoardRunEntry {
+        run: RunId::new("run-821"),
+        origin: Some("issue:821".to_string()),
+        request_id: Some("req-821".to_string()),
+        desired: BoardRunDesired::Aborted,
+        waiting: af_factory_core::WaitingKind::None,
+        card_state: "FAILED".to_string(),
+        done_sha: DoneSha::Unknown,
+    }]);
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.phase, LoopPhase::Idle);
+    assert!(matches!(env.item(821).state.data, StageData::Failed { .. }));
+    let st1 = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("state1");
+    assert_eq!(st1["loop"]["loop"]["consecutiveFailures"], 1);
+    assert_eq!(st1["loop"]["loop"]["pausedReason"], Value::Null);
+
+    env.af.clear_calls();
+    env.set_runs(vec![]);
+    let p_no_retry = env.pass().await;
+    assert_eq!(p_no_retry.builds_started, 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. })),
+        "T2 must never auto-retry a failed run"
+    );
+
+    env.seed(
+        822,
+        StageData::Queued {
+            request_id: "req-822".to_string(),
+            resume_required: false,
+        },
+        "req-822",
+    );
+    env.af.enqueue_start(Ok(StartOutcome::Transient {
+        code: "at_capacity".to_string(),
+    }));
+    let p_transient = env.pass().await;
+    assert_eq!(p_transient.builds_started, 0);
+    assert_eq!(env.item(822).state.stage(), ItemStage::Queued);
+    let st_t = env.db().get_factory_project_state(&env.pid).expect("st_t");
+    assert_eq!(st_t["loop"]["loop"]["consecutiveFailures"], 1);
+
+    env.db()
+        .update_project(&env.pid, &json!({ "noCommentPolicy": true }))
+        .expect("enable noCommentPolicy");
+    let sha_cp = "c".repeat(40);
+    env.seed(
+        823,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            run: "run-823".to_string(),
+            done_sha: sha_cp.clone(),
+            pr: Some(PrRef {
+                number: 823,
+                url: "https://github.com/acme/demo/pull/823".to_string(),
+                head_sha: sha_cp.clone(),
+            }),
+            gates: None,
+            ci_wait_since: None,
+        },
+        "req-823",
+    );
+    env.gh.upsert_pr(
+        &env.repo,
+        open_pr_snapshot(823, &sha_cp, CiSnapshot::default()),
+    );
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &sha_cp,
+        Ok("diff --git a/src/lib.rs b/src/lib.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1,2 @@\n+// forbidden\n+pub fn cp() {}\n".to_string()),
+    );
+    env.af.enqueue_start(Ok(StartOutcome::Refused {
+        code: "dirty_leader".to_string(),
+    }));
+    let _ = env.pass().await;
+    assert!(matches!(
+        env.item(823).state.data,
+        StageData::Held {
+            reason: HeldReason::CommentPolicy,
+            ..
+        }
+    ));
+    assert!(matches!(env.item(822).state.data, StageData::Failed { .. }));
+    let st2 = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("state2");
+    assert_eq!(st2["loop"]["loop"]["consecutiveFailures"], 2);
+    assert_eq!(st2["loop"]["loop"]["pausedReason"], Value::Null);
+
+    let sha_red = "b".repeat(40);
+    let gate_ok = GateReport {
+        passed: true,
+        head_sha: sha_red.clone(),
+        reviewable_lines: 5,
+        reviewable_files: 1,
+        protected_paths: Vec::new(),
+        diff_integrity: DiffIntegrity::Complete,
+        failure_reason: None,
+        comment_policy_violations: 0,
+        comment_policy_summary: Vec::new(),
+    };
+    env.seed(
+        824,
+        StageData::Verifying {
+            substage: VerifySubstage::Ci,
+            run: "run-824".to_string(),
+            done_sha: sha_red.clone(),
+            pr: Some(PrRef {
+                number: 824,
+                url: "https://github.com/acme/demo/pull/824".to_string(),
+                head_sha: sha_red.clone(),
+            }),
+            gates: Some(gate_ok),
+            ci_wait_since: Some(1_764_892_700),
+        },
+        "req-824",
+    );
+    env.gh.upsert_pr(
+        &env.repo,
+        open_pr_snapshot(
+            824,
+            &sha_red,
+            CiSnapshot {
+                checks: vec![CiCheckRun {
+                    name: "ci".to_string(),
+                    conclusion: CiCheckConclusion::Failure,
+                }],
+            },
+        ),
+    );
+    env.seed(
+        825,
+        StageData::Queued {
+            request_id: "req-825".to_string(),
+            resume_required: false,
+        },
+        "req-825",
+    );
+
+    let p3 = env.pass().await;
+    assert_eq!(p3.phase, LoopPhase::Paused);
+    assert_eq!(p3.builds_started, 0);
+    assert!(matches!(
+        env.item(824).state.data,
+        StageData::Held {
+            reason: HeldReason::CiRed,
+            ..
+        }
+    ));
+    let st3 = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("state3");
+    assert_eq!(st3["loop"]["state"], "paused");
+    assert_eq!(st3["loop"]["loop"]["pausedReason"], "failures");
+    assert_eq!(st3["loop"]["loop"]["consecutiveFailures"], 3);
+
+    env.af.clear_calls();
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(
+            826,
+            "maintainer",
+            "Blocked during failures pause",
+            1_764_900_000,
+        ),
+    );
+    env.clock.advance(86_400);
+    let p_new_day = env.pass().await;
+    assert_eq!(p_new_day.phase, LoopPhase::Paused);
+    assert_eq!(p_new_day.intaken_queued, 0);
+    assert_eq!(p_new_day.builds_started, 0);
+    let st_day = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_day");
+    assert_eq!(st_day["loop"]["loop"]["pausedReason"], "failures");
+    assert_eq!(st_day["loop"]["loop"]["consecutiveFailures"], 3);
+
+    env.post_ok(
+        &format!("/api/projects/{}/factory/resume", env.pid),
+        json!({}),
+    )
+    .await;
+    let p_resumed = env.pass().await;
+    assert_eq!(p_resumed.builds_started, 2);
+    assert_eq!(p_resumed.intaken_queued, 1);
+    assert_eq!(env.item(825).state.stage(), ItemStage::Building);
+    assert_eq!(env.item(826).state.stage(), ItemStage::Building);
+    let st_resumed = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_resumed");
+    assert_eq!(st_resumed["loop"]["loop"]["consecutiveFailures"], 0);
+    assert_eq!(st_resumed["loop"]["loop"]["pausedReason"], Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn safety_t5_kill_switch_abort_pass_blocks_start_and_publish_until_resume() {
+    let env = BuildEnv::new(
+        "safety-t5",
+        json!({ "dailyBudgetUsd": 30.0, "maxConcurrentBuilds": 3, "maxOpenPrs": 3 }),
+    )
+    .await;
+
+    env.seed(
+        831,
+        StageData::Building {
+            request_id: "req-831".to_string(),
+            run: Some("run-831".to_string()),
+        },
+        "req-831",
+    );
+    env.seed(
+        832,
+        StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            previous: Box::new(HeldPreviousStage::Building {
+                request_id: "req-832".to_string(),
+                run: Some("run-832".to_string()),
+                run_confirmed_absent: false,
+            }),
+        },
+        "req-832",
+    );
+    env.seed(
+        833,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            previous: Box::new(HeldPreviousStage::Building {
+                request_id: "req-833".to_string(),
+                run: Some("run-833".to_string()),
+                run_confirmed_absent: false,
+            }),
+        },
+        "req-833",
+    );
+    let sha_834 = "f".repeat(40);
+    env.seed(
+        834,
+        StageData::Verifying {
+            substage: VerifySubstage::Publish,
+            run: "run-834".to_string(),
+            done_sha: sha_834,
+            pr: None,
+            gates: None,
+            ci_wait_since: None,
+        },
+        "req-834",
+    );
+    env.seed(
+        835,
+        StageData::Queued {
+            request_id: "req-835".to_string(),
+            resume_required: false,
+        },
+        "req-835",
+    );
+    env.set_runs(vec![
+        board_run("run-831", 831, BoardRunDesired::Live),
+        board_run("run-832", 832, BoardRunDesired::Live),
+        board_run("run-833", 833, BoardRunDesired::Live),
+        board_run("run-834", 834, BoardRunDesired::Done),
+    ]);
+
+    env.post_ok(
+        &format!("/api/projects/{}/kill-switch", env.pid),
+        json!({ "active": true }),
+    )
+    .await;
+
+    let p_ks = env.pass().await;
+    assert_eq!(p_ks.phase, LoopPhase::Stopped);
+    assert_eq!(p_ks.stop_reason, Some(StopReason::ProjectKillSwitch));
+    assert_eq!(p_ks.aborted_runs, 3);
+    assert_eq!(p_ks.builds_started, 0);
+    assert_eq!(p_ks.published_prs, 0);
+
+    let calls = env.af.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. }))
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Publish { .. }))
+    );
+    let aborts: Vec<(String, AbortCause)> = calls
+        .into_iter()
+        .filter_map(|c| match c {
+            AfCallRecord::Abort { run, cause, .. } => Some((run.0, cause)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        aborts,
+        vec![
+            ("run-831".to_string(), AbortCause::User),
+            ("run-832".to_string(), AbortCause::User),
+            ("run-833".to_string(), AbortCause::User),
+        ]
+    );
+    assert!(matches!(
+        env.item(831).state.data,
+        StageData::Queued {
+            resume_required: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(832).state.data,
+        StageData::Queued {
+            resume_required: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(833).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ref previous,
+        } if matches!(
+            previous.as_ref(),
+            HeldPreviousStage::Building {
+                run: None,
+                run_confirmed_absent: true,
+                ..
+            }
+        )
+    ));
+    assert_eq!(env.item(835).state.stage(), ItemStage::Queued);
+
+    env.af.clear_calls();
+    env.set_runs(vec![board_run("run-834", 834, BoardRunDesired::Done)]);
+    let p_still_stopped = env.pass().await;
+    assert_eq!(
+        p_still_stopped.stop_reason,
+        Some(StopReason::ProjectKillSwitch)
+    );
+    assert_eq!(p_still_stopped.aborted_runs, 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. } | AfCallRecord::Publish { .. }))
+    );
+
+    let ks_rev = env
+        .post_ok("/api/factory/kill-switch", json!({ "active": true }))
+        .await["revision"]
+        .as_u64()
+        .expect("rev");
+    env.post_ok(
+        "/api/factory/kill-switch",
+        json!({ "active": false, "expectedRevision": ks_rev }),
+    )
+    .await;
+    env.post_ok(
+        &format!("/api/projects/{}/factory/resume", env.pid),
+        json!({}),
+    )
+    .await;
+    assert!(matches!(
+        env.item(831).state.data,
+        StageData::Queued {
+            resume_required: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env.item(832).state.data,
+        StageData::Queued {
+            resume_required: false,
+            ..
+        }
+    ));
+
+    env.af.set_publish(
+        &RunId::new("run-834"),
+        Ok(PublishOutcome::Opened {
+            pr: PrRef {
+                number: 834,
+                url: "https://github.com/acme/demo/pull/834".to_string(),
+                head_sha: "f".repeat(40),
+            },
+        }),
+    );
+    let p_resumed = env.pass().await;
+    assert_eq!(p_resumed.published_prs, 1);
+    assert_eq!(p_resumed.builds_started, 3);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn safety_cross_midnight_item_budget_uses_lifetime_without_double_counting_daily() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-cross-midnight-lifetime",
+        json!({
+            "dailyBudgetUsd": 3.5,
+            "itemBudgetUsd": 4.0,
+            "maxConcurrentBuilds": 2,
+            "maxOpenPrs": 2
+        }),
+    )
+    .await;
+    env.seed(
+        841,
+        StageData::Building {
+            request_id: "req-841".to_string(),
+            run: Some("run-841".to_string()),
+        },
+        "req-841",
+    );
+    env.set_runs(vec![board_run("run-841", 841, BoardRunDesired::Live)]);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            2.0,
+            [("run-841".to_string(), 2.0)].into_iter().collect(),
+        )),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-841"),
+        Ok(CostSnapshot::known(
+            0,
+            5.0,
+            [("run-841".to_string(), 5.0)].into_iter().collect(),
+        )),
+    );
+
+    let pass = env.pass().await;
+    assert_eq!(pass.aborted_runs, 0);
+    assert_eq!(pass.phase, LoopPhase::Idle);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort on cross-midnight item budget exceeded"
+    );
+    assert!(env.af.calls().iter().any(|c| matches!(
+        c,
+        AfCallRecord::CostRun { run, .. } if run.0 == "run-841"
+    )));
+    assert!(matches!(
+        env.item(841).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    let events = env
+        .db()
+        .list_factory_item_events(&env.pid, "item-841")
+        .expect("item 841 events");
+    let budget_event = events
+        .iter()
+        .rev()
+        .find(|(_, ev, _)| ev["type"] == "item_budget_exceeded")
+        .expect("item_budget_exceeded event");
+    assert_eq!(budget_event.1["spent_usd"], 5.0);
+
+    let st = env.db().get_factory_project_state(&env.pid).expect("state");
+    assert_eq!(st["loop"]["state"], "idle");
+    assert_eq!(st["loop"]["loop"]["spendToday"], 2.0);
+    assert_eq!(st["loop"]["loop"]["pausedReason"], Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn safety_partial_or_error_cost_run_preserves_known_lower_bound_hold() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-partial-error-cost-run",
+        json!({
+            "dailyBudgetUsd": 50.0,
+            "itemBudgetUsd": 4.0,
+            "maxConcurrentBuilds": 4,
+            "maxOpenPrs": 4
+        }),
+    )
+    .await;
+    for num in [851_u64, 852, 853] {
+        env.seed(
+            num,
+            StageData::Building {
+                request_id: format!("req-{num}"),
+                run: Some(format!("run-{num}")),
+            },
+            &format!("req-{num}"),
+        );
+    }
+    env.set_runs(vec![
+        board_run("run-851", 851, BoardRunDesired::Live),
+        board_run("run-852", 852, BoardRunDesired::Live),
+        board_run("run-853", 853, BoardRunDesired::Live),
+    ]);
+    let mut today_by_run = std::collections::BTreeMap::new();
+    today_by_run.insert("run-851".to_string(), 2.0);
+    today_by_run.insert("run-852".to_string(), 4.5);
+    today_by_run.insert("run-853".to_string(), 4.6);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(1_764_892_800, 11.1, today_by_run)),
+    );
+
+    let mut run851_floor = std::collections::BTreeMap::new();
+    run851_floor.insert("run-851".to_string(), 5.0);
+    env.af.set_run_cost(
+        &RunId::new("run-851"),
+        Ok(af_desk_server::factory::ports::CostSnapshot {
+            since: 0,
+            total: af_desk_server::factory::ports::CostAmount::Unknown {
+                reason: "usd_missing".to_string(),
+            },
+            total_known_floor_usd: Some(5.0),
+            by_run_usd: std::collections::BTreeMap::new(),
+            by_run_known_floor_usd: run851_floor,
+        }),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-852"),
+        Err(af_desk_server::factory::ports::PortError::CommandFailed {
+            code: Some(2),
+            message: "cost_run unavailable".to_string(),
+        }),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-853"),
+        Ok(CostSnapshot::unknown(0, "partial")),
+    );
+
+    let pass = env.pass().await;
+    assert_eq!(pass.aborted_runs, 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort when item budget hold uses lower bound"
+    );
+    for (num, expected_spent) in [(851_u64, 5.0_f64), (852, 4.5), (853, 4.6)] {
+        assert!(matches!(
+            env.item(num).state.data,
+            StageData::Held {
+                reason: HeldReason::ItemBudget,
+                ..
+            }
+        ));
+        let events = env
+            .db()
+            .list_factory_item_events(&env.pid, &format!("item-{num}"))
+            .expect("item events");
+        let budget_event = events
+            .iter()
+            .rev()
+            .find(|(_, ev, _)| ev["type"] == "item_budget_exceeded")
+            .expect("item_budget_exceeded event");
+        assert_eq!(budget_event.1["spent_usd"], expected_spent);
+    }
+    env.finish().await;
 }

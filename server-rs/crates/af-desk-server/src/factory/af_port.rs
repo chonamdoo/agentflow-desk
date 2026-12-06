@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -11,8 +12,8 @@ use tokio::process::Command;
 
 use crate::factory::ports::{
     AbortOutcome, AfPort, BoardCapacity, BoardPrEntry, BoardRequestEntry, BoardRunDesired,
-    BoardRunEntry, BoardSnapshot, CostSnapshot, DoneSha, PortError, PortFuture, ProjectRef,
-    PublishOutcome, RunId, StartOutcome, StartRequest,
+    BoardRunEntry, BoardSnapshot, CostAmount, CostSnapshot, DoneSha, PortError, PortFuture,
+    ProjectRef, PublishOutcome, RunId, StartOutcome, StartRequest,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, build_af_op_argv,
@@ -24,7 +25,7 @@ use crate::publish_credential::{
 };
 
 const DEFAULT_GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
-pub const COST_UNCONFIRMED_REASON: &str = "cost_field_unconfirmed_until_s8";
+pub const COST_USD_MISSING_REASON: &str = "usd_missing";
 
 #[derive(Clone)]
 pub struct AfInvokerPort {
@@ -119,6 +120,31 @@ impl AfInvokerPort {
                 timeout.as_millis()
             ))),
         }
+    }
+
+    async fn run_cost_command(
+        &self,
+        project: &ProjectRef,
+        argv: &[String],
+        since: Timestamp,
+        op_label: &str,
+    ) -> Result<CostSnapshot, PortError> {
+        let out = self.invoke(project, argv, AfCallKind::Read, None).await?;
+        if out.timed_out {
+            return Err(PortError::TimedOut(format!("{op_label} timed out")));
+        }
+        if out.code != Some(0) {
+            return Err(PortError::CommandFailed {
+                code: out.code,
+                message: summarize_error_output(
+                    &out.stderr,
+                    &out.stdout,
+                    &format!("{op_label} failed"),
+                    self.publish_credential.as_deref(),
+                ),
+            });
+        }
+        parse_cost_snapshot(&out.stdout, since)
     }
 }
 
@@ -694,6 +720,145 @@ pub fn classify_abort_result(
     })
 }
 
+fn normalize_non_negative_usd(raw: f64) -> f64 {
+    if raw == 0.0 { 0.0 } else { raw }
+}
+
+struct ParsedCostUsd {
+    exact: Option<f64>,
+    known_floor: Option<f64>,
+}
+
+struct ParsedRunsUsd {
+    exact: BTreeMap<String, f64>,
+    known_floor: BTreeMap<String, f64>,
+}
+
+fn parse_optional_non_negative_usd_value(
+    obj: &Map<String, Value>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<f64>, PortError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(normalize_non_negative_usd)
+            .map(Some)
+            .ok_or_else(|| {
+                PortError::ParseError(format!(
+                    "{ctx}.{field} must be a non-negative finite number or null"
+                ))
+            }),
+    }
+}
+
+fn parse_cost_usd_field(obj: &Map<String, Value>, ctx: &str) -> Result<ParsedCostUsd, PortError> {
+    let Some(usd_val) = obj.get("usd") else {
+        return Err(PortError::ParseError(format!("{ctx} missing 'usd' field")));
+    };
+    let usd_missing = match obj.get("usd_missing") {
+        None => 0u64,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            PortError::ParseError(format!("{ctx}.usd_missing must be an unsigned integer"))
+        })?,
+    };
+    let known_floor = parse_optional_non_negative_usd_value(obj, "known_usd", ctx)?;
+    if usd_val.is_null() {
+        return Ok(ParsedCostUsd {
+            exact: None,
+            known_floor,
+        });
+    }
+    let usd = usd_val
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .ok_or_else(|| {
+            PortError::ParseError(format!(
+                "{ctx}.usd must be a non-negative finite number or null"
+            ))
+        })?;
+    if usd_missing > 0 {
+        return Err(PortError::ParseError(format!(
+            "{ctx}.usd must be null when usd_missing > 0"
+        )));
+    }
+    let normalized = normalize_non_negative_usd(usd);
+    Ok(ParsedCostUsd {
+        exact: Some(normalized),
+        known_floor: known_floor.or(Some(normalized)),
+    })
+}
+
+fn parse_cost_by_run_from_groups(groups_val: &Value) -> Result<ParsedRunsUsd, PortError> {
+    let groups = groups_val.as_array().ok_or_else(|| {
+        PortError::ParseError("af cost 'groups' field must be an array".to_string())
+    })?;
+    let mut exact = BTreeMap::new();
+    let mut known_floor = BTreeMap::new();
+    for item in groups {
+        let entry = item.as_object().ok_or_else(|| {
+            PortError::ParseError("af cost group entry must be an object".to_string())
+        })?;
+        let run_id = require_non_empty_str(entry, "key", "af cost group")?.to_string();
+        if exact.contains_key(&run_id) || known_floor.contains_key(&run_id) {
+            return Err(PortError::ParseError(format!(
+                "duplicate af cost group key '{run_id}'"
+            )));
+        }
+        let parsed_usd = parse_cost_usd_field(entry, "af cost group")?;
+        match parsed_usd.exact {
+            Some(usd) => {
+                exact.insert(run_id, usd);
+            }
+            None => {
+                known_floor.insert(run_id, parsed_usd.known_floor.unwrap_or(0.0));
+            }
+        }
+    }
+    Ok(ParsedRunsUsd { exact, known_floor })
+}
+
+fn parse_cost_by_run_from_calls(calls_val: &Value) -> Result<ParsedRunsUsd, PortError> {
+    let calls = calls_val.as_array().ok_or_else(|| {
+        PortError::ParseError("af cost 'calls' field must be an array".to_string())
+    })?;
+    let mut acc: BTreeMap<String, (f64, bool)> = BTreeMap::new();
+    for item in calls {
+        let entry = item.as_object().ok_or_else(|| {
+            PortError::ParseError("af cost call entry must be an object".to_string())
+        })?;
+        let run_id = require_non_empty_str(entry, "run", "af cost call")?.to_string();
+        let call_usd = parse_optional_non_negative_usd_value(entry, "usd", "af cost call")?;
+        let slot = acc.entry(run_id).or_insert((0.0, false));
+        match call_usd {
+            Some(val) => {
+                let next = slot.0 + val;
+                if !next.is_finite() {
+                    return Err(PortError::ParseError(
+                        "af cost run USD total overflow".to_string(),
+                    ));
+                }
+                slot.0 = normalize_non_negative_usd(next);
+            }
+            None => {
+                slot.1 = true;
+            }
+        }
+    }
+    let mut exact = BTreeMap::new();
+    let mut known_floor = BTreeMap::new();
+    for (run, (sum, has_missing)) in acc {
+        if has_missing {
+            known_floor.insert(run, sum);
+        } else {
+            exact.insert(run, sum);
+        }
+    }
+    Ok(ParsedRunsUsd { exact, known_floor })
+}
+
 pub fn parse_cost_snapshot(stdout: &str, since: Timestamp) -> Result<CostSnapshot, PortError> {
     let root: Value = serde_json::from_str(stdout.trim())
         .map_err(|err| PortError::ParseError(format!("invalid af cost JSON: {err}")))?;
@@ -706,21 +871,89 @@ pub fn parse_cost_snapshot(stdout: &str, since: Timestamp) -> Result<CostSnapsho
             "unexpected af cost format '{format}'"
         )));
     }
+    if let Some(currency_val) = obj.get("currency") {
+        let currency = currency_val.as_str().map(str::trim).ok_or_else(|| {
+            PortError::ParseError("af cost 'currency' must be a string".to_string())
+        })?;
+        if currency != "USD" {
+            return Err(PortError::ParseError(format!(
+                "unexpected af cost currency '{currency}'"
+            )));
+        }
+    }
     let summary = obj
         .get("summary")
         .and_then(Value::as_object)
         .ok_or_else(|| {
             PortError::ParseError("af cost JSON missing 'summary' object".to_string())
         })?;
-    if let Some(usd_val) = summary.get("usd")
-        && !usd_val.is_null()
-        && !usd_val.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
-    {
+    let summary_calls = match summary.get("calls") {
+        None => 0u64,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            PortError::ParseError("af cost summary.calls must be an unsigned integer".to_string())
+        })?,
+    };
+    let parsed_summary = parse_cost_usd_field(summary, "af cost summary")?;
+    let total = match parsed_summary.exact {
+        Some(usd) => CostAmount::Known { usd },
+        None => CostAmount::Unknown {
+            reason: COST_USD_MISSING_REASON.to_string(),
+        },
+    };
+    let total_known_floor_usd = match total {
+        CostAmount::Known { .. } => None,
+        CostAmount::Unknown { .. } => parsed_summary.known_floor,
+    };
+    let calls_runs = if let Some(calls_val) = obj.get("calls") {
+        Some(parse_cost_by_run_from_calls(calls_val)?)
+    } else {
+        None
+    };
+    let parsed_runs = if obj.get("by").and_then(Value::as_str) == Some("run") {
+        if let Some(groups_val) = obj.get("groups") {
+            let group_runs = parse_cost_by_run_from_groups(groups_val)?;
+            if matches!(total, CostAmount::Known { .. })
+                && calls_runs
+                    .as_ref()
+                    .is_some_and(|c| !c.known_floor.is_empty())
+            {
+                return Err(PortError::ParseError(
+                    "af cost summary.usd is known while calls contain missing usd".to_string(),
+                ));
+            }
+            group_runs
+        } else if let Some(calls) = calls_runs {
+            calls
+        } else if summary_calls > 0 {
+            return Err(PortError::ParseError(
+                "af cost with by='run' and summary.calls > 0 missing groups and calls".to_string(),
+            ));
+        } else {
+            ParsedRunsUsd {
+                exact: BTreeMap::new(),
+                known_floor: BTreeMap::new(),
+            }
+        }
+    } else if let Some(calls) = calls_runs {
+        calls
+    } else {
+        ParsedRunsUsd {
+            exact: BTreeMap::new(),
+            known_floor: BTreeMap::new(),
+        }
+    };
+    if matches!(total, CostAmount::Known { .. }) && !parsed_runs.known_floor.is_empty() {
         return Err(PortError::ParseError(
-            "af cost summary.usd must be a non-negative finite number or null".to_string(),
+            "af cost summary.usd is known while group or call has missing usd".to_string(),
         ));
     }
-    Ok(CostSnapshot::unknown(since, COST_UNCONFIRMED_REASON))
+    Ok(CostSnapshot {
+        since,
+        total,
+        total_known_floor_usd,
+        by_run_usd: parsed_runs.exact,
+        by_run_known_floor_usd: parsed_runs.known_floor,
+    })
 }
 
 impl AfPort for AfInvokerPort {
@@ -798,23 +1031,30 @@ impl AfPort for AfInvokerPort {
                 "cost".to_string(),
                 "--since".to_string(),
                 since_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+                "--by".to_string(),
+                "run".to_string(),
             ];
-            let out = self.invoke(project, &argv, AfCallKind::Read, None).await?;
-            if out.timed_out {
-                return Err(PortError::TimedOut("af cost timed out".to_string()));
-            }
-            if out.code != Some(0) {
-                return Err(PortError::CommandFailed {
-                    code: out.code,
-                    message: summarize_error_output(
-                        &out.stderr,
-                        &out.stdout,
-                        "af cost failed",
-                        self.publish_credential.as_deref(),
-                    ),
-                });
-            }
-            parse_cost_snapshot(&out.stdout, since)
+            self.run_cost_command(project, &argv, since, "af cost")
+                .await
+        })
+    }
+
+    fn cost_run<'a>(
+        &'a self,
+        project: &'a ProjectRef,
+        run: &'a RunId,
+    ) -> PortFuture<'a, Result<CostSnapshot, PortError>> {
+        Box::pin(async move {
+            let clean_run = validate_safe_token(run.as_str(), "run")?;
+            let argv = vec![
+                "cost".to_string(),
+                "--run".to_string(),
+                clean_run,
+                "--by".to_string(),
+                "run".to_string(),
+            ];
+            self.run_cost_command(project, &argv, 0, "af cost --run")
+                .await
         })
     }
 
