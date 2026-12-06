@@ -207,10 +207,13 @@ impl AddAccountModalState {
         } else {
             None
         };
+        let profile_isolation = (auth_mode == ProviderAccountAuthMode::SubscriptionCli)
+            .then(|| "isolated_dir".to_string());
         Ok(CreateProviderAccountRequest {
             provider_kind: kind,
             label,
             auth_mode,
+            profile_isolation,
             api_key,
             endpoint_url,
             default_model: None,
@@ -1200,5 +1203,453 @@ mod tests {
         assert_eq!(req.api_key.as_deref(), Some("sk-ant-synthetic-999"));
         state.clear_secrets();
         assert_eq!(state.api_key_composer.text(), "");
+    }
+
+    #[test]
+    fn build_request_sets_isolated_dir_only_for_subscription_cli() {
+        let mut state = AddAccountModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                ..Default::default()
+            },
+        ]));
+        state.reset(HostDeploymentKind::LocalMac);
+
+        for (idx, kind) in [(0usize, "claude"), (1usize, "codex"), (2usize, "agy")] {
+            state.provider_idx = idx;
+            state.set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
+            state.label_composer.clear();
+            state
+                .label_composer
+                .replace_text_in_range(None, &format!("CLI {kind}"));
+            let req = state.build_request().unwrap();
+            assert_eq!(req.provider_kind, kind);
+            assert_eq!(req.profile_isolation.as_deref(), Some("isolated_dir"));
+        }
+
+        state.provider_idx = 0;
+        state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
+        state.label_composer.clear();
+        state.label_composer.replace_text_in_range(None, "API Key");
+        state
+            .api_key_composer
+            .replace_text_in_range(None, "sk-ant-synthetic-g17");
+        let api_req = state.build_request().unwrap();
+        assert_eq!(api_req.profile_isolation, None);
+
+        let ollama_idx = state
+            .available_provider_kinds()
+            .iter()
+            .position(|k| k == "ollama")
+            .unwrap();
+        state.provider_idx = ollama_idx;
+        state.label_composer.clear();
+        state.label_composer.replace_text_in_range(None, "Ollama");
+        let local_req = state.build_request().unwrap();
+        assert_eq!(local_req.profile_isolation, None);
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[body_start..body_start + content_length]).into_owned();
+        (headers, body)
+    }
+
+    async fn start_local_provider_account_server(
+        root: &std::path::Path,
+        data_dir: &std::path::Path,
+        fake_host_home: &std::path::Path,
+        token: &str,
+    ) -> (String, Option<ChildGuard>) {
+        use std::collections::HashMap;
+        use std::io::{BufRead, BufReader};
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::sync::Mutex;
+
+        use serde_json::{Value, json};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+            let lock_dir = root.join("lock");
+            std::fs::create_dir_all(&lock_dir).unwrap();
+            let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../server-rs/crates/af-desk-db/migrations");
+            let mut child = Command::new(bin)
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--lock-home",
+                    lock_dir.to_str().unwrap(),
+                    "--data-dir",
+                    data_dir.to_str().unwrap(),
+                    "--migrations-dir",
+                    migrations_dir.to_str().unwrap(),
+                ])
+                .env("AFDESK_TOKEN", token)
+                .env("AFDESK_HOME", root)
+                .env("AF_DESK_HOME", root)
+                .env("HOME", fake_host_home)
+                .env_remove("AGY_HOME")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ready: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(ready["ready"], true);
+            let url = ready["url"].as_str().unwrap().to_string();
+            return (url, Some(ChildGuard(Some(child))));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let data_dir_bg = data_dir.to_path_buf();
+        let host_home_bg = fake_host_home.to_path_buf();
+        tokio::spawn(async move {
+            let mut seq = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (headers, body) = read_http_request(&mut stream).await;
+                let request_line = headers.lines().next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status_line, resp_body) = if method == "POST"
+                    && path == "/api/provider-accounts"
+                {
+                    seq += 1;
+                    let req_json: Value = serde_json::from_str(&body).unwrap();
+                    let id = format!("acct-{seq}");
+                    let kind = req_json["providerKind"].as_str().unwrap().to_string();
+                    let label = req_json["label"].as_str().unwrap().to_string();
+                    let auth_mode = req_json["authMode"].as_str().unwrap().to_string();
+                    let isolation = req_json
+                        .get("profileIsolation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("host_default")
+                        .to_string();
+                    let profile_dir = if isolation == "isolated_dir" {
+                        let rel = format!("profiles/{id}");
+                        std::fs::create_dir_all(data_dir_bg.join(&rel)).unwrap();
+                        Some(rel)
+                    } else {
+                        None
+                    };
+                    let account = json!({
+                        "id": id,
+                        "providerKind": kind,
+                        "label": label,
+                        "authMode": auth_mode,
+                        "profileIsolation": isolation,
+                        "profileDir": profile_dir,
+                        "vaultSecretRef": null,
+                        "endpointUrl": req_json.get("endpointUrl").cloned().unwrap_or(Value::Null),
+                        "enabled": true,
+                        "priority": seq,
+                        "defaultModel": null,
+                        "defaultEffort": null,
+                        "createdAt": "2026-12-06T00:00:00Z",
+                        "updatedAt": "2026-12-06T00:00:00Z",
+                        "archivedAt": null
+                    });
+                    store.lock().unwrap().insert(id.clone(), account.clone());
+                    (
+                        "201 Created",
+                        json!({
+                            "id": id,
+                            "account": account,
+                            "status": {
+                                "accountId": id,
+                                "authState": "ready"
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if method == "POST"
+                    && path.starts_with("/api/provider-accounts/")
+                    && path.ends_with("/login-command")
+                {
+                    let id = path
+                        .trim_start_matches("/api/provider-accounts/")
+                        .trim_end_matches("/login-command");
+                    let acc = store.lock().unwrap().get(id).cloned().unwrap();
+                    let kind = acc["providerKind"].as_str().unwrap();
+                    let is_isolated = acc["profileIsolation"] == "isolated_dir";
+                    let pdir = acc
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .map(|rel| data_dir_bg.join(rel).display().to_string());
+                    let payload = match kind {
+                        "agy" => {
+                            let (dir, env) = if is_isolated {
+                                let d = pdir.unwrap();
+                                (
+                                    d.clone(),
+                                    json!({
+                                        "AGY_HOME": d,
+                                        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
+                                    }),
+                                )
+                            } else {
+                                let d = host_home_bg
+                                    .join(".gemini")
+                                    .join("antigravity-cli")
+                                    .display()
+                                    .to_string();
+                                (d.clone(), json!({ "AGY_HOME": d }))
+                            };
+                            json!({
+                                "accountId": id,
+                                "command": "agy acp --login",
+                                "argv": ["agy", "acp", "--login"],
+                                "envKeys": ["AGY_HOME"],
+                                "env": env,
+                                "cwd": dir,
+                                "profileDir": dir
+                            })
+                        }
+                        "claude" | "codex" => {
+                            let (env_key, cmd, argv) = if kind == "claude" {
+                                (
+                                    "CLAUDE_CONFIG_DIR",
+                                    "claude login",
+                                    json!(["claude", "login"]),
+                                )
+                            } else {
+                                ("CODEX_HOME", "codex login", json!(["codex", "login"]))
+                            };
+                            let mut env = serde_json::Map::new();
+                            let mut env_keys = Vec::new();
+                            if let Some(ref d) = pdir {
+                                env.insert(env_key.to_string(), Value::String(d.clone()));
+                                env_keys.push(Value::String(env_key.to_string()));
+                            }
+                            let dir = pdir.unwrap_or_else(|| host_home_bg.display().to_string());
+                            json!({
+                                "accountId": id,
+                                "command": cmd,
+                                "argv": argv,
+                                "envKeys": env_keys,
+                                "env": env,
+                                "cwd": dir,
+                                "profileDir": dir
+                            })
+                        }
+                        _ => unreachable!(),
+                    };
+                    ("200 OK", payload.to_string())
+                } else {
+                    ("404 Not Found", json!({ "error": "not_found" }).to_string())
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), None)
+    }
+
+    #[tokio::test]
+    async fn subscription_cli_build_request_and_client_round_trip_uses_isolated_dir() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use desk_protocol::{DeskClient, DeskConfig, ProfileIsolation, ProviderDescriptorDto};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("af-g17-modal-test-{}-{nanos}", std::process::id()));
+        let data_dir = root.join("data");
+        let fake_host_home = root.join("fake-host-home");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&fake_host_home).unwrap();
+        let _tmp_guard = TempDirGuard(root.clone());
+
+        let token = "g17-isolated-cli-test-token-0123456789abcdef";
+        let (base_url, _server_guard) =
+            start_local_provider_account_server(&root, &data_dir, &fake_host_home, token).await;
+        let client = DeskClient::new(DeskConfig::new(base_url, token).unwrap()).unwrap();
+
+        let mut state = AddAccountModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![
+            ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                ..Default::default()
+            },
+        ]));
+        state.reset(HostDeploymentKind::LocalMac);
+
+        let fake_host_home_str = fake_host_home.display().to_string();
+        for (idx, kind, expected_env_key) in [
+            (0usize, "claude", "CLAUDE_CONFIG_DIR"),
+            (1usize, "codex", "CODEX_HOME"),
+            (2usize, "agy", "AGY_HOME"),
+        ] {
+            state.provider_idx = idx;
+            state.set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
+            state.label_composer.clear();
+            state
+                .label_composer
+                .replace_text_in_range(None, &format!("Isolated {kind}"));
+            let req = state.build_request().unwrap();
+            assert_eq!(req.provider_kind, kind);
+            assert_eq!(req.auth_mode, ProviderAccountAuthMode::SubscriptionCli);
+
+            let created = client.create_provider_account(&req).await.unwrap();
+            assert_eq!(
+                created.account.profile_isolation,
+                ProfileIsolation::IsolatedDir
+            );
+            let expected_rel = format!("profiles/{}", created.account.id);
+            assert_eq!(
+                created.account.profile_dir.as_deref(),
+                Some(expected_rel.as_str())
+            );
+            let expected_abs = data_dir.join(&expected_rel);
+            assert!(expected_abs.is_dir());
+            let expected_abs_str = expected_abs.display().to_string();
+
+            let login_cmd = client
+                .account_login_command(&created.account.id)
+                .await
+                .unwrap();
+            assert_eq!(login_cmd.env_keys, vec![expected_env_key.to_string()]);
+            assert_eq!(
+                login_cmd.env.get(expected_env_key).map(String::as_str),
+                Some(expected_abs_str.as_str())
+            );
+            assert_eq!(login_cmd.profile_dir, expected_abs_str);
+            assert_eq!(login_cmd.cwd, expected_abs_str);
+            assert!(!login_cmd.profile_dir.starts_with(&fake_host_home_str));
+            assert!(!login_cmd.profile_dir.contains("/Users/namdoo"));
+            if kind == "agy" {
+                assert_eq!(
+                    login_cmd
+                        .env
+                        .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                        .map(String::as_str),
+                    Some("1")
+                );
+            }
+        }
+
+        state.provider_idx = 0;
+        state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
+        state.label_composer.clear();
+        state
+            .label_composer
+            .replace_text_in_range(None, "API Key Claude");
+        state.api_key_composer.clear();
+        state
+            .api_key_composer
+            .replace_text_in_range(None, "sk-ant-synthetic-g17");
+        let api_req = state.build_request().unwrap();
+        let api_created = client.create_provider_account(&api_req).await.unwrap();
+        assert_eq!(
+            api_created.account.profile_isolation,
+            ProfileIsolation::HostDefault
+        );
+        assert_eq!(api_created.account.profile_dir, None);
+
+        let ollama_idx = state
+            .available_provider_kinds()
+            .iter()
+            .position(|k| k == "ollama")
+            .unwrap();
+        state.provider_idx = ollama_idx;
+        state.label_composer.clear();
+        state
+            .label_composer
+            .replace_text_in_range(None, "Local Ollama");
+        let local_req = state.build_request().unwrap();
+        let local_created = client.create_provider_account(&local_req).await.unwrap();
+        assert_eq!(
+            local_created.account.profile_isolation,
+            ProfileIsolation::HostDefault
+        );
+        assert_eq!(local_created.account.profile_dir, None);
     }
 }

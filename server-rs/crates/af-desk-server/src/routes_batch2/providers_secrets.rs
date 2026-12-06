@@ -70,6 +70,7 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
                     Ok(acc) => {
+                        ensure_isolated_profile_dir(ctx.data_dir, &acc);
                         let secrets = if acc.get("authMode").and_then(Value::as_str)
                             == Some("api_key")
                             && let Some(ref key_value) = api_key
@@ -512,6 +513,7 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            ensure_isolated_profile_dir(ctx.data_dir, &acc);
                             let acc_id = acc["id"].as_str().unwrap_or("").to_string();
                             let kind = acc["providerKind"].as_str().unwrap_or("");
                             let Some(payload) = build_login_command_payload(
@@ -1099,6 +1101,46 @@ pub(crate) fn select_active_account_for_provider(
         .iter()
         .find(|a| account_matches_enabled_provider(a, norm_provider))
         .cloned()
+}
+
+fn ensure_isolated_profile_dir(data_dir: &Path, account: &Value) {
+    if account.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
+        return;
+    }
+    let Some(raw) = account
+        .get("profileDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        if !path.starts_with(data_dir) {
+            return;
+        }
+        path.to_path_buf()
+    } else {
+        if path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return;
+        }
+        data_dir.join(path)
+    };
+    if fs::create_dir_all(&resolved).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&resolved, fs::Permissions::from_mode(0o700));
+        }
+    }
 }
 
 fn build_login_command_payload(

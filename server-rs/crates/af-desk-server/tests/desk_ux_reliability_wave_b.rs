@@ -751,3 +751,99 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_providers() {
+    let root = unique_temp_dir("g17-isolated-cli");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.14-g17".to_string(),
+        instance_id: "inst-g17".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let port = srv.port();
+
+    for (provider, env_key, expected_cmd) in [
+        ("claude", "CLAUDE_CONFIG_DIR", "claude login"),
+        ("codex", "CODEX_HOME", "codex login"),
+        ("agy", "AGY_HOME", "agy acp --login"),
+    ] {
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "providerKind": provider,
+                "label": format!("Isolated {provider}"),
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let id = created["account"]["id"].as_str().expect("id");
+        let expected_rel = format!("profiles/{id}");
+        let expected_abs = data_dir.join(&expected_rel);
+        let expected_abs_str = expected_abs.display().to_string();
+
+        assert_eq!(created["account"]["profileIsolation"], "isolated_dir");
+        assert_eq!(created["account"]["profileDir"], expected_rel);
+        assert!(expected_abs.is_dir());
+
+        let (st, login_cmd) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{id}/login-command"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(login_cmd["accountId"], id);
+        assert_eq!(login_cmd["command"], expected_cmd);
+        assert_eq!(login_cmd["envKeys"], json!([env_key]));
+        assert_eq!(login_cmd["env"][env_key], expected_abs_str);
+        assert_eq!(login_cmd["cwd"], expected_abs_str);
+        assert_eq!(login_cmd["profileDir"], expected_abs_str);
+        if provider == "agy" {
+            assert_eq!(login_cmd["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1");
+        }
+    }
+
+    let (st, api_created) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "providerKind": "claude",
+            "label": "API Key Claude",
+            "authMode": "api_key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let api_id = api_created["account"]["id"].as_str().expect("api id");
+    assert_eq!(api_created["account"]["profileIsolation"], "host_default");
+    assert!(api_created["account"]["profileDir"].is_null());
+    assert!(!data_dir.join("profiles").join(api_id).exists());
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
