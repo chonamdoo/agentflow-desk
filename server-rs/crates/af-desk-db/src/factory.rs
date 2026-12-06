@@ -1847,6 +1847,109 @@ impl DeskDb {
         )
     }
 
+    pub fn factory_scorecard_earliest_merged_at(
+        &self,
+        project_id: &str,
+        days: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let clamped_days = days.clamp(1, 365);
+        let since_dt = Utc::now() - chrono::Duration::days(clamped_days);
+        let since = since_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let since_ts = since_dt.timestamp();
+        self.with_conn(|conn| {
+            let mut item_stmt = conn.prepare(
+                "SELECT id, stage, work_key, item, updated_at FROM factory_items WHERE project_id = ?1",
+            )?;
+            let rows = item_stmt
+                .query_map([project_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut ev_stmt = conn.prepare(
+                "SELECT item_id, seq, event, at FROM factory_item_events \
+                 WHERE project_id = ?1 ORDER BY item_id ASC, seq ASC",
+            )?;
+            let raw_events = ev_stmt
+                .query_map([project_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut window_item_ids: BTreeSet<String> = BTreeSet::new();
+            for (item_id, _, _, _, updated_at) in &rows {
+                if is_timestamp_at_or_after(updated_at, since_ts, &since) {
+                    window_item_ids.insert(item_id.clone());
+                }
+            }
+            let mut merged_from_events: BTreeMap<String, i64> = BTreeMap::new();
+            for (item_id, _seq, raw_ev, at_str) in raw_events {
+                if is_timestamp_at_or_after(&at_str, since_ts, &since) {
+                    window_item_ids.insert(item_id.clone());
+                }
+                if let Ok(ItemEvent::MergedObserved { at, .. }) =
+                    serde_json::from_str::<ItemEvent>(&raw_ev)
+                {
+                    let ts = if at > 0 {
+                        at
+                    } else {
+                        parse_factory_timestamp_secs(&at_str).unwrap_or(0)
+                    };
+                    merged_from_events.insert(item_id, ts);
+                }
+            }
+
+            let mut earliest: Option<i64> = None;
+            for (item_id, _, _, raw, updated_at) in &rows {
+                if !window_item_ids.contains(item_id) {
+                    continue;
+                }
+                let merged_ts = if let Some(ts) = merged_from_events.get(item_id) {
+                    Some(*ts)
+                } else {
+                    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+                    let core_state = serde_json::from_str::<ItemState>(raw).ok();
+                    let has_sha = core_state
+                        .as_ref()
+                        .and_then(|s| match &s.data {
+                            StageData::Merged { merge_sha }
+                            | StageData::Watching { merge_sha, .. } => Some(merge_sha.as_str()),
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            parsed
+                                .get("mergeSha")
+                                .or_else(|| parsed.get("merge_sha"))
+                                .and_then(Value::as_str)
+                        })
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_sha {
+                        Some(parse_factory_timestamp_secs(updated_at).unwrap_or(since_ts))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ts) = merged_ts
+                    && ts > 0
+                {
+                    earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+                }
+            }
+            Ok(earliest)
+        })
+    }
+
     pub fn factory_scorecard_with_reverts(
         &self,
         project_id: &str,
@@ -1981,19 +2084,16 @@ impl DeskDb {
             )?;
 
             let mut item_cost_map: BTreeMap<String, f64> = BTreeMap::new();
-            let mut matched_runs: BTreeSet<String> = BTreeSet::new();
-            for (work_key, usd) in &cost_breakdown.by_work_key {
-                if *usd > 0.0
-                    && let Some(item_id) = work_key_to_item.get(work_key)
-                {
-                    *item_cost_map.entry(item_id.clone()).or_insert(0.0) += *usd;
+            for ((wk_opt, run_opt), usd) in &cost_breakdown.by_session_keys {
+                if *usd <= 0.0 || !usd.is_finite() {
+                    continue;
                 }
-            }
-            for (run_id, usd) in &cost_breakdown.by_af_run {
-                if *usd > 0.0
-                    && let Some(item_id) = run_to_item.get(run_id)
-                    && !item_cost_map.contains_key(item_id)
-                    && matched_runs.insert(run_id.clone())
+                let target_item = wk_opt
+                    .as_deref()
+                    .and_then(|wk| work_key_to_item.get(wk))
+                    .or_else(|| run_opt.as_deref().and_then(|run| run_to_item.get(run)));
+                if let Some(item_id) = target_item
+                    && window_item_ids.contains(item_id)
                 {
                     *item_cost_map.entry(item_id.clone()).or_insert(0.0) += *usd;
                 }
@@ -2123,7 +2223,7 @@ impl DeskDb {
                  WHERE project_id = ?1 \
                    AND status = 'resolved' \
                    AND (item_id IS NOT NULL OR substr(id, 1, length('factory:' || ?1 || ':')) = ('factory:' || ?1 || ':')) \
-                   AND COALESCE(json_extract(resolution, '$.by'), '') != 'factory'",
+                   AND CASE WHEN resolution IS NOT NULL AND json_valid(resolution) THEN COALESCE(json_extract(resolution, '$.by'), '') ELSE '' END != 'factory'",
             )?;
             let resolved_inbox_rows = inbox_stmt
                 .query_map([project_id], |r| {
@@ -2143,7 +2243,19 @@ impl DeskDb {
                 .map(|(item_id, cost_usd)| ItemCostRecord { item_id, cost_usd })
                 .collect();
 
-            let reverts_input = if revert_scan.available {
+            let (effective_scan_available, effective_scan_reason) = if !revert_scan.available {
+                (false, revert_scan.reason.as_str())
+            } else if let Some(scan_since) = revert_scan.scanned_since_ts
+                && merged_commits
+                    .iter()
+                    .any(|c| c.merged_at > 0 && c.merged_at < scan_since)
+            {
+                (false, "git_scan_window_incomplete")
+            } else {
+                (true, revert_scan.reason.as_str())
+            };
+
+            let reverts_input = if effective_scan_available {
                 revert_scan.reverts.as_slice()
             } else {
                 &[]
@@ -2158,7 +2270,7 @@ impl DeskDb {
                     revise_rounds: None,
                 },
             );
-            if !revert_scan.available {
+            if !effective_scan_available {
                 metrics.revert_rate_14d = None;
             } else {
                 for commit in &merged_commits {
@@ -2220,8 +2332,8 @@ impl DeskDb {
                 "pairs": [],
                 "metrics": serde_json::to_value(&metrics)?,
                 "revertScan": {
-                    "available": revert_scan.available,
-                    "reason": revert_scan.reason,
+                    "available": effective_scan_available,
+                    "reason": effective_scan_reason,
                     "scannedCommits": revert_scan.scanned_commits,
                     "revertsDetected": revert_scan.reverts.len(),
                     "within14dCount": metrics.reverted_within_14d_count
@@ -2250,6 +2362,7 @@ pub struct FactoryRevertScan {
     pub reason: String,
     pub reverts: Vec<RevertCommit>,
     pub scanned_commits: usize,
+    pub scanned_since_ts: Option<i64>,
 }
 
 impl FactoryRevertScan {
@@ -2259,6 +2372,21 @@ impl FactoryRevertScan {
             reason: "ok".to_string(),
             reverts,
             scanned_commits,
+            scanned_since_ts: None,
+        }
+    }
+
+    pub fn ok_since(
+        reverts: Vec<RevertCommit>,
+        scanned_commits: usize,
+        scanned_since_ts: i64,
+    ) -> Self {
+        Self {
+            available: true,
+            reason: "ok".to_string(),
+            reverts,
+            scanned_commits,
+            scanned_since_ts: Some(scanned_since_ts),
         }
     }
 
@@ -2268,6 +2396,7 @@ impl FactoryRevertScan {
             reason: reason.into(),
             reverts: Vec::new(),
             scanned_commits: 0,
+            scanned_since_ts: None,
         }
     }
 
@@ -2277,6 +2406,7 @@ impl FactoryRevertScan {
             reason: reason.into(),
             reverts: Vec::new(),
             scanned_commits: 0,
+            scanned_since_ts: None,
         }
     }
 }
@@ -3378,5 +3508,306 @@ mod tests {
         assert_eq!(sc_missing["revertScan"]["available"], false);
         assert_eq!(sc_missing["revertScan"]["reason"], "repo_missing");
         assert_eq!(sc_missing["metrics"]["revert_rate_14d"], Value::Null);
+    }
+
+    #[test]
+    fn factory_scorecard_sums_multi_run_ledger_costs_excludes_out_of_window_and_guards_corrupt_inbox_json()
+     {
+        use af_factory_core::{BoardRunCheck, IssueRef, WorkType, admit_issue};
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Cost MultiRun", "path": "/tmp/cmr" }))
+            .expect("create project");
+        let now_ts = Utc::now().timestamp();
+        let at_iso = |offset_secs: i64| -> String {
+            chrono::DateTime::<Utc>::from_timestamp(now_ts + offset_secs, 0)
+                .expect("ts")
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+        };
+
+        let active_init = admit_issue(
+            "cmr-active",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 10,
+                title: "Retried multi-run".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: now_ts - 500,
+            },
+            true,
+            WorkType::Bug,
+            Some("req-cmr-1".to_string()),
+        )
+        .expect("active");
+        let r = db
+            .insert_factory_item_from_issue(
+                &proj.id,
+                &active_init,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-cmr-1".to_string()),
+                },
+                &at_iso(-400),
+            )
+            .expect("insert active");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-380),
+            )
+            .expect("start 1");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-cmr-1".to_string(),
+                },
+                &at_iso(-370),
+            )
+            .expect("accept 1");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::RunEnded {
+                    outcome: af_factory_core::RunEndOutcome::Failed,
+                    code: Some("review_limit".to_string()),
+                },
+                &at_iso(-350),
+            )
+            .expect("end 1");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::Retry {
+                    new_request_id: "req-cmr-2".to_string(),
+                    board_check: BoardRunCheck::Unchecked,
+                },
+                &at_iso(-320),
+            )
+            .expect("retry");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-300),
+            )
+            .expect("start 2");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-cmr-2".to_string(),
+                },
+                &at_iso(-290),
+            )
+            .expect("accept 2");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::RunDone {
+                    sha: "1111111111111111111111111111111111111111".to_string(),
+                },
+                &at_iso(-250),
+            )
+            .expect("done");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::Published {
+                    pr: af_factory_core::PrRef {
+                        number: 201,
+                        url: "https://example.invalid/pr/201".to_string(),
+                        head_sha: "1111111111111111111111111111111111111111".to_string(),
+                    },
+                },
+                &at_iso(-240),
+            )
+            .expect("published");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::GatesEvaluated {
+                    report: af_factory_core::GateReport {
+                        passed: true,
+                        head_sha: "1111111111111111111111111111111111111111".to_string(),
+                        reviewable_lines: 10,
+                        reviewable_files: 1,
+                        protected_paths: vec![],
+                        diff_integrity: af_factory_core::DiffIntegrity::Complete,
+                        failure_reason: None,
+                        comment_policy_violations: 0,
+                        comment_policy_summary: vec![],
+                    },
+                    at: now_ts - 230,
+                },
+                &at_iso(-230),
+            )
+            .expect("gates");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::CiObserved {
+                    status: af_factory_core::CiStatus::Green,
+                },
+                &at_iso(-220),
+            )
+            .expect("ci");
+        let _r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::MergedObserved {
+                    sha: "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+                    watch_main_ci: false,
+                    at: now_ts - 200,
+                },
+                &at_iso(-200),
+            )
+            .expect("merged");
+
+        let old_ts = at_iso(-40 * 86_400);
+        let old_init = admit_issue(
+            "cmr-old",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 99,
+                title: "Old out of window".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: now_ts - 45 * 86_400,
+            },
+            true,
+            WorkType::Chore,
+            Some("req-cmr-old".to_string()),
+        )
+        .expect("old");
+        let ro = db
+            .insert_factory_item_from_issue(
+                &proj.id,
+                &old_init,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Chore,
+                    request_id: Some("req-cmr-old".to_string()),
+                },
+                &old_ts,
+            )
+            .expect("insert old");
+        let ro = db
+            .apply_item_event(
+                &proj.id,
+                &ro.id,
+                ro.rev,
+                &ItemEvent::StartInitiated,
+                &old_ts,
+            )
+            .expect("old start");
+        let _ro = db
+            .apply_item_event(
+                &proj.id,
+                &ro.id,
+                ro.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-cmr-old".to_string(),
+                },
+                &old_ts,
+            )
+            .expect("old accept");
+
+        db.with_conn(|conn| {
+            let now_s = at_iso(-100);
+            for (sid, work_key, af_run) in [
+                ("sess-1", "", Some("run-cmr-1")),
+                ("sess-2", &active_init.work_key(), Some("run-cmr-2")),
+                ("sess-old", &old_init.work_key(), Some("run-cmr-old")),
+            ] {
+                conn.execute(
+                    "INSERT INTO sessions (
+                        id, project_id, role, started_by, purpose, work_key, scope, provider,
+                        autonomy, status, cwd, created_at, updated_at, af_run
+                    ) VALUES (?1, ?2, 'builder', 'factory', 'build', ?3, 'write', 'claude', 'full', 'done', '/tmp/cmr', ?4, ?4, ?5)",
+                    params![sid, proj.id, work_key, now_s, af_run],
+                )?;
+            }
+            for (sid, tid, usd) in [
+                ("sess-1", "turn-1", 1.25f64),
+                ("sess-2", "turn-1", 2.50f64),
+                ("sess-old", "turn-1", 9.00f64),
+            ] {
+                conn.execute(
+                    "INSERT INTO usage_ledger (
+                        session_id, turn_id, thread_id, project_id, provider, model, role, source,
+                        reported_cost_usd, ts, updated_at
+                    ) VALUES (?1, ?2, 'th-1', ?3, 'claude', 'claude-sonnet-4-5', 'builder', 'factory', ?4, ?5, ?5)",
+                    params![sid, tid, proj.id, usd, now_s],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO inbox_items (
+                    id, kind, status, priority, title, project_id, item_id, created_at, updated_at, resolved_at, resolution
+                ) VALUES (?1, 'pr_review', 'resolved', 'normal', 'Legacy bad json', ?2, ?3, ?4, ?4, ?4, 'not-valid-json')",
+                params![
+                    format!("factory:{}:{}", proj.id, active_init.id),
+                    proj.id,
+                    active_init.id,
+                    now_s
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed ledger and corrupt inbox");
+
+        let scan_ok = FactoryRevertScan::ok_since(vec![], 2, now_ts - 10_000);
+        let sc = db
+            .factory_scorecard_with_reverts(&proj.id, 7, &scan_ok)
+            .expect("scorecard multi-run");
+        assert_eq!(sc["metrics"]["total_items"], 1);
+        assert_eq!(sc["metrics"]["resolved_inbox_items"], 1);
+        assert_eq!(sc["metrics"]["human_interventions"], 2);
+        let item_total_cost = sc["metrics"]["total_cost_usd"]
+            .as_f64()
+            .expect("total_cost_usd");
+        assert!(
+            (item_total_cost - 3.75).abs() < 1e-9,
+            "expected 3.75 (1.25 + 2.50 without double-counting or old item), got {item_total_cost}"
+        );
+        let project_cost = sc["costUsd"].as_f64().expect("costUsd");
+        assert!(
+            (project_cost - 12.75).abs() < 1e-9,
+            "expected 12.75 project effective cost, got {project_cost}"
+        );
+
+        let incomplete_scan = FactoryRevertScan::ok_since(vec![], 2, now_ts - 100);
+        let sc_inc = db
+            .factory_scorecard_with_reverts(&proj.id, 7, &incomplete_scan)
+            .expect("scorecard incomplete scan");
+        assert_eq!(sc_inc["revertScan"]["available"], false);
+        assert_eq!(sc_inc["revertScan"]["reason"], "git_scan_window_incomplete");
+        assert_eq!(sc_inc["metrics"]["revert_rate_14d"], Value::Null);
     }
 }

@@ -3864,8 +3864,7 @@ pub(crate) fn resolve_turn_cost_usd(
 
 pub(crate) struct ProjectEffectiveCostBreakdown {
     pub(crate) total_usd: f64,
-    pub(crate) by_work_key: BTreeMap<String, f64>,
-    pub(crate) by_af_run: BTreeMap<String, f64>,
+    pub(crate) by_session_keys: BTreeMap<(Option<String>, Option<String>), f64>,
 }
 
 pub(crate) fn sum_project_effective_cost_since_breakdown(
@@ -3898,8 +3897,7 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
         ))
     })?;
     let mut total = 0.0f64;
-    let mut by_work_key: BTreeMap<String, f64> = BTreeMap::new();
-    let mut by_af_run: BTreeMap<String, f64> = BTreeMap::new();
+    let mut by_session_keys: BTreeMap<(Option<String>, Option<String>), f64> = BTreeMap::new();
     for row in rows {
         let (provider, model, inp, outp, cr, cw, reas, reported, cw5m, cw1h, work_key, af_run) =
             row?;
@@ -3920,17 +3918,23 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
             &overrides,
         );
         total += turn_cost;
-        if let Some(wk) = work_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            *by_work_key.entry(wk.to_string()).or_insert(0.0) += turn_cost;
-        }
-        if let Some(run_id) = af_run.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            *by_af_run.entry(run_id.to_string()).or_insert(0.0) += turn_cost;
+        let norm_wk = work_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let norm_run = af_run
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if norm_wk.is_some() || norm_run.is_some() {
+            *by_session_keys.entry((norm_wk, norm_run)).or_insert(0.0) += turn_cost;
         }
     }
     Ok(ProjectEffectiveCostBreakdown {
         total_usd: (total * 1e9).round() / 1e9,
-        by_work_key,
-        by_af_run,
+        by_session_keys,
     })
 }
 

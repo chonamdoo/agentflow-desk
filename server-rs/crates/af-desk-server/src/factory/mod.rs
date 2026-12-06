@@ -1474,7 +1474,7 @@ fn synthetic_manual_issue_number(seed: &str) -> u64 {
 }
 
 const SCORECARD_GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const SCORECARD_GIT_LOG_LIMIT: &str = "5000";
+const SCORECARD_GIT_LOG_LIMIT: usize = 5000;
 
 async fn handle_project_scorecard_get(
     project_id: String,
@@ -1483,17 +1483,36 @@ async fn handle_project_scorecard_get(
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let pid_lookup = project_id.clone();
-    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
-        Ok(proj) => Some(proj),
-        Err(DbError::NotFound { .. }) => None,
+    let lookup = match run_db(ctx.db, move |db| {
+        let project = match db.get_project(&pid_lookup) {
+            Ok(proj) => Some(proj),
+            Err(DbError::NotFound { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        let earliest_merged_at = db.factory_scorecard_earliest_merged_at(&pid_lookup, days)?;
+        Ok((project, earliest_merged_at))
+    })
+    .await
+    {
+        Ok(res) => res,
         Err(err) => return db_error_response(err, &b1),
+    };
+    let (project, earliest_merged_at) = lookup;
+    let clamped_days = days.clamp(1, 365);
+    let default_since_ts = (chrono::Utc::now()
+        - chrono::Duration::days(clamped_days.max(14).saturating_add(1)))
+    .timestamp();
+    let scan_since_ts = match earliest_merged_at {
+        Some(ts) if ts > 0 => default_since_ts.min(ts.saturating_sub(60)),
+        _ => default_since_ts,
     };
     let revert_scan = match project {
         Some(ref proj) => {
-            scan_local_git_reverts(
+            scan_local_git_reverts_since(
                 Path::new(&proj.path),
                 proj.default_branch.as_deref(),
-                days,
+                scan_since_ts,
+                SCORECARD_GIT_LOG_LIMIT,
                 SCORECARD_GIT_TIMEOUT,
             )
             .await
@@ -1540,10 +1559,11 @@ async fn run_scorecard_git_ro(
     }
 }
 
-pub(crate) async fn scan_local_git_reverts(
+pub(crate) async fn scan_local_git_reverts_since(
     repo_path: &Path,
     default_branch: Option<&str>,
-    window_days: i64,
+    since_ts: i64,
+    max_commits: usize,
     timeout: Duration,
 ) -> FactoryRevertScan {
     if !repo_path.is_dir() {
@@ -1606,19 +1626,24 @@ pub(crate) async fn scan_local_git_reverts(
         return FactoryRevertScan::unavailable("head_unavailable");
     }
 
-    let clamped_days = window_days.clamp(1, 365);
-    let lookback_days = clamped_days.max(14).saturating_add(1);
-    let since_ts = (chrono::Utc::now() - chrono::Duration::days(lookback_days)).timestamp();
+    let verified_sha = String::from_utf8_lossy(&verify_out.stdout)
+        .trim()
+        .to_string();
+    if !af_port::is_valid_commit_sha(&verified_sha) {
+        return FactoryRevertScan::unavailable("invalid_verified_sha");
+    }
+
     let since_arg = format!("--since=@{since_ts}");
-    let max_arg = format!("--max-count={SCORECARD_GIT_LOG_LIMIT}");
+    let max_arg = format!("--max-count={}", max_commits.saturating_add(1));
     let log_out = match run_scorecard_git_ro(
         repo_path,
         &[
             "log",
-            &target_ref,
+            &verified_sha,
             &since_arg,
             &max_arg,
             "--format=%H%x1f%ct%x1f%B%x1e",
+            "--",
         ],
         timeout,
     )
@@ -1632,7 +1657,10 @@ pub(crate) async fn scan_local_git_reverts(
     }
     let stdout = String::from_utf8_lossy(&log_out.stdout);
     let (reverts, scanned_commits) = parse_git_log_reverts(&stdout);
-    FactoryRevertScan::ok(reverts, scanned_commits)
+    if scanned_commits > max_commits {
+        return FactoryRevertScan::unavailable("git_log_truncated");
+    }
+    FactoryRevertScan::ok_since(reverts, scanned_commits, since_ts)
 }
 
 pub(crate) fn parse_git_log_reverts(raw: &str) -> (Vec<RevertCommit>, usize) {
@@ -1674,7 +1702,28 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{parse_git_log_reverts, scan_local_git_reverts};
+    use af_desk_db::factory::FactoryRevertScan;
+
+    use super::{SCORECARD_GIT_LOG_LIMIT, parse_git_log_reverts, scan_local_git_reverts_since};
+
+    async fn scan_local_git_reverts(
+        repo_path: &Path,
+        default_branch: Option<&str>,
+        window_days: i64,
+        timeout: Duration,
+    ) -> FactoryRevertScan {
+        let clamped_days = window_days.clamp(1, 365);
+        let lookback_days = clamped_days.max(14).saturating_add(1);
+        let since_ts = (chrono::Utc::now() - chrono::Duration::days(lookback_days)).timestamp();
+        scan_local_git_reverts_since(
+            repo_path,
+            default_branch,
+            since_ts,
+            SCORECARD_GIT_LOG_LIMIT,
+            timeout,
+        )
+        .await
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1768,5 +1817,51 @@ mod tests {
         assert_eq!(reverts.len(), 1);
         assert_eq!(reverts[0].reverted_sha, "1234567890abcdef");
         assert_eq!(reverts[0].reverted_at, 1_700_000_100);
+    }
+
+    #[tokio::test]
+    async fn scan_local_git_reverts_handles_merge_revert_branch_file_ambiguity_and_truncation() {
+        let root = unique_temp_dir("merge-ambig-trunc");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Fixture Author"]);
+        run_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+
+        fs::write(repo.join("main"), "file named main\n").expect("write ambiguous file");
+        run_git(&repo, &["add", "main"]);
+        run_git(&repo, &["commit", "-m", "chore: base"]);
+
+        run_git(&repo, &["checkout", "-b", "feat/pr-1"]);
+        fs::write(repo.join("pr.txt"), "pr change\n").expect("write pr");
+        run_git(&repo, &["add", "pr.txt"]);
+        run_git(&repo, &["commit", "-m", "feat: pr work"]);
+
+        run_git(&repo, &["checkout", "main"]);
+        run_git(
+            &repo,
+            &[
+                "merge",
+                "--no-ff",
+                "feat/pr-1",
+                "-m",
+                "Merge pull request #1 from feat/pr-1",
+            ],
+        );
+        let merge_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["revert", "-m", "1", "--no-edit", &merge_sha]);
+
+        let ok_scan = scan_local_git_reverts(&repo, Some("main"), 30, Duration::from_secs(5)).await;
+        assert!(ok_scan.available, "reason={}", ok_scan.reason);
+        assert_eq!(ok_scan.reason, "ok");
+        assert_eq!(ok_scan.reverts.len(), 1);
+        assert_eq!(ok_scan.reverts[0].reverted_sha, merge_sha);
+
+        let truncated =
+            scan_local_git_reverts_since(&repo, Some("main"), 0, 2, Duration::from_secs(5)).await;
+        assert!(!truncated.available);
+        assert_eq!(truncated.reason, "git_log_truncated");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

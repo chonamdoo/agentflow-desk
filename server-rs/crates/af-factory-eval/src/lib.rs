@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use af_factory_core::{
     EventRecord, FactoryMetrics, ItemCostRecord, MergedCommit, MetricsExtras, RevertCommit,
-    compute_metrics_with_extras,
+    compute_metrics_with_extras, shas_match,
 };
 use serde::{Deserialize, Serialize};
 
@@ -74,9 +74,15 @@ pub struct CliOutcome {
 
 pub fn is_ci_env(ci_env: Option<&str>) -> bool {
     ci_env.is_some_and(|raw| {
-        let trimmed = raw.trim();
-        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
     })
+}
+
+pub fn is_ci_or_gha_env(ci_env: Option<&str>, github_actions_env: Option<&str>) -> bool {
+    is_ci_env(ci_env) || is_ci_env(github_actions_env)
 }
 
 fn validate_fixture(fixture: &EvalFixture, file_name: &str) -> Result<(), String> {
@@ -157,6 +163,7 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
     let mut all_reverts: Vec<RevertCommit> = Vec::new();
     let mut all_costs: Vec<ItemCostRecord> = Vec::new();
     let mut seen_items_across_scenarios: BTreeSet<String> = BTreeSet::new();
+    let mut seen_merge_shas_across_scenarios: Vec<String> = Vec::new();
     let mut total_resolved_inbox: u64 = 0;
     let mut total_passed: u64 = 0;
     let mut total_tests: u64 = 0;
@@ -191,6 +198,21 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
                 ));
             }
         }
+        let mut scenario_merge_shas: Vec<String> = Vec::new();
+        for m in &fixture.merged {
+            let norm = m.merge_sha.trim().to_ascii_lowercase();
+            if seen_merge_shas_across_scenarios
+                .iter()
+                .any(|existing| existing == &norm || shas_match(existing, &norm))
+            {
+                return Err(format!(
+                    "{file_name}: duplicate or overlapping merge_sha '{}' across scenarios",
+                    m.merge_sha
+                ));
+            }
+            scenario_merge_shas.push(norm);
+        }
+        seen_merge_shas_across_scenarios.extend(scenario_merge_shas);
 
         let scenario_metrics = compute_metrics_with_extras(
             &fixture.events,
@@ -251,7 +273,15 @@ pub fn validate_live_run_args(
     args: &[String],
     ci_env: Option<&str>,
 ) -> Result<LiveRunArgs, String> {
-    if is_ci_env(ci_env) {
+    validate_live_run_args_with_gha(args, ci_env, None)
+}
+
+pub fn validate_live_run_args_with_gha(
+    args: &[String],
+    ci_env: Option<&str>,
+    github_actions_env: Option<&str>,
+) -> Result<LiveRunArgs, String> {
+    if is_ci_or_gha_env(ci_env, github_actions_env) {
         return Err(
             "refused: CI=true forbids live model evaluation (0 external calls made)".to_string(),
         );
@@ -333,6 +363,14 @@ fn usage_text() -> &'static str {
 }
 
 pub fn run_cli_with_env(args: &[String], ci_env: Option<&str>) -> CliOutcome {
+    run_cli_with_envs(args, ci_env, None)
+}
+
+pub fn run_cli_with_envs(
+    args: &[String],
+    ci_env: Option<&str>,
+    github_actions_env: Option<&str>,
+) -> CliOutcome {
     let Some(cmd) = args.first().map(String::as_str) else {
         return CliOutcome {
             exit_code: 2,
@@ -374,7 +412,7 @@ pub fn run_cli_with_env(args: &[String], ci_env: Option<&str>) -> CliOutcome {
                 },
             }
         }
-        "run" => match validate_live_run_args(&args[1..], ci_env) {
+        "run" => match validate_live_run_args_with_gha(&args[1..], ci_env, github_actions_env) {
             Ok(cfg) => CliOutcome {
                 exit_code: 2,
                 stdout: String::new(),
@@ -540,5 +578,41 @@ mod tests {
         assert_eq!(parsed.metrics.resolved_inbox_items, 1);
         assert_eq!(parsed.metrics.human_interventions, 4);
         assert_eq!(parsed.metrics.revise_rounds, None);
+    }
+
+    #[test]
+    fn score_rejects_duplicate_merge_sha_across_scenarios_and_run_refuses_ci_parity() {
+        let root = unique_temp_dir("dup-sha-and-ci");
+        let dup_dir = root.join("dup-sha");
+        fs::create_dir_all(&dup_dir).expect("mkdir dup");
+        fs::write(
+            dup_dir.join("01.json"),
+            r#"{"name":"s1","events":[],"merged":[{"item_id":"i1","merge_sha":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","merged_at":1000}],"reverts":[],"costs":[],"hidden_tests":{"passed":1,"total":1}}"#,
+        )
+        .expect("write 01");
+        fs::write(
+            dup_dir.join("02.json"),
+            r#"{"name":"s2","events":[],"merged":[{"item_id":"i2","merge_sha":"aaaa1111bbbb2222","merged_at":1000}],"reverts":[],"costs":[],"hidden_tests":{"passed":1,"total":1}}"#,
+        )
+        .expect("write 02");
+        let dup_out = run_cli_with_env(&s_args(&["score", dup_dir.to_str().expect("utf8")]), None);
+        assert_ne!(dup_out.exit_code, 0);
+        assert!(dup_out.stderr.contains("merge_sha"));
+
+        for ci_val in ["yes", "ON", "True"] {
+            let out = run_cli_with_env(
+                &s_args(&["run", "--live", "--max-cases", "2", "--max-usd", "1.5"]),
+                Some(ci_val),
+            );
+            assert_eq!(out.exit_code, 2, "ci_val={ci_val}");
+        }
+        let gha_out = run_cli_with_envs(
+            &s_args(&["run", "--live", "--max-cases", "2", "--max-usd", "1.5"]),
+            None,
+            Some("true"),
+        );
+        assert_eq!(gha_out.exit_code, 2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

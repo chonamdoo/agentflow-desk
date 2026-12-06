@@ -1848,6 +1848,218 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
     assert_eq!(missing_sc["revertScan"]["reason"], "repo_missing");
     assert_eq!(missing_sc["metrics"]["revert_rate_14d"], Value::Null);
 
+    let spot_repo = root.join("spot-repo");
+    fs::create_dir_all(&spot_repo).expect("mkdir spot-repo");
+    run_git(&spot_repo, &["init", "-b", "main"]);
+    run_git(&spot_repo, &["config", "user.name", "Spot Fixture"]);
+    run_git(
+        &spot_repo,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    let merge_old_ts = now_ts - 20 * 86_400;
+    let revert_old_ts = now_ts - 18 * 86_400;
+    let run_git_at = |dir: &Path, args: &[&str], ts: i64| -> String {
+        let ts_s = ts.to_string();
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_DATE", &ts_s)
+            .env("GIT_COMMITTER_DATE", &ts_s)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    fs::write(spot_repo.join("s.txt"), "base\n").expect("write base");
+    run_git_at(&spot_repo, &["add", "s.txt"], merge_old_ts - 100);
+    run_git_at(
+        &spot_repo,
+        &["commit", "-m", "chore: base"],
+        merge_old_ts - 100,
+    );
+    fs::write(spot_repo.join("s.txt"), "old feature\n").expect("write feat");
+    run_git_at(&spot_repo, &["add", "s.txt"], merge_old_ts);
+    run_git_at(
+        &spot_repo,
+        &["commit", "-m", "feat: old merge"],
+        merge_old_ts,
+    );
+    let old_sha = run_git(&spot_repo, &["rev-parse", "HEAD"]);
+    run_git_at(
+        &spot_repo,
+        &["revert", "--no-edit", &old_sha],
+        revert_old_ts,
+    );
+
+    let (st, spot_created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Spot Repo", "path": spot_repo, "defaultBranch": "main" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let spot_pid = spot_created["project"]["id"]
+        .as_str()
+        .expect("spot pid")
+        .to_string();
+    let old_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(merge_old_ts, 0)
+        .expect("ts")
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let spot_item = admit_issue(
+        "http-spot-1",
+        IssueRef {
+            repo: "fixture/spot".to_string(),
+            number: 55,
+            title: "Older spot-checked merge".to_string(),
+            author: "maintainer".to_string(),
+            labels: vec![],
+            created_at: merge_old_ts - 300,
+        },
+        true,
+        WorkType::Bug,
+        Some("req-spot-1".to_string()),
+    )
+    .expect("spot item");
+    let sr = db
+        .insert_factory_item_from_issue(
+            &spot_pid,
+            &spot_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-spot-1".to_string()),
+            },
+            &old_iso,
+        )
+        .expect("insert spot");
+    let sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::StartInitiated,
+            &old_iso,
+        )
+        .expect("spot start");
+    let sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::StartAccepted {
+                run: "run-spot-1".to_string(),
+            },
+            &old_iso,
+        )
+        .expect("spot accept");
+    let sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::RunDone {
+                sha: old_sha.clone(),
+            },
+            &old_iso,
+        )
+        .expect("spot done");
+    let sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::Published {
+                pr: PrRef {
+                    number: 55,
+                    url: "https://example.invalid/pr/55".to_string(),
+                    head_sha: old_sha.clone(),
+                },
+            },
+            &old_iso,
+        )
+        .expect("spot pub");
+    let sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::GatesEvaluated {
+                report: GateReport {
+                    passed: true,
+                    head_sha: old_sha.clone(),
+                    reviewable_lines: 12,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: vec![],
+                },
+                at: merge_old_ts,
+            },
+            &old_iso,
+        )
+        .expect("spot gates");
+    let sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::CiObserved {
+                status: CiStatus::Green,
+            },
+            &old_iso,
+        )
+        .expect("spot ci");
+    let _sr = db
+        .apply_item_event(
+            &spot_pid,
+            &sr.id,
+            sr.rev,
+            &ItemEvent::MergedObserved {
+                sha: old_sha.clone(),
+                watch_main_ci: false,
+                at: merge_old_ts,
+            },
+            &old_iso,
+        )
+        .expect("spot merged");
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{spot_pid}/factory/items/http-spot-1/spot-check"),
+        Some(json!({ "state": "problem", "note": "reverted earlier" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, spot_sc) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{spot_pid}/factory/scorecard?days=7"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(spot_sc["merged"], 1);
+    assert_eq!(spot_sc["reverted"], 1);
+    assert_eq!(spot_sc["spotChecked"], 1);
+    assert_eq!(spot_sc["spotProblems"], 1);
+    assert_eq!(spot_sc["revertScan"]["available"], true);
+    assert_eq!(spot_sc["revertScan"]["within14dCount"], 1);
+    assert_eq!(spot_sc["metrics"]["reverted_within_14d_count"], 1);
+    assert_eq!(spot_sc["metrics"]["revert_rate_14d"], 1.0);
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

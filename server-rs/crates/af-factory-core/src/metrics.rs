@@ -87,7 +87,7 @@ pub fn parse_reverted_shas_from_commit_message(message: &str) -> Vec<String> {
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .trim_end_matches('.');
+            .trim_end_matches(['.', ',']);
         if token.len() >= 7 && token.chars().all(|c| c.is_ascii_hexdigit()) {
             let normalized = token.to_ascii_lowercase();
             if !out.contains(&normalized) {

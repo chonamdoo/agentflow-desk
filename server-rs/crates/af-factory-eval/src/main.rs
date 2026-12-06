@@ -2,12 +2,13 @@
 
 use std::process::ExitCode;
 
-use af_factory_eval::run_cli_with_env;
+use af_factory_eval::run_cli_with_envs;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let ci_env = std::env::var("CI").ok();
-    let outcome = run_cli_with_env(&args, ci_env.as_deref());
+    let gha_env = std::env::var("GITHUB_ACTIONS").ok();
+    let outcome = run_cli_with_envs(&args, ci_env.as_deref(), gha_env.as_deref());
     if !outcome.stdout.is_empty() {
         print!("{}", outcome.stdout);
     }

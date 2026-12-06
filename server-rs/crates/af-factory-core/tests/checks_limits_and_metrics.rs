@@ -1256,6 +1256,16 @@ fn metrics_parses_multiple_reverts_and_checks_14d_window_boundaries() {
         Some("aaaa111122223333".to_string())
     );
 
+    let merge_revert_msg = "Revert \"Merge pull request #1 from test/feat\"\n\nThis reverts commit 45c9c3af1452ca428388f46450f8b16adf2d05d0, reversing\nchanges made to 2ca5ad724bbfb0818f16b4a1580182a2d84a1b42.\n";
+    assert_eq!(
+        parse_reverted_shas_from_commit_message(merge_revert_msg),
+        vec!["45c9c3af1452ca428388f46450f8b16adf2d05d0".to_string()]
+    );
+    assert_eq!(
+        parse_reverted_sha_from_commit_message(merge_revert_msg),
+        Some("45c9c3af1452ca428388f46450f8b16adf2d05d0".to_string())
+    );
+
     let merged = vec![
         MergedCommit {
             item_id: "m1".to_string(),
