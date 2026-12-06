@@ -2466,6 +2466,8 @@ fn index_floor(
                 .map(|(p, h, b)| (p.as_str(), h.as_str(), b.as_slice()))
                 .collect(),
             index: None,
+            mcp_index: None,
+            required_read_dir: None,
         };
         let refs: Vec<(&str, &str, u64)> = files
             .iter()

@@ -869,6 +869,18 @@ impl<'a> PendingAllocation<'a> {
     }
 }
 
+pub(crate) fn managed_mcp_capable(mcp_attached: bool) -> bool {
+    managed_mcp_capable_values(
+        mcp_attached,
+        std::env::var("AFDESK_B_OFF").ok().as_deref(),
+        std::env::var("AF_B_OFF").ok().as_deref(),
+    )
+}
+
+fn managed_mcp_capable_values(mcp_attached: bool, afdesk: Option<&str>, af: Option<&str>) -> bool {
+    af_core::render::mcp_capable_from_values(mcp_attached, afdesk, af)
+}
+
 fn launch(
     cx: &Context,
     provider: &str,
@@ -1181,8 +1193,14 @@ fn launch(
         Some((task, _, _)) => state.instance_view(task).ok_or_else(unknown)?,
         None => state.clone(),
     };
-    let render = interp::render_now(&cx.dir, &cx.run, &view, &cx.root)
-        .ok_or_else(|| fail("managed render unavailable"))?;
+    let render = interp::render_now_with_mode(
+        &cx.dir,
+        &cx.run,
+        &view,
+        &cx.root,
+        managed_mcp_capable(false),
+    )
+    .ok_or_else(|| fail("managed render unavailable"))?;
     let launch_binding = binding(at_launch(&records, &task, n), &inv, n, &expected);
     let mut suffix = render.suffix.clone();
     suffix.push_str(&format!("\nManaged task checkout: {}. Commit exact work history in its private Git. Leave a schema-1 final handoff at .agent-flow-scratch/handoff.json with binding {} (replace sha with the exact final commit), objective and open_decisions: []. This first unit does not support open decisions. The handoff is a candidate, never completion evidence. No external server or host broker is supported.\n", allocation.path.display(), launch_binding));
@@ -4687,5 +4705,24 @@ mod tests {
             ),
             vec![&paths[1]]
         );
+    }
+
+    #[test]
+    fn managed_mcp_capable_requires_attachment_and_respects_b_off() {
+        use super::{managed_mcp_capable, managed_mcp_capable_values};
+
+        assert!(!managed_mcp_capable(false));
+        assert!(!managed_mcp_capable_values(false, None, None));
+        assert!(managed_mcp_capable_values(true, None, None));
+        assert!(!managed_mcp_capable_values(true, Some("1"), None));
+        assert!(!managed_mcp_capable_values(true, Some(" 1 "), None));
+        assert!(!managed_mcp_capable_values(true, None, Some("1")));
+        assert!(!managed_mcp_capable_values(true, Some("0"), Some(" 1 ")));
+        assert!(managed_mcp_capable_values(true, Some("0"), Some("0")));
+        assert!(managed_mcp_capable_values(
+            true,
+            Some("true"),
+            Some("false")
+        ));
     }
 }

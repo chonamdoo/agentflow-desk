@@ -28,11 +28,13 @@ type Outcome = Result<(String, u8), (String, u8)>;
 pub struct RenderOpts {
     pub select: Select,
     pub task: String,
+    pub mcp: bool,
 }
 
 pub fn parse(args: &[&str]) -> Option<RenderOpts> {
     let mut select = Select::default();
     let mut task = None;
+    let mut mcp = false;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -52,6 +54,9 @@ pub fn parse(args: &[&str]) -> Option<RenderOpts> {
                 select.worktree = Some((*args.get(i + 1)?).to_owned());
                 i += 1;
             }
+            "--mcp" if !mcp => {
+                mcp = true;
+            }
             _ => return None,
         }
         i += 1;
@@ -59,6 +64,7 @@ pub fn parse(args: &[&str]) -> Option<RenderOpts> {
     Some(RenderOpts {
         select,
         task: task?,
+        mcp,
     })
 }
 
@@ -70,6 +76,15 @@ fn latest_attempt<'a>(
         Payload::AttemptReserved(a) if a.task == task => Some(a),
         _ => None,
     })
+}
+
+fn render_overflow_err(run: &str) -> (String, u8) {
+    (
+        format!(
+            "run {run} is blocked by render_overflow: the render is not delivered (`af status`; recovery: `af policy override render.max_tokens`)"
+        ),
+        2,
+    )
 }
 
 pub fn run(opts: &RenderOpts) -> Outcome {
@@ -103,21 +118,27 @@ pub fn run(opts: &RenderOpts) -> Outcome {
         eprintln!("{}", withheld("render", &run, &records));
         return Ok((String::new(), 0));
     }
+    let full_state = fold(&records);
     // Blocked means blocked on the reconstruction path too (§8.3·§14.2:
     // never truncated, never delivered over the budget; v2.10.14).
-    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) =
-        fold(&records).decide()
+    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) = full_state.decide()
     {
-        return Err((
-            format!(
-                "run {run} is blocked by render_overflow: the render is not delivered (`af status`; recovery: `af policy override render.max_tokens`)"
-            ),
-            2,
-        ));
+        return Err(render_overflow_err(&run));
     }
     let root = w.common.join("agent-flow").join("runs").join(&run);
-    match reconstruct(&dir, &run, &records, &opts.task, &root) {
-        Ok(Some(bytes)) => Ok((bytes, 0)),
+    let use_mcp = opts.mcp && !interp::b_off_enabled();
+    match reconstruct_with_mode(&dir, &run, &records, &opts.task, &root, opts.mcp) {
+        Ok(Some(bytes)) => {
+            if use_mcp
+                && let Some(max) = full_state
+                    .policy()
+                    .and_then(|p| full_state.effective("render.max_tokens", &p.limits))
+                && af_core::render::est_tokens(bytes.len()) > max
+            {
+                return Err(render_overflow_err(&run));
+            }
+            Ok((bytes, 0))
+        }
         Ok(None) => Ok((String::new(), 0)),
         Err(Unreproducible) => {
             eprintln!("{UNREPRODUCIBLE}");
@@ -180,6 +201,18 @@ pub fn reconstruct(
     task: &str,
     root: &std::path::Path,
 ) -> Result<Option<String>, Unreproducible> {
+    reconstruct_with_mode(dir, run, records, task, root, false)
+}
+
+pub fn reconstruct_with_mode(
+    dir: &crate::store::RunDir,
+    run: &str,
+    records: &[Record],
+    task: &str,
+    root: &std::path::Path,
+    mcp_capable: bool,
+) -> Result<Option<String>, Unreproducible> {
+    let use_mcp = mcp_capable && !interp::b_off_enabled();
     let attempt = latest_attempt(records, task).map(|a| a.attempt);
     // That attempt's render — of that task too: in a graph with a fan_out
     // another task's attempt can carry the same number (unit brief O9).
@@ -196,9 +229,21 @@ pub fn reconstruct(
         None => records.to_vec(),
     };
     let state = fold(&prefix);
-    // Nothing renders at all (no active node, a bundle copy missing or
-    // changed — §33.3): nothing is handed over, never the stored bytes.
-    let Some(render) = interp::render_now(dir, run, &state, root) else {
+    if use_mcp {
+        if let Some((_, e)) = &emitted {
+            let Some(baseline) = interp::render_now_with_mode(dir, run, &state, root, false) else {
+                return Err(Unreproducible);
+            };
+            if baseline.digest() != e.render_digest {
+                return Err(Unreproducible);
+            }
+        }
+        let Some(render) = interp::render_now_with_mode(dir, run, &state, root, true) else {
+            return Ok(None);
+        };
+        return Ok(Some(render.bytes()));
+    }
+    let Some(render) = interp::render_now_with_mode(dir, run, &state, root, false) else {
         return Ok(None);
     };
     let Some((_, e)) = &emitted else {
@@ -325,4 +370,22 @@ pub fn show(opts: &ShowOpts) -> Outcome {
         ));
     }
     Ok((out, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_render_accepts_optional_mcp_and_rejects_duplicate() {
+        let plain = parse(&["--task", "t1"]).expect("plain render opts");
+        assert!(!plain.mcp);
+        assert_eq!(plain.task, "t1");
+
+        let with_mcp = parse(&["--task", "t1", "--mcp"]).expect("mcp render opts");
+        assert!(with_mcp.mcp);
+        assert_eq!(with_mcp.task, "t1");
+
+        assert!(parse(&["--task", "t1", "--mcp", "--mcp"]).is_none());
+    }
 }

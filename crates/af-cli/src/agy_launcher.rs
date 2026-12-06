@@ -477,6 +477,18 @@ fn safe_peer_detail(label: &str, raw: &str) -> String {
     format!("{label}: {clean}")
 }
 
+pub fn acp_mcp_capable(mcp_attached: bool) -> bool {
+    acp_mcp_capable_values(
+        mcp_attached,
+        std::env::var("AFDESK_B_OFF").ok().as_deref(),
+        std::env::var("AF_B_OFF").ok().as_deref(),
+    )
+}
+
+fn acp_mcp_capable_values(mcp_attached: bool, afdesk: Option<&str>, af: Option<&str>) -> bool {
+    af_core::render::mcp_capable_from_values(mcp_attached, afdesk, af)
+}
+
 pub fn launch_managed(
     config: &AcpSessionConfig,
     boundary: &Ctx<'_>,
@@ -1360,5 +1372,18 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usag
         assert_eq!(fs::read_to_string(&settings).unwrap(), "{}\n");
         assert_eq!(fs::read_to_string(ws.join("allowed.txt")).unwrap(), "ok\n");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_mcp_capable_requires_attachment_and_respects_b_off() {
+        assert!(!acp_mcp_capable(false));
+        assert!(!acp_mcp_capable_values(false, None, None));
+        assert!(acp_mcp_capable_values(true, None, None));
+        assert!(!acp_mcp_capable_values(true, Some("1"), None));
+        assert!(!acp_mcp_capable_values(true, Some(" 1 "), None));
+        assert!(!acp_mcp_capable_values(true, None, Some("1")));
+        assert!(!acp_mcp_capable_values(true, Some("0"), Some(" 1 ")));
+        assert!(acp_mcp_capable_values(true, Some("0"), Some("0")));
+        assert!(acp_mcp_capable_values(true, Some("true"), Some("false")));
     }
 }
