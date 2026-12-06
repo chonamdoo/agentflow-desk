@@ -23,7 +23,7 @@ export const TRANSFER_CHUNK_BYTES = 1024 * 1024;
 
 /**
  * The largest link frame one `fs.*` or `transfer.*` command or result may take: 8 MiB of compact
- * JSON, half the link's 16 MiB line (`RUNNER_LINK_MAX_LINE_BYTES` in `./link.ts`). The biggest
+ * JSON, half the link's 16 MiB line. The biggest
  * chunk (`FS_CHUNK_MAX_BYTES` as base64) with a root and path as long as they may be fits in it
  * with room to spare, so file traffic never comes near the line limit. Both sides hold to it:
  * - the server sends chunks within their caps and refuses a result over them (`too_large`);

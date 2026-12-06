@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  BrowserDialog,
+  BrowserDialogClosed,
+  BrowserFrameMetadata,
   BrowserInput,
   MAX_SELECT_VALUES,
   MAX_UPLOAD_FILES,
@@ -207,7 +210,7 @@ describe("browser protocol", () => {
     expect(() => BrowserInput.parse({ type: "mouse.move", x: 1, y: 1 })).toThrow();
   });
 
-  it("round-trips results", () => {
+  it("round-trips results and frame metadata", () => {
     const tab = { tabId: "t1", url: "about:blank", title: "", active: true };
     roundTrip(RunnerCommandResults["browser.open"], { cdpUrl: "ws://127.0.0.1:1/x", tabs: [tab] });
     roundTrip(RunnerCommandResults["browser.open"], { cdpUrl: null });
@@ -226,6 +229,15 @@ describe("browser protocol", () => {
           durationMs: 12,
         },
       ],
+    });
+    roundTrip(BrowserFrameMetadata, {
+      timestamp: 1,
+      deviceWidth: 1280,
+      deviceHeight: 800,
+      pageScaleFactor: 1,
+      offsetTop: 0,
+      scrollOffsetX: 0,
+      scrollOffsetY: 0,
     });
   });
 
@@ -267,6 +279,9 @@ describe("browser protocol", () => {
       dialog,
     });
     roundTrip(RunnerCommandResults["browser.tabs.list"], { tabs: [], dialogs: [dialog, prompt] });
+    roundTrip(BrowserDialog, dialog);
+    roundTrip(BrowserDialogClosed, { ...dialog, by: "timeout", accepted: false });
+    expect(() => BrowserDialog.parse({ ...dialog, type: "print" })).toThrow();
   });
 
   it("round-trips the native engine: relay opens, hand-off and fixed viewports", () => {

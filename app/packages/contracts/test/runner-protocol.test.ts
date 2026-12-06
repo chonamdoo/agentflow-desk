@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { devServerOf, ProjectConfigFile, RunnerCommand, RunnerCommandResults } from "../src";
+import {
+  devServerOf,
+  ProjectConfigFile,
+  ProviderInfo,
+  RunnerCommand,
+  RunnerCommandResults,
+} from "../src";
 
 function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
   const first = schema.parse(value);
@@ -8,6 +14,63 @@ function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
 }
 
 describe("runner protocol", () => {
+  it("round-trips provider info and defaults omitted model efforts", () => {
+    const provider = roundTrip(ProviderInfo, {
+      id: "codex",
+      displayName: "Codex",
+      capabilities: {
+        resume: true,
+        steer: true,
+        interrupt: true,
+        approvals: true,
+        userQuestions: true,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: true,
+        planMode: false,
+        reasoningEffort: true,
+        mcp: true,
+        skills: true,
+      },
+      models: [
+        {
+          id: "gpt-6.1-sol",
+          label: "GPT-6.1-Sol",
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+          defaultEffort: "low",
+          isDefault: true,
+        },
+        { id: "gpt-6-luna", label: "GPT-6-Luna" },
+      ],
+    });
+    expect(provider.models[1]?.efforts).toEqual([]);
+  });
+
+  it("round-trips an alias model with the id it resolves to", () => {
+    const provider = roundTrip(ProviderInfo, {
+      id: "claude",
+      displayName: "Claude Code",
+      capabilities: {
+        resume: true,
+        steer: true,
+        interrupt: true,
+        approvals: true,
+        userQuestions: true,
+        subagents: true,
+        rollback: false,
+        fork: false,
+        images: true,
+        planMode: true,
+        reasoningEffort: true,
+        mcp: true,
+        skills: true,
+      },
+      models: [{ id: "opus", resolvedId: "claude-opus-5-5", label: "Opus 5.5", efforts: ["high"] }],
+    });
+    expect(provider.models[0]?.resolvedId).toBe("claude-opus-5-5");
+  });
+
   it("round-trips a provider.detect that waits for the model lists", () => {
     const detect = roundTrip(RunnerCommand, {
       name: "provider.detect",
@@ -28,6 +91,17 @@ describe("runner protocol", () => {
     expect(roundTrip(RunnerCommandResults["provider.detect"], { statuses: [] }).providers).toBe(
       undefined,
     );
+  });
+
+  it("round-trips session.start command", () => {
+    const start = roundTrip(RunnerCommand, {
+      name: "session.start",
+      sessionId: "s1",
+      providerId: "fake",
+      options: { sessionId: "s1", role: "agent", cwd: "/tmp", autonomy: "auto" },
+      input: { text: "hi" },
+    });
+    expect(start.name).toBe("session.start");
   });
 
   it("has a result schema for every command", () => {
