@@ -635,12 +635,12 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn append_locked_jsonl<T: Serialize>(
+fn with_dir_lock<R>(
     dir: &Path,
-    stem: &str,
-    mut make_rec: impl FnMut(u64, u64) -> T,
-) -> Result<(), String> {
-    let lock = dir.join(format!("{stem}-seq.lock"));
+    lock_name: &str,
+    f: impl FnOnce() -> Result<R, String>,
+) -> Result<R, String> {
+    let lock = dir.join(lock_name);
     let mut locked = false;
     for _ in 0..400 {
         if fs::create_dir(&lock).is_ok() {
@@ -650,13 +650,42 @@ fn append_locked_jsonl<T: Serialize>(
         thread::sleep(Duration::from_millis(5));
     }
     if !locked {
-        return Err(format!("timed out acquiring {stem}-seq.lock"));
+        return Err(format!("timed out acquiring {lock_name}"));
     }
-    let res = (|| -> Result<(), String> {
+    let res = f();
+    let _ = fs::remove_dir(&lock);
+    res
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("missing parent dir")?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid file name")?;
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(".{name}.tmp.{}.{ns}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(s)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(s(err));
+    }
+    Ok(())
+}
+
+fn append_locked_jsonl<T: Serialize>(
+    dir: &Path,
+    stem: &str,
+    mut make_rec: impl FnMut(u64, u64) -> T,
+) -> Result<(), String> {
+    with_dir_lock(dir, &format!("{stem}-seq.lock"), || {
         let sf = dir.join(format!("{stem}-seq.txt"));
         let prev = fs::read_to_string(&sf).ok();
         let next = prev.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
-        fs::write(&sf, next.to_string()).map_err(s)?;
+        atomic_write_bytes(&sf, next.to_string().as_bytes())?;
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -669,9 +698,7 @@ fn append_locked_jsonl<T: Serialize>(
             .open(dir.join(format!("{stem}-invocations.jsonl")))
             .map_err(s)?;
         f.write_all(format!("{line}\n").as_bytes()).map_err(s)
-    })();
-    let _ = fs::remove_dir(&lock);
-    res
+    })
 }
 
 fn record_af_invocation(dir: &Path, mut rec: AfInvocationRecord) -> Result<(), String> {
@@ -700,7 +727,19 @@ pub fn read_af_board_state(dir: &Path) -> Result<FakeAfBoardState, String> {
 
 pub fn write_af_board_state(dir: &Path, st: &FakeAfBoardState) -> Result<(), String> {
     let bytes = serde_json::to_vec(st).map_err(s)?;
-    fs::write(dir.join("af-board.json"), bytes).map_err(s)
+    atomic_write_bytes(&dir.join("af-board.json"), &bytes)
+}
+
+pub fn update_af_board_state(
+    dir: &Path,
+    f: impl FnOnce(&mut FakeAfBoardState),
+) -> Result<FakeAfBoardState, String> {
+    with_dir_lock(dir, "af-board.lock", || {
+        let mut st = read_af_board_state(dir)?;
+        f(&mut st);
+        write_af_board_state(dir, &st)?;
+        Ok(st)
+    })
 }
 
 fn parse_decl_nodes(yaml: &str) -> (String, String, Vec<Value>) {
@@ -807,18 +846,19 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
                 let req = fval(cli, "--request-id")
                     .unwrap_or_else(|| "0190a1b2-c3d4-4e5f-8a9b-000000000001".into());
                 let origin = fval(cli, "--origin").unwrap_or_else(|| "desk:1".into());
-                let mut board = read_af_board_state(&dir)?;
-                board.run_seq = board.run_seq.saturating_add(1);
-                let run_id = if origin.starts_with("desk:") && board.run_seq == 1 {
-                    "0190a1b2-c3d4-7e5f-8a9b-000000000001".to_string()
-                } else {
-                    format!("0190a1b2-c3d4-7e5f-8a9b-{:012}", board.run_seq)
-                };
-                board.mode = "live".into();
-                board.active_run = Some(run_id.clone());
-                board.origin = Some(origin.clone());
-                board.request_id = Some(req.clone());
-                write_af_board_state(&dir, &board)?;
+                let board = update_af_board_state(&dir, |board| {
+                    board.run_seq = board.run_seq.saturating_add(1);
+                    let run_id = if origin.starts_with("desk:") && board.run_seq == 1 {
+                        "0190a1b2-c3d4-7e5f-8a9b-000000000001".to_string()
+                    } else {
+                        format!("0190a1b2-c3d4-7e5f-8a9b-{:012}", board.run_seq)
+                    };
+                    board.mode = "live".into();
+                    board.active_run = Some(run_id);
+                    board.origin = Some(origin.clone());
+                    board.request_id = Some(req.clone());
+                })?;
+                let run_id = board.active_run.unwrap_or_default();
                 let wt = PathBuf::from(&cfg.sandbox_root).join("af-wt");
                 record_af_invocation(
                     &dir,
@@ -898,9 +938,9 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
             }
             "abort" => {
                 let run_id = fval(cli, "--run");
-                let mut board = read_af_board_state(&dir)?;
-                board.mode = "aborted".into();
-                write_af_board_state(&dir, &board)?;
+                update_af_board_state(&dir, |board| {
+                    board.mode = "aborted".into();
+                })?;
                 record_af_invocation(
                     &dir,
                     AfInvocationRecord {

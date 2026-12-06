@@ -600,8 +600,20 @@
         "path": "/api/bots/j7-proposer/genui/blk-j7-fail/triangulate",
         "expectStatus": 200,
         "body": {},
-        "expectJson": { "/triangulation/outcome": "abstain" },
+        "expectJson": {
+          "/triangulation/mode": "manual",
+          "/triangulation/independence": "cross_provider",
+          "/triangulation/outcome": "abstain"
+        },
+        "expectJsonAbsent": ["/triangulation/votes/1"],
         "expectResponseNotContains": ["확신", "정답"]
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 9,
+          "provider": "codex",
+          "promptContains": ["triangulation_vote"]
+        }
       }
     }
   ]

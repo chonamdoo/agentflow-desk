@@ -34,7 +34,7 @@ pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
 pub const PROFILE_ENV_KEYS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME"];
 const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
-const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1";
+const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0";
 const PROXY_KEYS: &str = "HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy";
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -283,22 +283,42 @@ fn find_host_git() -> Result<PathBuf, String> {
     .ok_or_else(|| "missing host git binary".into())
 }
 
-fn init_git_repo(git_bin: &Path, repo_dir: &Path) -> Result<(), String> {
-    let run_git = |args: &[&str]| -> Result<String, String> {
-        let out = std::process::Command::new(git_bin)
-            .args(args)
-            .current_dir(repo_dir)
-            .output()
-            .map_err(s)?;
-        if !out.status.success() {
-            return Err(format!(
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
+fn run_sandbox_git(
+    git_bin: &Path,
+    root: &Path,
+    repo_dir: &Path,
+    args: &[&str],
+) -> Result<String, String> {
+    let out = std::process::Command::new(git_bin)
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("PATH", root.join("bin"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(repo_dir)
+        .output()
+        .map_err(s)?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn init_git_repo(git_bin: &Path, root: &Path, repo_dir: &Path) -> Result<(), String> {
+    let run_git = |args: &[&str]| run_sandbox_git(git_bin, root, repo_dir, args);
     run_git(&["init", "-q"])?;
     run_git(&["symbolic-ref", "HEAD", "refs/heads/main"])?;
     run_git(&["config", "user.name", "Journey Test"])?;
@@ -451,21 +471,7 @@ impl OutOfProcessSandbox {
             .ok_or_else(|| format!("missing repo '{repo_name}'"))?;
         write_workspace_file_confined(&self.root, repo_dir, rel_path, content)?;
         let git_bin = find_host_git()?;
-        let run_git = |args: &[&str]| -> Result<String, String> {
-            let out = std::process::Command::new(&git_bin)
-                .args(args)
-                .current_dir(repo_dir)
-                .output()
-                .map_err(s)?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git {:?} failed: {}",
-                    args,
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        };
+        let run_git = |args: &[&str]| run_sandbox_git(&git_bin, &self.root, repo_dir, args);
         run_git(&["checkout", "-q", "-B", "af/journey-run"])?;
         run_git(&["add", "-A"])?;
         run_git(&["commit", "-q", "-m", "journey change"])?;
@@ -512,7 +518,7 @@ impl OutOfProcessSandbox {
                 if repo.init_git
                     && let Some(gb) = git_bin.as_deref()
                 {
-                    init_git_repo(gb, &repo_dir)?;
+                    init_git_repo(gb, &root, &repo_dir)?;
                 }
                 repos.insert(repo.name.clone(), repo_dir);
             }
@@ -927,5 +933,50 @@ mod tests {
         srv.await.expect("join");
         assert_eq!(st, StatusCode::OK);
         assert_eq!(val["ok"], true);
+    }
+
+    #[test]
+    fn sandbox_git_and_server_env_strip_host_git_config_and_secrets() {
+        let root = std::env::temp_dir().join(format!("af-sb-env-test-{}", std::process::id()));
+        let _guard = TempRootGuard(root.clone());
+        let repo = root.join("repos/main");
+        for d in ["home", "bin", "repos/main"] {
+            fs::create_dir_all(root.join(d)).expect("dirs");
+        }
+        let env = build_sanitized_server_env(
+            [
+                ("GIT_CONFIG_GLOBAL".into(), "/host/evil.gitconfig".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
+                ("HOME".into(), "/host/home".into()),
+            ],
+            &[],
+            &root,
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some("/dev/null")
+        );
+        assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+        let gb = find_host_git().expect("host git");
+        init_git_repo(&gb, &root, &repo).expect("init_git_repo");
+        write_workspace_file_confined(&root, &repo, "a.txt", "hello\n").expect("write");
+        run_sandbox_git(&gb, &root, &repo, &["add", "-A"]).expect("add");
+        run_sandbox_git(&gb, &root, &repo, &["commit", "-q", "-m", "second"]).expect("commit");
+        let origin_list =
+            run_sandbox_git(&gb, &root, &repo, &["config", "--list", "--show-origin"])
+                .expect("config");
+        assert!(
+            origin_list
+                .lines()
+                .all(|l| l.starts_with("file:.git/config\t") || l.starts_with("command line:"))
+        );
     }
 }

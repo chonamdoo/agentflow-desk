@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use crate::fake_cli::{
-    AfInvocationRecord, GhInvocationRecord, InvocationRecord, read_af_board_state,
-    write_af_board_state,
+    AfInvocationRecord, GhInvocationRecord, InvocationRecord, atomic_write_bytes,
+    update_af_board_state,
 };
 use crate::local_sites::LocalSitesHarness;
 use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig};
@@ -303,20 +303,20 @@ fn check_api_assertions(
             return Err(format!("{step_id}: json '{ptr}' got {got}"));
         }
     }
-    let text_at = |ptr: &str| -> String {
+    let text_at = |ptr: &str| -> Result<String, String> {
         let val = if ptr.is_empty() {
             Some(resp)
         } else {
             resp.pointer(ptr)
         };
         match val {
-            Some(Value::String(s)) => s.clone(),
-            Some(v) => v.to_string(),
-            None => String::new(),
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(v) => Ok(v.to_string()),
+            None => Err(format!("{step_id}: missing pointer '{ptr}' in {resp}")),
         }
     };
     for (ptr, needles) in &api.expect_json_contains {
-        let hay = text_at(ptr);
+        let hay = text_at(ptr)?;
         for n in needles {
             let exp = subst_str(n, vars);
             if !hay.contains(&exp) {
@@ -325,7 +325,7 @@ fn check_api_assertions(
         }
     }
     for (ptr, needles) in &api.expect_json_not_contains {
-        let hay = text_at(ptr);
+        let hay = text_at(ptr)?;
         for n in needles {
             let bad = subst_str(n, vars);
             if hay.contains(&bad) {
@@ -391,7 +391,7 @@ fn apply_fake_control(
             jvars,
         );
         let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
-        std::fs::write(fake_dir.join("fake-script.json"), bytes).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&fake_dir.join("fake-script.json"), &bytes)?;
     }
     if let Some(issues) = &fc.gh_issues {
         let val = subst_val(
@@ -400,7 +400,7 @@ fn apply_fake_control(
             jvars,
         );
         let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
-        std::fs::write(fake_dir.join("gh-issues.json"), bytes).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&fake_dir.join("gh-issues.json"), &bytes)?;
     }
     if let Some(prs) = &fc.gh_prs {
         let val = subst_val(
@@ -409,21 +409,49 @@ fn apply_fake_control(
             jvars,
         );
         let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
-        std::fs::write(fake_dir.join("gh-prs.json"), bytes).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&fake_dir.join("gh-prs.json"), &bytes)?;
     }
-    if let Some(tgc) = &fc.touch_git_commit {
+    let committed_sha = if let Some(tgc) = &fc.touch_git_commit {
         let sha = sb.commit_repo_file(&tgc.repo, &tgc.rel_path, &tgc.content)?;
-        let mut board = read_af_board_state(&fake_dir)?;
-        board.done_sha = Some(sha.clone());
-        write_af_board_state(&fake_dir, &board)?;
-        vars.insert("VAR_HEAD_SHA".into(), sha);
-    }
-    if let Some(mode) = &fc.af_board_mode {
-        let mut board = read_af_board_state(&fake_dir)?;
-        board.mode = mode.clone();
-        write_af_board_state(&fake_dir, &board)?;
+        vars.insert("VAR_HEAD_SHA".into(), sha.clone());
+        Some(sha)
+    } else {
+        None
+    };
+    if committed_sha.is_some() || fc.af_board_mode.is_some() {
+        update_af_board_state(&fake_dir, |board| {
+            if let Some(sha) = &committed_sha {
+                board.done_sha = Some(sha.clone());
+            }
+            if let Some(mode) = &fc.af_board_mode {
+                board.mode = mode.clone();
+            }
+        })?;
     }
     Ok(())
+}
+
+fn parse_ws_from_seq(
+    step_id: &str,
+    from_seq: Option<&Value>,
+    vars: &BTreeMap<String, String>,
+    jvars: &BTreeMap<String, Value>,
+) -> Result<Option<i64>, String> {
+    let Some(raw) = from_seq else {
+        return Ok(None);
+    };
+    let val = subst_val(raw, vars, jvars);
+    let seq = val
+        .as_i64()
+        .or_else(|| val.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .ok_or_else(|| format!("{step_id}: invalid wsAction.fromSeq {val}"))?;
+    Ok(Some(seq))
+}
+
+fn extract_project_id_from_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/projects/")?;
+    let pid = rest.split(['/', '?']).next()?;
+    if pid.is_empty() { None } else { Some(pid) }
 }
 
 fn save_from_value(
@@ -550,14 +578,7 @@ pub async fn run_journey_t0(
                 match wa.action.as_str() {
                     "disconnect" => ws.disconnect(&wa.client),
                     "reconnect" => {
-                        let seq = wa
-                            .from_seq
-                            .as_ref()
-                            .map(|v| subst_val(v, &vars, &jvars))
-                            .and_then(|v| {
-                                v.as_i64()
-                                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-                            });
+                        let seq = parse_ws_from_seq(&step.id, wa.from_seq.as_ref(), &vars, &jvars)?;
                         ws.reconnect(sb.port, &wa.client, seq).await?;
                     }
                     _ => {}
@@ -682,6 +703,7 @@ pub async fn run_journey_t0(
                     Some("factory") => {
                         let pid = resp["projectId"]
                             .as_str()
+                            .or_else(|| extract_project_id_from_path(&path))
                             .or_else(|| vars.get("VAR_PID").map(String::as_str))
                             .ok_or("missing projectId")?;
                         let min_at = resp["updatedAt"].as_str().unwrap_or("");
@@ -797,4 +819,65 @@ pub async fn serve_for_l2(
     sites.shutdown();
     sb.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::ApiStep;
+
+    #[test]
+    fn missing_pointer_and_invalid_from_seq_fail_loudly() {
+        let mut api = ApiStep {
+            method: "GET".into(),
+            path: "/api/test".into(),
+            expect_status: 200,
+            ..ApiStep::default()
+        };
+        api.expect_json_not_contains
+            .insert("/missingField".into(), vec!["bad".into()]);
+        let err = check_api_assertions(
+            "s1",
+            &api,
+            &json!({"other": "ok"}),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .expect_err("missing pointer in expectJsonNotContains must fail");
+        assert!(err.contains("missing pointer '/missingField'"));
+
+        api.expect_json_not_contains.clear();
+        api.expect_json_contains
+            .insert("/missingField".into(), vec!["ok".into()]);
+        let err2 = check_api_assertions(
+            "s2",
+            &api,
+            &json!({"other": "ok"}),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .expect_err("missing pointer in expectJsonContains must fail");
+        assert!(err2.contains("missing pointer '/missingField'"));
+
+        let vars = BTreeMap::from([("VAR_BAD".into(), "not-a-number".into())]);
+        let jvars = BTreeMap::new();
+        assert!(
+            parse_ws_from_seq("s3", None, &vars, &jvars)
+                .expect("none")
+                .is_none()
+        );
+        assert_eq!(
+            parse_ws_from_seq("s3", Some(&json!("42")), &vars, &jvars).expect("str num"),
+            Some(42)
+        );
+        let seq_err = parse_ws_from_seq("s3", Some(&json!("$VAR_BAD")), &vars, &jvars)
+            .expect_err("invalid fromSeq must fail");
+        assert!(seq_err.contains("invalid wsAction.fromSeq"));
+
+        assert_eq!(
+            extract_project_id_from_path("/api/projects/proj-99/factory/tick"),
+            Some("proj-99")
+        );
+        assert_eq!(extract_project_id_from_path("/api/factory/overview"), None);
+    }
 }

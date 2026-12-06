@@ -121,6 +121,20 @@ pub struct AfRecordingAssert {
     pub count: Option<usize>,
 }
 
+impl AfRecordingAssert {
+    pub fn is_empty(&self) -> bool {
+        self.invocation_order.is_none()
+            && self.command.is_none()
+            && self.composition.is_none()
+            && self.provider.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.argv_contains.is_empty()
+            && self.absent_command.is_none()
+            && self.count.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct GhRecordingAssert {
@@ -129,6 +143,16 @@ pub struct GhRecordingAssert {
     pub argv_contains: Vec<String>,
     pub absent_command: Option<String>,
     pub count: Option<usize>,
+}
+
+impl GhRecordingAssert {
+    pub fn is_empty(&self) -> bool {
+        self.invocation_order.is_none()
+            && self.command.is_none()
+            && self.argv_contains.is_empty()
+            && self.absent_command.is_none()
+            && self.count.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,6 +187,16 @@ pub struct FakeControl {
     pub gh_issues: Option<Vec<Value>>,
     pub gh_prs: Option<Vec<Value>>,
     pub touch_git_commit: Option<TouchGitCommit>,
+}
+
+impl FakeControl {
+    pub fn is_empty(&self) -> bool {
+        self.update_script.is_none()
+            && self.af_board_mode.is_none()
+            && self.gh_issues.is_none()
+            && self.gh_prs.is_none()
+            && self.touch_git_commit.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -280,8 +314,14 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     let bad_repo = |r: &GitRepoFixture| {
         !is_valid_label(&r.name) || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
     };
-    if s.fixtures.git_repos.iter().any(bad_repo) {
-        return Err("invalid gitRepo fixture".into());
+    if s.fixtures.git_repos.iter().any(bad_repo)
+        || !s
+            .fixtures
+            .seed_profile_dirs
+            .iter()
+            .all(|d| is_valid_label(d))
+    {
+        return Err("invalid gitRepo or seedProfileDirs fixture".into());
     }
     let provs = &s.fixtures.fake_providers;
     if provs
@@ -311,15 +351,25 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 && a.wait_terminal
                     .as_deref()
                     .is_none_or(|w| matches!(w, "session" | "bot" | "room" | "factory"))
-                && a.expect_terminal_status
-                    .as_deref()
-                    .is_none_or(|e| a.wait_terminal.is_some() && !e.trim().is_empty());
+                && a.expect_terminal_status.as_deref().is_none_or(|e| {
+                    a.wait_terminal.is_some()
+                        && a.wait_terminal.as_deref() != Some("factory")
+                        && !e.trim().is_empty()
+                });
             if !ok {
                 return Err(format!("step '{}' invalid api spec", st.id));
             }
         }
         if st.fake_assert.as_ref().is_some_and(|fa| {
-            fa.recording.is_none() && fa.af_recording.is_none() && fa.gh_recording.is_none()
+            (fa.recording.is_none() && fa.af_recording.is_none() && fa.gh_recording.is_none())
+                || fa
+                    .af_recording
+                    .as_ref()
+                    .is_some_and(AfRecordingAssert::is_empty)
+                || fa
+                    .gh_recording
+                    .as_ref()
+                    .is_some_and(GhRecordingAssert::is_empty)
         }) {
             return Err(format!("step '{}' empty fakeAssert", st.id));
         }
@@ -338,11 +388,20 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         {
             return Err(format!("step '{}' invalid serverControl", st.id));
         }
-        if let Some(fc) = &st.fake_control
-            && let Some(tgc) = &fc.touch_git_commit
-            && (!is_valid_label(&tgc.repo) || !is_normal_rel_path(&tgc.rel_path))
-        {
-            return Err(format!("step '{}' invalid touchGitCommit", st.id));
+        if let Some(fc) = &st.fake_control {
+            if fc.is_empty()
+                || fc
+                    .af_board_mode
+                    .as_deref()
+                    .is_some_and(|m| !matches!(m, "empty" | "live" | "done" | "aborted"))
+            {
+                return Err(format!("step '{}' invalid fakeControl", st.id));
+            }
+            if let Some(tgc) = &fc.touch_git_commit
+                && (!is_valid_label(&tgc.repo) || !is_normal_rel_path(&tgc.rel_path))
+            {
+                return Err(format!("step '{}' invalid touchGitCommit", st.id));
+            }
         }
         for w in &st.ws_assert {
             if !clients.contains(w.client.as_str()) || w.event_type.trim().is_empty() {
@@ -443,5 +502,23 @@ mod tests {
         let mut ok_ets = base_doc();
         ok_ets["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "session", "expectTerminalStatus": "failed"});
         assert!(chk(ok_ets).is_ok());
+        let mut fac_ets = base_doc();
+        fac_ets["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "factory", "expectTerminalStatus": "failed"});
+        assert!(chk(fac_ets).is_err());
+        let mut bad_seed = base_doc();
+        bad_seed["fixtures"]["seedProfileDirs"] = json!(["../bad"]);
+        assert!(chk(bad_seed).is_err());
+        let mut empty_af_rec = base_doc();
+        empty_af_rec["steps"][0]["fakeAssert"] = json!({"afRecording": {}});
+        assert!(chk(empty_af_rec).is_err());
+        let mut empty_gh_rec = base_doc();
+        empty_gh_rec["steps"][0]["fakeAssert"] = json!({"ghRecording": {}});
+        assert!(chk(empty_gh_rec).is_err());
+        let mut empty_fc = base_doc();
+        empty_fc["steps"][0]["fakeControl"] = json!({});
+        assert!(chk(empty_fc).is_err());
+        let mut bad_mode = base_doc();
+        bad_mode["steps"][0]["fakeControl"] = json!({"afBoardMode": "bogus"});
+        assert!(chk(bad_mode).is_err());
     }
 }

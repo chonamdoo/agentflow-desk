@@ -466,7 +466,7 @@
       "id": "j8-b5-bot-opt-in-succeeds",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5: failoverOnLimit=true 봇은 acc-c2로 자동 전환해 성공하고 provider.failover를 발행한다",
+      "intent": "B5: failoverOnLimit=true 봇은 acc-c4로 자동 전환해 성공하고 provider.failover를 발행한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/j8-bot-on/messages",

@@ -197,6 +197,36 @@
       }
     },
     {
+      "id": "j9-f1-live-tick-no-publish",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: af 보드가 live 상태일 때 tick이 af publish를 실행하지 않음을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f1-verify-live-no-publish",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: run.done 전에는 #101이 building을 유지하고 af publish가 호출되지 않았음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": { "workKey": "issue:acme/demo#101", "stage": "building" }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "absentCommand": "publish" }
+      }
+    },
+    {
       "id": "j9-f1-flip-run-done",
       "tier": "T0",
       "actor": "clientA",
@@ -280,7 +310,15 @@
       "id": "j9-f2-admit-untrusted-102",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "F2: 무시된 비신뢰 이슈 #102를 admit로 큐에 편입한다",
+      "intent": "F2/held 준비 및 admit: #102용 보호 경로(secrets/api.key) 커밋과 empty 보드를 원자적으로 준비하고 #102를 admit한다",
+      "fakeControl": {
+        "afBoardMode": "empty",
+        "touchGitCommit": {
+          "repo": "main",
+          "relPath": "secrets/api.key",
+          "content": "held-trigger\n"
+        }
+      },
       "api": {
         "method": "POST",
         "path": "/api/projects/$VAR_PID/factory/admit",
@@ -289,20 +327,6 @@
         "expectJson": { "/stage": "queued" }
       },
       "save": { "item_102_id": "/id" }
-    },
-    {
-      "id": "j9-f2-prepare-protected-path-commit",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "F2/held 준비: #102용 보호 경로(secrets/api.key) 커밋과 empty 보드를 준비한다",
-      "fakeControl": {
-        "afBoardMode": "empty",
-        "touchGitCommit": {
-          "repo": "main",
-          "relPath": "secrets/api.key",
-          "content": "held-trigger\n"
-        }
-      }
     },
     {
       "id": "j9-f2-tick-start-102",
@@ -398,7 +422,14 @@
         "expectStatus": 200,
         "waitPollMs": 5000,
         "expectArrayAny": {
-          "/items": { "id": "$VAR_ITEM_102_ID", "stage": "held" }
+          "/items": {
+            "id": "$VAR_ITEM_102_ID",
+            "stage": "held",
+            "item": {
+              "protected_touched": true,
+              "data": { "reason": "protected_path" }
+            }
+          }
         }
       }
     },
@@ -551,8 +582,103 @@
         "expectStatus": 200,
         "waitPollMs": 5000,
         "expectArrayAny": {
-          "/items": { "id": "$VAR_ITEM_103_ID", "stage": "failed" }
+          "/items": {
+            "id": "$VAR_ITEM_103_ID",
+            "stage": "failed",
+            "item": { "data": { "aborted_by_human": true } }
+          }
         }
+      }
+    },
+    {
+      "id": "j9-f4-create-estop-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4 검증용 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "j9-estop-bot",
+          "slug": "j9-estop-bot",
+          "displayName": "J9 Estop Bot",
+          "role": "assistant"
+        }
+      }
+    },
+    {
+      "id": "j9-f4-create-estop-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4 검증용 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "j9-estop-room",
+          "name": "J9 Estop Room",
+          "mode": "standup",
+          "members": ["j9-estop-bot"]
+        }
+      }
+    },
+    {
+      "id": "j9-f4-estop-activate",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP을 활성화한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": { "active": true },
+        "expectJson": { "/estop": true }
+      }
+    },
+    {
+      "id": "j9-f4-estop-blocks-delegate-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP 상태에서 af 위임 라우트가 409 estop_active로 차단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/j9-estop-room/delegate-af",
+        "expectStatus": 409,
+        "body": { "botId": "j9-estop-bot", "task": "Blocked under E-STOP" },
+        "expectJson": { "/error/code": "estop_active" }
+      }
+    },
+    {
+      "id": "j9-f4-tick-stopped-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP 상태에서 tick을 실행하면 루프가 중단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f4-verify-loop-stopped-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP으로 팩토리 루프가 reason=estop으로 정지하고 추가 af start가 없음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectJson": {
+          "/loop/state": "stopped",
+          "/loop/loop/reason": "estop"
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 3 }
       }
     },
     {
@@ -605,19 +731,6 @@
         "expectStatus": 409,
         "body": {},
         "expectJson": { "/error/code": "factory_global_kill_switch_active" }
-      }
-    },
-    {
-      "id": "j9-f4-estop-activate",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "F4: E-STOP을 활성화한다",
-      "api": {
-        "method": "POST",
-        "path": "/api/bots/estop",
-        "expectStatus": 200,
-        "body": { "active": true },
-        "expectJson": { "/estop": true }
       }
     },
     {
