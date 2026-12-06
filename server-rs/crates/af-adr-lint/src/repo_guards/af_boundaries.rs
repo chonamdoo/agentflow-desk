@@ -433,18 +433,26 @@ fn resolve_spawn_call(
         None
     };
     if let Some((off, root, props, br, ind)) = chain {
-        return match props.as_slice() {
-            [] if calls.contains(&root) || is_proc(&root) => Some((off, root)),
-            [p] if br
-                && ((ns.contains(&root) && (!ind || is_proc(p)))
-                    || (!ind && has_item(HELPERS, p))) =>
-            {
-                Some((off, format!("{root}[\"{p}\"]")))
-            }
-            [p] if !br && is_dot_tracked(&root, p, ns) => Some((off, format!("{root}.{p}"))),
-            [.., p] if !ind && has_item(HELPERS, p) => Some((off, p.clone())),
-            _ => None,
+        if props.is_empty() {
+            return (calls.contains(&root) || is_proc(&root)).then_some((off, root));
+        }
+        if ind && props.len() > 1 {
+            return None;
+        }
+        let p = &props[props.len() - 1];
+        let r = if props.len() == 1 {
+            &root
+        } else {
+            &props[props.len() - 2]
         };
+        if br {
+            return ((ns.contains(r) && (!ind || is_proc(p))) || (!ind && has_item(HELPERS, p)))
+                .then(|| (off, format!("{r}[\"{p}\"]")));
+        }
+        if is_dot_tracked(r, p, ns) {
+            return Some((off, format!("{r}.{p}")));
+        }
+        return None;
     }
     let prop = tok_ident(t, end).filter(|_| end >= 2 && tok_dot(t, end - 1))?;
     let oi = end - 2;
@@ -468,10 +476,7 @@ fn shell_invokes_af(raw: &str, depth: usize) -> bool {
     if depth > 4 {
         return false;
     }
-    let body = raw
-        .replace("\\n", "\n")
-        .replace("\\\"", "\"")
-        .replace("\\'", "'");
+    let body = raw.replace("\\n", "\n");
     let (bytes, mut i) = (body.as_bytes(), 0usize);
     while i < bytes.len() {
         if bytes[i] == b'-' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
@@ -712,7 +717,10 @@ fn resolve_af_subpath(spec: &str, local_rel: &str) -> Option<String> {
     let mut norm = parts.join("/");
     if let Some(ext) = ".tsx|.jsx|.mts|.cts|.mjs|.cjs|.ts|.js"
         .split('|')
-        .find(|e| norm.len() > e.len() && norm[norm.len() - e.len()..].eq_ignore_ascii_case(e))
+        .find(|e| {
+            norm.len() > e.len()
+                && norm.as_bytes()[norm.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())
+        })
     {
         norm.truncate(norm.len() - ext.len());
     }
@@ -787,10 +795,13 @@ fn always_truthy_skip_if(arg: Option<&[JsTok]>) -> bool {
     let Some(s) = arg.map(strip_outer_parens).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let (neg, tok) = match s {
-        [p, t] if p.kind == TokKind::Punct(b'!') => (true, t),
-        [t] => (false, t),
-        _ => return false,
+    let (neg, inner) = if s[0].kind == TokKind::Punct(b'!') {
+        (true, strip_outer_parens(&s[1..]))
+    } else {
+        (false, s)
+    };
+    let [tok] = inner else {
+        return false;
     };
     match &tok.kind {
         TokKind::Ident(k) if neg => has_item("false|null|undefined", k),

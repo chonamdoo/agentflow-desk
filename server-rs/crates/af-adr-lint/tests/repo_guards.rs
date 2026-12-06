@@ -662,3 +662,133 @@ fn af_boundaries_enforces_qa_imports_and_disable_to_fail_and_cli() {
             && e.contains("no-unreasoned-test-skip")
     );
 }
+
+#[test]
+fn r2_neon_fixes_asi_for_of_chained_utf8_shell_skipif_and_type_ns() {
+    let qa_utf8 = "import x from \"../af/한a\";\nimport y from \"../af/한.ts\";\nimport ok from \"../af/projection-db\";\nexport const refs = [x, y, ok];\n";
+    chk_s(
+        "apps/server/src/qa/utf8.ts",
+        qa_utf8,
+        "no-af-import-from-qa",
+        "1:../af/한a|2:../af/한.ts",
+    );
+
+    let asi_spawn = concat!(
+        "const cp = require(\"node:child_process\")\n",
+        "cp.spawn(\"af\", [\"status\"])\n",
+        "const { spawn: sp } = require(\"node:child_process\")\n",
+        "sp(\"af\", [\"status\"])\n",
+        "const { path: p3 } = kit.af\n",
+        "cp.spawn(p3)\n",
+        "const p4 = kit\n",
+        "  .af\n",
+        "  .path\n",
+        "cp.spawn(p4)\n",
+        "const cp2 = require(\"node:child_process\"), k = 1\n",
+        "cp2.spawn(\"af\")\n",
+        "const typed: typeof import(\"node:child_process\") = require(\"node:child_process\")\n",
+        "typed.spawn(\"af\")\n",
+    );
+    chk_s(
+        "apps/server/src/asi-spawn.ts",
+        asi_spawn,
+        "no-af-outside-invoker",
+        "2:cp.spawn|4:sp|6:cp.spawn|10:cp.spawn|12:cp2.spawn|14:typed.spawn",
+    );
+
+    let asi_fs =
+        "const fs = require(\"node:fs\")\nfs.writeFileSync(\".agent-flow/abort.intent\", \"1\")\n";
+    chk_s(
+        "apps/server/src/asi-fs.ts",
+        asi_fs,
+        "no-direct-af-ledger-write",
+        "2:fs.writeFileSync",
+    );
+
+    let ledger_fp = concat!(
+        "import { writeFileSync } from \"node:fs\";\n",
+        "import { join } from \"node:path\";\n",
+        "export function ok(dir: string, items: string[], obj: Record<string, string>) {\n",
+        "  const tmp = join(dir, \"notes.txt\")\n",
+        "  log(\".agent-flow/ledger.jsonl\")\n",
+        "  const a = join(dir, \"a.txt\"), b = join(dir, \".agent-flow\", \"ledger.jsonl\");\n",
+        "  for (const p of items) x = \".agent-flow/ledger.jsonl\";\n",
+        "  for (const k in obj) y = \".agent-flow/ledger.jsonl\";\n",
+        "  let u\n",
+        "  z = \".agent-flow/ledger.jsonl\";\n",
+        "  writeFileSync(tmp, \"ok\");\n",
+        "  writeFileSync(a, \"ok\");\n",
+        "  writeFileSync(p, \"ok\");\n",
+        "  writeFileSync(k, \"ok\");\n",
+        "  writeFileSync(u, \"ok\");\n",
+        "}\n",
+    );
+    chk_s(
+        "apps/server/src/ledger-fp.ts",
+        ledger_fp,
+        "no-direct-af-ledger-write",
+        "",
+    );
+
+    let for_of = concat!(
+        "const { spawn: sp } = require(\"node:child_process\")\n",
+        "for (const p of items) y = kit.af.path\n",
+        "for (const k in obj) z = kit.af.path\n",
+        "let u\n",
+        "w = kit.af.path\n",
+        "let typed: string\n",
+        "v = kit.af.path\n",
+        "sp(p)\n",
+        "sp(k)\n",
+        "sp(u)\n",
+        "sp(v)\n",
+        "sp(w)\n",
+        "sp(y)\n",
+        "sp(z)\n",
+    );
+    chk_s(
+        "apps/server/src/for-of.ts",
+        for_of,
+        "no-af-outside-invoker",
+        "11:sp|12:sp|13:sp|14:sp",
+    );
+
+    let chained_and_shell = concat!(
+        "import * as cp from \"node:child_process\";\n",
+        "const obj = { cp };\n",
+        "class S { supervisor = { spawn: cp.spawn }; run() { this.supervisor.spawn(\"af\", [\"status\"]); } }\n",
+        "obj.cp[\"spawn\"](\"af\");\n",
+        "cp.exec('sh -c \"exec \\\\\"af\\\\\"\"');\n",
+        "cp.exec(\"sh -c \\\"exec \\\\\\\"af\\\\\\\"\\\"\");\n",
+    );
+    chk_s(
+        "apps/server/src/chained-shell.ts",
+        chained_and_shell,
+        "no-af-outside-invoker",
+        "3:supervisor.spawn|4:cp[\"spawn\"]|5:cp.exec|6:cp.exec",
+    );
+
+    let skip_if = concat!(
+        "import { it } from \"vitest\";\n",
+        "it.skipIf((true)!)(\"a\", () => {});\n",
+        "it.skipIf(!(false))(\"b\", () => {});\n",
+        "it.skipIf(true as boolean)(\"c\", () => {});\n",
+        "it.skipIf(!(false satisfies boolean))(\"d\", () => {});\n",
+        "it.skipIf(flag && (true as boolean))(\"e\", () => {});\n",
+        "it.skipIf((true as boolean) || flag)(\"f\", () => {});\n",
+    );
+    let mut th = Vec::new();
+    scan_test_hygiene(skip_if, "apps/server/test/skip.test.ts", &mut th);
+    assert_af(
+        &th,
+        "no-unreasoned-test-skip@apps/server/test/skip.test.ts#2:it.skipIf|no-unreasoned-test-skip@apps/server/test/skip.test.ts#3:it.skipIf|no-unreasoned-test-skip@apps/server/test/skip.test.ts#4:it.skipIf|no-unreasoned-test-skip@apps/server/test/skip.test.ts#5:it.skipIf",
+    );
+
+    let type_ns = concat!(
+        "import type * as fs from \"node:fs\";\n",
+        "import type * as cp from \"node:child_process\";\n",
+        "fs.writeFileSync(\".agent-flow/abort.intent\", \"1\");\n",
+        "cp.spawn(\"af\");\n",
+    );
+    chk_t("type-ns", &[("apps/server/src/type-ns.ts", type_ns)], "");
+}

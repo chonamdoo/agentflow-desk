@@ -18,6 +18,7 @@ pub struct JsTok {
     pub offset: usize,
     pub end: usize,
     pub kind: TokKind,
+    pub nl: bool,
 }
 
 pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
@@ -25,9 +26,13 @@ pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
     let mut out = Vec::new();
     let mut str_idx = 0usize;
     let mut i = 0usize;
+    let mut nl = false;
     while i < nbytes.len() {
         let b = nbytes[i];
         if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                nl = true;
+            }
             i += 1;
             continue;
         }
@@ -54,6 +59,7 @@ pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
                     offset: start,
                     end: i,
                     kind,
+                    nl: std::mem::take(&mut nl),
                 });
                 continue;
             }
@@ -91,6 +97,7 @@ pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
             offset: start,
             end: i,
             kind,
+            nl: std::mem::take(&mut nl),
         });
     }
     out
@@ -205,14 +212,53 @@ pub fn split_top_level(slice: &[JsTok], delim: u8) -> Vec<&[JsTok]> {
     out
 }
 
+fn strip_outer_type_cast(s: &[JsTok]) -> Option<&[JsTok]> {
+    let mut d = 0usize;
+    for (i, t) in s.iter().enumerate() {
+        match &t.kind {
+            TokKind::Punct(b'(' | b'{' | b'[') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']') => d = d.saturating_sub(1),
+            TokKind::Ident(k) if d == 0 && i > 0 && (k == "as" || k == "satisfies") => {
+                let mut td = 0usize;
+                for j in i + 1..s.len() {
+                    match &s[j].kind {
+                        TokKind::Punct(b'(' | b'{' | b'[' | b'<') => td += 1,
+                        TokKind::Punct(b')' | b'}' | b']' | b'>') => td = td.saturating_sub(1),
+                        TokKind::Punct(b'&' | b'|')
+                            if td == 0 && s.get(j + 1).is_some_and(|n| n.kind == s[j].kind) =>
+                        {
+                            return None;
+                        }
+                        TokKind::Punct(
+                            b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'?' | b',' | b';',
+                        ) if td == 0 => return None,
+                        _ => {}
+                    }
+                }
+                return (i + 1 < s.len()).then_some(&s[..i]);
+            }
+            TokKind::Punct(
+                b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'?' | b':'
+                | b',' | b';',
+            ) if d == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn strip_outer_parens(mut s: &[JsTok]) -> &[JsTok] {
-    while s.len() >= 2 && tok_punct(s, 0, b'(') && matching_close(s, 0) == Some(s.len() - 1) {
-        s = &s[1..s.len() - 1];
+    loop {
+        if s.len() >= 2 && tok_punct(s, 0, b'(') && matching_close(s, 0) == Some(s.len() - 1) {
+            s = &s[1..s.len() - 1];
+        } else if s.last().is_some_and(|t| t.kind == TokKind::Punct(b'!')) {
+            s = &s[..s.len() - 1];
+        } else if let Some(inner) = strip_outer_type_cast(s) {
+            s = inner;
+        } else {
+            return s;
+        }
     }
-    while s.last().is_some_and(|t| t.kind == TokKind::Punct(b'!')) {
-        s = &s[..s.len() - 1];
-    }
-    s
 }
 
 pub fn eval_static_str(slice: &[JsTok], src: &str) -> Option<String> {
@@ -241,12 +287,37 @@ pub fn eval_static_str(slice: &[JsTok], src: &str) -> Option<String> {
 }
 
 pub fn decl_rhs_range(toks: &[JsTok], after_pat: usize) -> Option<(usize, usize)> {
+    let scan_from = if tok_punct(toks, after_pat, b'=') {
+        after_pat
+    } else if tok_punct(toks, after_pat, b':') {
+        after_pat + 1
+    } else if tok_punct(toks, after_pat, b'!') && tok_punct(toks, after_pat + 1, b':') {
+        after_pat + 2
+    } else {
+        return None;
+    };
     let mut d = 0usize;
-    for i in after_pat..toks.len() {
-        match toks[i].kind {
+    for i in scan_from..toks.len() {
+        if d == 0
+            && i > scan_from
+            && toks[i].nl
+            && !matches!(
+                toks[i].kind,
+                TokKind::Punct(b'=' | b'|' | b'&' | b'.') | TokKind::Arrow
+            )
+            && !matches!(
+                toks[i - 1].kind,
+                TokKind::Punct(b':' | b'|' | b'&' | b'.' | b',') | TokKind::Arrow
+            )
+        {
+            return None;
+        }
+        match &toks[i].kind {
             TokKind::Punct(b'(' | b'{' | b'[' | b'<') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']') if d == 0 => return None,
             TokKind::Punct(b')' | b'}' | b']' | b'>') => d = d.saturating_sub(1),
-            TokKind::Punct(b';') if d == 0 => return None,
+            TokKind::Punct(b';' | b',') if d == 0 => return None,
+            TokKind::Ident(s) if d == 0 && (s == "in" || s == "of") => return None,
             TokKind::Punct(b'=')
                 if d == 0
                     && !tok_punct(toks, i + 1, b'=')
@@ -260,14 +331,64 @@ pub fn decl_rhs_range(toks: &[JsTok], after_pat: usize) -> Option<(usize, usize)
     None
 }
 
+fn is_asi_cont(prev: &JsTok, prev2: Option<&JsTok>, curr: &JsTok, next: Option<&JsTok>) -> bool {
+    let prev_cont = match &prev.kind {
+        TokKind::Punct(b'+' | b'-') => !prev2.is_some_and(|p| p.kind == prev.kind),
+        TokKind::Punct(
+            b'=' | b'*' | b'/' | b'%' | b'<' | b'&' | b'|' | b'^' | b'~' | b'?' | b':' | b'.'
+            | b',',
+        )
+        | TokKind::OptChain
+        | TokKind::Arrow => true,
+        TokKind::Punct(b'>') => prev2.is_some_and(|p| p.kind == TokKind::Punct(b'>')),
+        TokKind::Ident(s) => matches!(
+            s.as_str(),
+            "await"
+                | "yield"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "as"
+                | "satisfies"
+                | "extends"
+        ),
+        _ => false,
+    };
+    let curr_cont = match &curr.kind {
+        TokKind::Punct(b'+' | b'-') => !next.is_some_and(|n| n.kind == curr.kind),
+        TokKind::Punct(b'.' | b'?' | b':' | b'*' | b'%' | b'&' | b'|' | b'^' | b'=')
+        | TokKind::OptChain
+        | TokKind::Arrow => true,
+        TokKind::Ident(s) => matches!(s.as_str(), "as" | "satisfies" | "instanceof" | "in"),
+        _ => false,
+    };
+    prev_cont || curr_cont
+}
+
 pub fn find_expr_end(toks: &[JsTok], start: usize) -> usize {
     let (mut d, kw) = (0usize, "const|let|var|export|import|function|class|return");
     for i in start..toks.len() {
+        if d == 0
+            && i > start
+            && toks[i].nl
+            && !is_asi_cont(
+                &toks[i - 1],
+                (i >= 2).then(|| &toks[i - 2]),
+                &toks[i],
+                toks.get(i + 1),
+            )
+        {
+            return i;
+        }
         match &toks[i].kind {
             TokKind::Punct(b'(' | b'{' | b'[') => d += 1,
             TokKind::Punct(b')' | b'}' | b']') if d == 0 => return i,
             TokKind::Punct(b')' | b'}' | b']') => d -= 1,
-            TokKind::Punct(b';') if d == 0 => return i,
+            TokKind::Punct(b';' | b',') if d == 0 => return i,
             TokKind::Ident(s) if d == 0 && i > start && kw.split('|').any(|k| k == s) => {
                 if !matches!(
                     toks[i - 1].kind,
@@ -383,7 +504,7 @@ pub fn collect_js_module_bindings(
         {
             let cl = &t[i + 1..end];
             let is_ty = tok_ident(cl, 0) == Some("type")
-                && (tok_ident(cl, 1).is_some() || tok_punct(cl, 1, b'{'));
+                && (tok_ident(cl, 1).is_some() || tok_punct(cl, 1, b'{') || tok_punct(cl, 1, b'*'));
             if ok_spec(&spec) && !is_ty {
                 if let Some(d) = tok_ident(cl, 0).filter(|&d| d != "type")
                     && (cl.len() == 1 || tok_punct(cl, 1, b','))
