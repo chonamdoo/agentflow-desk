@@ -103,24 +103,91 @@ pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
     out
 }
 
-fn decode_js_quoted(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
+fn decode_hex_n<I: Iterator<Item = char>>(
+    chars: &mut std::iter::Peekable<I>,
+    n: usize,
+) -> Option<char> {
+    let mut hex = String::with_capacity(n);
+    for _ in 0..n {
+        if !chars.peek().is_some_and(char::is_ascii_hexdigit) {
+            return None;
+        }
+        hex.push(chars.next()?);
+    }
+    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+}
+
+pub(crate) fn decode_quoted_escapes(value: &str, is_rust: bool) -> String {
+    let (mut out, mut chars) = (String::with_capacity(value.len()), value.chars().peekable());
     while let Some(ch) = chars.next() {
-        if ch == '\\'
-            && let Some(esc) = chars.next()
-        {
-            match esc {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else { break };
+        match esc {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' | '"' | '\'' => out.push(esc),
+            'b' if !is_rust => out.push('\u{0008}'),
+            'f' if !is_rust => out.push('\u{000C}'),
+            'v' if !is_rust => out.push('\u{000B}'),
+            '\n' | '\r' => {
+                if esc == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if is_rust {
+                    while chars
+                        .peek()
+                        .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                    {
+                        chars.next();
+                    }
+                }
+            }
+            'x' => {
+                if let Some(c) = decode_hex_n(&mut chars, 2) {
+                    out.push(c);
+                } else {
+                    if is_rust {
+                        out.push('\\');
+                    }
+                    out.push('x');
+                }
+            }
+            'u' if chars.peek() == Some(&'{') => {
+                chars.next();
+                let hex: String = chars
+                    .by_ref()
+                    .take_while(|&c| c != '}')
+                    .filter(|&c| !is_rust || c != '_')
+                    .collect();
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(c);
+                }
+            }
+            'u' if !is_rust => {
+                if let Some(c) = decode_hex_n(&mut chars, 4) {
+                    out.push(c);
+                } else {
+                    out.push('u');
+                }
+            }
+            other => {
+                if is_rust {
+                    out.push('\\');
+                }
+                out.push(other);
+            }
         }
     }
     out
+}
+
+fn decode_js_quoted(value: &str) -> String {
+    decode_quoted_escapes(value, false)
 }
 
 pub fn matching_close(toks: &[JsTok], open: usize) -> Option<usize> {
@@ -448,8 +515,9 @@ pub fn for_each_js_import_spec(t: &[JsTok], src: &str, mut cb: impl FnMut(usize,
             .then(|| tok_ident(t, i))
             .flatten();
         if matches!(id, Some("import" | "require")) && tok_punct(t, i + 1, b'(') {
-            if let Some(s) =
-                matching_close(t, i + 1).and_then(|c| eval_static_str(&t[i + 2..c], src))
+            if let Some(c) = matching_close(t, i + 1)
+                && let Some(arg0) = split_top_level(&t[i + 2..c], b',').into_iter().next()
+                && let Some(s) = eval_static_str(arg0, src)
             {
                 cb(t[i].offset, &s);
             }

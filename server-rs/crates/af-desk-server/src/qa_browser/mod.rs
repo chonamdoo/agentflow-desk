@@ -8,7 +8,7 @@ mod process;
 pub(crate) mod routes;
 mod session;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +36,7 @@ pub(crate) struct QaBrowserManager {
     browser: RwLock<Option<PathBuf>>,
     sessions: Mutex<BTreeMap<Uuid, SessionHandle>>,
     mobile_baselines: Mutex<mobile::BaselineStore>,
+    protected_ports: Arc<std::sync::RwLock<BTreeSet<u16>>>,
     lifecycle: RwLock<()>,
     shutdown: watch::Receiver<bool>,
 }
@@ -47,11 +48,16 @@ impl QaBrowserManager {
             browser: RwLock::new(find_browser()),
             sessions: Mutex::new(BTreeMap::new()),
             mobile_baselines: Mutex::new(mobile::BaselineStore::default()),
+            protected_ports: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
             lifecycle: RwLock::new(()),
             shutdown: shutdown.clone(),
         });
         manager.spawn_reaper(shutdown);
         Ok(manager)
+    }
+
+    pub fn protect_port(&self, port: u16) {
+        network::insert_protected_port(&self.protected_ports, port);
     }
 
     pub(crate) fn has_browser_binary(&self) -> bool {
@@ -100,7 +106,8 @@ impl QaBrowserManager {
         let id = Uuid::new_v4();
         let profile = PrivateDirectory::create(self.profiles.join(id.to_string()))
             .map_err(|_| QaError::browser("Could not create browser profile"))?;
-        let process = BrowserProcess::launch(&binary, profile).await?;
+        let process =
+            BrowserProcess::launch(&binary, profile, Arc::clone(&self.protected_ports)).await?;
         let session =
             Session::initialize(id, process, viewport, url, self.shutdown.clone()).await?;
         if *self.shutdown.borrow() {

@@ -33,3 +33,4 @@
 | [0027](0027-desk-capability-flags-and-fail-closed-gate.md) | Desk 서버 기능 표지(`capabilities`)와 라우팅 전 거절 관문 | 채택 (Accepted) | 할 수 없는 경로를 표 하나로 거절하고 snapshot으로 알림 | — |
 | [0028](0028-agy-first-class-provider-and-terms-boundary.md) | agy 1급 프로바이더 편입과 약관 경계 | 채택 (Accepted) | agy를 `claude`, `codex`와 같은 급으로 두고 에이전트 실행은 `agy acp` 한 경로로, 약관의 금지 사항은 코드와 CI 검사로 막는다 | — |
 | [0029](0029-end-to-end-wiring-gates.md) | UI–서버 배선·계약·설정 효과 검증 관문(G1–G5) | 채택 (Accepted) | 77건 유령 기능의 4대 원인을 G1–G5 결정론적 관문(Class A)과 축소 전용 허용목록으로 막고 ADR-0027 기능 표지와 ADR-0026 갤러리를 재사용한다 | — |
+| [0030](0030-leader-delegation-bridge.md) | 터미널 코디네이터 위임 브리지(`af-leader-mcp`) 및 Class A/B 경계 | 채택 (Accepted) | 체크아웃 바깥 `Bash` 없는 Claude 코디네이터 우선 지원을 위해 7-동사 로컬 `stdio` MCP 브리지(`af-leader-mcp`)와 Class A 가드를 두고 Codex는 한도 해제 후 재스모크, `pJ`(`agy`)는 규약 유지 및 잔존 위험을 기록한다 | — |
