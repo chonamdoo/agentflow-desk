@@ -366,8 +366,7 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
             format!("rule '{}' has empty adapter command", inv.rule_id),
         ));
     };
-    let script_path =
-        resolve_contained_path(inv.repo_root, program_rel, Some(CHECKS_DIR_PREFIX))?;
+    let script_path = resolve_contained_path(inv.repo_root, program_rel, Some(CHECKS_DIR_PREFIX))?;
     if !script_path.is_file() {
         return Err(AdapterError::new(
             "adapter_not_file",
@@ -423,6 +422,9 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
     cmd.env("AF_ARCH_REPO_ROOT", &repo_canon);
     cmd.env("AF_ARCH_TARGET_DIR", &target_canon);
     cmd.env("AF_ARCH_RULE_ID", inv.rule_id);
+    if let Some(bin) = resolve_arch_lint_bin() {
+        cmd.env("AF_ARCH_LINT_BIN", bin);
+    }
 
     let mut child = cmd.spawn().map_err(|err| {
         AdapterError::new(
@@ -552,6 +554,30 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
             format!("adapter '{}' emitted non-UTF8 stdout: {err}", program_rel),
         )
     })
+}
+
+fn resolve_arch_lint_bin() -> Option<PathBuf> {
+    for var in ["AF_ARCH_LINT_BIN", "CARGO_BIN_EXE_af-arch-lint"] {
+        if let Ok(raw) = std::env::var(var)
+            && !raw.trim().is_empty()
+            && Path::new(&raw).is_file()
+        {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    if exe.file_stem()?.to_str()? == "af-arch-lint" {
+        return Some(exe);
+    }
+    let parent = exe.parent()?;
+    (parent.file_name()?.to_str()? == "deps")
+        .then(|| {
+            parent
+                .parent()
+                .map(|d| d.join(format!("af-arch-lint{}", std::env::consts::EXE_SUFFIX)))
+        })
+        .flatten()
+        .filter(|p| p.is_file())
 }
 
 fn terminate_process_group(pid: u32) {

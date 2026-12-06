@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use af_adr_lint::diff::DiffSource;
+use af_arch_lint::agy_terms::{AgyCheckMode, run_agy_terms_check};
 use af_arch_lint::backtest::{
     BacktestOptions, DEFAULT_BACKTEST_COMMITS, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
     DEFAULT_MAX_TOTAL_DIFF_BYTES, DismissalStats, run_backtest,
@@ -33,6 +34,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "backtest" => cmd_backtest(&args[1..]),
         "baseline" => cmd_baseline(&args[1..]),
+        "agy-check" => cmd_agy_check(&args[1..]),
         other => {
             eprintln!("af-arch-lint: unknown subcommand '{other}'");
             print_usage();
@@ -375,9 +377,7 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
                 max_total_diff_bytes = match val.parse::<usize>() {
                     Ok(n) if n > 0 => n,
                     _ => {
-                        eprintln!(
-                            "af-arch-lint backtest: invalid --max-total-diff-bytes '{val}'"
-                        );
+                        eprintln!("af-arch-lint backtest: invalid --max-total-diff-bytes '{val}'");
                         return ExitCode::from(2);
                     }
                 };
@@ -612,9 +612,7 @@ fn cmd_baseline(args: &[String]) -> ExitCode {
         }
     };
 
-    if !dry_run
-        && let Err(err) = fs::write(&baseline_path, &serialized)
-    {
+    if !dry_run && let Err(err) = fs::write(&baseline_path, &serialized) {
         eprintln!(
             "af-arch-lint baseline: failed to write {}: {err}",
             baseline_path.display()
@@ -632,10 +630,69 @@ fn cmd_baseline(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_agy_check(args: &[String]) -> ExitCode {
+    let (mut group, mut mode_raw, mut rule_id, mut target, mut i) = (None, None, None, None, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            f @ ("--group" | "--mode" | "--rule") => {
+                let Some(val) = args.get(i + 1) else {
+                    return fail_agy_check(&format!("{f} requires a value"));
+                };
+                match f {
+                    "--group" => group = Some(val.as_str()),
+                    "--mode" => mode_raw = Some(val.as_str()),
+                    _ => rule_id = Some(val.as_str()),
+                }
+                i += 2;
+            }
+            o if o.starts_with('-') => return fail_agy_check(&format!("unknown option '{o}'")),
+            a if target.is_none() => {
+                target = Some(PathBuf::from(a));
+                i += 1;
+            }
+            extra => return fail_agy_check(&format!("unexpected argument '{extra}'")),
+        }
+    }
+    let res = mode_raw
+        .ok_or_else(|| "--mode is required".to_string())
+        .and_then(|m| AgyCheckMode::parse(m, group))
+        .and_then(|mode| {
+            let rule = rule_id
+                .map(str::to_string)
+                .or_else(|| env::var("AF_ARCH_RULE_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| mode.default_rule_id().to_string());
+            let dir = target.unwrap_or_else(|| PathBuf::from("."));
+            let payload = run_agy_terms_check(&dir, &rule, mode)?;
+            serde_json::to_string(&payload).map_err(|e| format!("serialize payload: {e}"))
+        });
+    match res {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail_agy_check(&err),
+    }
+}
+
+fn fail_agy_check(msg: &str) -> ExitCode {
+    eprintln!("af-arch-lint agy-check: {msg}");
+    ExitCode::from(2)
+}
+
 fn print_usage() {
     eprintln!("Usage:");
-    eprintln!("  af-arch-lint bootstrap --repo-root <dir> [--dry-run] [--out <toml>] [--baseline-out <json>] [--fixtures-dir <dir>] [--format text|json]");
-    eprintln!("  af-arch-lint check --repo-root <dir> --config <toml> [--base <ref> | --diff <range> | --staged | --diff-file <path>] [--allow-policy-update] [--format text|json]");
-    eprintln!("  af-arch-lint backtest --repo-root <dir> --config <toml> [--commits <N>] [--max-total-diff-bytes <B>] [--max-per-commit-diff-bytes <B>] [--branch <ref>] [--dismissals-json <path>] [--format json|text]");
+    eprintln!(
+        "  af-arch-lint bootstrap --repo-root <dir> [--dry-run] [--out <toml>] [--baseline-out <json>] [--fixtures-dir <dir>] [--format text|json]"
+    );
+    eprintln!(
+        "  af-arch-lint check --repo-root <dir> --config <toml> [--base <ref> | --diff <range> | --staged | --diff-file <path>] [--allow-policy-update] [--format text|json]"
+    );
+    eprintln!(
+        "  af-arch-lint backtest --repo-root <dir> --config <toml> [--commits <N>] [--max-total-diff-bytes <B>] [--max-per-commit-diff-bytes <B>] [--branch <ref>] [--dismissals-json <path>] [--format json|text]"
+    );
     eprintln!("  af-arch-lint baseline --repo-root <dir> --config <toml> --prune [--dry-run]");
+    eprintln!(
+        "  af-arch-lint agy-check --mode <fs|keychain|launch-site|subcommand|forbidden-flags> [--group <argv|credential>] [--rule <id>] [<target_dir>]"
+    );
 }

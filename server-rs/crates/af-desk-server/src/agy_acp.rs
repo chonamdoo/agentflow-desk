@@ -2997,6 +2997,21 @@ async fn build_acp_prompt_blocks(
     blocks
 }
 
+fn acp_initialize_params() -> Value {
+    json!({
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        },
+        "clientInfo": {
+            "name": ACP_CLIENT_NAME,
+            "title": ACP_CLIENT_TITLE,
+            "version": ACP_CLIENT_VERSION,
+        },
+    })
+}
+
 async fn drive_turn<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     state: &mut TurnState<F>,
@@ -3009,22 +3024,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let init = conn
-        .request(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                },
-                "clientInfo": {
-                    "name": ACP_CLIENT_NAME,
-                    "title": ACP_CLIENT_TITLE,
-                    "version": ACP_CLIENT_VERSION,
-                },
-            }),
-            state,
-        )
+        .request("initialize", acp_initialize_params(), state)
         .await?;
     verify_protocol_version(&init)?;
     let caps = AgentCapabilities::from_init(&init);
@@ -3424,6 +3424,33 @@ mod tests {
             assert_eq!(
                 ro_inv.args,
                 strings(&["acp", "--stdio", "--process-per-session", "--sandbox"])
+            );
+        }
+    }
+
+    #[test]
+    fn client_info_identifies_honestly_as_agentflow_desk() {
+        assert_eq!(ACP_CLIENT_NAME, "agentflow-desk");
+        assert_eq!(ACP_CLIENT_TITLE, "AgentFlow Desk");
+        assert!(!ACP_CLIENT_VERSION.trim().is_empty());
+
+        let init = acp_initialize_params();
+        let client_info = &init["clientInfo"];
+        let name = client_info["name"]
+            .as_str()
+            .expect("clientInfo.name must be a string");
+        let title = client_info["title"]
+            .as_str()
+            .expect("clientInfo.title must be a string");
+        assert_eq!(name, "agentflow-desk");
+        assert_eq!(title, "AgentFlow Desk");
+        assert_eq!(client_info["version"].as_str(), Some(ACP_CLIENT_VERSION));
+
+        let lower_name = name.to_ascii_lowercase();
+        for spoofed in ["agy", "antigravity", "claude", "codex", "gemini"] {
+            assert!(
+                !lower_name.contains(spoofed),
+                "clientInfo.name must not spoof provider identity '{spoofed}': {name}"
             );
         }
     }

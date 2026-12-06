@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod agy_terms;
 pub mod backtest;
 pub mod baseline;
 pub mod bootstrap;
