@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OpenFlags, types::Value as SqlValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, timeout};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::sandbox::{SANDBOX_TOKEN, validate_loopback_url};
@@ -13,56 +14,100 @@ use crate::schema::{DbAssert, is_valid_sql_ident};
 
 pub struct WsClientPool {
     clients: BTreeMap<String, mpsc::UnboundedReceiver<Value>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: BTreeMap<String, tokio::task::JoinHandle<()>>,
+}
+
+async fn connect_one(
+    port: u16,
+    name: &str,
+    from_seq: Option<i64>,
+) -> Result<(mpsc::UnboundedReceiver<Value>, tokio::task::JoinHandle<()>), String> {
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    validate_loopback_url(&url).map_err(|e| format!("ws url: {e:?}"))?;
+    let auth = format!("Bearer {SANDBOX_TOKEN}");
+    let mut req = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    req.headers_mut()
+        .insert("authorization", auth.parse().map_err(|_| "bad auth")?);
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .map_err(|e| format!("ws {name}: {e}"))?;
+    let hello = timeout(Duration::from_secs(3), ws.next())
+        .await
+        .map_err(|_| format!("ws hello timeout {name}"))?
+        .ok_or_else(|| format!("ws closed {name}"))?
+        .map_err(|e| format!("ws hello err {name}: {e}"))?;
+    let val: Value = serde_json::from_str(hello.to_text().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if val["type"] != "hello" {
+        return Err(format!("expected ws hello for {name}, got {val}"));
+    }
+    if let Some(seq) = from_seq {
+        let sub = json!({ "type": "subscribe", "fromSeq": seq }).to_string();
+        ws.send(Message::Text(sub.into()))
+            .await
+            .map_err(|e| format!("ws subscribe {name}: {e}"))?;
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Some(Ok(frame)) = ws.next().await {
+            let Ok(t) = frame.to_text() else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(t) else {
+                continue;
+            };
+            if v["type"] == "events"
+                && let Some(arr) = v["events"].as_array()
+            {
+                for ev in arr {
+                    let _ = tx.send(ev.clone());
+                }
+            } else {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    Ok((rx, task))
 }
 
 impl WsClientPool {
     pub async fn connect_all(port: u16, names: &[String]) -> Result<Self, String> {
-        let (mut clients, mut tasks) = (BTreeMap::new(), Vec::new());
-        let url = format!("ws://127.0.0.1:{port}/ws");
-        validate_loopback_url(&url).map_err(|e| format!("ws url: {e:?}"))?;
-        let auth = format!("Bearer {SANDBOX_TOKEN}");
+        let (mut clients, mut tasks) = (BTreeMap::new(), BTreeMap::new());
         for name in names {
-            let mut req = url
-                .as_str()
-                .into_client_request()
-                .map_err(|e| e.to_string())?;
-            req.headers_mut()
-                .insert("authorization", auth.parse().map_err(|_| "bad auth")?);
-            let (mut ws, _) = tokio_tungstenite::connect_async(req)
-                .await
-                .map_err(|e| format!("ws {name}: {e}"))?;
-            let hello = timeout(Duration::from_secs(3), ws.next())
-                .await
-                .map_err(|_| format!("ws hello timeout {name}"))?
-                .ok_or_else(|| format!("ws closed {name}"))?
-                .map_err(|e| format!("ws hello err {name}: {e}"))?;
-            let val: Value = serde_json::from_str(hello.to_text().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            if val["type"] != "hello" {
-                return Err(format!("expected ws hello for {name}, got {val}"));
-            }
-            let (tx, rx) = mpsc::unbounded_channel();
-            tasks.push(tokio::spawn(async move {
-                while let Some(Ok(frame)) = ws.next().await {
-                    let Ok(t) = frame.to_text() else { continue };
-                    let Ok(v) = serde_json::from_str::<Value>(t) else {
-                        continue;
-                    };
-                    if v["type"] == "events"
-                        && let Some(arr) = v["events"].as_array()
-                    {
-                        for ev in arr {
-                            let _ = tx.send(ev.clone());
-                        }
-                    } else {
-                        let _ = tx.send(v);
-                    }
-                }
-            }));
+            let (rx, task) = connect_one(port, name, None).await?;
             clients.insert(name.clone(), rx);
+            tasks.insert(name.clone(), task);
         }
         Ok(Self { clients, tasks })
+    }
+
+    pub fn disconnect(&mut self, client: &str) {
+        self.clients.remove(client);
+        if let Some(t) = self.tasks.remove(client) {
+            t.abort();
+        }
+    }
+
+    pub async fn reconnect(
+        &mut self,
+        port: u16,
+        client: &str,
+        from_seq: Option<i64>,
+    ) -> Result<(), String> {
+        self.disconnect(client);
+        let (rx, task) = connect_one(port, client, from_seq).await?;
+        self.clients.insert(client.to_string(), rx);
+        self.tasks.insert(client.to_string(), task);
+        Ok(())
+    }
+
+    pub async fn reconnect_all(&mut self, port: u16) -> Result<(), String> {
+        let names: Vec<String> = self.clients.keys().cloned().collect();
+        for name in names {
+            self.reconnect(port, &name, None).await?;
+        }
+        Ok(())
     }
 
     pub fn drain(&mut self) {
@@ -91,10 +136,15 @@ impl WsClientPool {
             match timeout(rem, rx.recv()).await {
                 Ok(Some(ev)) if ev["type"].as_str() == Some(event) => {
                     let ok = payload_eq.iter().all(|(k, want)| {
-                        let got = if k.starts_with('/') {
-                            ev["payload"].pointer(k)
+                        let root = if ev["payload"].is_null() {
+                            &ev
                         } else {
-                            ev["payload"].get(k)
+                            &ev["payload"]
+                        };
+                        let got = if k.starts_with('/') {
+                            root.pointer(k)
+                        } else {
+                            root.get(k)
                         };
                         got == Some(want)
                     });
@@ -112,7 +162,7 @@ impl WsClientPool {
 
 impl Drop for WsClientPool {
     fn drop(&mut self) {
-        for t in &self.tasks {
+        for t in self.tasks.values() {
             t.abort();
         }
     }

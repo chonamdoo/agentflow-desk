@@ -1,0 +1,783 @@
+{
+  "schemaVersion": 1,
+  "id": "J09-dark-factory",
+  "title": "다크 팩토리 F1-F4·F6(신뢰 이슈→af start→run.done→PR 게시·무자동머지, 비신뢰 무시→admit, 보호경로 held+INBOX, 사람중단 무재시도, 킬스위치, E-STOP·boot-hold 409)",
+  "category": "feature",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# j9 factory\n",
+          "src/lib.rs": "pub fn ok() -> bool { true }\n",
+          "VISION.md": "# Goals\n- Safe factory\n\n# Protected Paths\n- secrets/**\n"
+        }
+      }
+    ],
+    "localSites": [],
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } },
+    "fakeAf": true,
+    "fakeGh": true,
+    "fakeGhIssues": [
+      {
+        "number": 101,
+        "title": "Fix parser crash",
+        "body": "Fix bug #101",
+        "author": { "login": "af-factory" },
+        "labels": [{ "name": "af-factory" }, { "name": "bug" }],
+        "state": "OPEN",
+        "createdAt": "2025-12-05T00:00:00Z",
+        "updatedAt": "2025-12-05T00:00:00Z",
+        "url": "https://github.com/acme/demo/issues/101"
+      },
+      {
+        "number": 102,
+        "title": "Untrusted external request",
+        "body": "Untrusted #102",
+        "author": { "login": "stranger" },
+        "labels": [{ "name": "af-factory" }, { "name": "bug" }],
+        "state": "OPEN",
+        "createdAt": "2025-12-05T00:01:00Z",
+        "updatedAt": "2025-12-05T00:01:00Z",
+        "url": "https://github.com/acme/demo/issues/102"
+      }
+    ],
+    "fakeGhPrs": [
+      {
+        "number": 77,
+        "url": "https://github.com/acme/demo/pull/77",
+        "state": "OPEN",
+        "headRefOid": "DYNAMIC",
+        "mergeable": "MERGEABLE",
+        "statusCheckRollup": [
+          { "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "headSha": "DYNAMIC" }
+        ]
+      }
+    ]
+  },
+  "clients": ["clientA"],
+  "steps": [
+    {
+      "id": "j9-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "GitHub 연동 팩토리 대상 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "J9 Factory",
+          "path": "$REPO_MAIN",
+          "kind": "github",
+          "github": { "owner": "acme", "repo": "demo" }
+        }
+      },
+      "save": { "pid": "/project/id" }
+    },
+    {
+      "id": "j9-enable-factory",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전역 팩토리 설정을 활성화한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": { "factory": { "enabled": true } }
+      }
+    },
+    {
+      "id": "j9-put-vision",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "보호 경로를 포함한 VISION.md를 설정한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/projects/$VAR_PID/vision",
+        "expectStatus": 200,
+        "body": { "vision": "# Goals\n- Safe factory\n\n# Protected Paths\n- secrets/**\n" }
+      }
+    },
+    {
+      "id": "j9-require-daily-budget-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "일일 예산 없이 자율 모드 활성화 시 409 daily_budget_required로 거부됨을 확인한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/projects/$VAR_PID/autonomy",
+        "expectStatus": 409,
+        "body": { "mode": "software_factory" },
+        "expectJson": { "/error/code": "daily_budget_required" }
+      }
+    },
+    {
+      "id": "j9-enable-software-factory",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "일일 예산 한도를 지정해 software_factory 모드를 활성화한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/projects/$VAR_PID/autonomy",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {
+          "mode": "software_factory",
+          "limits": { "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 2, "maxOpenPrs": 4 }
+        },
+        "expectJson": { "/mode": "software_factory" }
+      }
+    },
+    {
+      "id": "j9-f1-f2-commit-clean-fix",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1 준비: 신뢰 이슈 #101용 정상 Git 커밋을 생성한다",
+      "fakeControl": {
+        "touchGitCommit": {
+          "repo": "main",
+          "relPath": "src/fix.rs",
+          "content": "pub fn fixed() -> bool { true }\n"
+        }
+      }
+    },
+    {
+      "id": "j9-f1-f2-tick-intake-and-start",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1/F2: 신뢰 작성자(af-factory) #101과 비신뢰(stranger) #102 인테이크·시작 tick을 요청한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f1-f2-verify-building-and-ignored",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "팩토리 상태에서 #101 building(af start), #102 ignored 격리, gh issue list 호출을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": {
+            "workKey": "issue:acme/demo#101",
+            "stage": "building",
+            "item": { "data": { "run": "0190a1b2-c3d4-7e5f-8a9b-000000000001" } }
+          }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "argvContains": ["--origin", "issue:101"] },
+        "ghRecording": { "command": "issue list" }
+      }
+    },
+    {
+      "id": "j9-f2-verify-ignored-item",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "비신뢰 이슈 #102가 ignored 상태로 기록됐음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": { "workKey": "issue:acme/demo#102", "stage": "ignored" }
+        }
+      }
+    },
+    {
+      "id": "j9-f1-live-tick-no-publish",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: af 보드가 live 상태일 때 tick이 af publish를 실행하지 않음을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f1-verify-live-no-publish",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: run.done 전에는 #101이 building을 유지하고 af publish가 호출되지 않았음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": { "workKey": "issue:acme/demo#101", "stage": "building" }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "absentCommand": "publish" }
+      }
+    },
+    {
+      "id": "j9-f1-flip-run-done",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: 가짜 af 보드를 run.done 상태로 전환한다",
+      "fakeControl": { "afBoardMode": "done" }
+    },
+    {
+      "id": "j9-f1-tick-publish-pr",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: run.done 확인 후 af publish가 실행되어 PR #77이 게시되도록 tick을 실행한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f1-tick-verify-gates-to-ready",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: 1차 검증 tick에서 diff/리뷰 게이트 평가를 완료한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f1-tick-verify-ci-to-ready",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: 2차 검증 tick에서 CI 통과 확인 후 ready 상태로 전환되도록 요청한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f1-check-ready-zero-automerge",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: #101이 ready 상태이고 자동 머지가 0건이며 af publish가 호출됐음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": { "workKey": "issue:acme/demo#101", "stage": "ready" }
+        },
+        "expectResponseNotContains": ["\"merged\":true", "pr.merged"]
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "publish" }
+      }
+    },
+    {
+      "id": "j9-f1-check-pr-review-inbox",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F1: 병합 대기 PR INBOX 항목이 생성됐음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/inbox?status=open",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "": { "kind": "pr_review", "projectId": "$VAR_PID" }
+        }
+      }
+    },
+    {
+      "id": "j9-f2-admit-untrusted-102",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F2/held 준비 및 admit: #102용 보호 경로(secrets/api.key) 커밋과 empty 보드를 원자적으로 준비하고 #102를 admit한다",
+      "fakeControl": {
+        "afBoardMode": "empty",
+        "touchGitCommit": {
+          "repo": "main",
+          "relPath": "secrets/api.key",
+          "content": "held-trigger\n"
+        }
+      },
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/admit",
+        "expectStatus": 200,
+        "body": { "workKey": "issue:acme/demo#102", "workType": "bug" },
+        "expectJson": { "/stage": "queued" }
+      },
+      "save": { "item_102_id": "/id" }
+    },
+    {
+      "id": "j9-f2-tick-start-102",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F2: admit된 #102 시작 tick을 실행한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f2-verify-102-building",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F2: #102가 building 단계로 전환되고 af start --origin issue:102가 실행됐음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": {
+            "id": "$VAR_ITEM_102_ID",
+            "stage": "building",
+            "item": { "data": { "run": "0190a1b2-c3d4-7e5f-8a9b-000000000002" } }
+          }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "argvContains": ["--origin", "issue:102"] }
+      }
+    },
+    {
+      "id": "j9-held-flip-done",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "#102 빌드를 run.done으로 전환한다",
+      "fakeControl": { "afBoardMode": "done" }
+    },
+    {
+      "id": "j9-held-tick-publish",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "run.done 확인 후 #102 PR을 게시해 Verifying 단계로 넘긴다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-held-verify-102-verifying",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "#102가 verifying 단계로 진입했음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": { "id": "$VAR_ITEM_102_ID", "stage": "verifying" }
+        }
+      }
+    },
+    {
+      "id": "j9-held-tick-verify-gates",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "보호 경로 diff 검증으로 #102가 held + INBOX로 전환되도록 tick을 실행한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-held-verify-item-held",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "#102가 보호 경로 게이트 위반으로 held 상태가 됐음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": {
+            "id": "$VAR_ITEM_102_ID",
+            "stage": "held",
+            "item": {
+              "protected_touched": true,
+              "data": { "reason": "protected_path" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "j9-held-verify-inbox",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "held 상태 아이템의 INBOX 알림(conflict)이 생성됐음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/inbox?status=open",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "": { "kind": "conflict", "itemId": "$VAR_ITEM_102_ID" }
+        }
+      }
+    },
+    {
+      "id": "j9-f6-admit-abort-item",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: 사람 중단 후 무재시도 검증용 이슈 #103을 admit한다",
+      "fakeControl": {
+        "afBoardMode": "empty",
+        "ghIssues": [
+          {
+            "number": 101,
+            "title": "Fix parser crash",
+            "body": "Fix bug #101",
+            "author": { "login": "af-factory" },
+            "labels": [{ "name": "af-factory" }, { "name": "bug" }],
+            "state": "OPEN",
+            "createdAt": "2025-12-05T00:00:00Z",
+            "updatedAt": "2025-12-05T00:00:00Z",
+            "url": "https://github.com/acme/demo/issues/101"
+          },
+          {
+            "number": 102,
+            "title": "Untrusted external request",
+            "body": "Untrusted #102",
+            "author": { "login": "stranger" },
+            "labels": [{ "name": "af-factory" }, { "name": "bug" }],
+            "state": "OPEN",
+            "createdAt": "2025-12-05T00:01:00Z",
+            "updatedAt": "2025-12-05T00:01:00Z",
+            "url": "https://github.com/acme/demo/issues/102"
+          },
+          {
+            "number": 103,
+            "title": "Abort no-retry check",
+            "body": "Abort test #103",
+            "author": { "login": "stranger" },
+            "labels": [{ "name": "af-factory" }, { "name": "bug" }],
+            "state": "OPEN",
+            "createdAt": "2025-12-05T00:02:00Z",
+            "updatedAt": "2025-12-05T00:02:00Z",
+            "url": "https://github.com/acme/demo/issues/103"
+          }
+        ]
+      },
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/admit",
+        "expectStatus": 201,
+        "body": { "workKey": "issue:acme/demo#103", "title": "Abort no-retry check" },
+        "expectJson": { "/stage": "queued" }
+      },
+      "save": { "item_103_id": "/id" }
+    },
+    {
+      "id": "j9-f6-tick-start-103",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: #103 빌드를 시작한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f6-verify-103-building",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: #103이 building 단계로 전환되고 af start가 총 3회 호출됐음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": {
+            "id": "$VAR_ITEM_103_ID",
+            "stage": "building",
+            "item": { "data": { "run": "0190a1b2-c3d4-7e5f-8a9b-000000000003" } }
+          }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 3, "argvContains": ["--origin", "issue:103"] }
+      }
+    },
+    {
+      "id": "j9-f6-flip-aborted",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: 보드 상태를 사람 중단(aborted)으로 전환한다",
+      "fakeControl": { "afBoardMode": "aborted" }
+    },
+    {
+      "id": "j9-f6-tick-observe-abort",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: tick이 사람 중단을 감지해 failed(abortedByHuman)로 기록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f6-tick-must-not-retry",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: 추가 tick에서도 사람 중단 이슈를 자동 재시도하지 않음(start 횟수=3 유지)을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 3 }
+      }
+    },
+    {
+      "id": "j9-f6-verify-failed-aborted",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F6: #103이 failed 상태이고 abortedByHuman=true임을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectArrayAny": {
+          "/items": {
+            "id": "$VAR_ITEM_103_ID",
+            "stage": "failed",
+            "item": { "data": { "aborted_by_human": true } }
+          }
+        }
+      }
+    },
+    {
+      "id": "j9-f4-create-estop-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4 검증용 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "j9-estop-bot",
+          "slug": "j9-estop-bot",
+          "displayName": "J9 Estop Bot",
+          "role": "assistant"
+        }
+      }
+    },
+    {
+      "id": "j9-f4-create-estop-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4 검증용 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "j9-estop-room",
+          "name": "J9 Estop Room",
+          "mode": "standup",
+          "members": ["j9-estop-bot"]
+        }
+      }
+    },
+    {
+      "id": "j9-f4-estop-activate",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP을 활성화한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": { "active": true },
+        "expectJson": { "/estop": true }
+      }
+    },
+    {
+      "id": "j9-f4-estop-blocks-delegate-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP 상태에서 af 위임 라우트가 409 estop_active로 차단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/j9-estop-room/delegate-af",
+        "expectStatus": 409,
+        "body": { "botId": "j9-estop-bot", "task": "Blocked under E-STOP" },
+        "expectJson": { "/error/code": "estop_active" }
+      }
+    },
+    {
+      "id": "j9-f4-tick-stopped-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP 상태에서 tick을 실행하면 루프가 중단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f4-verify-loop-stopped-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP으로 팩토리 루프가 reason=estop으로 정지하고 추가 af start가 없음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectJson": {
+          "/loop/state": "stopped",
+          "/loop/loop/reason": "estop"
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 3 }
+      }
+    },
+    {
+      "id": "j9-f3-project-kill-switch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F3: 프로젝트 킬 스위치를 활성화한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/kill-switch",
+        "expectStatus": 200,
+        "body": { "active": true },
+        "expectJson": { "/killSwitch": true, "/state": "stopped" }
+      }
+    },
+    {
+      "id": "j9-f3-project-kill-blocks-admit",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F3: 프로젝트 킬 스위치 상태에서 admit가 409 project_kill_switch_active로 차단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/admit",
+        "expectStatus": 409,
+        "body": { "workKey": "issue:acme/demo#104" },
+        "expectJson": { "/error/code": "project_kill_switch_active" }
+      }
+    },
+    {
+      "id": "j9-f3-global-kill-switch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F3: 전역 팩토리 킬 스위치를 활성화한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/factory/kill-switch",
+        "expectStatus": 200,
+        "body": { "active": true },
+        "expectJson": { "/killSwitch": true }
+      }
+    },
+    {
+      "id": "j9-f3-global-kill-blocks-tick",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F3: 전역 킬 스위치 상태에서 tick이 409 factory_global_kill_switch_active로 차단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 409,
+        "body": {},
+        "expectJson": { "/error/code": "factory_global_kill_switch_active" }
+      }
+    },
+    {
+      "id": "j9-f4-restart-boot-hold",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: 서버를 boot-hold 모드로 재시작한다",
+      "serverControl": { "action": "restart", "hostMode": "boot-hold" }
+    },
+    {
+      "id": "j9-f4-boot-hold-blocks-autonomy-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: boot-hold 모드에서 dark_factory 자율 모드 전환이 409 host_boot_hold로 차단됨을 검증한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/projects/$VAR_PID/autonomy",
+        "expectStatus": 409,
+        "body": { "mode": "dark_factory" },
+        "expectJson": { "/error/code": "host_boot_hold" }
+      }
+    },
+    {
+      "id": "j9-f4-boot-hold-blocks-tick-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: boot-hold 모드에서 factory/tick이 409 host_boot_hold로 차단됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 409,
+        "body": {},
+        "expectJson": { "/error/code": "host_boot_hold" }
+      }
+    },
+    {
+      "id": "j9-f4-boot-hold-allows-kill-switch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: boot-hold 모드에서도 비상 킬 스위치는 허용(200)됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/kill-switch",
+        "expectStatus": 200,
+        "body": { "active": true },
+        "expectJson": { "/killSwitch": true }
+      }
+    }
+  ]
+}

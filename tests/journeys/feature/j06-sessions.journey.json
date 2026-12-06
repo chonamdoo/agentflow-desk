@@ -1,0 +1,269 @@
+{
+  "schemaVersion": 1,
+  "id": "J06-sessions",
+  "title": "세션 중간 모델·effort 전환, @봇 멘션 + PNG 첨부, 강제 실패 후 맥락 보존 재시도 및 3프로바이더 이미지 전달 채널",
+  "category": "feature",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# j6\n" } }],
+    "localSites": [],
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } },
+    "fakeScript": [
+      { "provider": "codex", "promptContains": "J6_FORCE_FAIL_MENTION", "action": "fail_exit_17" }
+    ]
+  },
+  "clients": ["clientA"],
+  "steps": [
+    {
+      "id": "j6-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "@멘션 라우팅 대상 봇(Codex)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "j6-designer",
+          "slug": "j6-designer",
+          "displayName": "J6 Designer",
+          "role": "designer",
+          "agentHarness": "codex",
+          "model": "gpt-5.4",
+          "effort": "medium"
+        }
+      }
+    },
+    {
+      "id": "j6-session-claude-turn1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 세션 첫 턴을 시작해 resume 토큰과 초기 모델·effort를 기록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "J6_TURN1_SEED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": { "claude_sid": "/sessionId" },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "promptContains": ["J6_TURN1_SEED"]
+        }
+      }
+    },
+    {
+      "id": "j6-mention-png-forced-fail",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "@J6 Designer 멘션과 PNG 첨부를 보내 Codex -i 채널과 강제 실패를 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_CLAUDE_SID/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "expectTerminalStatus": "failed",
+        "body": {
+          "input": {
+            "text": "@J6 Designer J6_FORCE_FAIL_MENTION layout fix",
+            "attachments": [
+              {
+                "type": "image",
+                "mediaType": "image/png",
+                "name": "j6-codex.png",
+                "source": {
+                  "type": "base64",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          }
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 2,
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "sandboxFlagsContains": ["-i="],
+          "readableDirsContains": ["attachments"],
+          "promptContains": ["J6_FORCE_FAIL_MENTION", ".png"]
+        }
+      }
+    },
+    {
+      "id": "j6-switch-claude-model-effort",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실패한 세션의 모델과 effort를 중간 전환한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/sessions/$VAR_CLAUDE_SID",
+        "expectStatus": 200,
+        "body": { "provider": "claude", "model": "claude-opus-4-6", "effort": "high" },
+        "expectJson": { "/model": "claude-opus-4-6", "/effort": "high" }
+      }
+    },
+    {
+      "id": "j6-retry-preserves-context-and-propagates-model",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "재시도 턴이 이전 실패 지시·첨부 맥락을 보존하고 전환된 모델·effort로 실행됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_CLAUDE_SID/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": { "input": { "text": "J6_RETRY_AFTER_FAIL retry previous instruction" } }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 3,
+          "provider": "claude",
+          "model": "claude-opus-4-6",
+          "effort": "high",
+          "resumeTokenPresent": true,
+          "promptContains": [
+            "[Recent Session Activity Since Last Turn]",
+            "J6_FORCE_FAIL_MENTION",
+            "j6-codex.png",
+            "[Previous attempt failed:",
+            "J6_RETRY_AFTER_FAIL retry previous instruction"
+          ]
+        }
+      }
+    },
+    {
+      "id": "j6-claude-png-channel",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 세션 PNG 첨부가 --add-dir과 Read 도구 허용으로 전달됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_CLAUDE_SID/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "input": {
+            "text": "J6_CLAUDE_PNG_CHECK",
+            "attachments": [
+              {
+                "type": "image",
+                "mediaType": "image/png",
+                "name": "j6-claude.png",
+                "source": {
+                  "type": "base64",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          }
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 4,
+          "provider": "claude",
+          "model": "claude-opus-4-6",
+          "effort": "high",
+          "sandboxFlagsContains": ["--allowedTools=Read"],
+          "readableDirsContains": ["attachments"],
+          "promptContains": ["j6-claude.png", "[Attached files"]
+        }
+      }
+    },
+    {
+      "id": "j6-agy-png-channel",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "AGY 세션 PNG 첨부가 ACP image 블록으로 전달됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "agy",
+          "model": "gemini-2.5-pro",
+          "effort": "low",
+          "cwd": "$REPO_MAIN",
+          "input": {
+            "text": "J6_AGY_PNG_CHECK",
+            "attachments": [
+              {
+                "type": "image",
+                "mediaType": "image/png",
+                "name": "j6-agy.png",
+                "source": {
+                  "type": "base64",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          }
+        }
+      },
+      "save": { "agy_sid": "/sessionId" },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 5,
+          "provider": "agy",
+          "model": "gemini-2.5-pro",
+          "effort": "low",
+          "sandboxFlagsContains": ["acp-image:image/png"],
+          "readableDirsContains": ["attachments"],
+          "promptContains": ["J6_AGY_PNG_CHECK"]
+        }
+      }
+    },
+    {
+      "id": "j6-agy-switch-model-effort",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "AGY 세션 중간 모델과 thought_level을 전환한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/sessions/$VAR_AGY_SID",
+        "expectStatus": 200,
+        "body": { "provider": "agy", "model": "gemini-4-neon-high" },
+        "expectJson": { "/model": "gemini-4-neon-high" }
+      }
+    },
+    {
+      "id": "j6-agy-switched-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "AGY 후속 턴에 변경된 모델과 thought_level이 전파됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_AGY_SID/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": { "input": { "text": "J6_AGY_SWITCHED" } }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 6,
+          "provider": "agy",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "resumeTokenPresent": true,
+          "promptContains": ["J6_AGY_SWITCHED"]
+        }
+      }
+    }
+  ]
+}
