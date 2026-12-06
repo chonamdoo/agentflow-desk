@@ -2,14 +2,16 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::journey::{JOURNEY_RUNNER_BIN_ENV, RunnerInvocation, resolve_runner_invocation};
 
 const NO_TS_HTTP_SERVER_LINE: &str = "No TS HTTP server exists in the repository (app/apps/server was removed), so af-desk-server latency is gated against its own budget rather than against Bun.";
+const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PerfBudgets {
@@ -87,48 +89,30 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
     let mut i = 0usize;
     while i < args.len() {
         let f = args[i].as_str();
+        let next_path = |idx: &mut usize| next_arg_value(args, idx, f).map(PathBuf::from);
         match f {
-            "--repo-root" => p.repo_root = Some(PathBuf::from(next_arg_value(args, &mut i, f)?)),
-            "--budget-file" => {
-                p.budget_file = Some(PathBuf::from(next_arg_value(args, &mut i, f)?))
-            }
-            "--root-target-dir" => {
-                p.root_target_dir = Some(PathBuf::from(next_arg_value(args, &mut i, f)?))
-            }
-            "--server-target-dir" => {
-                p.server_target_dir = Some(PathBuf::from(next_arg_value(args, &mut i, f)?))
-            }
-            "--gpui-target-dir" => {
-                p.gpui_target_dir = Some(PathBuf::from(next_arg_value(args, &mut i, f)?))
-            }
+            "--repo-root" => p.repo_root = Some(next_path(&mut i)?),
+            "--budget-file" => p.budget_file = Some(next_path(&mut i)?),
+            "--root-target-dir" => p.root_target_dir = Some(next_path(&mut i)?),
+            "--server-target-dir" => p.server_target_dir = Some(next_path(&mut i)?),
+            "--gpui-target-dir" => p.gpui_target_dir = Some(next_path(&mut i)?),
             "--include-gpui" => p.include_gpui = true,
             "--size-only" => p.size_only = true,
             "--bench-only" => p.bench_only = true,
             "--strict" => p.strict = true,
             "--allow-missing-bun" => p.allow_missing_bun = true,
-            "--max-af-provider-exec-bytes" => {
-                p.max_bytes_overrides.push((
-                    "af-provider-exec",
-                    parse_u64_arg(&next_arg_value(args, &mut i, f)?, f)?,
-                ));
-            }
-            "--max-af-desk-server-bytes" => {
-                p.max_bytes_overrides.push((
-                    "af-desk-server",
-                    parse_u64_arg(&next_arg_value(args, &mut i, f)?, f)?,
-                ));
-            }
-            "--max-af-leader-mcp-bytes" => {
-                p.max_bytes_overrides.push((
-                    "af-leader-mcp",
-                    parse_u64_arg(&next_arg_value(args, &mut i, f)?, f)?,
-                ));
-            }
-            "--max-desk-gpui-bytes" => {
-                p.max_bytes_overrides.push((
-                    "desk-gpui",
-                    parse_u64_arg(&next_arg_value(args, &mut i, f)?, f)?,
-                ));
+            "--max-af-provider-exec-bytes"
+            | "--max-af-desk-server-bytes"
+            | "--max-af-leader-mcp-bytes"
+            | "--max-desk-gpui-bytes" => {
+                let bin = match f {
+                    "--max-af-provider-exec-bytes" => "af-provider-exec",
+                    "--max-af-desk-server-bytes" => "af-desk-server",
+                    "--max-af-leader-mcp-bytes" => "af-leader-mcp",
+                    _ => "desk-gpui",
+                };
+                p.max_bytes_overrides
+                    .push((bin, parse_u64_arg(&next_arg_value(args, &mut i, f)?, f)?));
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -147,6 +131,10 @@ pub fn load_budgets(path: &Path) -> Result<PerfBudgets, String> {
     if b.schema_version != 1 {
         return Err(format!("unsupported schema_version: {}", b.schema_version));
     }
+    let (s, l) = (&b.server, &b.leader_mcp);
+    if [s.cold_runs, s.warm_requests, l.cold_runs, l.warm_requests].contains(&0) {
+        return Err("cold_runs and warm_requests must be >= 1".to_string());
+    }
     Ok(b)
 }
 
@@ -164,23 +152,22 @@ pub fn apply_cli_overrides(budgets: &mut PerfBudgets, args: &GateArgs) {
 
 pub fn check_binary_size_limit(
     name: &str,
-    actual_bytes: u64,
+    actual: u64,
     budget: BinarySizeBudget,
 ) -> Result<String, String> {
-    let op = if budget.strict_lt { "<" } else { "<=" };
-    let ok = if budget.strict_lt {
-        actual_bytes < budget.limit_bytes
+    let (op, ok) = if budget.strict_lt {
+        ("<", actual < budget.limit_bytes)
     } else {
-        actual_bytes <= budget.limit_bytes
+        ("<=", actual <= budget.limit_bytes)
     };
     if ok {
         Ok(format!(
-            "size-gate PASS: {name} = {actual_bytes} B ({op} {} B)",
+            "size-gate PASS: {name} = {actual} B ({op} {} B)",
             budget.limit_bytes
         ))
     } else {
         Err(format!(
-            "size-gate FAIL: {name} = {actual_bytes} B violates ceiling {op} {} B",
+            "size-gate FAIL: {name} = {actual} B violates ceiling {op} {} B",
             budget.limit_bytes
         ))
     }
@@ -192,8 +179,10 @@ pub fn percentile_ms(samples: &[f64], pct: f64) -> Option<f64> {
     }
     let mut s = samples.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
-    s.get(((s.len() - 1) as f64 * pct.clamp(0.0, 1.0)).floor() as usize)
-        .copied()
+    let idx = ((s.len() as f64 * pct.clamp(0.0, 1.0)).ceil() as usize)
+        .saturating_sub(1)
+        .min(s.len() - 1);
+    s.get(idx).copied()
 }
 
 pub fn median_u64(samples: &[u64]) -> Option<u64> {
@@ -249,32 +238,19 @@ pub fn validate_server_measurements(
     m: &ServerMeasurements,
     b: &ServerBudgets,
 ) -> Result<(), String> {
-    check_le_f64(
-        "server-gate",
-        "cold start p50",
-        m.cold_p50_ms,
-        b.cold_start_p50_ms,
-    )?;
-    check_le_f64(
-        "server-gate",
-        "cold start p95",
-        m.cold_p95_ms,
-        b.cold_start_p95_ms,
-    )?;
-    check_le_u64("server-gate", "idle RSS", m.idle_rss_kib, b.idle_rss_kib)?;
-    check_le_f64(
-        "server-gate",
-        "GET /api/health p95",
-        m.health_p95_ms,
-        b.health_p95_ms,
-    )?;
-    check_le_f64(
-        "server-gate",
-        "GET /api/snapshot p95",
-        m.snapshot_p95_ms,
-        b.snapshot_p95_ms,
-    )?;
-    Ok(())
+    for (label, actual, limit) in [
+        ("cold start p50", m.cold_p50_ms, b.cold_start_p50_ms),
+        ("cold start p95", m.cold_p95_ms, b.cold_start_p95_ms),
+        ("GET /api/health p95", m.health_p95_ms, b.health_p95_ms),
+        (
+            "GET /api/snapshot p95",
+            m.snapshot_p95_ms,
+            b.snapshot_p95_ms,
+        ),
+    ] {
+        check_le_f64("server-gate", label, actual, limit)?;
+    }
+    check_le_u64("server-gate", "idle RSS", m.idle_rss_kib, b.idle_rss_kib)
 }
 
 pub fn validate_leader_mcp_measurements(
@@ -282,14 +258,13 @@ pub fn validate_leader_mcp_measurements(
     b: &LeaderMcpBudgets,
     bun_startup_p50_ms: Option<f64>,
 ) -> Result<(), String> {
-    check_le_f64("mcp-gate", "initialize p50", m.init_p50_ms, b.init_p50_ms)?;
-    check_le_f64("mcp-gate", "initialize p95", m.init_p95_ms, b.init_p95_ms)?;
-    check_le_f64(
-        "mcp-gate",
-        "tools/list p95",
-        m.tools_list_p95_ms,
-        b.tools_list_p95_ms,
-    )?;
+    for (label, actual, limit) in [
+        ("initialize p50", m.init_p50_ms, b.init_p50_ms),
+        ("initialize p95", m.init_p95_ms, b.init_p95_ms),
+        ("tools/list p95", m.tools_list_p95_ms, b.tools_list_p95_ms),
+    ] {
+        check_le_f64("mcp-gate", label, actual, limit)?;
+    }
     check_le_u64("mcp-gate", "RSS", m.rss_kib, b.rss_kib)?;
     if b.require_faster_than_bun_startup
         && let Some(bun_ms) = bun_startup_p50_ms
@@ -369,46 +344,40 @@ fn measure_server_via_runner(
     budgets: &ServerBudgets,
 ) -> Result<ServerMeasurements, String> {
     let release_runner = release_bin_path(server_target_dir, "af-journey-runner");
-    let inv = if release_runner.is_file() {
-        RunnerInvocation::Binary(release_runner)
+    let mut cmd = if release_runner.is_file() {
+        Command::new(release_runner)
     } else {
         let env_bin = env::var(JOURNEY_RUNNER_BIN_ENV).ok();
         let exe = env::current_exe().ok();
-        resolve_runner_invocation(env_bin.as_deref(), exe.as_deref(), Some(repo_root))?
-    };
-
-    let mut cmd = match inv {
-        RunnerInvocation::Binary(bin) => Command::new(bin),
-        RunnerInvocation::CargoManifest(manifest) => {
-            let mut c = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-            c.args("run --locked --quiet --release --manifest-path".split_ascii_whitespace())
-                .arg(manifest)
-                .args("-p af-journey-runner --bin af-journey-runner --".split_ascii_whitespace());
-            c
+        match resolve_runner_invocation(env_bin.as_deref(), exe.as_deref(), Some(repo_root))? {
+            RunnerInvocation::Binary(bin) => Command::new(bin),
+            RunnerInvocation::CargoManifest(manifest) => {
+                let mut c = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+                c.args("run --locked --quiet --release --manifest-path".split_ascii_whitespace())
+                    .arg(manifest)
+                    .args(
+                        "-p af-journey-runner --bin af-journey-runner --".split_ascii_whitespace(),
+                    );
+                c
+            }
         }
     };
-
+    let cold_s = budgets.cold_runs.to_string();
+    let warm_s = budgets.warm_requests.to_string();
     let output = cmd
         .arg("bench-server")
-        .arg("--server-bin")
-        .arg(server_bin)
-        .arg("--migrations-dir")
-        .arg(migrations_dir)
-        .arg("--cold-runs")
-        .arg(budgets.cold_runs.max(1).to_string())
-        .arg("--warm-requests")
-        .arg(budgets.warm_requests.max(1).to_string())
+        .args(["--server-bin", &server_bin.display().to_string()])
+        .args(["--migrations-dir", &migrations_dir.display().to_string()])
+        .args(["--cold-runs", &cold_s, "--warm-requests", &warm_s])
         .stdin(Stdio::null())
         .output()
         .map_err(|err| format!("failed to run af-journey-runner bench-server: {err}"))?;
-
     if !output.status.success() {
         return Err(format!(
             "af-journey-runner bench-server failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-
     let out_text = String::from_utf8_lossy(&output.stdout);
     let last_line = out_text
         .lines()
@@ -419,13 +388,39 @@ fn measure_server_via_runner(
         .map_err(|err| format!("failed to parse bench-server JSON: {err}"))
 }
 
+fn spawn_line_reader(
+    stdout: ChildStdout,
+) -> (
+    mpsc::Receiver<Result<Option<String>, String>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let msg = match reader.read_line(&mut line) {
+                Ok(0) => Ok(None),
+                Ok(_) => Ok(Some(std::mem::take(&mut line))),
+                Err(err) => Err(err.to_string()),
+            };
+            let done = !matches!(msg, Ok(Some(_)));
+            if tx.send(msg).is_err() || done {
+                break;
+            }
+        }
+    });
+    (rx, handle)
+}
+
 fn send_mcp_rpc(
     stdin: &mut impl Write,
-    reader: &mut impl BufRead,
-    line: &mut String,
+    rx: &mpsc::Receiver<Result<Option<String>, String>>,
     id: u64,
     method: &str,
     params: &str,
+    read_timeout: Duration,
 ) -> Result<f64, String> {
     let req = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}\n"
@@ -434,22 +429,25 @@ fn send_mcp_rpc(
     stdin
         .write_all(req.as_bytes())
         .and_then(|()| stdin.flush())
-        .map_err(|err| format!("failed to write mcp {method}: {err}"))?;
-    line.clear();
-    let n = reader
-        .read_line(line)
-        .map_err(|err| format!("failed to read mcp {method}: {err}"))?;
+        .map_err(|e| format!("write mcp {method}: {e}"))?;
+    let line = match rx.recv_timeout(read_timeout) {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(format!("af-leader-mcp EOF during {method}"));
+        }
+        Ok(Err(e)) => return Err(format!("read mcp {method}: {e}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(format!("af-leader-mcp timeout during {method}"));
+        }
+    };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if n == 0 {
-        return Err(format!("af-leader-mcp EOF during {method}"));
-    }
-    let val: serde_json::Value = serde_json::from_str(line.trim())
-        .map_err(|err| format!("invalid af-leader-mcp JSON-RPC response: {err}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("invalid mcp JSON: {e}"))?;
     if val.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
-        return Err(format!("af-leader-mcp id mismatch in response: {line}"));
+        return Err(format!("af-leader-mcp id mismatch: {line}"));
     }
     if val.get("result").is_none() {
-        return Err(format!("af-leader-mcp response missing result: {line}"));
+        return Err(format!("af-leader-mcp missing result: {line}"));
     }
     Ok(elapsed_ms)
 }
@@ -457,6 +455,7 @@ fn send_mcp_rpc(
 fn run_single_mcp_probe(
     mcp_bin: &Path,
     measure_warm: usize,
+    read_timeout: Duration,
 ) -> Result<(f64, u64, Vec<f64>), String> {
     let t0 = Instant::now();
     let mut child = Command::new(mcp_bin)
@@ -468,16 +467,15 @@ fn run_single_mcp_probe(
     let mut stdin = child.stdin.take().ok_or("af-leader-mcp missing stdin")?;
     let stdout = child.stdout.take().ok_or("af-leader-mcp missing stdout")?;
     let mut guard = ChildGuard(Some(child));
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
+    let (rx, reader_handle) = spawn_line_reader(stdout);
 
     send_mcp_rpc(
         &mut stdin,
-        &mut reader,
-        &mut line,
+        &rx,
         1,
         "initialize",
         "{\"protocolVersion\":\"2025-11-25\"}",
+        read_timeout,
     )?;
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let pid = guard.0.as_ref().map(Child::id).ok_or("missing pid")?;
@@ -488,22 +486,22 @@ fn run_single_mcp_probe(
         for idx in 0..(5 + measure_warm) {
             let dt = send_mcp_rpc(
                 &mut stdin,
-                &mut reader,
-                &mut line,
+                &rx,
                 (idx + 10) as u64,
                 "tools/list",
                 "{}",
+                read_timeout,
             )?;
             if idx >= 5 {
                 list_samples.push(dt);
             }
         }
     }
-
     drop(stdin);
     if let Some(mut ch) = guard.0.take() {
         let _ = ch.wait();
     }
+    let _ = reader_handle.join();
     Ok((init_ms, rss_kib, list_samples))
 }
 
@@ -511,24 +509,25 @@ fn measure_leader_mcp_suite(
     mcp_bin: &Path,
     budgets: &LeaderMcpBudgets,
 ) -> Result<LeaderMcpMeasurements, String> {
-    let (amfi_warmup_ms, _, _) = run_single_mcp_probe(mcp_bin, 0)?;
-    let runs = budgets.cold_runs.max(1);
+    if budgets.cold_runs < 1 || budgets.warm_requests < 1 {
+        return Err("leader_mcp.cold_runs and leader_mcp.warm_requests must be >= 1".to_string());
+    }
+    let (amfi_warmup_ms, _, _) = run_single_mcp_probe(mcp_bin, 0, MCP_RPC_TIMEOUT)?;
+    let runs = budgets.cold_runs;
     let (mut init_samples, mut rss_samples, mut list_samples) = (
         Vec::with_capacity(runs),
         Vec::with_capacity(runs),
         Vec::new(),
     );
-
     for idx in 0..runs {
         let warm = if idx == 0 { budgets.warm_requests } else { 0 };
-        let (init_ms, rss_kib, lists) = run_single_mcp_probe(mcp_bin, warm)?;
+        let (init_ms, rss_kib, lists) = run_single_mcp_probe(mcp_bin, warm, MCP_RPC_TIMEOUT)?;
         init_samples.push(init_ms);
         rss_samples.push(rss_kib);
         if idx == 0 {
             list_samples = lists;
         }
     }
-
     Ok(LeaderMcpMeasurements {
         amfi_warmup_ms,
         init_p50_ms: percentile_ms(&init_samples, 0.50).ok_or("no init samples")?,
@@ -543,19 +542,16 @@ fn measure_bun_version_p50_ms() -> Result<Option<f64>, String> {
     let mut samples = Vec::with_capacity(3);
     for idx in 0..4 {
         let t0 = Instant::now();
-        let out = match Command::new("bun")
+        match Command::new("bun")
             .arg("--version")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .output()
         {
-            Ok(out) if out.status.success() => out,
+            Ok(out) if out.status.success() => {}
             Ok(_) => return Err("bun --version failed".to_string()),
             Err(e) if e.kind() == io::ErrorKind::NotFound && idx == 0 => return Ok(None),
             Err(e) => return Err(format!("bun --version failed: {e}")),
-        };
-        let _ = out;
+        }
         if idx > 0 {
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -637,44 +633,37 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
         let mcp_bin = release_bin_path(&server_target, "af-leader-mcp");
         let migrations_dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
 
+        let (sb, lb) = (&budgets.server, &budgets.leader_mcp);
         let _ = writeln!(stdout, "{NO_TS_HTTP_SERVER_LINE}");
-        let srv_m = measure_server_via_runner(
-            &repo_root,
-            &server_target,
-            &server_bin,
-            &migrations_dir,
-            &budgets.server,
-        )
-        .map_err(|e| (1, format!("ERROR: {e}")))?;
+        let srv_m =
+            measure_server_via_runner(&repo_root, &server_target, &server_bin, &migrations_dir, sb)
+                .map_err(|e| (1, format!("ERROR: {e}")))?;
         let _ = writeln!(
             stdout,
             "server-gate METRICS: amfi_warmup={:.2}ms cold_p50={:.2}ms (<= {:.2}ms) cold_p95={:.2}ms (<= {:.2}ms) idle_rss={}KiB (<= {}KiB) health_p50={:.4}ms health_p95={:.4}ms (<= {:.4}ms) snapshot_p50={:.4}ms snapshot_p95={:.4}ms (<= {:.4}ms)",
             srv_m.amfi_warmup_ms,
             srv_m.cold_p50_ms,
-            budgets.server.cold_start_p50_ms,
+            sb.cold_start_p50_ms,
             srv_m.cold_p95_ms,
-            budgets.server.cold_start_p95_ms,
+            sb.cold_start_p95_ms,
             srv_m.idle_rss_kib,
-            budgets.server.idle_rss_kib,
+            sb.idle_rss_kib,
             srv_m.health_p50_ms,
             srv_m.health_p95_ms,
-            budgets.server.health_p95_ms,
+            sb.health_p95_ms,
             srv_m.snapshot_p50_ms,
             srv_m.snapshot_p95_ms,
-            budgets.server.snapshot_p95_ms,
+            sb.snapshot_p95_ms,
         );
-        validate_server_measurements(&srv_m, &budgets.server).map_err(|e| (1, e))?;
+        validate_server_measurements(&srv_m, sb).map_err(|e| (1, e))?;
 
-        let mcp_m = measure_leader_mcp_suite(&mcp_bin, &budgets.leader_mcp)
-            .map_err(|e| (1, format!("ERROR: {e}")))?;
-        let bun_ms = if budgets.leader_mcp.require_faster_than_bun_startup {
+        let mcp_m =
+            measure_leader_mcp_suite(&mcp_bin, lb).map_err(|e| (1, format!("ERROR: {e}")))?;
+        let bun_ms = if lb.require_faster_than_bun_startup {
             match measure_bun_version_p50_ms().map_err(|e| (1, format!("ERROR: {e}")))? {
                 Some(ms) => Some(ms),
                 None if parsed.strict || !parsed.allow_missing_bun => {
-                    return Err((
-                        1,
-                        "mcp-gate FAIL: bun unavailable to verify af-leader-mcp initialize < bun --version".to_string(),
-                    ));
+                    return Err((1, "mcp-gate FAIL: bun unavailable to verify af-leader-mcp initialize < bun --version".into()));
                 }
                 None => {
                     let _ = writeln!(
@@ -695,17 +684,16 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
             "mcp-gate METRICS: amfi_warmup={:.2}ms init_p50={:.4}ms (<= {:.4}ms{bun_note}) init_p95={:.4}ms (<= {:.4}ms) tools_list_p50={:.4}ms tools_list_p95={:.4}ms (<= {:.4}ms) rss={}KiB (<= {}KiB)",
             mcp_m.amfi_warmup_ms,
             mcp_m.init_p50_ms,
-            budgets.leader_mcp.init_p50_ms,
+            lb.init_p50_ms,
             mcp_m.init_p95_ms,
-            budgets.leader_mcp.init_p95_ms,
+            lb.init_p95_ms,
             mcp_m.tools_list_p50_ms,
             mcp_m.tools_list_p95_ms,
-            budgets.leader_mcp.tools_list_p95_ms,
+            lb.tools_list_p95_ms,
             mcp_m.rss_kib,
-            budgets.leader_mcp.rss_kib,
+            lb.rss_kib,
         );
-        validate_leader_mcp_measurements(&mcp_m, &budgets.leader_mcp, bun_ms)
-            .map_err(|e| (1, e))?;
+        validate_leader_mcp_measurements(&mcp_m, lb, bun_ms).map_err(|e| (1, e))?;
     }
     let _ = writeln!(stdout, "size-speed-gate PASS");
     Ok(())
@@ -954,5 +942,64 @@ mod tests {
         assert_eq!(loaded.binaries.af_desk_server.limit_bytes, 33_554_432);
         assert_eq!(loaded.binaries.af_leader_mcp.limit_bytes, 802_816);
         assert_eq!(loaded.binaries.desk_gpui.limit_bytes, 41_943_040);
+    }
+
+    #[test]
+    fn percentile_ms_uses_nearest_rank_for_n5_and_n50() {
+        let n5 = [5.0, 1.0, 3.0, 2.0, 4.0];
+        assert_eq!(percentile_ms(&n5, 0.50), Some(3.0));
+        assert_eq!(percentile_ms(&n5, 0.95), Some(5.0));
+
+        let n50: Vec<f64> = (1..=50).rev().map(f64::from).collect();
+        assert_eq!(percentile_ms(&n50, 0.50), Some(25.0));
+        assert_eq!(percentile_ms(&n50, 0.95), Some(48.0));
+    }
+
+    #[test]
+    fn validates_nonzero_run_counts_and_times_out_hung_mcp_stdio() {
+        let dir = TempTestDir::create("unit-timeout").expect("temp dir");
+        let bad_budget = dir.0.join("bad-budgets.json");
+        let mut bad_json = serde_json::json!({
+            "schema_version": 1,
+            "binaries": {
+                "af_provider_exec": { "limit_bytes": 100, "strict_lt": true },
+                "af_desk_server": { "limit_bytes": 200, "strict_lt": false },
+                "af_leader_mcp": { "limit_bytes": 50, "strict_lt": false },
+                "desk_gpui": { "limit_bytes": 300, "strict_lt": false }
+            },
+            "server": {
+                "cold_runs": 0, "warm_requests": 50,
+                "cold_start_p50_ms": 200.0, "cold_start_p95_ms": 300.0,
+                "idle_rss_kib": 24576, "health_p95_ms": 1.0, "snapshot_p95_ms": 3.0
+            },
+            "leader_mcp": {
+                "cold_runs": 5, "warm_requests": 50,
+                "init_p50_ms": 15.0, "init_p95_ms": 30.0,
+                "tools_list_p95_ms": 1.0, "rss_kib": 8192,
+                "require_faster_than_bun_startup": true
+            }
+        });
+        fs::write(&bad_budget, bad_json.to_string()).expect("write bad budgets");
+        assert!(load_budgets(&bad_budget).is_err());
+
+        bad_json["server"]["cold_runs"] = serde_json::json!(1);
+        bad_json["leader_mcp"]["warm_requests"] = serde_json::json!(0);
+        fs::write(&bad_budget, bad_json.to_string()).expect("write bad mcp budgets");
+        assert!(load_budgets(&bad_budget).is_err());
+
+        let mut b = sample_budgets();
+        b.leader_mcp.warm_requests = 0;
+        assert!(measure_leader_mcp_suite(Path::new("/bin/sh"), &b.leader_mcp).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.0.join("hang-mcp.sh");
+            fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("write hang script");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let err = run_single_mcp_probe(&script, 0, Duration::from_millis(50))
+                .expect_err("must timeout on hung stdio");
+            assert!(err.contains("timeout"), "unexpected err: {err}");
+        }
     }
 }

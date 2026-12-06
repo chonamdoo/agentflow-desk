@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 
 static BENCH_SEQ: AtomicU64 = AtomicU64::new(1);
+const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerBenchReport {
@@ -50,13 +52,8 @@ impl TempHomeGuard {
         let seq = BENCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("af-bench-srv-{}-{seq}-{ns}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|err| format!("failed to create temp home {}: {err}", dir.display()))?;
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
     }
 }
 
@@ -69,10 +66,6 @@ impl Drop for TempHomeGuard {
 struct ChildProcessGuard(Option<Child>);
 
 impl ChildProcessGuard {
-    fn id(&self) -> Option<u32> {
-        self.0.as_ref().and_then(Child::id)
-    }
-
     async fn shutdown(&mut self) {
         let Some(mut child) = self.0.take() else {
             return;
@@ -81,10 +74,7 @@ impl ChildProcessGuard {
         if let Some(pid) = child.id() {
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .output();
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
@@ -112,8 +102,10 @@ pub fn percentile_ms(samples: &[f64], pct: f64) -> Option<f64> {
     }
     let mut s = samples.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
-    s.get(((s.len() - 1) as f64 * pct.clamp(0.0, 1.0)).floor() as usize)
-        .copied()
+    let idx = ((s.len() as f64 * pct.clamp(0.0, 1.0)).ceil() as usize)
+        .saturating_sub(1)
+        .min(s.len() - 1);
+    s.get(idx).copied()
 }
 
 pub fn median_u64(samples: &[u64]) -> Option<u64> {
@@ -151,47 +143,56 @@ fn parse_ready_port(line: &str) -> Option<u16> {
 }
 
 async fn connect_keepalive(port: u16) -> Result<SendRequest<Empty<Bytes>>, String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let sock = TcpStream::connect(addr)
-        .await
-        .map_err(|err| format!("connect {addr} failed: {err}"))?;
-    let _ = sock.set_nodelay(true);
-    let (tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock))
-        .await
-        .map_err(|err| format!("http1 handshake failed: {err}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    Ok(tx)
+    timeout(SERVER_IO_TIMEOUT, async {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let sock = TcpStream::connect(addr)
+            .await
+            .map_err(|err| format!("connect {addr} failed: {err}"))?;
+        let _ = sock.set_nodelay(true);
+        let (tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(sock))
+            .await
+            .map_err(|e| format!("http1 handshake: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(tx)
+    })
+    .await
+    .map_err(|_| format!("connect 127.0.0.1:{port} timed out"))?
 }
 
-async fn send_get(
+async fn send_get_with_timeout(
     tx: &mut SendRequest<Empty<Bytes>>,
     port: u16,
     path: &str,
     token: &str,
+    req_timeout: Duration,
 ) -> Result<StatusCode, String> {
-    tx.ready()
-        .await
-        .map_err(|err| format!("http client not ready for {path}: {err}"))?;
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri(path)
-        .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {token}"))
-        .body(Empty::new())
-        .map_err(|err| format!("build request {path} failed: {err}"))?;
-    let res = tx
-        .send_request(req)
-        .await
-        .map_err(|err| format!("GET {path} failed: {err}"))?;
-    let status = res.status();
-    let _ = res
-        .into_body()
-        .collect()
-        .await
-        .map_err(|err| format!("read body {path} failed: {err}"))?;
-    Ok(status)
+    timeout(req_timeout, async {
+        tx.ready()
+            .await
+            .map_err(|e| format!("not ready {path}: {e}"))?;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Empty::new())
+            .map_err(|e| format!("build {path}: {e}"))?;
+        let res = tx
+            .send_request(req)
+            .await
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        let status = res.status();
+        let _ = res
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("body {path}: {e}"))?;
+        Ok(status)
+    })
+    .await
+    .map_err(|_| format!("GET {path} timed out after {}ms", req_timeout.as_millis()))?
 }
 
 async fn send_and_time_get(
@@ -202,7 +203,13 @@ async fn send_and_time_get(
     guard: &mut ChildProcessGuard,
 ) -> Result<f64, String> {
     let t0 = Instant::now();
-    let st = send_get(tx, port, path, tok).await?;
+    let st = match send_get_with_timeout(tx, port, path, tok, SERVER_IO_TIMEOUT).await {
+        Ok(st) => st,
+        Err(err) => {
+            guard.shutdown().await;
+            return Err(err);
+        }
+    };
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if st != StatusCode::OK {
         guard.shutdown().await;
@@ -211,43 +218,49 @@ async fn send_and_time_get(
     Ok(ms)
 }
 
+pub(crate) fn build_bench_server_env(
+    parent_env: impl IntoIterator<Item = (String, String)>,
+    home: &Path,
+) -> BTreeMap<String, String> {
+    let mut env = crate::sandbox::build_sanitized_server_env(parent_env, &[], home);
+    let h = home.display().to_string();
+    for k in ["HOME", "AFDESK_HOME", "AFDESK_DATA_DIR", "AFDESK_LOCK_HOME"] {
+        env.insert(k.into(), h.clone());
+    }
+    env
+}
+
+fn build_server_command(
+    cfg: &ServerBenchConfig,
+    home: &Path,
+    stderr_file: File,
+    parent_env: impl IntoIterator<Item = (String, String)>,
+) -> Command {
+    let env = build_bench_server_env(parent_env, home);
+    let mut cmd = Command::new(&cfg.server_bin);
+    cmd.env_clear()
+        .envs(&env)
+        .args("--host 127.0.0.1 --port 0 --host-mode normal --home".split_ascii_whitespace())
+        .arg(home);
+    if let Some(mig) = cfg.migrations_dir.as_deref().filter(|p| p.is_dir()) {
+        cmd.arg("--migrations-dir").arg(mig);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+    cmd
+}
+
 async fn run_single_probe(
     cfg: &ServerBenchConfig,
     measure_warm: usize,
 ) -> Result<(f64, u64, Vec<f64>, Vec<f64>), String> {
     let temp_home = TempHomeGuard::create()?;
-    let home = temp_home.path();
+    let home = &temp_home.0;
     let stderr_path = home.join("server.stderr");
     let stderr_file = File::create(&stderr_path)
         .map_err(|err| format!("create {}: {err}", stderr_path.display()))?;
-
-    let mut cmd = Command::new(&cfg.server_bin);
-    cmd.args([
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--host-mode",
-        "normal",
-        "--home",
-    ])
-    .arg(home);
-    if let Some(mig) = cfg.migrations_dir.as_deref().filter(|p| p.is_dir()) {
-        cmd.arg("--migrations-dir").arg(mig);
-    }
-    for (k, v) in [
-        ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1"),
-        ("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1"),
-        ("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1"),
-    ] {
-        cmd.env(k, v);
-    }
-    for k in ["HOME", "AFDESK_HOME", "AFDESK_DATA_DIR", "AFDESK_LOCK_HOME"] {
-        cmd.env(k, home);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(stderr_file));
+    let mut cmd = build_server_command(cfg, home, stderr_file, std::env::vars());
 
     let t0 = Instant::now();
     let mut child = cmd
@@ -257,56 +270,50 @@ async fn run_single_probe(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "af-desk-server missing piped stdout".to_string())?;
+        .ok_or("af-desk-server missing piped stdout")?;
     let mut guard = ChildProcessGuard(Some(child));
     let mut rdr = BufReader::new(stdout);
 
     let ready = timeout(Duration::from_secs(15), async {
         let mut line = String::new();
-        loop {
-            line.clear();
-            if rdr.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
-                return Err("af-desk-server exited before ready line".to_string());
-            }
+        while rdr.read_line(&mut line).await.map_err(|e| e.to_string())? > 0 {
             if let Some(port) = parse_ready_port(&line) {
                 return Ok(port);
             }
+            line.clear();
         }
+        Err("af-desk-server exited before ready line".to_string())
     })
     .await;
 
     let port = match ready {
         Ok(Ok(p)) => p,
-        Ok(Err(msg)) => {
+        other => {
             guard.shutdown().await;
             let err_log = fs::read_to_string(&stderr_path).unwrap_or_default();
-            return Err(format!("{msg}: {err_log}"));
-        }
-        Err(_) => {
-            guard.shutdown().await;
-            let err_log = fs::read_to_string(&stderr_path).unwrap_or_default();
-            return Err(format!("af-desk-server ready timeout: {err_log}"));
+            return Err(format!(
+                "af-desk-server ready failed ({other:?}): {err_log}"
+            ));
         }
     };
-
     tokio::spawn(async move {
         let mut line = String::new();
         while rdr.read_line(&mut line).await.unwrap_or(0) > 0 {
             line.clear();
         }
     });
-
     let token = fs::read_to_string(home.join("install-token"))
-        .map_err(|err| format!("read install-token failed: {err}"))?;
+        .map_err(|e| format!("install-token: {e}"))?;
     let tok = token.trim();
     let mut tx = connect_keepalive(port).await?;
     let _ = send_and_time_get(&mut tx, port, "/api/health", tok, &mut guard).await?;
     let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let pid = guard
-        .id()
-        .ok_or_else(|| "missing af-desk-server child pid".to_string())?;
+        .0
+        .as_ref()
+        .and_then(Child::id)
+        .ok_or("missing af-desk-server child pid")?;
     let rss_kib = read_rss_kib(pid)?;
-
     let (mut health_samples, mut snapshot_samples) = (Vec::new(), Vec::new());
     if measure_warm > 0 {
         health_samples.reserve(measure_warm);
@@ -320,13 +327,15 @@ async fn run_single_probe(
             }
         }
     }
-
     drop(tx);
     guard.shutdown().await;
     Ok((cold_ms, rss_kib, health_samples, snapshot_samples))
 }
 
 pub async fn run_server_bench(cfg: &ServerBenchConfig) -> Result<ServerBenchReport, String> {
+    if cfg.cold_runs < 1 || cfg.warm_requests < 1 {
+        return Err("cold_runs and warm_requests must be >= 1".to_string());
+    }
     if !cfg.server_bin.is_file() {
         return Err(format!(
             "missing af-desk-server binary at {}",
@@ -334,23 +343,18 @@ pub async fn run_server_bench(cfg: &ServerBenchConfig) -> Result<ServerBenchRepo
         ));
     }
     let (amfi_warmup_ms, _, _, _) = run_single_probe(cfg, 0).await?;
-    let runs = cfg.cold_runs.max(1);
-    let mut cold_samples = Vec::with_capacity(runs);
-    let mut rss_samples = Vec::with_capacity(runs);
-    let mut health_samples = Vec::new();
-    let mut snapshot_samples = Vec::new();
-
+    let runs = cfg.cold_runs;
+    let (mut cold_samples, mut rss_samples) = (Vec::with_capacity(runs), Vec::with_capacity(runs));
+    let (mut health_samples, mut snapshot_samples) = (Vec::new(), Vec::new());
     for idx in 0..runs {
         let warm = if idx == 0 { cfg.warm_requests } else { 0 };
         let (cold_ms, rss_kib, h, s) = run_single_probe(cfg, warm).await?;
         cold_samples.push(cold_ms);
         rss_samples.push(rss_kib);
         if idx == 0 {
-            health_samples = h;
-            snapshot_samples = s;
+            (health_samples, snapshot_samples) = (h, s);
         }
     }
-
     Ok(ServerBenchReport {
         amfi_warmup_ms,
         cold_p50_ms: percentile_ms(&cold_samples, 0.50).ok_or("no cold samples")?,
@@ -365,6 +369,11 @@ pub async fn run_server_bench(cfg: &ServerBenchConfig) -> Result<ServerBenchRepo
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
     use super::*;
 
     #[test]
@@ -377,7 +386,92 @@ mod tests {
         assert_eq!(parse_ready_port("not-json"), None);
         let vals = [5.0, 1.0, 3.0, 2.0, 4.0];
         assert_eq!(percentile_ms(&vals, 0.50), Some(3.0));
-        assert_eq!(percentile_ms(&vals, 0.95), Some(4.0));
+        assert_eq!(percentile_ms(&vals, 0.95), Some(5.0));
+        let fifty: Vec<f64> = (1..=50).rev().map(f64::from).collect();
+        assert_eq!(percentile_ms(&fifty, 0.95), Some(48.0));
         assert_eq!(median_u64(&[300, 100, 200]), Some(200));
+    }
+
+    #[tokio::test]
+    async fn bench_server_env_strips_ambient_token_and_headless_host() {
+        let dir = TempHomeGuard::create().expect("temp dir");
+        let home = &dir.0;
+        let ambient = vec![
+            ("AFDESK_TOKEN".to_string(), "bad-ambient-token".to_string()),
+            ("AFDESK_HEADLESS_HOST".to_string(), "1".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-secret".to_string()),
+            ("TMPDIR".to_string(), "/tmp".to_string()),
+        ];
+        let env = build_bench_server_env(ambient.clone(), home);
+        assert!(!env.contains_key("AFDESK_TOKEN"));
+        assert!(!env.contains_key("AFDESK_HEADLESS_HOST"));
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+        assert_eq!(env.get("TMPDIR").map(String::as_str), Some("/tmp"));
+        assert_eq!(
+            env.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1")
+        );
+        assert_eq!(
+            env.get("AFDESK_HOME").map(String::as_str),
+            Some(home.to_str().unwrap())
+        );
+
+        let script = home.join("check-env.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nif [ -n \"${AFDESK_TOKEN:-}\" ] || [ -n \"${AFDESK_HEADLESS_HOST:-}\" ]; then exit 42; fi\n",
+        )
+        .expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let stderr_file = File::create(home.join("stderr.log")).expect("stderr");
+        let cfg = ServerBenchConfig {
+            server_bin: script,
+            migrations_dir: None,
+            cold_runs: 1,
+            warm_requests: 1,
+        };
+        let mut cmd = build_server_command(&cfg, home, stderr_file, ambient);
+        let status = cmd.status().await.expect("run child");
+        assert!(status.success(), "ambient env leaked into child: {status}");
+    }
+
+    #[tokio::test]
+    async fn send_get_enforces_request_timeout_and_run_bench_validates_counts() {
+        let zero_cold = ServerBenchConfig {
+            server_bin: PathBuf::from("/bin/sh"),
+            migrations_dir: None,
+            cold_runs: 0,
+            warm_requests: 1,
+        };
+        assert!(run_server_bench(&zero_cold).await.is_err());
+        let zero_warm = ServerBenchConfig {
+            cold_runs: 1,
+            warm_requests: 0,
+            ..zero_cold
+        };
+        assert!(run_server_bench(&zero_warm).await.is_err());
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await;
+            sleep(Duration::from_millis(300)).await;
+        });
+        let mut tx = connect_keepalive(port).await.expect("connect");
+        let err = send_get_with_timeout(
+            &mut tx,
+            port,
+            "/api/health",
+            "tok",
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("must time out");
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+        srv.abort();
     }
 }
