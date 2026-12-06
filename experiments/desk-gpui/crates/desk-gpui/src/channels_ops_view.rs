@@ -1319,7 +1319,7 @@ impl ChannelsOpsView {
             .gap(px(space::S1_5U))
             .child(
                 div()
-                    .text_size(px(channels_ops::SCOPE_LABEL_PX))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child("허용 스코프:"),
             );
@@ -1453,7 +1453,7 @@ impl ChannelsOpsView {
                         .rounded(px(radius::MD))
                         .bg(action_bg)
                         .shadow(palette.lift_1())
-                        .text_size(px(space::S3U))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(action_fg)
                         .whitespace_nowrap()
@@ -2265,7 +2265,7 @@ impl ChannelsOpsView {
                         .rounded(px(radius::MD))
                         .bg(action_bg)
                         .shadow(palette.lift_1())
-                        .text_size(px(space::S3U))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(action_fg)
                         .whitespace_nowrap()
@@ -2413,7 +2413,7 @@ impl ChannelsOpsView {
                         .rounded(px(radius::MD))
                         .bg(action_bg)
                         .shadow(palette.lift_1())
-                        .text_size(px(space::S3U))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(action_fg)
                         .whitespace_nowrap()

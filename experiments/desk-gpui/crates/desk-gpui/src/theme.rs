@@ -265,7 +265,6 @@ pub mod genui {
 
 pub mod channels_ops {
     pub const MAX_WIDTH_PX: f32 = 860.0;
-    pub const SCOPE_LABEL_PX: f32 = 11.5;
     pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
 }
 

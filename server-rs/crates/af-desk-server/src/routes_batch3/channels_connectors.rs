@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::{ConfirmChannelPairingInput, CreateChannelPairingRequestInput};
 use bytes::Bytes;
+use http::header::{CACHE_CONTROL, HeaderValue};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -90,9 +91,10 @@ fn parse_opt_i64(body: &Value, field: &str) -> Result<Option<i64>, String> {
 
 fn require_local_pairing_ingress(
     ingress_mode: &IngressMode,
+    actor: &str,
     message: &str,
 ) -> Result<(), (StatusCode, &'static str, String)> {
-    if matches!(ingress_mode, IngressMode::Local) {
+    if matches!(ingress_mode, IngressMode::Local) && actor.starts_with("desktop_owner:") {
         Ok(())
     } else {
         Err((
@@ -101,6 +103,12 @@ fn require_local_pairing_ingress(
             message.to_string(),
         ))
     }
+}
+
+fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub async fn handle(
@@ -151,6 +159,13 @@ async fn handle_channels(
             });
         }
         (&Method::POST, "/pairings/request") => {
+            if let Err((st, code, msg)) = require_local_pairing_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel pairing request must be initiated via a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
@@ -211,7 +226,7 @@ async fn handle_channels(
             };
             let res = run_db(ctx.db, move |db| db.create_channel_pairing_request(&input)).await;
             return Some(match res {
-                Ok(pending) => json_response_opts(
+                Ok(pending) => with_no_store(json_response_opts(
                     StatusCode::CREATED,
                     &json!({
                         "id": pending.pairing_id,
@@ -222,13 +237,14 @@ async fn handle_channels(
                     }),
                     ctx.csp_host,
                     ctx.skip_csp,
-                ),
+                )),
                 Err(err) => db_error_response(err, &b1),
             });
         }
         (&Method::POST, "/pairings/confirm") => {
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
+                ctx.actor,
                 "Channel pairing must be confirmed interactively via a local Desk session",
             ) {
                 return Some(ctx.err(st, code, &msg));
@@ -333,7 +349,7 @@ async fn handle_channels(
             };
             let res = run_db(ctx.db, move |db| db.confirm_channel_pairing(&input)).await;
             return Some(match res {
-                Ok(record) => json_response_opts(
+                Ok(record) => with_no_store(json_response_opts(
                     StatusCode::OK,
                     &json!({
                         "ok": true,
@@ -344,7 +360,7 @@ async fn handle_channels(
                     }),
                     ctx.csp_host,
                     ctx.skip_csp,
-                ),
+                )),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -358,6 +374,7 @@ async fn handle_channels(
     {
         if let Err((st, code, msg)) = require_local_pairing_ingress(
             ctx.ingress_mode,
+            ctx.actor,
             "Channel pairing revocation requires a local Desk session",
         ) {
             return Some(ctx.err(st, code, &msg));
@@ -585,14 +602,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_local_ingress_rejects_pairing_confirm_and_revoke() {
-        assert!(require_local_pairing_ingress(&IngressMode::Local, "local").is_ok());
+    fn non_local_ingress_or_non_owner_actor_rejects_pairing_mutations() {
+        assert!(
+            require_local_pairing_ingress(
+                &IngressMode::Local,
+                "desktop_owner:local-human",
+                "local"
+            )
+            .is_ok()
+        );
         let remote = IngressMode::TailscaleServe {
             host: "desk.example.ts.net".to_string(),
         };
         let (st, code, _) =
-            require_local_pairing_ingress(&remote, "local only").expect_err("must reject remote");
+            require_local_pairing_ingress(&remote, "desktop_owner:local-human", "local only")
+                .expect_err("must reject remote tailscale");
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(code, "local_confirmation_required");
+
+        let ssh = IngressMode::SshAttach { attach_port: 7777 };
+        for actor in ["desktop_owner:local-human", "ssh_attach:sess-1"] {
+            let (st, code, _) = require_local_pairing_ingress(&ssh, actor, "local only")
+                .expect_err("must reject ssh attach");
+            assert_eq!(st, StatusCode::FORBIDDEN);
+            assert_eq!(code, "local_confirmation_required");
+        }
+
+        for actor in ["mobile:standard", "mobile:readonly", "qa:node", "anonymous"] {
+            let (st, code, _) =
+                require_local_pairing_ingress(&IngressMode::Local, actor, "owner only")
+                    .expect_err("must reject non-owner actor on local ingress");
+            assert_eq!(st, StatusCode::FORBIDDEN);
+            assert_eq!(code, "local_confirmation_required");
+        }
     }
 }
