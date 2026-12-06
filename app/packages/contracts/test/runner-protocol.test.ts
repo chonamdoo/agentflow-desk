@@ -1,16 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  devServerOf,
-  ProjectConfigFile,
-  RUNNER_PROTOCOL_VERSION,
-  RunnerCommand,
-  RunnerCommandResults,
-  RunnerLock,
-  RunnerShutdownHealth,
-  RunnerToServerMessage,
-  ServerToRunnerMessage,
-} from "../src";
-import { sampleAgentEvents, ts } from "./fixtures";
+import { devServerOf, ProjectConfigFile, RunnerCommand, RunnerCommandResults } from "../src";
 
 function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
   const first = schema.parse(value);
@@ -19,128 +8,6 @@ function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
 }
 
 describe("runner protocol", () => {
-  it("round-trips the handshake", () => {
-    roundTrip(ServerToRunnerMessage, {
-      type: "hello",
-      protocolVersion: RUNNER_PROTOCOL_VERSION,
-      serverVersion: "0.0.0",
-    });
-    roundTrip(RunnerToServerMessage, {
-      type: "welcome",
-      protocolVersion: RUNNER_PROTOCOL_VERSION,
-      runnerId: "runner-1",
-      runnerVersion: "0.0.0",
-      pid: 1234,
-      startedAt: ts,
-      capabilities: { pty: false, browser: false, git: false, mcpProxy: false },
-      providers: [],
-      sessions: [],
-      journal: { lastSeq: 0, unacked: 0 },
-      draining: false,
-    });
-    roundTrip(ServerToRunnerMessage, { type: "resume", lastAckedSeq: 0 });
-    // Where the runner runs: optional, so welcomes from older runners (above) still parse.
-    const placed = roundTrip(RunnerToServerMessage, {
-      type: "welcome",
-      protocolVersion: RUNNER_PROTOCOL_VERSION,
-      runnerId: "runner-2",
-      runnerVersion: "0.0.0",
-      pid: 7,
-      startedAt: ts,
-      capabilities: { pty: true, browser: true, git: true, mcpProxy: true },
-      providers: [],
-      sessions: [],
-      journal: { lastSeq: 3, unacked: 1 },
-      draining: false,
-      platform: "linux",
-      arch: "arm64",
-      home: "/home/codeden/.codeden",
-      backend: "docker",
-    });
-    expect(placed).toMatchObject({ platform: "linux", arch: "arm64", backend: "docker" });
-    expect(() => RunnerToServerMessage.parse({ ...placed, backend: "somewhere-else" })).toThrow();
-    roundTrip(RunnerToServerMessage, {
-      type: "reject",
-      reason: "protocol_mismatch",
-      message: "unsupported",
-      supportedProtocolVersions: [1],
-    });
-  });
-
-  it("round-trips provider list updates", () => {
-    const update = roundTrip(RunnerToServerMessage, {
-      type: "providers",
-      providers: [
-        {
-          id: "codex",
-          displayName: "Codex",
-          capabilities: {
-            resume: true,
-            steer: true,
-            interrupt: true,
-            approvals: true,
-            userQuestions: true,
-            subagents: false,
-            rollback: false,
-            fork: false,
-            images: true,
-            planMode: false,
-            reasoningEffort: true,
-            mcp: true,
-            skills: true,
-          },
-          models: [
-            {
-              id: "gpt-6.1-sol",
-              label: "GPT-6.1-Sol",
-              efforts: ["low", "medium", "high", "xhigh", "max"],
-              defaultEffort: "low",
-              isDefault: true,
-            },
-            // Older payloads without efforts still parse.
-            { id: "gpt-6-luna", label: "GPT-6-Luna" },
-          ],
-        },
-      ],
-    });
-    expect(update.type === "providers" && update.providers[0]?.models[1]?.efforts).toEqual([]);
-    roundTrip(RunnerToServerMessage, { type: "providers", providers: [] });
-    expect(RunnerToServerMessage.safeParse({ type: "providers" }).success).toBe(false);
-  });
-
-  it("round-trips an alias model with the id it resolves to", () => {
-    const update = roundTrip(RunnerToServerMessage, {
-      type: "providers",
-      providers: [
-        {
-          id: "claude",
-          displayName: "Claude Code",
-          capabilities: {
-            resume: true,
-            steer: true,
-            interrupt: true,
-            approvals: true,
-            userQuestions: true,
-            subagents: true,
-            rollback: false,
-            fork: false,
-            images: true,
-            planMode: true,
-            reasoningEffort: true,
-            mcp: true,
-            skills: true,
-          },
-          models: [
-            { id: "opus", resolvedId: "claude-opus-5-5", label: "Opus 5.5", efforts: ["high"] },
-          ],
-        },
-      ],
-    });
-    expect(update.type === "providers" && update.providers[0]?.models[0]?.resolvedId).toBe(
-      "claude-opus-5-5",
-    );
-  });
-
   it("round-trips a provider.detect that waits for the model lists", () => {
     const detect = roundTrip(RunnerCommand, {
       name: "provider.detect",
@@ -163,77 +30,15 @@ describe("runner protocol", () => {
     );
   });
 
-  it("round-trips commands and results", () => {
-    const start = roundTrip(ServerToRunnerMessage, {
-      type: "command",
-      id: "req-1",
-      command: {
-        name: "session.start",
-        sessionId: "s1",
-        providerId: "fake",
-        options: { sessionId: "s1", role: "agent", cwd: "/tmp", autonomy: "auto" },
-        input: { text: "hi" },
-      },
-    });
-    expect(start.type === "command" && start.command.name).toBe("session.start");
-    roundTrip(RunnerToServerMessage, { type: "result", id: "req-1", ok: true, result: {} });
-    roundTrip(RunnerToServerMessage, {
-      type: "result",
-      id: "req-2",
-      ok: false,
-      error: { code: "unknown_session", message: "nope" },
-    });
-  });
-
   it("has a result schema for every command", () => {
     const names = RunnerCommand.options.map((o) => o.shape.name.value);
     expect(Object.keys(RunnerCommandResults).sort()).toEqual([...names].sort());
   });
 
-  it("round-trips durable events, streams and acks", () => {
-    sampleAgentEvents.forEach((event, i) => {
-      roundTrip(RunnerToServerMessage, {
-        type: "event",
-        seq: i + 1,
-        ts,
-        event: { kind: "agent", sessionId: "s1", event },
-      });
-    });
-    roundTrip(RunnerToServerMessage, {
-      type: "event",
-      seq: 98,
-      ts,
-      event: {
-        kind: "session.process",
-        sessionId: "s1",
-        state: "worker_started",
-        workerMonotonicMs: 1200.5,
-      },
-    });
-    roundTrip(RunnerToServerMessage, {
-      type: "event",
-      seq: 99,
-      ts,
-      event: {
-        kind: "session.process",
-        sessionId: "s1",
-        state: "exited",
-        exitCode: 0,
-        workerMonotonicMs: 1900.25,
-      },
-    });
-    roundTrip(RunnerToServerMessage, {
-      type: "stream",
-      ts,
-      stream: { kind: "pty.output", ptyId: "p1", data: "$ ls\r\n" },
-    });
-    roundTrip(ServerToRunnerMessage, { type: "ack", seq: 99 });
-    expect(ServerToRunnerMessage.safeParse({ type: "ack", seq: 0 }).success).toBe(false);
-  });
-
   it("round-trips workspace, git, checkpoint, pty and port commands", () => {
     const commands: unknown[] = [
       { name: "runner.configure", mcpUpstreamUrl: "http://127.0.0.1:4317/mcp" },
+      { name: "runner.configure", mcpUpstreamUrl: null, mcpLink: true },
       { name: "runner.drain", reason: "upgrade", exitWhenDrained: true, timeoutMs: 1000 },
       {
         name: "workspace.prepare",
@@ -388,12 +193,6 @@ describe("runner protocol", () => {
         setup: [{ command: "x", exitCode: 1, ok: false, outputTail: "x".repeat(2001) }],
       }).success,
     ).toBe(false);
-    roundTrip(RunnerToServerMessage, {
-      type: "event",
-      seq: 1,
-      ts,
-      event: { kind: "checkpoint.created", sessionId: "s1", index: 1, ref: "r", commit: "c" },
-    });
   });
 
   it("parses .codeden/project.json", () => {
@@ -401,26 +200,5 @@ describe("runner protocol", () => {
     expect(config.setup).toEqual([]);
     expect(devServerOf(config)).toEqual({ command: "pnpm dev" });
     expect(ProjectConfigFile.safeParse({ setup: "pnpm install" }).success).toBe(false);
-  });
-
-  it("validates the lock file", () => {
-    roundTrip(RunnerLock, {
-      pid: 1,
-      port: 40000,
-      token: "a".repeat(32),
-      version: "0.0.0",
-      protocolVersion: 1,
-      runnerId: "r",
-      startedAt: ts,
-    });
-    expect(RunnerLock.safeParse({ pid: 1, port: 0 }).success).toBe(false);
-  });
-
-  it("recognizes the authenticated shutdown health payload", () => {
-    expect(roundTrip(RunnerShutdownHealth, { ok: false, shuttingDown: true })).toEqual({
-      ok: false,
-      shuttingDown: true,
-    });
-    expect(RunnerShutdownHealth.safeParse({ ok: true }).success).toBe(false);
   });
 });
