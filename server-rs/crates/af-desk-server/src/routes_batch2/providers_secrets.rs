@@ -635,7 +635,6 @@ pub async fn handle(
     None
 }
 
-/// Detects the current host deployment kind matching `desk-protocol` `HostDeploymentKind`.
 pub(crate) fn detect_current_host_kind() -> &'static str {
     if let Ok(raw) = std::env::var("AFDESK_HOST_KIND") {
         match raw.trim().to_ascii_lowercase().as_str() {
