@@ -1,0 +1,112 @@
+{
+  "class": "optionless_form",
+  "cases": [
+    {
+      "id": "optionless_form_recommendation_moves_to_option_mismatch",
+      "input": {
+        "blockId": "blk-form-1",
+        "kind": "form",
+        "title": "옵션 없는 폼",
+        "fields": [
+          { "id": "f1", "label": "항목" }
+        ],
+        "impact": [
+          {
+            "text": "폼 영향 범위",
+            "evidence": [
+              { "kind": "file_line", "path": "src/form.rs", "line": 3 }
+            ]
+          }
+        ],
+        "recommendation": {
+          "optionId": "opt-1",
+          "reason": "옵션 없는 폼 추천",
+          "evidence": [
+            { "kind": "file_line", "path": "src/form.rs", "line": 3 }
+          ]
+        }
+      },
+      "expected": {
+        "optionsCount": 0,
+        "blockImpactTexts": ["폼 영향 범위"],
+        "hasRecommendation": false,
+        "unverified": [
+          {
+            "text": "옵션 없는 폼 추천",
+            "optionId": null,
+            "field": "recommendation",
+            "origin": "host",
+            "code": "option_mismatch"
+          }
+        ]
+      }
+    },
+    {
+      "id": "form_with_smuggled_options_strips_options_and_rejects_recommendation",
+      "input": {
+        "blockId": "blk-form-2",
+        "kind": "form",
+        "title": "밀수 옵션 폼",
+        "payload": {
+          "fields": [
+            { "id": "f1", "label": "항목" }
+          ],
+          "options": [
+            { "id": "opt-1", "title": "밀수 옵션" }
+          ],
+          "recommendation": {
+            "optionId": "opt-1",
+            "reason": "밀수 옵션 추천",
+            "evidence": [
+              { "kind": "file_line", "path": "src/form.rs", "line": 5 }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "optionsCount": 0,
+        "blockImpactTexts": [],
+        "hasRecommendation": false,
+        "unverified": [
+          {
+            "text": "밀수 옵션 추천",
+            "optionId": null,
+            "field": "recommendation",
+            "origin": "host",
+            "code": "option_mismatch"
+          }
+        ]
+      }
+    },
+    {
+      "id": "form_outer_smuggled_options_cannot_hijack_payload_impact",
+      "input": {
+        "blockId": "blk-form-3",
+        "kind": "form",
+        "title": "외부 밀수 옵션 폼",
+        "options": [
+          { "id": "smuggled", "title": "외부 밀수" }
+        ],
+        "payload": {
+          "fields": [
+            { "id": "f1", "label": "항목" }
+          ],
+          "impact": [
+            {
+              "text": "폼 실제 영향",
+              "evidence": [
+                { "kind": "file_line", "path": "src/form.rs", "line": 9 }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "optionsCount": 0,
+        "blockImpactTexts": ["폼 실제 영향"],
+        "hasRecommendation": false,
+        "unverified": []
+      }
+    }
+  ]
+}

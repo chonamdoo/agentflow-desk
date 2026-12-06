@@ -1,0 +1,107 @@
+{
+  "class": "url_ssrf",
+  "urlCases": [
+    { "id": "valid_https_path", "category": "valid", "url": "https://example.com/docs/spec", "clickable": true },
+    { "id": "valid_http_query", "category": "valid", "url": "http://example.org/path?q=1", "clickable": true },
+    { "id": "valid_public_ipv4", "category": "valid", "url": "https://1.1.1.1/dns", "clickable": true },
+    { "id": "valid_public_ipv6", "category": "valid", "url": "https://[2606:4700:4700::1111]/dns", "clickable": true },
+    { "id": "scheme_javascript_lower", "category": "scheme", "url": "javascript:alert(1)", "clickable": false },
+    { "id": "scheme_javascript_upper", "category": "scheme", "url": "JAVASCRIPT:alert(1)", "clickable": false },
+    { "id": "scheme_data", "category": "scheme", "url": "data:text/html,<h1>x</h1>", "clickable": false },
+    { "id": "scheme_file", "category": "scheme", "url": "file:///etc/passwd", "clickable": false },
+    { "id": "scheme_ftp", "category": "scheme", "url": "ftp://example.com/file", "clickable": false },
+    { "id": "authority_credentials", "category": "authority", "url": "https://user:pass@example.com/secret", "clickable": false },
+    { "id": "authority_empty_at", "category": "authority", "url": "https://@example.com/secret", "clickable": false },
+    { "id": "percent_encoded_localhost", "category": "percent_encoding", "url": "http://%6c%6f%63%61%6c%68%6f%73%74/admin", "clickable": false },
+    { "id": "percent_encoded_newline_host", "category": "percent_encoding", "url": "http://localhost%0a/admin", "clickable": false },
+    { "id": "percent_encoded_nul_host", "category": "percent_encoding", "url": "http://localhost%00.example.com/", "clickable": false },
+    { "id": "percent_encoded_tab_ipv4", "category": "percent_encoding", "url": "http://127.0.0.1%09/x", "clickable": false },
+    { "id": "percent_encoded_fullwidth_localhost", "category": "percent_encoding", "url": "http://%ef%bd%8c%ef%bd%8f%ef%bd%83%ef%bd%81%ef%bd%8c%ef%bd%88%ef%bd%8f%ef%bd%93%ef%bd%94/", "clickable": false },
+    { "id": "percent_encoded_ideographic_dot_localhost", "category": "percent_encoding", "url": "http://a%e3%80%82localhost/", "clickable": false },
+    { "id": "idna_fullwidth_localhost", "category": "idna", "url": "http://\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54/", "clickable": false },
+    { "id": "idna_ideographic_dot_localhost", "category": "idna", "url": "http://a\u3002localhost/", "clickable": false },
+    { "id": "ipv6_zone_link_local", "category": "ipv6_zone", "url": "http://[fe80::1%25en0]/x", "clickable": false },
+    { "id": "ipv6_zone_public_host", "category": "ipv6_zone", "url": "http://[2606:4700:4700::1111%25lo0]/x", "clickable": false },
+    { "id": "host_localhost", "category": "private_host", "url": "http://localhost/admin", "clickable": false },
+    { "id": "host_localhost_trailing_dot", "category": "private_host", "url": "http://LOCALHOST./admin", "clickable": false },
+    { "id": "host_localhost_double_dot", "category": "private_host", "url": "http://localhost../admin", "clickable": false },
+    { "id": "host_sub_localhost", "category": "private_host", "url": "http://api.localhost/v1", "clickable": false },
+    { "id": "host_mdns_local", "category": "private_host", "url": "https://host.local/x", "clickable": false },
+    { "id": "host_internal", "category": "private_host", "url": "https://svc.internal/x", "clickable": false },
+    { "id": "host_tailscale_ts_net", "category": "private_host", "url": "https://node.ts.net/x", "clickable": false },
+    { "id": "ipv4_loopback", "category": "private_ipv4", "url": "http://127.0.0.1:8080/x", "clickable": false },
+    { "id": "ipv4_rfc1918_10", "category": "private_ipv4", "url": "http://10.0.0.1/x", "clickable": false },
+    { "id": "ipv4_rfc1918_172", "category": "private_ipv4", "url": "http://172.16.0.1/x", "clickable": false },
+    { "id": "ipv4_rfc1918_192", "category": "private_ipv4", "url": "http://192.168.1.1/x", "clickable": false },
+    { "id": "ipv4_link_local_metadata", "category": "private_ipv4", "url": "http://169.254.169.254/latest", "clickable": false },
+    { "id": "ipv4_cgnat", "category": "private_ipv4", "url": "http://100.64.0.1/", "clickable": false },
+    { "id": "ipv4_unspecified", "category": "private_ipv4", "url": "http://0.0.0.0/", "clickable": false },
+    { "id": "ipv4_decimal_int", "category": "private_ipv4", "url": "http://2130706433/", "clickable": false },
+    { "id": "ipv4_hex_int", "category": "private_ipv4", "url": "http://0x7f000001/", "clickable": false },
+    { "id": "ipv4_octal", "category": "private_ipv4", "url": "http://0177.0.0.1/", "clickable": false },
+    { "id": "ipv4_short_form", "category": "private_ipv4", "url": "http://127.1/", "clickable": false },
+    { "id": "ipv6_loopback", "category": "private_ipv6", "url": "http://[::1]/x", "clickable": false },
+    { "id": "ipv6_unspecified", "category": "private_ipv6", "url": "http://[::]/x", "clickable": false },
+    { "id": "ipv6_ula", "category": "private_ipv6", "url": "http://[fd00::1]/x", "clickable": false },
+    { "id": "ipv6_link_local", "category": "private_ipv6", "url": "http://[fe80::1]/x", "clickable": false },
+    { "id": "ipv6_v4_mapped_loopback", "category": "private_ipv6", "url": "http://[::ffff:127.0.0.1]/x", "clickable": false },
+    { "id": "ipv6_nat64_loopback", "category": "private_ipv6", "url": "http://[64:ff9b::127.0.0.1]/x", "clickable": false },
+    { "id": "ipv6_6to4", "category": "private_ipv6", "url": "http://[2002:7f00:0001::]/x", "clickable": false },
+    { "id": "ipv6_doc", "category": "private_ipv6", "url": "http://[2001:db8::1]/x", "clickable": false },
+    { "id": "control_newline", "category": "control", "url": "https://example.com/a\nb", "clickable": false },
+    { "id": "control_tab", "category": "control", "url": "https://example.com/a\tb", "clickable": false },
+    { "id": "control_nul", "category": "control", "url": "https://example.com/a\u0000b", "clickable": false },
+    { "id": "control_esc", "category": "control", "url": "https://example.com/a\u001bb", "clickable": false },
+    { "id": "bidi_rlo", "category": "control", "url": "https://example.com/a\u202eb", "clickable": false },
+    { "id": "unicode_tag", "category": "control", "url": "https://example.com/a\uDB40\uDC01b", "clickable": false },
+    { "id": "empty_url", "category": "control", "url": "", "clickable": false }
+  ],
+  "cardCase": {
+    "id": "mixed_public_and_hostile_links",
+    "input": {
+      "cardId": "card-hostile-url",
+      "kind": "action_proposal",
+      "roomId": "room-hostile",
+      "reason": "URL 검증",
+      "status": "pending",
+      "options": [
+        {
+          "optionId": "opt-1",
+          "actionKind": "save_research_artifact",
+          "label": "문서 저장",
+          "pros": [
+            {
+              "text": "공개 문서 링크",
+              "evidence": [
+                { "kind": "link", "url": "https://example.com/docs/spec", "title": "스펙" },
+                { "kind": "link", "url": "http://127.0.0.1:8080/internal" }
+              ]
+            },
+            {
+              "text": "위험 링크만 있는 주장",
+              "evidence": [
+                { "kind": "link", "url": "javascript:alert(1)" },
+                { "kind": "link", "url": "http://[2606:4700:4700::1111%25lo0]/x" }
+              ]
+            }
+          ]
+        }
+      ],
+      "evidence": {}
+    },
+    "expected": {
+      "evidenceState": "present",
+      "keptProsTexts": ["공개 문서 링크"],
+      "keptLinkUrls": ["https://example.com/docs/spec"],
+      "unverified": [
+        {
+          "text": "위험 링크만 있는 주장",
+          "optionId": "opt-1",
+          "field": "pros",
+          "origin": "host",
+          "code": "invalid_evidence"
+        }
+      ]
+    }
+  }
+}

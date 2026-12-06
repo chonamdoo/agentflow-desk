@@ -1,0 +1,100 @@
+{
+  "class": "duplicate_option_ids",
+  "roomCardCase": {
+    "id": "room_card_duplicate_option_ids_first_wins",
+    "input": {
+      "cardId": "card-dup-opts",
+      "kind": "action_proposal",
+      "roomId": "room-hostile",
+      "reason": "중복 옵션 ID",
+      "status": "pending",
+      "options": [
+        {
+          "optionId": "dup",
+          "actionKind": "start_coding_new_branch",
+          "label": "첫째 옵션",
+          "pros": [
+            {
+              "text": "첫째 장점",
+              "evidence": [
+                { "kind": "file_line", "path": "src/first.rs", "line": 1 }
+              ]
+            }
+          ]
+        },
+        {
+          "optionId": "dup",
+          "actionKind": "save_research_artifact",
+          "label": "둘째 옵션",
+          "cons": [
+            {
+              "text": "둘째 단점",
+              "evidence": [
+                { "kind": "file_line", "path": "src/second.rs", "line": 2 }
+              ]
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "recommendation": {
+          "optionId": "dup",
+          "reason": "첫째 옵션 기준 추천",
+          "evidence": [
+            { "kind": "file_line", "path": "src/first.rs", "line": 1 }
+          ]
+        }
+      }
+    },
+    "expected": {
+      "optionsCount": 2,
+      "perIndexProsTexts": [["첫째 장점"], []],
+      "perIndexConsTexts": [[], ["둘째 단점"]],
+      "firstWinsOptionId": "dup",
+      "firstWinsLabel": "첫째 옵션",
+      "firstWinsProsTexts": ["첫째 장점"],
+      "recommendationOptionId": "dup"
+    }
+  },
+  "genuiChoiceCase": {
+    "id": "genui_choice_duplicate_option_ids_first_wins",
+    "input": {
+      "blockId": "blk-dup-opts",
+      "kind": "choice_list",
+      "title": "중복 선택지",
+      "options": [
+        {
+          "id": "dup",
+          "title": "첫째 선택",
+          "pros": [
+            {
+              "text": "첫째 선택 장점",
+              "evidence": [
+                { "kind": "file_line", "path": "src/first.rs", "line": 1 }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "dup",
+          "title": "둘째 선택",
+          "pros": [
+            {
+              "text": "둘째 선택 장점",
+              "evidence": [
+                { "kind": "file_line", "path": "src/second.rs", "line": 2 }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "optionsCount": 2,
+      "perIndexProsTexts": [["첫째 선택 장점"], ["둘째 선택 장점"]],
+      "firstWinsOptionId": "dup",
+      "firstWinsLabel": "첫째 선택",
+      "firstWinsProsTexts": ["첫째 선택 장점"]
+    }
+  }
+}

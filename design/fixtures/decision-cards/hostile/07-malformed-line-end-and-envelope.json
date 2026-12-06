@@ -1,0 +1,137 @@
+{
+  "class": "malformed_line_end_and_envelope",
+  "pathCases": [
+    { "id": "valid_nested_rust_path", "path": "server-rs/crates/af-desk-server/src/agy_routing.rs", "valid": true },
+    { "id": "valid_docs_path", "path": "docs/adr/0001-coding-and-design-principles.md", "valid": true },
+    { "id": "reject_parent_traversal", "path": "../outside.rs", "valid": false },
+    { "id": "reject_mid_traversal", "path": "a/b/../c.rs", "valid": false },
+    { "id": "reject_windows_traversal", "path": "a\\..\\c.rs", "valid": false },
+    { "id": "reject_absolute_unix", "path": "/etc/passwd", "valid": false },
+    { "id": "reject_home_tilde", "path": "~/secret.txt", "valid": false },
+    { "id": "reject_windows_drive", "path": "C:\\Windows\\win.ini", "valid": false },
+    { "id": "reject_unc_path", "path": "\\\\server\\share\\a.rs", "valid": false },
+    { "id": "reject_url_scheme", "path": "https://example.com/a.rs", "valid": false },
+    { "id": "reject_newline", "path": "src/a\nb.rs", "valid": false },
+    { "id": "reject_tab", "path": "src/a\tb.rs", "valid": false },
+    { "id": "reject_esc", "path": "src/a\u001bb.rs", "valid": false },
+    { "id": "reject_c1_nel", "path": "src/a\u0085b.rs", "valid": false },
+    { "id": "reject_bidi_rlo", "path": "src/a\u202eb.rs", "valid": false },
+    { "id": "reject_unicode_tag", "path": "src/a\uDB40\uDC01b.rs", "valid": false },
+    { "id": "reject_whitespace_only", "path": "   ", "valid": false }
+  ],
+  "lineEndCases": [
+    {
+      "id": "valid_range",
+      "claim": {
+        "text": "유효한 범위",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": 20 }]
+      },
+      "expectedKept": true,
+      "expectedUnverifiedCode": null
+    },
+    {
+      "id": "valid_null_line_end",
+      "claim": {
+        "text": "단일 라인",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": null }]
+      },
+      "expectedKept": true,
+      "expectedUnverifiedCode": null
+    },
+    {
+      "id": "reject_line_zero",
+      "claim": {
+        "text": "0번 줄",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 0 }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    },
+    {
+      "id": "reject_line_overflow",
+      "claim": {
+        "text": "줄 상한 초과",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 1000001 }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    },
+    {
+      "id": "reject_line_end_less_than_line",
+      "claim": {
+        "text": "역전된 범위",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": 5 }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    },
+    {
+      "id": "reject_line_end_overflow",
+      "claim": {
+        "text": "끝줄 상한 초과",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": 1000001 }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    },
+    {
+      "id": "reject_line_end_string",
+      "claim": {
+        "text": "문자열 끝줄",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": "bad" }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    },
+    {
+      "id": "reject_line_end_float",
+      "claim": {
+        "text": "소수 끝줄",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": 12.5 }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    },
+    {
+      "id": "reject_line_end_2_pow_63",
+      "claim": {
+        "text": "64비트 정수 경계 초과 끝줄",
+        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": 9223372036854775808 }]
+      },
+      "expectedKept": false,
+      "expectedUnverifiedCode": "invalid_evidence"
+    }
+  ],
+  "evidenceEnvelopeCases": [
+    {
+      "id": "empty_object_json_shows_missing_evidence",
+      "evidenceJson": "{}",
+      "expectedState": "missing_evidence",
+      "expectedMissingNotice": "근거 미제시"
+    },
+    {
+      "id": "null_evidence_json_is_legacy",
+      "evidenceJson": null,
+      "expectedState": "legacy",
+      "expectedMissingNotice": null
+    },
+    {
+      "id": "blank_evidence_json_is_legacy",
+      "evidenceJson": "   ",
+      "expectedState": "legacy",
+      "expectedMissingNotice": null
+    },
+    {
+      "id": "corrupt_evidence_json_is_legacy",
+      "evidenceJson": "{broken",
+      "expectedState": "legacy",
+      "expectedMissingNotice": null
+    },
+    {
+      "id": "unknown_only_evidence_json_is_legacy",
+      "evidenceJson": "{\"futureFeature\":true}",
+      "expectedState": "legacy",
+      "expectedMissingNotice": null
+    }
+  ]
+}

@@ -158,7 +158,7 @@ public enum DecisionEvidenceJsonParser {
             return Int(exactly: n)
         case .double(let d)?:
             guard d.isFinite, d.rounded(.towardZero) == d, d >= Double(Int.min), d <= Double(Int.max) else { return nil }
-            return Int(d)
+            return Int(exactly: d)
         default:
             return nil
         }
