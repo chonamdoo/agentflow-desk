@@ -1754,7 +1754,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     )
     .await;
 
-    for provider in ["claude", "codex", "agy"] {
+    for provider in ["claude", "codex"] {
         let (_, pm_sess) = http_req(
             port,
             Method::POST,
@@ -1807,7 +1807,23 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         }
     }
 
-    for provider in ["claude", "codex", "agy"] {
+    let (pm_agy_st, pm_agy_err) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": alpha_id,
+            "role": "pm",
+            "provider": "agy",
+            "purpose": "pm-agy"
+        })),
+    )
+    .await;
+    assert_eq!(pm_agy_st, StatusCode::SERVICE_UNAVAILABLE, "{pm_agy_err}");
+    assert_eq!(pm_agy_err["error"]["code"], "capability_unavailable");
+    assert_eq!(pm_agy_err["error"]["capability"], "providers.agy_read_only");
+
+    for provider in ["claude", "codex"] {
         let (_, orch) = http_req(
             port,
             Method::POST,
@@ -1843,6 +1859,24 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         assert!(!stored_text.contains("Role & Workspace Context"));
     }
 
+    let (orch_agy_st, orch_agy_err) = http_req(
+        port,
+        Method::POST,
+        "/api/orchestration/orchestrator/start-fresh",
+        Some(json!({ "provider": "agy" })),
+    )
+    .await;
+    assert_eq!(
+        orch_agy_st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{orch_agy_err}"
+    );
+    assert_eq!(orch_agy_err["error"]["code"], "capability_unavailable");
+    assert_eq!(
+        orch_agy_err["error"]["capability"],
+        "providers.agy_read_only"
+    );
+
     let (_, worker) = http_req(
         port,
         Method::POST,
@@ -1867,8 +1901,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     wait_for_turn_completed(port, worker_id, 1).await;
 
     let turns = read_recorded_turns(&log_file);
-    let rpcs = read_recorded_turn_rpcs(&log_file);
-    assert_eq!(turns.len(), 8);
+    assert_eq!(turns.len(), 6);
 
     let pm_claude_args = &turns[0].1;
     let sys_idx = pm_claude_args
@@ -1886,17 +1919,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     let pm_codex_resumed = turns[2].1.join("\n");
     assert!(!pm_codex_resumed.contains("[Role & Workspace Context]"));
 
-    assert_eq!(turns[3].1, vec!["acp", "--stdio", "--process-per-session"]);
-    let pm_agy_first = rpcs[3]
-        .iter()
-        .find(|rpc| rpc["method"] == "session/prompt")
-        .and_then(|rpc| rpc["params"]["prompt"][0]["text"].as_str())
-        .expect("agy PM prompt rpc");
-    assert!(pm_agy_first.contains("[Role & Workspace Context]"));
-    assert!(pm_agy_first.contains("AgentFlow Project Manager (PM)"));
-    assert!(pm_agy_first.contains("Alpha Service"));
-
-    let orch_claude_args = &turns[4].1;
+    let orch_claude_args = &turns[3].1;
     let osys_idx = orch_claude_args
         .iter()
         .position(|a| a == "--append-system-prompt")
@@ -1911,27 +1934,13 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(orch_claude_user_prompt.contains("Alpha Service"));
     assert!(orch_claude_user_prompt.contains("Beta Mobile"));
 
-    let orch_codex = turns[5].1.join("\n");
+    let orch_codex = turns[4].1.join("\n");
     assert!(orch_codex.contains("[Role & Workspace Context]"));
     assert!(orch_codex.contains("AgentFlow Home Orchestrator"));
     assert!(orch_codex.contains("Alpha Service"));
     assert!(orch_codex.contains("Beta Mobile"));
 
-    assert_eq!(
-        turns[6].1,
-        vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
-    );
-    let orch_agy = rpcs[6]
-        .iter()
-        .find(|rpc| rpc["method"] == "session/prompt")
-        .and_then(|rpc| rpc["params"]["prompt"][0]["text"].as_str())
-        .expect("agy orchestrator prompt rpc");
-    assert!(orch_agy.contains("[Role & Workspace Context]"));
-    assert!(orch_agy.contains("AgentFlow Home Orchestrator"));
-    assert!(orch_agy.contains("Alpha Service"));
-    assert!(orch_agy.contains("Beta Mobile"));
-
-    let worker_args = &turns[7].1;
+    let worker_args = &turns[5].1;
     let wsys_idx = worker_args
         .iter()
         .position(|a| a == "--append-system-prompt")

@@ -66,6 +66,7 @@ const EXPECTED_IDS: &[&str] = &[
     "qa.ios_simulator_input",
     "oncall.repro",
     "af.gc_run",
+    "providers.agy_read_only",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &["qa.headless_browser", "qa.mobile_tooling", "oncall.repro"];

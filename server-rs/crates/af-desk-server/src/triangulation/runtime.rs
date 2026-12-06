@@ -56,7 +56,7 @@ pub fn build_second_vote_transport(
     input: &SanitizedSecondVoteInput,
     account_env: &AccountRuntimeEnv,
     cwd: &Path,
-) -> TurnTransport {
+) -> Result<TurnTransport, crate::providers::ProviderError> {
     let use_mcp = matches!(
         checker.provider.descriptor().capabilities.bot_routing,
         BotRouting::DeskMcpTools
@@ -69,7 +69,7 @@ pub fn build_second_vote_transport(
         true,
     );
     let routing = use_mcp.then_some(RoutingToolset::Triangulation { option_ids: ids });
-    checker.provider.launch(&TurnRequest {
+    checker.provider.try_launch(&TurnRequest {
         prompt: &prompt,
         resume_token: None,
         model: checker.default_model.as_deref(),
@@ -115,6 +115,16 @@ impl SecondVoteRunner for HostSecondVoteRunner {
         input: &'a SanitizedSecondVoteInput,
     ) -> Pin<Box<dyn Future<Output = Result<RawSecondVote, String>> + Send + 'a>> {
         Box::pin(async move {
+            let second_vote_perm = ResolvedPermission::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            );
+            crate::providers::ensure_provider_supports_permission(
+                checker.provider,
+                second_vote_perm,
+            )
+            .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
             let disabled = read_disabled_providers(&self.data_dir);
             if is_provider_disabled(checker.provider.id(), &disabled) {
                 return Err("provider_disabled".into());
@@ -154,7 +164,8 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 env: res.env,
                 env_remove: res.env_remove,
             };
-            let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd);
+            let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd)
+                .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
             let handles = TurnHandles {
                 provider_label: pid,
                 heartbeat_interval: self.state.progress_heartbeat_interval(),
@@ -427,6 +438,15 @@ async fn plan_and_run(
     let probe_cwd = sibling_workspace_root(data_dir);
     let usable = collect_usable_subscription_providers(&quota.0, &|p| {
         !is_provider_disabled(p.id(), &disabled)
+            && crate::providers::ensure_provider_supports_permission(
+                p,
+                ResolvedPermission::from_parts(
+                    ToolProfile::NoTools,
+                    TurnPermissionPolicy::UnattendedReject,
+                    true,
+                ),
+            )
+            .is_ok()
             && ProviderCli::resolve(state, p, data_dir, &probe_cwd).is_ok()
     });
     let kinds: Vec<String> = input
@@ -737,7 +757,7 @@ mod tests {
         let san = sanitize_second_vote_input(&card, "cross_provider");
         let (env, cwd) = (AccountRuntimeEnv::default(), Path::new("/tmp"));
         let c = |p: P, d: D, b: &str, r: &[&str]| {
-            let t = build_second_vote_transport(&cand(p), &san, &env, cwd);
+            let t = build_second_vote_transport(&cand(p), &san, &env, cwd).expect("second vote");
             let T::OneShotCli { spawn, dialect, .. } = t else {
                 panic!("{p:?}")
             };
@@ -752,22 +772,15 @@ mod tests {
         c(P::Claude, D::ClaudeStreamJson, "--resume", cr);
         c(P::Codex, D::CodexJsonl, "--search", xr);
 
-        let t = build_second_vote_transport(&cand(P::Agy), &san, &env, cwd);
-        let T::AcpSession { plan, .. } = t else {
-            panic!("agy")
-        };
-        let (tp, pp) = (plan.tool_profile, plan.permission_policy);
-        assert!(tp == ToolProfile::NoTools && pp == TurnPermissionPolicy::UnattendedReject);
-        let ids = vec!["opt-1".into(), "opt-2".into()];
-        let exp = Some(RoutingToolset::Triangulation { option_ids: ids });
-        assert!(plan.resume_session_id.is_none() && plan.routing == exp);
-        assert!(plan.prompt.contains("submit_triangulation_vote"));
-        assert!(!plan.prompt.contains("SECRET_PROPOSER_ANCHOR"));
-        let fq = pj(
-            r#"{"toolCall":{"toolCallId":"f1","kind":"fetch"},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"reject-once","kind":"reject_once"}]}"#,
-        );
-        let dec = crate::agy_acp::permission_outcome_for_policy(tp, pp, &fq);
-        assert_eq!(dec["optionId"], "reject-once");
+        let agy_err = build_second_vote_transport(&cand(P::Agy), &san, &env, cwd)
+            .expect_err("agy second vote must fail closed");
+        assert!(matches!(
+            agy_err,
+            crate::providers::ProviderError::CapabilityUnavailable {
+                capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+                ..
+            }
+        ));
 
         assert_eq!(candidate_project_id(&raw_card).as_deref(), Some("proj-1"));
         let diff = pj(

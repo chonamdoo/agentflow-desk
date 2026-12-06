@@ -1346,6 +1346,16 @@ async fn run_room_cli_pass(
         params.write_mode,
         params.turn_context,
     );
+    if let Err(err) =
+        crate::providers::ensure_provider_supports_permission(params.provider, effective_permission)
+    {
+        return TurnExecutionResult::Failed(BotTurnFailure {
+            error: CliTurnError::new(err.code(), err.message()),
+            provider: Some(params.provider.id().to_string()),
+            model: params.model.map(ToString::to_string),
+            tokens_used: 0,
+        });
+    }
     let staged_ro_attachments = if effective_permission.policy()
         == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
         && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
@@ -1407,7 +1417,7 @@ async fn run_room_cli_pass(
         )
         .await;
     let build_transport = |model_override: Option<&str>| {
-        params.provider.launch(&TurnRequest {
+        params.provider.try_launch(&TurnRequest {
             prompt: params.prompt,
             resume_token: None,
             model: model_override,
@@ -1427,7 +1437,20 @@ async fn run_room_cli_pass(
             cwd: Some(params.cli.cwd.as_path()),
         })
     };
-    let transport = build_transport(params.model);
+    let transport = match build_transport(params.model) {
+        Ok(t) => t,
+        Err(err) => {
+            if let Some(mcp_session) = readonly_mcp_session {
+                mcp_session.server.close();
+            }
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: CliTurnError::new(err.code(), err.message()),
+                provider: Some(params.provider.id().to_string()),
+                model: params.model.map(ToString::to_string),
+                tokens_used: 0,
+            });
+        }
+    };
     let is_acp = transport.is_acp();
     let provider_id = params.provider.id();
 
@@ -1591,8 +1614,8 @@ async fn run_room_cli_pass(
                     params.model,
                     err_msg,
                 )
+                && let Ok(retry_transport) = build_transport(Some(fallback_model.as_str()))
             {
-                let retry_transport = build_transport(Some(fallback_model.as_str()));
                 let (retry_acp_cancel_tx, retry_acp_cancel_rx) = oneshot::channel::<()>();
                 let mut retry_acp_cancel_tx = Some(retry_acp_cancel_tx);
                 let activity_for_retry = Arc::clone(&activity_sink);

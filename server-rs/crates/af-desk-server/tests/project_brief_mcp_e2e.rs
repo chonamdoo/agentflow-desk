@@ -1796,6 +1796,16 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
         )
         .expect("prepare bot turn");
         let turn = turn_opt.expect("non-duplicate bot turn");
+        if harness == &"agy" {
+            let err =
+                run_bot_turn_with_semaphore(&runtime, &turn, None, shared_bot_turn_semaphore())
+                    .await
+                    .expect_err("read-only agy bot turn must fail closed");
+            assert_eq!(err.0, "capability_unavailable");
+            assert!(err.1.contains("providers.agy_read_only"));
+            assert!(turn.readonly_mcp_audit_snapshot().is_empty());
+            continue;
+        }
         run_bot_turn_with_semaphore(&runtime, &turn, None, shared_bot_turn_semaphore())
             .await
             .expect("bot turn succeeds");
@@ -1826,7 +1836,7 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse persisted audit line"))
         .collect();
-    assert_eq!(persisted_audit_lines.len(), 3);
+    assert_eq!(persisted_audit_lines.len(), 2);
     for audit_line in &persisted_audit_lines {
         assert_eq!(audit_line["source"], "bot_chat");
         assert_eq!(audit_line["botId"], fixture.bot_id);
@@ -1841,7 +1851,11 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse log entry"))
         .collect();
-    for expected_provider in ["claude", "codex", "agy"] {
+    assert!(
+        !entries.iter().any(|e| e["provider"] == "agy"),
+        "read-only agy bot must never invoke fake CLI: {entries:?}"
+    );
+    for expected_provider in ["claude", "codex"] {
         let brief_entry = entries
             .iter()
             .find(|e| e["provider"] == expected_provider && e.get("brief").is_some())
@@ -1857,25 +1871,6 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
             json!(0)
         );
     }
-
-    let agy_meta = entries
-        .iter()
-        .find(|e| e["provider"] == "agy" && e.get("eager").is_some())
-        .expect("agy eager metadata");
-    assert_eq!(agy_meta["hasUrl"], json!(true));
-    assert!(
-        agy_meta["eager"]
-            .as_array()
-            .expect("eager array")
-            .iter()
-            .any(|v| v == READONLY_BRIEF_SERVER_NAME)
-    );
-    let agy_brief_entry = entries
-        .iter()
-        .find(|e| e["provider"] == "agy" && e.get("permAllowed").is_some())
-        .expect("agy permission evidence");
-    assert_eq!(agy_brief_entry["permAllowed"], "allow-1");
-    assert_eq!(agy_brief_entry["permDenied"], "reject-1");
 
     assert_eq!(fixture.row_count("bot_approvals"), approvals_before);
     assert_eq!(fixture.row_count("qa_attempts"), qa_before);

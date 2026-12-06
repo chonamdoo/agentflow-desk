@@ -133,4 +133,9 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[route(Verb::Post, "/api/af/gc")],
         state: missing_dependency,
     },
+    Row {
+        capability: Capability::ProvidersAgyReadOnly,
+        routes: &[],
+        state: disabled,
+    },
 ];

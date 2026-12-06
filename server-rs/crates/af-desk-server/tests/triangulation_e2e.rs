@@ -281,8 +281,11 @@ if [ "$provider" = "claude" ]; then
       printf '{"session_id":"c-v-%s","result":"%s"}\n' "$count" "$esc" ;;
   esac
 elif [ "$provider" = "codex" ]; then
-  txt=$(emit_vote) ; esc=$(printf '%s' "$txt" | sed 's/\\/\\\\/g; s/"/\\"/g')
-  printf '{"thread_id":"x-v-%s","last_agent_message":"%s"}\n' "$count" "$esc"
+  case "$prompt" in
+    *"CODEX_TAG_ONLY_BAD"*) printf '{"thread_id":"x-v-%s","last_agent_message":"no structured vote"}\n' "$count" ;;
+    *) txt=$(emit_vote) ; esc=$(printf '%s' "$txt" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      printf '{"thread_id":"x-v-%s","last_agent_message":"%s"}\n' "$count" "$esc" ;;
+  esac
 else
   url='' ; auth=''
   mcp() { printf 'Authorization: %s\n' "$auth" | curl -q --noproxy '*' -sS -X POST "$url" -H @- -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' --data-binary "$1"; }
@@ -516,14 +519,32 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
     fx.db().update_provider_account(&x_id, &dis).expect("dis");
     let _g = fx.seed_sub("agy");
     let cid_mcp = mc("Evaluate https://example.com/spec");
-    let mt = &ok_json(fx.tri_card("r-single", &cid_mcp).await)["triangulation"];
+    let agy_blocked = &ok_json(fx.tri_card("r-single", &cid_mcp).await)["triangulation"];
+    assert!(
+        !fx.log(fx.calls(), "argv").contains("acp"),
+        "agy ACP binary must never be spawned when agy read-only is blocked"
+    );
+    assert_eq!(agy_blocked["independence"], "same_provider");
+    assert!(
+        !agy_blocked["votes"]
+            .as_array()
+            .expect("votes")
+            .iter()
+            .any(|v| v["source"] == "provider:agy"),
+        "agy must never run read-only triangulation second vote: {agy_blocked}"
+    );
+    let enable = json!({ "enabled": true });
+    fx.db()
+        .update_provider_account(&x_id, &enable)
+        .expect("re-enable codex");
+    let cid_mcp_codex = mc("Evaluate https://example.com/spec");
+    let mt = &ok_json(fx.tri_card("r-single", &cid_mcp_codex).await)["triangulation"];
     assert!(mt["independence"] == "cross_provider" && mt["outcome"] == "split");
-    assert!(mt["votes"][1]["source"] == "provider:agy" && mt["votes"][1]["optionId"] == "opt-2");
+    assert!(mt["votes"][1]["source"] == "provider:codex" && mt["votes"][1]["optionId"] == "opt-2");
     assert!(mt["evidenceCheck"]["verified"] == json!(["file:src/target.rs:2"]));
-    assert!(fx.log(fx.calls(), "fetch").contains("reject-once"));
     no_leak(&fx.log(fx.calls(), "prompt"));
 
-    let cid_tag = mc("AGY_TAG_ONLY_BAD");
+    let cid_tag = mc("CODEX_TAG_ONLY_BAD");
     let tt = &ok_json(fx.tri_card("r-single", &cid_tag).await)["triangulation"];
     assert!(tt["outcome"] == "abstain" && vlen(tt) == Some(1));
     fx.finish().await;

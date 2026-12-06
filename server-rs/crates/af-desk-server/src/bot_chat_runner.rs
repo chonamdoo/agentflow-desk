@@ -883,6 +883,62 @@ pub fn resolve_bot_provider(
     Ok((fallback, model, None))
 }
 
+pub fn bot_turn_context_for_direct_body(bot: &Value, body: &Value) -> BotTurnContext {
+    let explicit_deep_drill = body.get("deepDrill").and_then(Value::as_bool).or_else(|| {
+        body.get("executionMode")
+            .and_then(Value::as_str)
+            .map(|mode| mode.eq_ignore_ascii_case(REWRITE_AND_EXECUTE))
+    });
+    if explicit_deep_drill.unwrap_or_else(|| is_deep_drill_bot(bot)) {
+        BotTurnContext::DeepDrillPass1
+    } else {
+        BotTurnContext::Direct
+    }
+}
+
+fn bot_agy_read_only_violation_for_bot(
+    db: &DeskDb,
+    bot: &Value,
+    provider_override: Option<&str>,
+    context: BotTurnContext,
+) -> Result<bool, DbError> {
+    let bid = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
+    let provider_id = match provider_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p.to_string(),
+        None => resolve_bot_provider(db, bid)?.0,
+    };
+    let Ok(provider) = SupportedProvider::from_id(&provider_id) else {
+        return Ok(false);
+    };
+    let permission = ResolvedPermission::for_bot_turn(
+        tool_profile_for_bot(bot),
+        BotWriteMode::from_bot(bot),
+        context,
+    );
+    Ok(crate::providers::ensure_provider_supports_permission(provider, permission).is_err())
+}
+
+pub fn bot_agy_read_only_violation(
+    db: &DeskDb,
+    bot_id: &str,
+    provider_override: Option<&str>,
+    context: BotTurnContext,
+) -> Result<bool, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    bot_agy_read_only_violation_for_bot(db, &bot, provider_override, context)
+}
+
+pub fn bot_agy_direct_message_violation(
+    db: &DeskDb,
+    bot_id: &str,
+    provider_override: Option<&str>,
+    body: &Value,
+) -> Result<bool, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let context = bot_turn_context_for_direct_body(&bot, body);
+    bot_agy_read_only_violation_for_bot(db, &bot, provider_override, context)
+}
+
 #[derive(Clone)]
 pub struct BotChatRuntime {
     pub db: Arc<DeskDb>,
@@ -1890,7 +1946,7 @@ pub fn try_build_bot_pass_invocation(
             input.role_prompt.map(ToOwned::to_owned),
             EffectiveInstructions::empty_for_compat(),
         );
-        let transport = provider.launch(&TurnRequest {
+        let transport = provider.try_launch(&TurnRequest {
             prompt: input.prompt,
             resume_token: input.resume_token,
             model: input.model,
@@ -1906,7 +1962,7 @@ pub fn try_build_bot_pass_invocation(
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
-        });
+        })?;
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
                 args: spawn.args,
@@ -2190,6 +2246,16 @@ impl BotCliTurn {
     ) -> Result<Self, CliTurnError> {
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
+                let effective_permission = ResolvedPermission::for_bot_turn(
+                    tool_profile_for_bot(spec.bot),
+                    BotWriteMode::from_bot(spec.bot),
+                    spec.bot_turn_context,
+                );
+                crate::providers::ensure_provider_supports_permission(
+                    provider,
+                    effective_permission,
+                )
+                .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
                 ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
@@ -2573,6 +2639,17 @@ impl BotCliTurn {
         }
         let effective_permission =
             ResolvedPermission::for_bot_turn(tool_profile, self.write_mode, pass.pass_context);
+        if let Ok(provider) = SupportedProvider::from_id(&self.provider)
+            && let Err(err) = crate::providers::ensure_provider_supports_permission(
+                provider,
+                effective_permission,
+            )
+        {
+            return Err((
+                CliTurnError::new(err.code(), err.message()),
+                snapshot_evidence(&evidence_sink),
+            ));
+        }
         let staged_ro_attachments = if effective_permission.policy()
             == TurnPermissionPolicy::BotWorkspaceWrite
             && (!self.attachments.is_empty() || !self.extra_readable_dirs.is_empty())
@@ -2631,25 +2708,34 @@ impl BotCliTurn {
                         Some(self.readonly_mcp_budget.clone()),
                     )
                     .await;
-                let transport = provider
-                    .launch(&TurnRequest {
-                        prompt: &effective_prompt,
-                        resume_token: pass.resume_token,
-                        model: effective_model,
-                        effort: self.effort.as_deref(),
-                        instructions: pass.instructions,
-                        handoff_context: effective_context,
-                        permission: effective_permission,
-                        isolation: IsolationScope::Bot,
-                        account_env: &account_env,
-                        routing,
-                        readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
-                        session_work_items_mcp: None,
-                        attachments: launch_attachments,
-                        extra_readable_dirs: launch_extra_dirs,
-                        cwd: Some(self.cli.cwd.as_path()),
-                    })
-                    .with_trace(&self.trace);
+                let transport = match provider.try_launch(&TurnRequest {
+                    prompt: &effective_prompt,
+                    resume_token: pass.resume_token,
+                    model: effective_model,
+                    effort: self.effort.as_deref(),
+                    instructions: pass.instructions,
+                    handoff_context: effective_context,
+                    permission: effective_permission,
+                    isolation: IsolationScope::Bot,
+                    account_env: &account_env,
+                    routing,
+                    readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
+                    session_work_items_mcp: None,
+                    attachments: launch_attachments,
+                    extra_readable_dirs: launch_extra_dirs,
+                    cwd: Some(self.cli.cwd.as_path()),
+                }) {
+                    Ok(t) => t.with_trace(&self.trace),
+                    Err(err) => {
+                        if let Some(mcp_session) = session {
+                            mcp_session.server.close();
+                        }
+                        return Err((
+                            CliTurnError::new(err.code(), err.message()),
+                            snapshot_evidence(&evidence_sink),
+                        ));
+                    }
+                };
                 (BotPassTransport::Official(transport), session)
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
                 let mut spawn = legacy_readonly_subagent_invocation(
@@ -3546,6 +3632,33 @@ impl SubagentPoolResolution {
             account_label: self.account_label(account_id),
             model: model.map(str::to_string),
         }
+    }
+
+    fn candidate_supports_turn_context(
+        bot: &Value,
+        pass_context: BotTurnContext,
+        candidate: &ResolvedSubagentSlot,
+    ) -> bool {
+        let Ok(provider) = SupportedProvider::from_id(&candidate.harness) else {
+            return true;
+        };
+        let permission = ResolvedPermission::for_bot_turn(
+            tool_profile_for_bot(bot),
+            BotWriteMode::from_bot(bot),
+            pass_context,
+        );
+        crate::providers::ensure_provider_supports_permission(provider, permission).is_ok()
+    }
+
+    fn eligible_candidates_for_turn(
+        &self,
+        cursor: &FailoverCursor,
+        bot: &Value,
+        pass_context: BotTurnContext,
+    ) -> Vec<ResolvedSubagentSlot> {
+        let mut out = self.eligible_candidates(cursor);
+        out.retain(|cand| Self::candidate_supports_turn_context(bot, pass_context, cand));
+        out
     }
 
     fn eligible_candidates(&self, cursor: &FailoverCursor) -> Vec<ResolvedSubagentSlot> {
@@ -4585,6 +4698,7 @@ async fn resolve_cli_for_slot(
     shared: SlotCliContext,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
+    pass_context: BotTurnContext,
 ) -> Result<BotCliTurn, CliTurnError> {
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
@@ -4606,7 +4720,7 @@ async fn resolve_cli_for_slot(
             trace,
             usage_attribution,
             readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
-            bot_turn_context: turn.origin.turn_context(),
+            bot_turn_context: pass_context,
             attachments: turn.attachments.clone(),
             extra_readable_dirs,
             file_sink: Some(Arc::clone(&turn.file_sink)),
@@ -4953,7 +5067,7 @@ async fn run_pass_with_failover_and_evidence(
         .proactive_from
         .and_then(|o| o.resets_at.as_deref())
         .or(primary_resets_at.as_deref());
-    let candidates = pool.eligible_candidates(&cursor);
+    let candidates = pool.eligible_candidates_for_turn(&cursor, &turn.bot, req.pass_context);
     let mut earliest_resets_at = crate::account_failover::earliest_rfc3339(
         req.proactive_from.and_then(|o| o.resets_at.as_deref()),
         primary_resets_at.as_deref(),
@@ -4976,6 +5090,7 @@ async fn run_pass_with_failover_and_evidence(
             },
             primary_cli.trace.clone(),
             primary_cli.usage_attribution.clone(),
+            req.pass_context,
         )
         .await
         else {
@@ -5180,6 +5295,7 @@ async fn run_single_subagent_task(
         },
         sub_trace.clone(),
         sub_attr.clone(),
+        BotTurnContext::Subagent,
     )
     .await;
 
@@ -5262,7 +5378,9 @@ async fn run_single_subagent_task(
                 let mut cursor =
                     pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
                 let mut attempt_idx = 0usize;
-                for candidate in pool.eligible_candidates(&cursor) {
+                for candidate in
+                    pool.eligible_candidates_for_turn(&cursor, &turn.bot, BotTurnContext::Subagent)
+                {
                     if !pool.claim_candidate(&mut cursor, &candidate) {
                         continue;
                     }
@@ -5277,6 +5395,7 @@ async fn run_single_subagent_task(
                         },
                         sub_trace.clone(),
                         sub_attr.clone(),
+                        BotTurnContext::Subagent,
                     )
                     .await
                     else {
@@ -5743,7 +5862,14 @@ async fn run_bot_passes(
             cli.account_id.as_deref(),
             effective_primary.as_deref(),
         );
-        for candidate in pool.eligible_candidates(&cursor) {
+        let proactive_pass_context = if turn.is_deep_drill() {
+            BotTurnContext::DeepDrillPass1
+        } else {
+            turn.origin.turn_context()
+        };
+        for candidate in
+            pool.eligible_candidates_for_turn(&cursor, &turn.bot, proactive_pass_context)
+        {
             if !pool.claim_candidate(&mut cursor, &candidate) {
                 continue;
             }
@@ -5758,6 +5884,7 @@ async fn run_bot_passes(
                 },
                 cli.trace.clone(),
                 cli.usage_attribution.clone(),
+                proactive_pass_context,
             )
             .await
             else {
@@ -6803,28 +6930,26 @@ mod tests {
             1
         );
 
-        let agy = build_bot_pass_invocation(
-            "agy",
-            "audit ledger",
-            Some("gemini-4-neon"),
-            None,
-            "role instructions",
-            None,
-            ToolProfile::NoTools,
-        );
-        assert_eq!(
-            agy.args,
-            vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
-        );
-        assert!(!agy.args.iter().any(|arg| arg == "-p" || arg == "--print"));
-        let plan = agy.acp_turn.expect("agy runs over ACP");
-        assert_eq!(
-            plan.prompt,
-            "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger"
-        );
-        assert_eq!(plan.model.as_deref(), Some("gemini-4-neon"));
-        assert_eq!(plan.tool_profile, ToolProfile::NoTools);
-        assert!(plan.resume_session_id.is_none());
+        let agy_err = try_build_bot_pass_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "audit ledger",
+            resume_token: None,
+            model: Some("gemini-4-neon"),
+            effort: None,
+            agy_env: None,
+            role_prompt: Some("role instructions"),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
+        })
+        .expect_err("agy bot NoTools must fail closed");
+        assert!(matches!(
+            agy_err,
+            ProviderError::CapabilityUnavailable {
+                capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -7611,6 +7736,63 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             pool.eligible_candidates(&phase2_cursor).is_empty(),
             "cross-phase failover must not bounce back to claude acc-c2 or codex acc-x2 when opt-in is off"
         );
+
+        let mut agy_pool = SubagentPoolResolution {
+            failover_candidates: vec![slot(0, "agy", "acc-a1"), slot(1, "codex", "acc-x1")],
+            account_auth_modes: BTreeMap::from([
+                ("acc-c1".to_string(), "subscription_cli".to_string()),
+                ("acc-a1".to_string(), "subscription_cli".to_string()),
+                ("acc-x1".to_string(), "subscription_cli".to_string()),
+            ]),
+            failover_on_limit: true,
+            ..SubagentPoolResolution::empty()
+        };
+        let ww_bot = json!({ "writeMode": "workspace_write", "role": "engineer" });
+        let ro_bot = json!({ "writeMode": "read_only", "role": "researcher" });
+        let cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
+        assert_eq!(
+            agy_pool
+                .eligible_candidates_for_turn(&cursor, &ww_bot, BotTurnContext::Direct)
+                .iter()
+                .map(|c| c.harness.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agy", "codex"]
+        );
+        for ctx in [
+            BotTurnContext::DeepDrillPass1,
+            BotTurnContext::DeepDrillPass2,
+            BotTurnContext::Subagent,
+        ] {
+            let filtered = agy_pool.eligible_candidates_for_turn(&cursor, &ww_bot, ctx);
+            assert_eq!(
+                filtered
+                    .iter()
+                    .map(|c| c.harness.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["codex"],
+                "{ctx:?}"
+            );
+        }
+        assert_eq!(
+            agy_pool
+                .eligible_candidates_for_turn(&cursor, &ro_bot, BotTurnContext::Direct)
+                .iter()
+                .map(|c| c.harness.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex"]
+        );
+        let mut sub_cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
+        let eligible_sub =
+            agy_pool.eligible_candidates_for_turn(&sub_cursor, &ww_bot, BotTurnContext::Subagent);
+        assert!(agy_pool.claim_candidate(&mut sub_cursor, &eligible_sub[0]));
+        assert!(
+            !agy_pool
+                .turn_history
+                .attempted_subscription_providers
+                .iter()
+                .any(|p| p == "agy"),
+            "ineligible agy candidate must never be recorded in turn_history"
+        );
     }
 
     #[test]
@@ -7944,7 +8126,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             permission_policy: TurnPermissionPolicy::ReadOnly,
         });
         assert!(claude.args.windows(2).any(|w| w == ["--effort", "high"]));
-        let agy = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
+        let agy_ro_err = try_build_bot_pass_invocation(&CliTurnInvocationInput {
             provider: "agy",
             prompt: "analyze",
             resume_token: None,
@@ -7955,8 +8137,46 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
             permission_policy: TurnPermissionPolicy::ReadOnly,
-        });
-        let agy_plan = agy.acp_turn.expect("agy runs over ACP");
+        })
+        .expect_err("agy bot NoTools must fail closed");
+        assert!(matches!(
+            agy_ro_err,
+            ProviderError::CapabilityUnavailable {
+                capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+                ..
+            }
+        ));
+        let empty_instructions = TurnInstructions::compose(
+            Some("role".to_string()),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let empty_env = ProviderAccountRuntimeEnv::default();
+        let agy_write = SupportedProvider::Agy
+            .try_launch(&TurnRequest {
+                prompt: "analyze",
+                resume_token: None,
+                model: Some("gemini-4-neon"),
+                effort: Some("medium"),
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: ResolvedPermission::for_bot_turn(
+                    ToolProfile::NoTools,
+                    BotWriteMode::WorkspaceWrite,
+                    BotTurnContext::Direct,
+                ),
+                isolation: IsolationScope::Bot,
+                account_env: &empty_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
+            })
+            .expect("agy BotWorkspaceWrite launch forwards effort");
+        let TurnTransport::AcpSession { plan: agy_plan, .. } = agy_write else {
+            panic!("agy runs over ACP");
+        };
         assert_eq!(agy_plan.effort.as_deref(), Some("medium"));
         assert_eq!(agy_plan.model.as_deref(), Some("gemini-4-neon"));
     }
@@ -8362,7 +8582,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
     #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
-        for harness in ["agy", "cursor", "codex", "claude"] {
+        for harness in ["cursor", "codex", "claude"] {
             let inv = build_bot_pass_invocation(
                 harness,
                 "check logs",
@@ -8385,16 +8605,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 "{harness} missing read-only boundary: {joined}"
             );
             match harness {
-                "agy" => {
-                    assert_eq!(
-                        inv.args,
-                        vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
-                    );
-                    assert_eq!(
-                        inv.acp_turn.as_ref().map(|plan| plan.tool_profile),
-                        Some(ToolProfile::NoTools)
-                    );
-                }
                 "cursor" => {
                     assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));
                 }
@@ -8407,6 +8617,26 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 _ => {}
             }
         }
+        let agy_subagent_err = try_build_bot_pass_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "check logs",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some("Identity"),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
+        })
+        .expect_err("agy read-only subagent must fail closed");
+        assert!(matches!(
+            agy_subagent_err,
+            ProviderError::CapabilityUnavailable {
+                capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+                ..
+            }
+        ));
         assert!(!is_bot_cli_provider("opencode"));
         assert!(!is_supported_isolated_provider("opencode"));
         assert!(!is_bot_cli_provider("gemini"));
@@ -8545,6 +8775,7 @@ done
             "slug": "bot-agy-direct-cancel",
             "displayName": "AGY Direct Cancel",
             "agentHarness": "agy",
+            "writeMode": "workspace_write",
         }))
         .expect("create direct bot");
         let (_, direct_turn) = prepare_bot_chat_turn(
@@ -8598,24 +8829,7 @@ done
         )
         .expect("prepare sub");
         let sub_turn = sub_turn.expect("sub turn");
-        let (sub_cancel_tx, mut sub_cancel_rx) = oneshot::channel::<()>();
-        let sub_ready_poll = sub_ready.clone();
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while !sub_ready_poll.exists() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let _ = sub_cancel_tx.send(());
-        });
-        let sub_err = execute_bot_turn_with_semaphore(
-            &runtime,
-            &sub_turn,
-            Some(&mut sub_cancel_rx),
-            semaphore,
-        )
-        .await
-        .expect_err("subagent cancel must error");
-        assert_eq!(sub_err.code, "turn_cancelled");
+        let _ = execute_bot_turn_with_semaphore(&runtime, &sub_turn, None, semaphore).await;
 
         let logged = fs::read_to_string(&rpc_log).expect("rpc log");
         let saw_direct_cancel = logged.lines().any(|line| {
@@ -8625,20 +8839,14 @@ done
                     v["method"] == "session/cancel" && v["params"]["sessionId"] == "direct-cancel-1"
                 })
         });
-        let saw_sub_cancel = logged.lines().any(|line| {
-            line.strip_prefix("sub:")
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .is_some_and(|v| {
-                    v["method"] == "session/cancel" && v["params"]["sessionId"] == "sub-cancel-1"
-                })
-        });
+        let saw_sub_spawn = logged.lines().any(|line| line.starts_with("sub:"));
         assert!(
             saw_direct_cancel,
             "missing direct session/cancel in log:\n{logged}"
         );
         assert!(
-            saw_sub_cancel,
-            "missing subagent session/cancel in log:\n{logged}"
+            !saw_sub_spawn,
+            "read-only agy subagent must never spawn ACP:\n{logged}"
         );
 
         drop(db);
@@ -8672,6 +8880,7 @@ done
             "slug": "bot-agy-precancel",
             "displayName": "AGY Precancel",
             "agentHarness": "agy",
+            "writeMode": "workspace_write",
         }))
         .expect("create bot");
         let (_, turn) = prepare_bot_chat_turn(

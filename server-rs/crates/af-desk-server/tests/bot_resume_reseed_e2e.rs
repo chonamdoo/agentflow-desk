@@ -100,12 +100,18 @@ impl DirectHarness {
             realtime,
             data_dir,
         };
+        let write_mode = if provider == "agy" {
+            "workspace_write"
+        } else {
+            "read_only"
+        };
         db.create_bot(&json!({
             "botId": "bot-1",
             "slug": "bot-1",
             "displayName": "Resume Bot",
             "role": "researcher",
-            "executionMode": "single_pass"
+            "executionMode": "single_pass",
+            "writeMode": write_mode
         }))
         .expect("create bot");
         db.update_bot("bot-1", &json!({ "agentHarness": provider }))
@@ -1841,7 +1847,8 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
                 "slug": "bot-g6a-e2e",
                 "displayName": "Zero Exposure Bot",
                 "role": "researcher",
-                "executionMode": "single_pass"
+                "executionMode": "single_pass",
+                "writeMode": "workspace_write"
             }),
         )
         .await;

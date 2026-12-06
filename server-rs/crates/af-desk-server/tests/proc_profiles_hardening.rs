@@ -821,20 +821,9 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
             json!({"provider": "agy"}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{orch_agy}");
-    let orch_agy_id = orch_agy["session"]["id"]
-        .as_str()
-        .expect("orch agy id")
-        .to_string();
-    let (status, _) = fixture
-        .request(
-            Method::POST,
-            &format!("/api/sessions/{orch_agy_id}/messages"),
-            json!({"text": "agy orch check"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    fixture.wait_session_idle(&orch_agy_id, 1).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{orch_agy}");
+    assert_eq!(orch_agy["error"]["code"], "capability_unavailable");
+    assert_eq!(orch_agy["error"]["capability"], "providers.agy_read_only");
 
     let (status, _) = fixture
         .request(
@@ -920,51 +909,14 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     assert!(call3.contains("ARG:-c\nARG:sandbox_mode=\"read-only\"\n"));
 
     let call4 = fs::read_to_string(log_dir.join("call-4.argv")).expect("call 4");
-    assert_eq!(
-        call4,
-        "ARG:acp\nARG:--stdio\nARG:--process-per-session\nARG:--sandbox\n"
-    );
-    assert!(!call4.contains("ARG:-p\n") && !call4.contains("ARG:--mode\n"));
-    let call4_rpc = fs::read_to_string(log_dir.join("call-4.rpc")).expect("call 4 rpc");
-    let call4_msgs: Vec<Value> = call4_rpc
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid rpc json"))
-        .collect();
-    assert!(
-        call4_msgs.iter().any(|msg| {
-            (msg["method"] == "session/set_mode" && msg["params"]["modeId"] == "plan")
-                || (msg["method"] == "session/set_config_option"
-                    && msg["params"]["configId"] == "mode"
-                    && msg["params"]["value"] == "plan")
-        }),
-        "expected plan mode on agy ReadOnlyExplorer: {call4_msgs:?}"
-    );
-    let call4_prompt = call4_msgs
-        .iter()
-        .find(|msg| msg["method"] == "session/prompt")
-        .and_then(|msg| msg["params"]["prompt"][0]["text"].as_str())
-        .expect("call 4 session/prompt text");
-    assert!(
-        call4_prompt.contains(&today_line),
-        "missing UTC date in {call4_prompt}"
-    );
-    assert!(
-        call4_msgs.iter().any(|msg| {
-            msg["id"] == 501
-                && msg["result"]["outcome"]["outcome"] == "selected"
-                && msg["result"]["outcome"]["optionId"] == "reject-edit"
-        }),
-        "ReadOnlyExplorer must reject edit permission request: {call4_msgs:?}"
-    );
+    assert!(call4.contains("ARG:--tools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
+    assert!(call4.contains("ARG:--allowedTools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
+    assert!(call4.contains(&today_line));
 
     let call5 = fs::read_to_string(log_dir.join("call-5.argv")).expect("call 5");
-    assert!(call5.contains("ARG:--tools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
-    assert!(call5.contains("ARG:--allowedTools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
+    assert!(call5.contains("ARG:--tools\nARG:\n"));
     assert!(call5.contains(&today_line));
-
-    let call6 = fs::read_to_string(log_dir.join("call-6.argv")).expect("call 6");
-    assert!(call6.contains("ARG:--tools\nARG:\n"));
-    assert!(call6.contains(&today_line));
+    assert!(!log_dir.join("call-6.argv").exists());
 
     assert_eq!(
         tool_profile_for_session_role("orchestrator"),

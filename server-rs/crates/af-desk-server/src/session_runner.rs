@@ -1279,7 +1279,7 @@ pub fn try_build_cli_turn_invocation(
         input.role_prompt.map(ToOwned::to_owned),
         EffectiveInstructions::empty_for_compat(),
     );
-    let transport = provider.launch(&TurnRequest {
+    let transport = provider.try_launch(&TurnRequest {
         prompt: input.prompt,
         resume_token: input.resume_token,
         model: input.model,
@@ -1299,7 +1299,7 @@ pub fn try_build_cli_turn_invocation(
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: None,
-    });
+    })?;
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
             args: spawn.args,
@@ -3226,6 +3226,28 @@ async fn resolve_session_project_metadata(
         skill_scan_dir,
         no_comment_policy: project.no_comment_policy,
     }
+}
+
+pub(crate) fn effective_session_autonomy_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> String {
+    let project = session
+        .project_id
+        .as_deref()
+        .and_then(|pid| db.get_project(pid).ok());
+    let settings = read_settings_json(data_dir);
+    let settings_autonomy = settings
+        .get("autonomy")
+        .and_then(|a| a.get("default"))
+        .and_then(Value::as_str);
+    resolve_effective_session_autonomy(
+        session,
+        project.as_ref().and_then(|p| p.autonomy.as_deref()),
+        project.as_ref().map(|p| p.autonomy_mode.as_str()),
+        settings_autonomy,
+    )
 }
 
 async fn load_effective_session_autonomy(
@@ -5397,6 +5419,39 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
+        let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
+        let permission =
+            ResolvedPermission::for_session_with_effective(&session, &effective_autonomy);
+        if let Err(err) = crate::providers::ensure_provider_supports_permission(
+            provider, permission,
+        )
+        .and_then(|()| {
+            if provider == SupportedProvider::Agy
+                && crate::providers::is_agy_read_only_session_record(&session, &effective_autonomy)
+            {
+                Err(crate::providers::agy_read_only_capability_error())
+            } else {
+                Ok(())
+            }
+        }) {
+            let session_lock = state.session_lock(&session.id);
+            let _session_guard = session_lock.lock().await;
+            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                fail_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    err.code(),
+                    &err.message(),
+                    None,
+                    None,
+                )
+                .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            }
+            return;
+        }
+
         let preferred_cwd = match resolve_effective_session_cwd(&db, &data_dir, &session).await {
             Ok(cwd) => cwd,
             Err((code, message)) => {
@@ -5595,9 +5650,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         }
 
-        let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
-        let permission =
-            ResolvedPermission::for_session_with_effective(&session, &effective_autonomy);
         let runtime_account_env = AccountRuntimeEnv {
             env: account_env,
             env_remove: account_env_remove,
@@ -5627,27 +5679,48 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
                 .into_iter()
                 .collect();
-        let launched_transport = provider
-            .launch(&TurnRequest {
-                prompt: &effective_prompt,
-                resume_token: session.resume_token.as_deref(),
-                model: effective_session_model.as_deref(),
-                effort: session.effort.as_deref(),
-                instructions: &instructions,
-                handoff_context: handoff_context.as_deref(),
-                permission,
-                isolation: IsolationScope::Session,
-                account_env: &runtime_account_env,
-                routing: None,
-                readonly_mcp: None,
-                session_work_items_mcp: session_work_items_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                attachments: &attachments,
-                extra_readable_dirs: &extra_readable_dirs,
-                cwd: Some(cli.cwd.as_path()),
-            })
-            .with_trace(&trace);
+        let launched_transport = match provider.try_launch(&TurnRequest {
+            prompt: &effective_prompt,
+            resume_token: session.resume_token.as_deref(),
+            model: effective_session_model.as_deref(),
+            effort: session.effort.as_deref(),
+            instructions: &instructions,
+            handoff_context: handoff_context.as_deref(),
+            permission,
+            isolation: IsolationScope::Session,
+            account_env: &runtime_account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: session_work_items_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
+            attachments: &attachments,
+            extra_readable_dirs: &extra_readable_dirs,
+            cwd: Some(cli.cwd.as_path()),
+        }) {
+            Ok(transport) => transport.with_trace(&trace),
+            Err(err) => {
+                if let Some(active_mcp) = session_work_items_mcp {
+                    active_mcp.close().await;
+                }
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        err.code(),
+                        &err.message(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+        };
         let (mut active_transport, mut active_claude_auto_fallback) =
             crate::providers::claude::ClaudeAutoFallbackSession::prepare(
                 crate::providers::claude::ClaudeAutoFallbackRequest {
@@ -5794,28 +5867,27 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             && err.code == "unsupported_model"
             && zero_side_effects
             && has_explicit_session_model
+            && let Ok(retry_base) = provider.try_launch(&TurnRequest {
+                prompt: &effective_prompt,
+                resume_token: session.resume_token.as_deref(),
+                model: None,
+                effort: session.effort.as_deref(),
+                instructions: &instructions,
+                handoff_context: handoff_context.as_deref(),
+                permission,
+                isolation: IsolationScope::Session,
+                account_env: &runtime_account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: session_work_items_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                attachments: &attachments,
+                extra_readable_dirs: &extra_readable_dirs,
+                cwd: Some(cli.cwd.as_path()),
+            })
         {
-            let retry_launched = provider
-                .launch(&TurnRequest {
-                    prompt: &effective_prompt,
-                    resume_token: session.resume_token.as_deref(),
-                    model: None,
-                    effort: session.effort.as_deref(),
-                    instructions: &instructions,
-                    handoff_context: handoff_context.as_deref(),
-                    permission,
-                    isolation: IsolationScope::Session,
-                    account_env: &runtime_account_env,
-                    routing: None,
-                    readonly_mcp: None,
-                    session_work_items_mcp: session_work_items_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    attachments: &attachments,
-                    extra_readable_dirs: &extra_readable_dirs,
-                    cwd: Some(cli.cwd.as_path()),
-                })
-                .with_trace(&trace);
+            let retry_launched = retry_base.with_trace(&trace);
             let (retry_transport, retry_claude_fallback) =
                 crate::providers::claude::ClaudeAutoFallbackSession::prepare(
                     crate::providers::claude::ClaudeAutoFallbackRequest {
@@ -5889,28 +5961,27 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     effective_session_model.as_deref(),
                     &err.message,
                 )
+            && let Ok(fallback_base) = provider.try_launch(&TurnRequest {
+                prompt: &effective_prompt,
+                resume_token: session.resume_token.as_deref(),
+                model: Some(fallback_model.as_str()),
+                effort: session.effort.as_deref(),
+                instructions: &instructions,
+                handoff_context: handoff_context.as_deref(),
+                permission,
+                isolation: IsolationScope::Session,
+                account_env: &runtime_account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: session_work_items_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                attachments: &attachments,
+                extra_readable_dirs: &extra_readable_dirs,
+                cwd: Some(cli.cwd.as_path()),
+            })
         {
-            let fallback_launched = provider
-                .launch(&TurnRequest {
-                    prompt: &effective_prompt,
-                    resume_token: session.resume_token.as_deref(),
-                    model: Some(fallback_model.as_str()),
-                    effort: session.effort.as_deref(),
-                    instructions: &instructions,
-                    handoff_context: handoff_context.as_deref(),
-                    permission,
-                    isolation: IsolationScope::Session,
-                    account_env: &runtime_account_env,
-                    routing: None,
-                    readonly_mcp: None,
-                    session_work_items_mcp: session_work_items_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    attachments: &attachments,
-                    extra_readable_dirs: &extra_readable_dirs,
-                    cwd: Some(cli.cwd.as_path()),
-                })
-                .with_trace(&trace);
+            let fallback_launched = fallback_base.with_trace(&trace);
             active_transport = fallback_launched;
             let (fb_acp_cancel_tx, fb_acp_cancel_rx) = oneshot::channel::<()>();
             let mut fb_acp_cancel_tx = Some(fb_acp_cancel_tx);
@@ -6746,26 +6817,34 @@ async fn run_session_account_failover(
         } else {
             None
         };
-        let transport = ctx
-            .provider
-            .launch(&TurnRequest {
-                prompt: &effective_prompt,
-                resume_token: None,
-                model: ctx.effective_model,
-                effort: session.effort.as_deref(),
-                instructions: &prepared.instructions,
-                handoff_context: handoff_context.as_deref(),
-                permission: ctx.permission,
-                isolation: IsolationScope::Session,
-                account_env: &runtime_account_env,
-                routing: None,
-                readonly_mcp: None,
-                session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
-                attachments: ctx.attachments,
-                extra_readable_dirs: ctx.extra_readable_dirs,
-                cwd: Some(ctx.cli.cwd.as_path()),
-            })
-            .with_trace(ctx.trace);
+        let transport = match ctx.provider.try_launch(&TurnRequest {
+            prompt: &effective_prompt,
+            resume_token: None,
+            model: ctx.effective_model,
+            effort: session.effort.as_deref(),
+            instructions: &prepared.instructions,
+            handoff_context: handoff_context.as_deref(),
+            permission: ctx.permission,
+            isolation: IsolationScope::Session,
+            account_env: &runtime_account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
+            attachments: ctx.attachments,
+            extra_readable_dirs: ctx.extra_readable_dirs,
+            cwd: Some(ctx.cli.cwd.as_path()),
+        }) {
+            Ok(t) => t.with_trace(ctx.trace),
+            Err(err) => {
+                if let Some(m) = mcp {
+                    m.close().await;
+                }
+                return SessionFailoverResult::TerminalOtherError {
+                    err: CliTurnError::new(err.code(), err.message()),
+                    files: None,
+                };
+            }
+        };
 
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let file_sink = FileEvidenceSink::default();
@@ -8449,7 +8528,7 @@ done
                 .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
         );
 
-        let agy_ro = build_cli_turn_invocation(&CliTurnInvocationInput {
+        let agy_ro_err = super::try_build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
             prompt: "hi",
             resume_token: None,
@@ -8460,12 +8539,15 @@ done
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
             permission_policy: TurnPermissionPolicy::ReadOnly,
-        });
-        assert_eq!(
-            acp_plan(&agy_ro).tool_profile,
-            ToolProfile::ReadOnlyExplorer
-        );
-        assert!(agy_ro.args.iter().any(|arg| arg == "--sandbox"));
+        })
+        .expect_err("agy read-only must fail closed");
+        assert!(matches!(
+            agy_ro_err,
+            crate::providers::ProviderError::CapabilityUnavailable {
+                capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -10120,13 +10202,24 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        let transcript = std::fs::read_to_string(&rpc_log).expect("read rpc log");
-        assert!(transcript.contains(r#""optionId":"no""#), "{transcript}");
         assert!(
-            transcript.contains(r#""outcome":"cancelled""#),
-            "{transcript}"
+            !rpc_log.exists(),
+            "unattended agy non-full session must never spawn ACP binary"
         );
-        assert!(!transcript.contains(r#""optionId":"yes""#), "{transcript}");
+        let snap = db
+            .session_snapshot(&unattended_sess.id, None)
+            .expect("snapshot");
+        let failed_item = snap
+            .items
+            .iter()
+            .find(|rec| rec.item["kind"] == "turn_failed" || rec.item["kind"] == "error")
+            .expect("failed turn item recorded");
+        let failed_json = failed_item.item.to_string();
+        assert!(
+            failed_json.contains("capability_unavailable")
+                && failed_json.contains("providers.agy_read_only"),
+            "unexpected failure item: {failed_json}"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -10444,7 +10537,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         assert!(!agy_full.args.iter().any(|a| a == "--sandbox"));
 
-        let agy_ro_clamped = build_cli_turn_invocation(&CliTurnInvocationInput {
+        let agy_ro_clamped = super::try_build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
             prompt: "inspect",
             resume_token: None,
@@ -10455,12 +10548,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
             permission_policy: TurnPermissionPolicy::FullBypass,
-        });
-        assert_eq!(
-            acp_plan(&agy_ro_clamped).permission_policy,
-            TurnPermissionPolicy::ReadOnly
-        );
-        assert!(agy_ro_clamped.args.iter().any(|a| a == "--sandbox"));
+        })
+        .expect_err("agy read-only clamped must fail closed");
+        assert!(matches!(
+            agy_ro_clamped,
+            crate::providers::ProviderError::CapabilityUnavailable {
+                capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+                ..
+            }
+        ));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
