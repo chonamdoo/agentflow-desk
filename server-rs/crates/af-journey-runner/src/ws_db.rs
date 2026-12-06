@@ -1,0 +1,158 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use futures_util::StreamExt;
+use rusqlite::{Connection, OpenFlags, types::Value as SqlValue};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use crate::sandbox::{SANDBOX_TOKEN, validate_loopback_url};
+use crate::schema::{DbAssert, is_valid_sql_ident};
+
+pub struct WsClientPool {
+    clients: BTreeMap<String, mpsc::UnboundedReceiver<Value>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl WsClientPool {
+    pub async fn connect_all(port: u16, names: &[String]) -> Result<Self, String> {
+        let (mut clients, mut tasks) = (BTreeMap::new(), Vec::new());
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        validate_loopback_url(&url).map_err(|e| format!("ws url: {e:?}"))?;
+        let auth = format!("Bearer {SANDBOX_TOKEN}");
+        for name in names {
+            let mut req = url
+                .as_str()
+                .into_client_request()
+                .map_err(|e| e.to_string())?;
+            req.headers_mut()
+                .insert("authorization", auth.parse().map_err(|_| "bad auth")?);
+            let (mut ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .map_err(|e| format!("ws {name}: {e}"))?;
+            let hello = timeout(Duration::from_secs(3), ws.next())
+                .await
+                .map_err(|_| format!("ws hello timeout {name}"))?
+                .ok_or_else(|| format!("ws closed {name}"))?
+                .map_err(|e| format!("ws hello err {name}: {e}"))?;
+            let val: Value = serde_json::from_str(hello.to_text().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            if val["type"] != "hello" {
+                return Err(format!("expected ws hello for {name}, got {val}"));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            tasks.push(tokio::spawn(async move {
+                while let Some(Ok(frame)) = ws.next().await {
+                    let Ok(t) = frame.to_text() else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(t) else {
+                        continue;
+                    };
+                    if v["type"] == "events"
+                        && let Some(arr) = v["events"].as_array()
+                    {
+                        for ev in arr {
+                            let _ = tx.send(ev.clone());
+                        }
+                    } else {
+                        let _ = tx.send(v);
+                    }
+                }
+            }));
+            clients.insert(name.clone(), rx);
+        }
+        Ok(Self { clients, tasks })
+    }
+
+    pub fn drain(&mut self) {
+        for rx in self.clients.values_mut() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    pub async fn wait_for_event(
+        &mut self,
+        client: &str,
+        event: &str,
+        ms: u64,
+    ) -> Result<Value, String> {
+        let rx = self
+            .clients
+            .get_mut(client)
+            .ok_or_else(|| format!("ws '{client}' missing"))?;
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("ws '{client}' timeout '{event}' ({ms}ms)"));
+            }
+            match timeout(rem, rx.recv()).await {
+                Ok(Some(ev)) if ev["type"].as_str() == Some(event) => return Ok(ev),
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(format!("ws '{client}' closed")),
+                Err(_) => return Err(format!("ws '{client}' timeout '{event}'")),
+            }
+        }
+    }
+}
+
+impl Drop for WsClientPool {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+pub fn check_db_assert(db_path: &Path, assert: &DbAssert) -> Result<u64, String> {
+    if !is_valid_sql_ident(&assert.table) {
+        return Err(format!("invalid table '{}'", assert.table));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(|e| format!("open db: {e}"))?;
+    let mut sql = format!("SELECT COUNT(*) FROM \"{}\"", assert.table);
+    let mut params: Vec<SqlValue> = Vec::new();
+    if !assert.where_eq.is_empty() {
+        sql.push_str(" WHERE ");
+        for (idx, (col, val)) in assert.where_eq.iter().enumerate() {
+            if !is_valid_sql_ident(col) {
+                return Err(format!("invalid column '{col}'"));
+            }
+            if idx > 0 {
+                sql.push_str(" AND ");
+            }
+            let sv = match val {
+                Value::Null => {
+                    sql.push_str(&format!("\"{col}\" IS NULL"));
+                    continue;
+                }
+                Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
+                Value::Number(n) => n
+                    .as_i64()
+                    .map(SqlValue::Integer)
+                    .or_else(|| n.as_f64().map(SqlValue::Real))
+                    .ok_or("bad num")?,
+                Value::String(s) => SqlValue::Text(s.clone()),
+                _ => return Err(format!("unsupported dbAssert value: {val}")),
+            };
+            params.push(sv);
+            sql.push_str(&format!("\"{col}\" = ?{}", params.len()));
+        }
+    }
+    let iter = rusqlite::params_from_iter(params.iter());
+    let row = conn
+        .query_row(&sql, iter, |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("{sql}: {e}"))?;
+    let count = u64::try_from(row).unwrap_or(0);
+    let (tbl, min) = (&assert.table, assert.min_rows);
+    if count < min {
+        return Err(format!("db '{tbl}' expected >= {min}, got {count}"));
+    }
+    if let Some(max) = assert.max_rows
+        && count > max
+    {
+        return Err(format!("db '{tbl}' expected <= {max}, got {count}"));
+    }
+    Ok(count)
+}

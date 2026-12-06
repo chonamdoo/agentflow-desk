@@ -1,0 +1,262 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use af_journey_runner::local_sites::LocalSitesHarness;
+use af_journey_runner::runner::run_journey_t0;
+use af_journey_runner::sandbox::{
+    RunnerPaths, loopback_http, loopback_http_with_cookie, validate_loopback_url,
+};
+use af_journey_runner::schema::{
+    LocalSiteKind, parse_and_validate_journey, validate_schema_document,
+};
+use http::{Method as M, StatusCode as S};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("root")
+        .to_path_buf()
+}
+
+fn ensure_paths() -> RunnerPaths {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    let r = root();
+    let runner_bin = PathBuf::from(env!("CARGO_BIN_EXE_af-journey-runner"));
+    let server_bin = BIN
+        .get_or_init(|| {
+            if let Ok(raw) = std::env::var("AFDESK_SERVER_BIN")
+                && !raw.trim().is_empty()
+            {
+                return PathBuf::from(raw.trim());
+            }
+            let mf = r.join("server-rs/Cargo.toml").display().to_string();
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let mut cmd = Command::new(cargo);
+            cmd.args(["build", "--locked", "--quiet", "--manifest-path", &mf]);
+            cmd.args(["-p", "af-desk-server", "--bin", "af-desk-server"]);
+            assert!(cmd.status().expect("b").success());
+            let exe = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
+            runner_bin.parent().expect("d").join(exe)
+        })
+        .clone();
+    assert!(server_bin.is_file());
+    let migrations_dir = r.join("server-rs/crates/af-desk-db/migrations");
+    RunnerPaths {
+        server_bin,
+        runner_bin,
+        migrations_dir,
+    }
+}
+
+async fn chk_st(m: M, u: &str, ck: Option<&str>, b: Option<Value>, want: S) {
+    let st = loopback_http_with_cookie(m, u, None, ck, b)
+        .await
+        .expect("h")
+        .0;
+    assert_eq!(st, want);
+}
+
+#[tokio::test]
+async fn schema_template_and_smoke_journey_execute_end_to_end() {
+    let r = root();
+    let rd = |p: &str| fs::read_to_string(r.join(p)).expect(p);
+    validate_schema_document(&rd("tests/journeys/schema/journey.v1.schema.json")).expect("schema");
+    let tpl = parse_and_validate_journey(&rd("tests/journeys/TEMPLATE.journey.json")).expect("tpl");
+    assert_eq!(tpl.id, "BUG-000-example");
+    let s01 = rd("tests/journeys/smoke/s01-runner-self-check.journey.json");
+    let smoke = parse_and_validate_journey(&s01).expect("s");
+    let rep = run_journey_t0(&smoke, &ensure_paths()).await.expect("run");
+    assert_eq!(
+        (rep.id.as_str(), rep.steps_executed, rep.invocations),
+        ("S01-runner-self-check", 5, 3)
+    );
+}
+
+#[test]
+fn schema_rejects_skip_xfail_excessive_live_turns_and_bad_sql() {
+    let base = fs::read_to_string(root().join("tests/journeys/TEMPLATE.journey.json")).expect("t");
+    let cases: [fn(&mut Value); 6] = [
+        |v| v["steps"][0]["skip"] = json!(true),
+        |v| v["steps"][0]["xfail"] = json!(true),
+        |v| v["maxLiveTurns"] = json!(7),
+        |v| v["steps"][1]["api"]["waitTerminal"] = json!("bogus"),
+        |v| v["steps"][1]["dbAssert"][0]["table"] = json!("turns; DROP TABLE turns"),
+        |v| v["steps"][0]["wsAssert"][0]["client"] = json!("ghost"),
+    ];
+    for patch in cases {
+        let mut doc: Value = serde_json::from_str(&base).expect("json");
+        patch(&mut doc);
+        assert!(parse_and_validate_journey(&doc.to_string()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn local_fake_sites_enforce_blog_idempotency_editor_draft_only_and_research_pages() {
+    use LocalSiteKind::*;
+    let sites = LocalSitesHarness::start(&[LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures])
+        .await
+        .expect("sites");
+    let (blog, ed, res) = (
+        &sites.urls["blog"],
+        &sites.urls["editor"],
+        &sites.urls["research"],
+    );
+    let bp = |s: &str| format!("{blog}{s}");
+    chk_st(
+        M::POST,
+        &bp("/posts"),
+        None,
+        Some(json!({"title":"x"})),
+        S::UNAUTHORIZED,
+    )
+    .await;
+    let (st, ck, _) = loopback_http_with_cookie(M::POST, &bp("/login"), None, None, None)
+        .await
+        .expect("l");
+    assert_eq!(st, S::OK);
+    let ck = ck.expect("cookie");
+    chk_st(M::POST, &bp("/admin/fail-next"), None, None, S::OK).await;
+    let post = json!({"title":"t","body":"b","idempotencyKey":"k-1"});
+    for w in [S::SERVICE_UNAVAILABLE, S::CREATED, S::CONFLICT] {
+        chk_st(M::POST, &bp("/posts"), Some(&ck), Some(post.clone()), w).await;
+    }
+    assert_eq!(sites.counts().0, 1);
+    chk_st(
+        M::POST,
+        &format!("{ed}/draft"),
+        None,
+        Some(json!({"text":"d1"})),
+        S::OK,
+    )
+    .await;
+    chk_st(
+        M::POST,
+        &format!("{ed}/publish"),
+        None,
+        Some(json!({})),
+        S::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(sites.counts(), (1, 1, 1));
+    for (p, tok) in [
+        ("/page-1", "FACT-ALPHA-101"),
+        ("/page-2", "FACT-BETA-202"),
+        ("/page-3", "FACT-GAMMA-303"),
+    ] {
+        let (st, body) = loopback_http(M::GET, &format!("{res}{p}"), None, None)
+            .await
+            .expect("r");
+        assert!(st == S::OK && body["raw"].as_str().unwrap_or("").contains(tok));
+    }
+    sites.shutdown();
+}
+
+#[tokio::test]
+async fn ws_drain_blocks_stale_events_and_db_assert_expands_saved_vars() {
+    let paths = ensure_paths();
+    let mut doc = json!({
+        "schemaVersion": 1, "id": "R2-ws-db", "title": "ws drain and var subst",
+        "category": "regression", "ciBucket": "ci1", "tiers": ["T0_fake"], "maxLiveTurns": 0,
+        "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } }, "clients": ["clientA", "clientB"],
+        "steps": [
+            { "id": "s1", "tier": "T0", "actor": "clientA", "intent": "emit settings.updated",
+              "api": { "method": "PATCH", "path": "/api/settings", "expectStatus": 200, "body": { "responseStyle": { "preset": "concise" } } },
+              "wsAssert": [{ "client": "clientA", "eventType": "settings.updated", "withinMs": 3000 }] },
+            { "id": "s2", "tier": "T0", "actor": "clientA", "intent": "save sid and check dbAssert var subst",
+              "api": { "method": "POST", "path": "/api/sessions", "expectStatus": 201, "waitTerminal": "session", "body": { "provider": "claude", "text": "hi", "cwd": "$REPO_MAIN" } },
+              "save": { "sid": "/sessionId" },
+              "dbAssert": [{ "table": "sessions", "where": { "id": "$VAR_SID" }, "minRows": 1, "maxRows": 1 }] }
+        ]
+    });
+    let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
+    assert_eq!(
+        run_journey_t0(&ok_spec, &paths)
+            .await
+            .expect("dbAssert")
+            .steps_executed,
+        2
+    );
+    doc["steps"].as_array_mut().expect("steps").push(json!({
+        "id": "s3", "tier": "T0", "actor": "clientB", "intent": "stale settings.updated must not match",
+        "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+        "wsAssert": [{ "client": "clientB", "eventType": "settings.updated", "withinMs": 250 }]
+    }));
+    let stale_spec = parse_and_validate_journey(&doc.to_string()).expect("stale spec");
+    let err = run_journey_t0(&stale_spec, &paths)
+        .await
+        .expect_err("stale WS drained");
+    assert!(
+        err.contains("ws 'clientB'") && err.contains("settings.updated"),
+        "{err}"
+    );
+}
+
+async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
+    let p = ensure_paths();
+    let (srv, mig) = (
+        p.server_bin.display().to_string(),
+        p.migrations_dir.display().to_string(),
+    );
+    let mut cmd = tokio::process::Command::new(&p.runner_bin);
+    cmd.args(["run", "--serve-for-l2", "--exit-with-stdin"])
+        .args(["--server-bin", &srv, "--migrations-dir", &mig]);
+    let mut c = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("sp");
+    let (mut stdin, mut stdout) = (
+        c.stdin.take().expect("in"),
+        BufReader::new(c.stdout.take().expect("out")),
+    );
+    let mut line = String::new();
+    timeout(Duration::from_secs(30), stdout.read_line(&mut line))
+        .await
+        .expect("to")
+        .expect("rd");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready");
+    assert_eq!(ready["ready"], true);
+    let url = ready["serverUrl"].as_str().expect("url");
+    validate_loopback_url(url).expect("loopback");
+    chk_st(M::GET, &format!("{url}/api/health"), None, None, S::OK).await;
+    let res = ready["sites"]["research"].as_str().expect("research");
+    chk_st(M::GET, &format!("{res}/page-1"), None, None, S::OK).await;
+    let port = u16::try_from(ready["port"].as_u64().expect("port")).expect("u16");
+    if use_sigterm {
+        let kill = ["/bin/kill", "/usr/bin/kill"]
+            .into_iter()
+            .find(|k| Path::new(k).is_file())
+            .expect("k");
+        let pid = c.id().expect("pid").to_string();
+        let st = Command::new(kill)
+            .args(["-TERM", &pid])
+            .status()
+            .expect("k");
+        assert!(st.success());
+    } else {
+        stdin.shutdown().await.expect("eof");
+        drop(stdin);
+    }
+    let w = timeout(Duration::from_secs(10), c.wait())
+        .await
+        .expect("wt")
+        .expect("w");
+    assert!(w.success() && TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}
+
+#[tokio::test]
+async fn serve_for_l2_tears_down_cleanly_on_stdin_eof_and_sigterm() {
+    verify_serve_for_l2_teardown(false).await;
+    verify_serve_for_l2_teardown(true).await;
+}

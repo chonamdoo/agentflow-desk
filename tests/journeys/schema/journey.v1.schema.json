@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentflow.local/schemas/journey.v1.schema.json",
+  "title": "AgentFlow Journey E2E Spec v1", "type": "object", "additionalProperties": false,
+  "required": ["schemaVersion", "id", "title", "category", "ciBucket", "tiers", "steps"],
+  "properties": {
+    "schemaVersion": { "const": 1 }, "id": { "type": "string", "minLength": 1 }, "title": { "type": "string", "minLength": 1 },
+    "category": { "enum": ["feature", "usecase", "regression", "smoke"] },
+    "ciBucket": { "enum": ["ci1", "ci2", "nightly", "live"] },
+    "tiers": { "type": "array", "minItems": 1, "items": { "enum": ["T0_fake", "T1_live"] } },
+    "maxLiveTurns": { "type": "integer", "minimum": 0, "maximum": 6 },
+    "fixtures": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "gitRepos": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["name"], "properties": { "name": { "type": "string", "minLength": 1 }, "initialFiles": { "type": "object", "additionalProperties": { "type": "string" } } } } },
+        "localSites": { "type": "array", "items": { "enum": ["local-fake-blog", "local-fake-editor", "local-research-fixtures"] } },
+        "fakeProviders": { "type": "object", "additionalProperties": false, "properties": { "claude": { "$ref": "#/$defs/fakeProvider" }, "codex": { "$ref": "#/$defs/fakeProvider" }, "agy": { "$ref": "#/$defs/fakeProvider" } } },
+        "fakeScript": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "clients": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "steps": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["id", "tier", "actor", "intent"], "properties": { "id": { "type": "string", "minLength": 1 }, "tier": { "enum": ["T0", "T1", "both"] }, "actor": { "type": "string", "minLength": 1 }, "intent": { "type": "string", "minLength": 1 }, "api": { "type": "object" }, "ui": { "type": "object" }, "wsAssert": { "type": "array" }, "fakeAssert": { "type": "object" }, "liveAssert": { "type": "object" }, "dbAssert": { "type": "array" }, "siteAssert": { "type": "object" }, "save": { "type": "object", "additionalProperties": { "type": "string" } } } } }
+  },
+  "$defs": { "fakeProvider": { "type": "object", "additionalProperties": false, "properties": { "mode": { "enum": ["ok", "fail_exit_17", "fail_429_rate_limit", "write_workspace_file"] }, "responseText": { "type": "string" } } } }
+}

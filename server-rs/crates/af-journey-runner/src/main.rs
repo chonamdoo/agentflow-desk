@@ -1,75 +1,215 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use af_journey_runner::fake_cli::run_fake_cli_main;
-use af_journey_runner::sandbox::resolve_default_paths;
+use af_journey_runner::runner::{run_journey_t0, serve_for_l2};
+use af_journey_runner::sandbox::{find_repo_root, resolve_default_paths};
+use af_journey_runner::schema::{
+    JourneySpec, parse_and_validate_journey, validate_schema_document,
+};
 use af_journey_runner::self_test::run_class_a_self_tests;
+use serde_json::json;
 
-fn parse_self_test_args(rest: &[String]) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
-    let mut server_bin = None;
-    let mut migrations_dir = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--server-bin" => {
-                let val = rest
-                    .get(i + 1)
-                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
-                    .ok_or_else(|| "missing value for --server-bin".to_string())?;
-                server_bin = Some(PathBuf::from(val));
-                i += 2;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliOpts {
+    tier: String,
+    only: Option<String>,
+    dir: Option<PathBuf>,
+    srv: Option<PathBuf>,
+    mig: Option<PathBuf>,
+    serve_l2: bool,
+    exit_stdin: bool,
+}
+
+fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
+    let ok = |v: &&String| !v.is_empty() && !v.starts_with("--");
+    let v = args
+        .get(*i + 1)
+        .filter(ok)
+        .ok_or_else(|| format!("missing value for {name}"))?;
+    *i += 2;
+    Ok(v.as_str())
+}
+
+fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
+    let mut o = CliOpts {
+        tier: "fake".into(),
+        ..CliOpts::default()
+    };
+    let (mut pos, mut i) = (Vec::new(), 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--server-bin" if cmd != "validate" => {
+                o.srv = Some(flag_val(args, &mut i, "--server-bin")?.into())
             }
-            "--migrations-dir" => {
-                let val = rest
-                    .get(i + 1)
-                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
-                    .ok_or_else(|| "missing value for --migrations-dir".to_string())?;
-                migrations_dir = Some(PathBuf::from(val));
-                i += 2;
+            "--migrations-dir" if cmd != "validate" => {
+                o.mig = Some(flag_val(args, &mut i, "--migrations-dir")?.into())
             }
-            other => return Err(format!("unexpected argument: {other}")),
+            "--dir" if cmd != "self-test" => o.dir = Some(flag_val(args, &mut i, "--dir")?.into()),
+            "--tier" if cmd == "run" => o.tier = flag_val(args, &mut i, "--tier")?.into(),
+            "--only" if cmd == "run" => o.only = Some(flag_val(args, &mut i, "--only")?.into()),
+            "--serve-for-l2" if cmd == "run" => {
+                o.serve_l2 = true;
+                i += 1;
+            }
+            "--exit-with-stdin" if cmd == "run" => {
+                o.exit_stdin = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => return Err(format!("unexpected argument: {other}")),
+            other => {
+                pos.push(PathBuf::from(other));
+                i += 1;
+            }
         }
     }
-    Ok((server_bin, migrations_dir))
+    if (cmd != "validate" && !pos.is_empty()) || pos.len() > 1 {
+        return Err(format!("unexpected positional argument for {cmd}"));
+    }
+    if cmd == "validate" {
+        o.dir = pos.into_iter().next().or(o.dir);
+    }
+    Ok(o)
+}
+
+fn collect_journeys(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if root.is_file() {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    let (mut out, mut stack) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            let name = p.file_name().and_then(|n| n.to_str());
+            if p.is_dir() {
+                stack.push(p);
+            } else if name
+                .is_some_and(|n| n.ends_with(".journey.json") && n != "TEMPLATE.journey.json")
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn load_spec(path: &Path) -> Result<JourneySpec, String> {
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_and_validate_journey(&raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn default_dir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    let fallback = || find_repo_root().map(|r| r.join("tests/journeys"));
+    dir.or_else(fallback).ok_or_else(|| "specify --dir".into())
+}
+
+fn find_spec(sel: &str, dir: Option<&Path>) -> Result<JourneySpec, String> {
+    if Path::new(sel).is_file() {
+        return load_spec(Path::new(sel));
+    }
+    for f in collect_journeys(&default_dir(dir.map(Path::to_path_buf))?)? {
+        let spec = load_spec(&f)?;
+        if spec.id == sel {
+            return Ok(spec);
+        }
+    }
+    Err(format!("journey not found: {sel}"))
+}
+
+async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
+    match cmd {
+        "validate" => {
+            let root = default_dir(o.dir)?;
+            let sp =
+                find_repo_root().map(|r| r.join("tests/journeys/schema/journey.v1.schema.json"));
+            if let Some(p) = sp.filter(|p| p.is_file()) {
+                validate_schema_document(&fs::read_to_string(&p).map_err(|e| e.to_string())?)?;
+            }
+            for f in collect_journeys(&root)? {
+                let _ = load_spec(&f)?;
+            }
+            println!("{}", json!({"ok": true}));
+            Ok(())
+        }
+        "self-test" => {
+            let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
+            run_class_a_self_tests(&paths).await?;
+            println!("{}", json!({"selfTests": "pass", "count": 3}));
+            Ok(())
+        }
+        "run" => {
+            if o.tier != "fake" {
+                return Err(format!("unsupported tier '{}'", o.tier));
+            }
+            let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
+            run_class_a_self_tests(&paths).await?;
+            if o.serve_l2 {
+                let spec = o
+                    .only
+                    .as_deref()
+                    .map(|s| find_spec(s, o.dir.as_deref()))
+                    .transpose()?;
+                return serve_for_l2(spec.as_ref(), &paths, o.exit_stdin).await;
+            }
+            let files = match &o.only {
+                Some(sel) if Path::new(sel).is_file() => vec![PathBuf::from(sel)],
+                _ => collect_journeys(&default_dir(o.dir)?)?,
+            };
+            let mut reports = Vec::new();
+            for f in files {
+                let spec = load_spec(&f)?;
+                if o.only
+                    .as_deref()
+                    .is_some_and(|s| !Path::new(s).is_file() && spec.id != s)
+                {
+                    continue;
+                }
+                reports.push(run_journey_t0(&spec, &paths).await?);
+            }
+            if reports.is_empty() {
+                return Err("no matching journeys".into());
+            }
+            let out = json!({"t0":"pass","live":{"pass":0,"fail":0,"notRun":0},"reports":reports});
+            println!("{out}");
+            Ok(())
+        }
+        _ => Err(format!("unknown command: {cmd}")),
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("Usage: af-journey-runner <self-test|fake-cli> [args...]");
+        eprintln!("Usage: af-journey-runner <run|self-test|validate> [args...]");
         return ExitCode::from(2);
     };
     if cmd == "fake-cli" {
         return ExitCode::from(u8::try_from(run_fake_cli_main(rest)).unwrap_or(1));
     }
     if matches!(cmd.as_str(), "-h" | "--help") {
-        println!("Usage: af-journey-runner self-test [--server-bin <p>] [--migrations-dir <p>]");
+        println!("Usage: af-journey-runner <run|self-test|validate> [args...]");
         return ExitCode::SUCCESS;
     }
-    if cmd != "self-test" {
+    if !matches!(cmd.as_str(), "self-test" | "validate" | "run") {
         eprintln!("ERROR: unknown command: {cmd}");
         return ExitCode::from(1);
     }
-    let (server_bin, migrations_dir) = match parse_self_test_args(rest) {
-        Ok(parsed) => parsed,
+    let opts = match parse_cli(cmd, rest) {
+        Ok(v) => v,
         Err(err) => {
             eprintln!("ERROR: {err}");
             return ExitCode::from(2);
         }
     };
-    let res =
-        resolve_default_paths(server_bin.as_deref(), migrations_dir.as_deref()).and_then(|p| {
-            tokio::runtime::Runtime::new()
-                .map_err(|e| e.to_string())?
-                .block_on(run_class_a_self_tests(&p))
-        });
-    match res {
-        Ok(()) => {
-            println!(r#"{{"selfTests":"pass","count":3}}"#);
-            ExitCode::SUCCESS
-        }
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return ExitCode::from(1);
+    };
+    match rt.block_on(execute(cmd, opts)) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("ERROR: {err}");
             ExitCode::from(1)
@@ -81,26 +221,29 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn vec_s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).into()).collect()
     }
 
     #[test]
-    fn parse_self_test_args_validates_values_and_rejects_dangling_or_extra() {
-        let (srv, mig) = parse_self_test_args(&vec_s(&[
-            "--server-bin",
-            "/tmp/srv",
-            "--migrations-dir",
-            "/tmp/mig",
-        ]))
-        .expect("valid");
-        assert_eq!(srv, Some(PathBuf::from("/tmp/srv")));
-        assert_eq!(mig, Some(PathBuf::from("/tmp/mig")));
-        assert_eq!(parse_self_test_args(&[]).expect("empty"), (None, None));
-        assert!(parse_self_test_args(&vec_s(&["--server-bin"])).is_err());
-        assert!(parse_self_test_args(&vec_s(&["--migrations-dir"])).is_err());
-        assert!(parse_self_test_args(&vec_s(&["--server-bin", "--migrations-dir", "/m"])).is_err());
-        assert!(parse_self_test_args(&vec_s(&["--unknown"])).is_err());
-        assert!(parse_self_test_args(&vec_s(&["extra-positional"])).is_err());
+    fn parse_cli_validates_flags_and_rejects_dangling_or_extra() {
+        let st = parse_cli(
+            "self-test",
+            &v(&["--server-bin", "/s", "--migrations-dir", "/m"]),
+        )
+        .expect("st");
+        assert_eq!((st.srv, st.mig), (Some("/s".into()), Some("/m".into())));
+        assert!(parse_cli("self-test", &v(&["--server-bin"])).is_err());
+        assert!(parse_cli("self-test", &v(&["--server-bin", "--migrations-dir", "/m"])).is_err());
+        assert!(parse_cli("self-test", &v(&["extra"])).is_err());
+        let rn = parse_cli(
+            "run",
+            &v(&["--serve-for-l2", "--exit-with-stdin", "--only", "S01"]),
+        )
+        .expect("run");
+        assert!((rn.serve_l2, rn.exit_stdin, rn.only.as_deref()) == (true, true, Some("S01")));
+        assert!(parse_cli("run", &v(&["extra-pos"])).is_err());
+        let val = parse_cli("validate", &v(&["tests/journeys"])).expect("v");
+        assert_eq!(val.dir, Some("tests/journeys".into()));
     }
 }

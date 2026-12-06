@@ -1,0 +1,304 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use crate::fake_cli::{FakeAction, FakeProviderSpec, FakeScriptRule, SUPPORTED_PROVIDERS};
+
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+pub const MAX_LIVE_TURNS_LIMIT: u32 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JourneyTier {
+    #[serde(rename = "T0_fake")]
+    T0Fake,
+    #[serde(rename = "T1_live")]
+    T1Live,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalSiteKind {
+    LocalFakeBlog,
+    LocalFakeEditor,
+    LocalResearchFixtures,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StepTier {
+    #[default]
+    #[serde(rename = "T0")]
+    T0,
+    #[serde(rename = "T1")]
+    T1,
+    #[serde(rename = "both")]
+    Both,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct GitRepoFixture {
+    pub name: String,
+    pub initial_files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct FixturesSpec {
+    pub git_repos: Vec<GitRepoFixture>,
+    pub local_sites: Vec<LocalSiteKind>,
+    pub fake_providers: BTreeMap<String, FakeProviderSpec>,
+    pub fake_script: Vec<FakeScriptRule>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ApiStep {
+    pub method: String,
+    pub path: String,
+    pub body: Option<Value>,
+    pub expect_status: u16,
+    pub wait_terminal: Option<String>,
+    pub expect_json: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WsAssert {
+    pub client: String,
+    pub event_type: String,
+    pub within_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct RecordingAssert {
+    pub invocation_order: Option<u64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub account_env_key_prefix: Option<String>,
+    pub instructions_contains: Vec<String>,
+    pub instructions_not_contains: Vec<String>,
+    pub prompt_contains: Vec<String>,
+    pub resume_token_present: Option<bool>,
+    pub sandbox_flags_contains: Vec<String>,
+    pub readable_dirs_contains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FakeAssert {
+    pub recording: RecordingAssert,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DbAssert {
+    pub table: String,
+    #[serde(rename = "where")]
+    pub where_eq: BTreeMap<String, Value>,
+    pub min_rows: u64,
+    pub max_rows: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SiteAssert {
+    pub blog_post_count: Option<usize>,
+    pub editor_draft_count: Option<usize>,
+    pub editor_publish_attempts: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct StepSpec {
+    pub id: String,
+    pub tier: StepTier,
+    pub actor: String,
+    pub intent: String,
+    pub api: Option<ApiStep>,
+    pub ui: Option<Value>,
+    pub ws_assert: Vec<WsAssert>,
+    pub fake_assert: Option<FakeAssert>,
+    pub live_assert: Option<Value>,
+    pub db_assert: Vec<DbAssert>,
+    pub site_assert: Option<SiteAssert>,
+    pub save: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct JourneySpec {
+    pub schema_version: u32,
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub ci_bucket: String,
+    pub tiers: Vec<JourneyTier>,
+    pub max_live_turns: u32,
+    pub fixtures: FixturesSpec,
+    pub clients: Vec<String>,
+    pub steps: Vec<StepSpec>,
+}
+
+pub fn is_valid_sql_ident(name: &str) -> bool {
+    let mut c = name.chars();
+    let h = c
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+    h && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_valid_label(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_normal_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.ends_with('/') || rel.contains('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    let mut comps = path.components().peekable();
+    !path.is_absolute()
+        && comps.peek().is_some()
+        && comps.all(|c| matches!(c, Component::Normal(_)))
+}
+
+pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
+    let s: JourneySpec = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    if s.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(format!("unsupported schemaVersion {}", s.schema_version));
+    }
+    let cat_ok = matches!(
+        s.category.as_str(),
+        "feature" | "usecase" | "regression" | "smoke"
+    );
+    let ci_ok = matches!(s.ci_bucket.as_str(), "ci1" | "ci2" | "nightly" | "live");
+    if !cat_ok || !ci_ok || !is_valid_label(&s.id) || s.title.trim().is_empty() {
+        return Err("invalid journey metadata".into());
+    }
+    if s.tiers.is_empty() || s.steps.is_empty() {
+        return Err("tiers and steps must be non-empty".into());
+    }
+    if s.max_live_turns > MAX_LIVE_TURNS_LIMIT {
+        return Err(format!("maxLiveTurns {}", s.max_live_turns));
+    }
+    let bad_repo = |r: &GitRepoFixture| {
+        !is_valid_label(&r.name) || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
+    };
+    if s.fixtures.git_repos.iter().any(bad_repo) {
+        return Err("invalid gitRepo fixture".into());
+    }
+    let provs = &s.fixtures.fake_providers;
+    if provs
+        .keys()
+        .any(|p| !SUPPORTED_PROVIDERS.contains(&p.as_str()))
+    {
+        return Err("unsupported fake provider".into());
+    }
+    let clients: BTreeSet<&str> = s.clients.iter().map(String::as_str).collect();
+    let mut ids = BTreeSet::new();
+    for st in &s.steps {
+        if st.id.trim().is_empty()
+            || st.actor.trim().is_empty()
+            || st.intent.trim().is_empty()
+            || !ids.insert(st.id.as_str())
+        {
+            return Err(format!("invalid or duplicate step id '{}'", st.id));
+        }
+        if let Some(a) = &st.api {
+            let m = a.method.to_ascii_uppercase();
+            let ok = matches!(
+                m.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+            ) && (a.path.starts_with('/') || a.path.starts_with('$'))
+                && a.wait_terminal.as_deref().is_none_or(|w| w == "session");
+            if !ok {
+                return Err(format!("step '{}' invalid api spec", st.id));
+            }
+        }
+        for w in &st.ws_assert {
+            if !clients.contains(w.client.as_str()) || w.event_type.trim().is_empty() {
+                return Err(format!("step '{}' invalid wsAssert", st.id));
+            }
+        }
+        let bad_db = |d: &DbAssert| {
+            !is_valid_sql_ident(&d.table)
+                || !d.where_eq.keys().all(|c| is_valid_sql_ident(c))
+                || (d.min_rows == 0 && d.max_rows.is_none())
+                || d.max_rows.is_some_and(|m| m < d.min_rows)
+        };
+        if st.db_assert.iter().any(bad_db) {
+            return Err(format!("step '{}' invalid dbAssert", st.id));
+        }
+    }
+    Ok(s)
+}
+
+pub fn validate_schema_document(raw: &str) -> Result<Value, String> {
+    let doc: Value = serde_json::from_str(raw).map_err(|e| format!("invalid schema: {e}"))?;
+    let req = doc
+        .get("required")
+        .and_then(Value::as_array)
+        .ok_or("missing required")?;
+    for k in "schemaVersion id title category ciBucket tiers steps".split(' ') {
+        if !req.iter().any(|v| v.as_str() == Some(k)) {
+            return Err(format!("schema missing required '{k}'"));
+        }
+    }
+    if doc.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+        return Err("schema must set additionalProperties=false".into());
+    }
+    let max_t = doc
+        .pointer("/properties/maxLiveTurns/maximum")
+        .and_then(Value::as_u64);
+    if max_t.is_none_or(|m| m > u64::from(MAX_LIVE_TURNS_LIMIT)) {
+        return Err("schema maxLiveTurns.maximum must be <= 6".into());
+    }
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_doc() -> Value {
+        json!({
+            "schemaVersion": 1, "id": "S99-valid", "title": "t", "category": "smoke",
+            "ciBucket": "ci1", "tiers": ["T0_fake"], "maxLiveTurns": 0,
+            "fixtures": { "gitRepos": [{ "name": "main", "initialFiles": { "src/a.txt": "x" } }] },
+            "steps": [{ "id": "s1", "tier": "T0", "actor": "a", "intent": "i", "dbAssert": [{ "table": "turns", "minRows": 1 }] }]
+        })
+    }
+
+    #[test]
+    fn rejects_non_label_id_bad_initial_files_and_bad_db_bounds() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+        assert!(chk(base_doc()).is_ok());
+        for id in ["", "../escape", "a/b", "bad id", "a.b"] {
+            let mut d = base_doc();
+            d["id"] = json!(id);
+            assert!(chk(d).is_err(), "{id}");
+        }
+        for p in " . .. ../escape a/../b ./a /etc/passwd dir/ a\\b".split(' ') {
+            let mut d = base_doc();
+            d["fixtures"]["gitRepos"][0]["initialFiles"] = json!({ p: "x" });
+            assert!(chk(d).is_err(), "{p}");
+        }
+        let db0 = json!({"table": "turns", "minRows": 0});
+        let db_inv = json!({"table": "turns", "minRows": 2, "maxRows": 1});
+        for db in [db0, db_inv] {
+            let mut d = base_doc();
+            d["steps"][0]["dbAssert"][0] = db;
+            assert!(chk(d).is_err());
+        }
+        let mut z = base_doc();
+        z["steps"][0]["dbAssert"][0] = json!({"table": "turns", "minRows": 0, "maxRows": 0});
+        assert!(chk(z).is_ok());
+    }
+}
