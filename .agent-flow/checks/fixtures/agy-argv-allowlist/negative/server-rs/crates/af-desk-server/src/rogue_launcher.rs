@@ -12,3 +12,10 @@ pub fn spawn_agy_via_variable() -> std::io::Result<std::process::Output> {
 pub fn spawn_agy_via_sudo_wrapper() -> std::io::Result<std::process::Output> {
     Command::new("sudo").args(["agy", "acp"]).output()
 }
+
+pub fn smuggle_acp_session_transport() -> TurnTransport {
+    TurnTransport::AcpSession {
+        spawn: ProcessSpec::default(),
+        plan: Box::new(plan),
+    }
+}
