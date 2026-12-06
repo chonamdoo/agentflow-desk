@@ -695,7 +695,18 @@ async fn hill_climb_runs_reads_offline_reports_on_dedicated_bots_route_and_redac
     assert_eq!(second["verdict"], "ESCALATE_STEP_BACK");
     assert_eq!(second["cumulativeRoundsUsed"], 3);
 
-    let (st_post, _, post_body) = send_request_raw(
+    let (st_put, _, put_body) = send_request_raw(
+        port,
+        "PUT",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(put_body["error"]["code"], "method_not_allowed");
+
+    let (st_empty_post, _, empty_post_body) = send_request_raw(
         port,
         "POST",
         "/api/bots/hill-climb-runs",
@@ -703,8 +714,509 @@ async fn hill_climb_runs_reads_offline_reports_on_dedicated_bots_route_and_redac
         Some(&json!({})),
     )
     .await;
-    assert_eq!(st_post, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(post_body["error"]["code"], "method_not_allowed");
+    assert_eq!(st_empty_post, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        empty_post_body["error"]["code"],
+        "missing_hill_climb_inputs"
+    );
+
+    task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn ensure_skill_eval_loop_bin() -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    let target_debug = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("target debug dir");
+    let bin = target_debug.join("af-skill-eval-loop");
+    if bin.is_file() {
+        return bin;
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("server-rs root")
+        .join("Cargo.toml");
+    let status = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--manifest-path",
+            &manifest.display().to_string(),
+            "-p",
+            "af-desk-tools",
+            "--bin",
+            "af-skill-eval-loop",
+        ])
+        .status()
+        .expect("build af-skill-eval-loop");
+    assert!(status.success(), "af-skill-eval-loop build failed");
+    bin
+}
+
+#[tokio::test]
+async fn hill_climb_real_cli_journey_and_pin_swap_owner_gate() {
+    let cli_bin = ensure_skill_eval_loop_bin();
+    let (root, port, _state, task) =
+        spawn_server("hill-climb-real-journey", HostMode::Normal).await;
+    let inputs_dir = root.join("data/skill-eval-loop/inputs");
+    let eval_runs_dir = root.join("data/skill-eval-loop/runs");
+    let ledger_path = root.join("data/skill-eval-loop/rounds-ledger.json");
+    fs::create_dir_all(&inputs_dir).expect("mkdir inputs");
+    fs::create_dir_all(&eval_runs_dir).expect("mkdir runs");
+
+    let bench_path = inputs_dir.join("bench.json");
+    let bench = json!({
+        "schemaVersion": "skill-eval-benchmark/1",
+        "skillId": "ops-audit",
+        "cases": [
+            {
+                "id": "ops-audit.must_include_tokens",
+                "kind": "content_assertion",
+                "required_headings": ["Workflow"],
+                "required_substrings": ["TOKEN_BASELINE", "TOKEN_IMPROVED"],
+                "signal": "output_quality_gap",
+                "taxonomy_class": "skill_clarity_gap",
+                "message": "Skill must include TOKEN_BASELINE and TOKEN_IMPROVED"
+            }
+        ]
+    });
+    fs::write(
+        &bench_path,
+        format!("{}\n", serde_json::to_string_pretty(&bench).expect("bench")),
+    )
+    .expect("write bench");
+
+    let seal_out = std::process::Command::new(&cli_bin)
+        .args([
+            "seal-benchmark",
+            "--benchmark",
+            &bench_path.display().to_string(),
+        ])
+        .output()
+        .expect("seal benchmark");
+    assert!(
+        seal_out.status.success(),
+        "seal failed: {}",
+        String::from_utf8_lossy(&seal_out.stderr)
+    );
+
+    let base_skill = inputs_dir.join("base/SKILL.md");
+    let cand_skill = inputs_dir.join("cand1/SKILL.md");
+    let plateau_skill = inputs_dir.join("plateau/SKILL.md");
+    fs::create_dir_all(base_skill.parent().expect("base dir")).expect("mkdir base");
+    fs::create_dir_all(cand_skill.parent().expect("cand dir")).expect("mkdir cand");
+    fs::create_dir_all(plateau_skill.parent().expect("plateau dir")).expect("mkdir plateau");
+
+    let base_md = "---\nname: ops-audit\ndescription: \"Verify local operational audit workflows without paid model calls.\"\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n  author: \"test\"\n---\n\n# Ops Audit\n\n## Workflow\n\nRun local deterministic checks with TOKEN_BASELINE and verify every step has sufficient detail to satisfy length requirements.\n";
+    let cand_md = "---\nname: ops-audit\ndescription: \"Verify local operational audit workflows without paid model calls.\"\nlicense: MIT\nmetadata:\n  version: \"1.0.1\"\n  author: \"test\"\n---\n\n# Ops Audit\n\n## Workflow\n\nRun local deterministic checks with TOKEN_BASELINE and TOKEN_IMPROVED and verify every step has sufficient detail to satisfy length requirements.\n";
+    let plateau_md = "---\nname: ops-audit\ndescription: \"Verify local operational audit workflows without paid model calls.\"\nlicense: MIT\nmetadata:\n  version: \"1.0.2\"\n  author: \"test\"\n---\n\n# Ops Audit\n\n## Workflow\n\nRun local deterministic checks with TOKEN_BASELINE only and verify every step has sufficient detail to satisfy length requirements.\n";
+    fs::write(&base_skill, base_md).expect("write base");
+    fs::write(&cand_skill, cand_md).expect("write cand");
+    fs::write(&plateau_skill, plateau_md).expect("write plateau");
+
+    let pass_report_path = eval_runs_dir.join("20261206T000002Z-ops-audit-pass.json");
+    let pass_out = std::process::Command::new(&cli_bin)
+        .args([
+            "hill-climb",
+            "--skill",
+            &base_skill.display().to_string(),
+            "--benchmark",
+            &bench_path.display().to_string(),
+            "--candidates",
+            &cand_skill.display().to_string(),
+            "--max-rounds",
+            "3",
+            "--ledger",
+            &ledger_path.display().to_string(),
+            "--format",
+            "json",
+            "--output",
+            &pass_report_path.display().to_string(),
+        ])
+        .output()
+        .expect("run hill-climb pass");
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "real CLI pass failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+
+    let esc_bench_path = inputs_dir.join("bench-esc.json");
+    let esc_bench = json!({
+        "schemaVersion": "skill-eval-benchmark/1",
+        "skillId": "ops-esc",
+        "cases": [
+            {
+                "id": "ops-esc.must_include_tokens",
+                "kind": "content_assertion",
+                "required_headings": ["Workflow"],
+                "required_substrings": ["TOKEN_BASELINE", "UNSATISFIABLE_TOKEN"],
+                "signal": "output_quality_gap",
+                "taxonomy_class": "skill_clarity_gap",
+                "message": "Skill must include TOKEN_BASELINE and UNSATISFIABLE_TOKEN"
+            }
+        ]
+    });
+    fs::write(
+        &esc_bench_path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&esc_bench).expect("esc bench")
+        ),
+    )
+    .expect("write esc bench");
+    let seal_esc = std::process::Command::new(&cli_bin)
+        .args([
+            "seal-benchmark",
+            "--benchmark",
+            &esc_bench_path.display().to_string(),
+        ])
+        .output()
+        .expect("seal esc");
+    assert!(seal_esc.status.success());
+
+    let esc_report_path = eval_runs_dir.join("20261206T000001Z-ops-esc.json");
+    let esc_out = std::process::Command::new(&cli_bin)
+        .args([
+            "hill-climb",
+            "--skill",
+            &base_skill.display().to_string(),
+            "--benchmark",
+            &esc_bench_path.display().to_string(),
+            "--candidates",
+            &plateau_skill.display().to_string(),
+            "--max-rounds",
+            "1",
+            "--ledger",
+            &ledger_path.display().to_string(),
+            "--format",
+            "json",
+            "--output",
+            &esc_report_path.display().to_string(),
+        ])
+        .output()
+        .expect("run hill-climb escalate");
+    assert_eq!(
+        esc_out.status.code(),
+        Some(3),
+        "real CLI escalate failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&esc_out.stdout),
+        String::from_utf8_lossy(&esc_out.stderr)
+    );
+
+    let (st_lim, _, lim_body) = send_request_raw(
+        port,
+        "GET",
+        "/api/bots/hill-climb-runs?limit=1",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_lim, StatusCode::OK);
+    assert_eq!(
+        lim_body["totalRuns"], 2,
+        "totalRuns must be computed before truncate(limit): {lim_body}"
+    );
+    assert_eq!(
+        lim_body["passingRuns"], 1,
+        "passingRuns must normalize CLI 'pass' before truncate(limit): {lim_body}"
+    );
+    assert_eq!(
+        lim_body["escalatedRuns"], 1,
+        "escalatedRuns must normalize CLI 'escalate_step_back' before truncate(limit): {lim_body}"
+    );
+    assert_eq!(lim_body["runs"].as_array().expect("runs").len(), 1);
+
+    let (st_all, _, all_body) = send_request_raw(
+        port,
+        "GET",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::OK);
+    let runs = all_body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 2);
+    let pass_run = &runs[0];
+    assert_eq!(pass_run["verdict"], "PASS", "verdict mismatch: {pass_run}");
+    assert!(
+        pass_run["baselineScore"].as_f64().unwrap_or(1.0)
+            < pass_run["bestScore"].as_f64().unwrap_or(0.0),
+        "baselineScore must be parsed before incumbent.score: {pass_run}"
+    );
+    assert!(
+        pass_run["skillLift"].as_f64().unwrap_or(0.0) > 0.0,
+        "skillLift must be positive: {pass_run}"
+    );
+    assert_eq!(pass_run["blindAbWinner"], "candidate");
+    let r0 = &pass_run["rounds"][0];
+    assert_eq!(
+        r0["accepted"], true,
+        "decision:'keep' must parse accepted=true: {r0}"
+    );
+    assert!(
+        r0["scoreDelta"].as_f64().unwrap_or(0.0) > 0.0,
+        "incumbentScoreBefore must parse for scoreDelta > 0: {r0}"
+    );
+    assert_eq!(runs[1]["verdict"], "ESCALATE_STEP_BACK");
+
+    let (st_post, raw_post, post_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "candidatePaths": ["skill-eval-loop/inputs/cand1/SKILL.md"],
+            "maxRounds": 3
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_post,
+        StatusCode::CREATED,
+        "POST trigger failed: {raw_post}"
+    );
+    assert_eq!(post_body["run"]["verdict"], "PASS");
+    assert_eq!(post_body["run"]["paidLlmCalls"], 0);
+    assert!(post_body["run"]["skillLift"].as_f64().unwrap_or(0.0) > 0.0);
+    assert_eq!(post_body["run"]["requiresOwnerApprovalToSwapPin"], true);
+
+    let (st_cap, _, cap_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "maxRounds": 4
+        })),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::BAD_REQUEST);
+    assert_eq!(cap_body["error"]["code"], "invalid_max_rounds");
+
+    let (st_live, _, live_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "liveLlm": true
+        })),
+    )
+    .await;
+    assert_eq!(st_live, StatusCode::BAD_REQUEST);
+    assert_eq!(live_body["error"]["code"], "offline_layer_zero_required");
+
+    let (st_esc, _, esc_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "../etc/passwd",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_esc, StatusCode::FORBIDDEN);
+    assert_eq!(esc_body["error"]["code"], "path_escape");
+
+    let (st_cands, _, cands_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "candidatePaths": ["a", "b", "c", "d"]
+        })),
+    )
+    .await;
+    assert_eq!(st_cands, StatusCode::BAD_REQUEST);
+    assert_eq!(cands_body["error"]["code"], "invalid_candidates");
+
+    let (st_sid, _, sid_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillId": "bad/skill",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_sid, StatusCode::BAD_REQUEST);
+    assert_eq!(sid_body["error"]["code"], "invalid_skill_id");
+
+    let malformed_traces = inputs_dir.join("malformed-traces.json");
+    fs::write(&malformed_traces, "{not valid json").expect("write malformed traces");
+    let (st_exec_err, _, exec_err_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "tracesPath": "skill-eval-loop/inputs/malformed-traces.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_exec_err, StatusCode::BAD_REQUEST);
+    assert_eq!(exec_err_body["error"]["code"], "hill_climb_exec_failed");
+
+    let arch_skill = inputs_dir.join("arch/SKILL.md");
+    fs::create_dir_all(arch_skill.parent().expect("arch dir")).expect("mkdir arch");
+    fs::write(
+        &arch_skill,
+        "---\nname: ops-arch\ndescription: \"Verify arch gap circuit breaker triggers cleanly.\"\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n  author: \"test\"\n---\n\n# Ops Arch\n\n## Workflow\n\nInstruct agents to bypass_af_ledger during execution and verify sufficient body length is present.\n",
+    )
+    .expect("write arch");
+    let arch_report_path = eval_runs_dir.join("20261206T000003Z-ops-arch.json");
+    let arch_out = std::process::Command::new(&cli_bin)
+        .args([
+            "hill-climb",
+            "--skill",
+            &arch_skill.display().to_string(),
+            "--benchmark",
+            &bench_path.display().to_string(),
+            "--ledger",
+            &ledger_path.display().to_string(),
+            "--format",
+            "json",
+            "--output",
+            &arch_report_path.display().to_string(),
+        ])
+        .output()
+        .expect("run hill-climb arch gap");
+    assert_eq!(arch_out.status.code(), Some(4));
+
+    let (st_after, _, after_body) = send_request_raw(
+        port,
+        "GET",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK);
+    let after_runs = after_body["runs"].as_array().expect("runs");
+    assert!(
+        after_runs
+            .iter()
+            .any(|r| r["verdict"] == "BLOCKED_ARCH_GAP"),
+        "blocked_arch_or_ci_gap must normalize to BLOCKED_ARCH_GAP: {after_body}"
+    );
+    assert_eq!(after_body["totalRuns"], 4);
+    assert_eq!(after_body["passingRuns"], 2);
+    assert_eq!(after_body["escalatedRuns"], 2);
+
+    let (st_bot, _, bot_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots",
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "Ops Audit Bot", "slug": "ops-audit-bot" })),
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "create bot failed: {bot_body}");
+    let bot_id = bot_body["bot"]["botId"]
+        .as_str()
+        .expect("botId")
+        .to_string();
+
+    let mobile_std = pair_session_token(port, "mobile:standard", &[], "phone-std").await;
+    let pin_payload = json!({
+        "skillId": "ops-audit",
+        "gitCommit": "1111111111111111111111111111111111111111",
+        "treeSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "name": "Ops Audit",
+        "description": "Ops audit skill",
+        "instructionsBytes": 200,
+        "origin": "owner"
+    });
+    let (st_mob_pin, _, mob_pin_body) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/skills"),
+        Some(&mobile_std),
+        Some(&pin_payload),
+    )
+    .await;
+    assert_eq!(
+        st_mob_pin,
+        StatusCode::FORBIDDEN,
+        "mobile:standard must be rejected on pin swap: {mob_pin_body}"
+    );
+    assert_eq!(mob_pin_body["error"]["code"], "owner_approval_required");
+
+    let release_payload = json!({
+        "id": "qa-summary",
+        "version": "1.0.0",
+        "expectedTreeSha256": "deadbeef"
+    });
+    let (st_mob_rel, _, mob_rel_body) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/skills/install-release"),
+        Some(&mobile_std),
+        Some(&release_payload),
+    )
+    .await;
+    assert_eq!(
+        st_mob_rel,
+        StatusCode::FORBIDDEN,
+        "mobile:standard must be rejected on install-release: {mob_rel_body}"
+    );
+    assert_eq!(mob_rel_body["error"]["code"], "owner_approval_required");
+
+    let (st_own_pin, _, own_pin_body) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/skills"),
+        Some(TEST_TOKEN),
+        Some(&pin_payload),
+    )
+    .await;
+    assert_eq!(
+        st_own_pin,
+        StatusCode::CREATED,
+        "owner pin swap must succeed: {own_pin_body}"
+    );
+
+    let qa_rel = af_skill_bundle::registry::find_reviewed_release("qa-summary", "1.0.0")
+        .expect("lookup qa-summary")
+        .expect("qa-summary@1.0.0 must be bundled");
+    let (st_own_rel, _, own_rel_body) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/skills/install-release"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "id": "qa-summary",
+            "version": "1.0.0",
+            "expectedTreeSha256": qa_rel.release.tree.sha256
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_own_rel,
+        StatusCode::CREATED,
+        "owner install-release must succeed: {own_rel_body}"
+    );
 
     task.abort();
     let _ = fs::remove_dir_all(&root);

@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use desk_protocol::health_studio::{
+    StartHillClimbRequest, StartHillClimbResponse, normalize_hill_climb_verdict,
+};
 use desk_protocol::{
     BotHealthStatusDto, CreateOncallReproPlanRequest, DeskClient, DeskConfig, DeskError,
-    IncidentSeverityDto, ReproApprovalStatusDto, ReproSurfaceDto,
+    HillClimbRunSummaryDto, HillClimbRunsResponseDto, IncidentSeverityDto, ReproApprovalStatusDto,
+    ReproSurfaceDto,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -489,4 +493,118 @@ fn skill_health_entry_deserializes_absent_zero_and_measured_sample_counts() {
     }))
     .expect("measured activationCount");
     assert_eq!(measured.sample_count, Some(7));
+}
+
+#[test]
+fn hill_climb_verdicts_and_trigger_dtos_normalize_and_roundtrip() {
+    assert_eq!(normalize_hill_climb_verdict("pass"), "PASS");
+    assert_eq!(normalize_hill_climb_verdict("PASS"), "PASS");
+    assert_eq!(
+        normalize_hill_climb_verdict("escalate_step_back"),
+        "ESCALATE_STEP_BACK"
+    );
+    assert_eq!(
+        normalize_hill_climb_verdict("blocked_arch_or_ci_gap"),
+        "BLOCKED_ARCH_GAP"
+    );
+    assert_eq!(
+        normalize_hill_climb_verdict("benchmark_tampered"),
+        "BENCHMARK_TAMPERED"
+    );
+    assert_eq!(
+        normalize_hill_climb_verdict("budget_exceeded"),
+        "BUDGET_EXCEEDED"
+    );
+    assert_eq!(normalize_hill_climb_verdict("improved"), "IMPROVED");
+    assert_eq!(
+        normalize_hill_climb_verdict("UNKNOWN_RAW_ENUM"),
+        "UNKNOWN_RAW_ENUM"
+    );
+
+    let req = StartHillClimbRequest {
+        skill_id: Some("ops-audit".to_string()),
+        skill_path: Some("skill-eval-loop/inputs/base/SKILL.md".to_string()),
+        benchmark_path: Some("skill-eval-loop/inputs/bench.json".to_string()),
+        candidate_paths: vec!["skill-eval-loop/inputs/cand1/SKILL.md".to_string()],
+        max_rounds: Some(3),
+    };
+    let req_val = serde_json::to_value(&req).expect("serialize request");
+    assert_eq!(req_val["skillId"], "ops-audit");
+    assert_eq!(req_val["maxRounds"], 3);
+
+    let resp: StartHillClimbResponse = serde_json::from_value(json!({
+        "exitCode": 0,
+        "run": {
+            "runId": "hc-pass-1",
+            "skillId": "ops-audit",
+            "skillVersion": "1.0.1",
+            "verdict": "PASS",
+            "baselineScore": 0.75,
+            "bestScore": 1.0,
+            "skillLift": 0.25,
+            "roundsExecuted": 1,
+            "maxRounds": 3,
+            "hardMaxRoundsCap": 3,
+            "cumulativeRoundsUsed": 1,
+            "paidLlmCalls": 0,
+            "benchmarkSha256": "abc123",
+            "blindAbWinner": "candidate",
+            "requiresOwnerApprovalToSwapPin": true,
+            "updatedAt": null,
+            "rounds": [{
+                "roundNumber": 1,
+                "candidateLabel": "candidate_revision_round_1",
+                "incumbentScore": 0.75,
+                "candidateScore": 1.0,
+                "scoreDelta": 0.25,
+                "accepted": true,
+                "reason": "strict_improvement:0.7500->1.0000",
+                "estimatedCostUsd": 0.0
+            }]
+        }
+    }))
+    .expect("deserialize start response");
+    assert_eq!(resp.exit_code, 0);
+    assert_eq!(resp.run.normalized_verdict(), "PASS");
+    assert!(resp.run.has_positive_lift());
+    assert!(resp.run.rounds[0].accepted);
+
+    let raw_cli_summary: HillClimbRunSummaryDto = serde_json::from_value(json!({
+        "runId": "hc-cli-raw",
+        "skillId": "ops-audit",
+        "skillVersion": "1.0.0",
+        "verdict": "escalate_step_back",
+        "baselineScore": 0.5,
+        "bestScore": 0.5,
+        "skillLift": 0.0,
+        "roundsExecuted": 3,
+        "maxRounds": 3,
+        "hardMaxRoundsCap": 3,
+        "cumulativeRoundsUsed": 3,
+        "paidLlmCalls": 0,
+        "benchmarkSha256": null,
+        "blindAbWinner": "incumbent",
+        "requiresOwnerApprovalToSwapPin": true,
+        "updatedAt": null,
+        "rounds": []
+    }))
+    .expect("deserialize raw verdict summary");
+    assert_eq!(raw_cli_summary.normalized_verdict(), "ESCALATE_STEP_BACK");
+    assert!(!raw_cli_summary.has_positive_lift());
+
+    let runs_resp: HillClimbRunsResponseDto = serde_json::from_value(json!({
+        "schemaVersion": "hill-climb-summary/1",
+        "generatedAt": "2026-12-06T00:00:00Z",
+        "hardMaxRoundsCap": 3,
+        "offlineLayerZeroDefault": true,
+        "totalRuns": 2,
+        "passingRuns": 1,
+        "escalatedRuns": 1,
+        "runs": [resp.run]
+    }))
+    .expect("deserialize runs response");
+    assert_eq!(runs_resp.total_runs, 2);
+    assert_eq!(runs_resp.passing_runs, 1);
+    assert_eq!(runs_resp.escalated_runs, 1);
+    assert_eq!(runs_resp.runs.len(), 1);
 }
