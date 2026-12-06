@@ -3,7 +3,6 @@ packages:
   - packages/*
 onlyBuiltDependencies:
   - esbuild
-  - node-pty
 # When node_modules has to be rebuilt (after a rebase, a lockfile change or an interrupted
 # install), reinstall it without asking "Proceed? (Y/n)": nothing answers that in an agent's
 # shell, so the install would wait forever. pnpm 10 reads this here, not from .npmrc.

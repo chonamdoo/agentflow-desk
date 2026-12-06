@@ -21,7 +21,6 @@
     "format": "biome check --write .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:slow": "vitest run --mode slow",
     "e2e": "pnpm build && pnpm --filter @codeden/web e2e",
     "desktop:dev": "sh ../experiments/desk-gpui/scripts/launch-real-desk.sh",
     "desktop:build": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
