@@ -101,6 +101,7 @@ enum Expr {
 const MAX_REGEX_DEPTH: usize = 64;
 const MAX_QUANTIFIER_BOUND: usize = 256;
 const MAX_PROGRAM_INSTS: usize = 8_192;
+const MAX_COMPILE_STEPS: usize = 16_384;
 
 struct Parser<'a> {
     chars: Vec<char>,
@@ -187,8 +188,19 @@ impl<'a> Parser<'a> {
             if self.peek() == Some('?') {
                 self.next();
             }
-            if self.strict && quantified {
-                return Err("Duplicate quantifier in regex".to_string());
+            if self.strict
+                && (quantified
+                    || matches!(
+                        expr,
+                        Expr::Atom(Atom::AnchorStart | Atom::AnchorEnd | Atom::WordBoundary)
+                    ))
+            {
+                return Err(if quantified {
+                    "Duplicate quantifier in regex"
+                } else {
+                    "Nothing to repeat in regex"
+                }
+                .to_string());
             }
             quantified = true;
             expr = Expr::Repeat {
@@ -302,6 +314,14 @@ impl<'a> Parser<'a> {
             }
             '[' => self.parse_char_class(),
             '\\' => self.parse_escape(),
+            '{' if self.strict => {
+                self.pos -= 1;
+                if self.try_parse_brace_quantifier()?.is_some() {
+                    return Err("Nothing to repeat in regex".to_string());
+                }
+                self.next();
+                Ok(Expr::Atom(Atom::Literal('{')))
+            }
             '*' | '+' | '?' if self.strict => Err("Nothing to repeat in regex".to_string()),
             other => Ok(Expr::Atom(Atom::Literal(other))),
         }
@@ -340,6 +360,9 @@ impl<'a> Parser<'a> {
             'n' => Atom::Literal('\n'),
             'r' => Atom::Literal('\r'),
             't' => Atom::Literal('\t'),
+            other if self.strict && other.is_ascii_alphanumeric() => {
+                return Err(format!("Unsupported regex escape '\\{other}'"));
+            }
             other => Atom::Literal(other),
         };
         Ok(Expr::Atom(atom))
@@ -363,6 +386,9 @@ impl<'a> Parser<'a> {
                 'n' => ClassItem::Single('\n'),
                 'r' => ClassItem::Single('\r'),
                 't' => ClassItem::Single('\t'),
+                other if self.strict && other.is_ascii_alphanumeric() => {
+                    return Err(format!("Unsupported regex escape '\\{other}'"));
+                }
                 other => ClassItem::Single(other),
             });
         }
@@ -378,7 +404,7 @@ impl<'a> Parser<'a> {
         };
         let mut ranges = Vec::new();
         while let Some(ch) = self.peek() {
-            if ch == ']' && !ranges.is_empty() {
+            if ch == ']' && (self.strict || !ranges.is_empty()) {
                 self.next();
                 return Ok(Expr::Atom(Atom::Class { negated, ranges }));
             }
@@ -417,13 +443,19 @@ fn push_inst(prog: &mut Vec<Inst>, inst: Inst) -> Result<(), String> {
     Ok(())
 }
 
-fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) -> Result<(), String> {
+fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(), String> {
+    *steps += 1;
+    if *steps > MAX_COMPILE_STEPS {
+        return Err(format!(
+            "Regex compile exceeds maximum {MAX_COMPILE_STEPS} steps"
+        ));
+    }
     match expr {
         Expr::Empty => {}
         Expr::Atom(atom) => push_inst(prog, Inst::Atom(atom.clone()))?,
         Expr::Concat(items) => {
             for item in items {
-                compile_expr(item, prog)?;
+                compile_expr(item, prog, steps)?;
             }
         }
         Expr::Alt(branches) => {
@@ -432,14 +464,13 @@ fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) -> Result<(), String> {
             }
             let mut jump_patches = Vec::new();
             for (idx, branch) in branches.iter().enumerate() {
-                let is_last = idx + 1 == branches.len();
-                if is_last {
-                    compile_expr(branch, prog)?;
+                if idx + 1 == branches.len() {
+                    compile_expr(branch, prog, steps)?;
                 } else {
                     let split_pos = prog.len();
                     push_inst(prog, Inst::Split(0, 0))?;
                     let left_start = prog.len();
-                    compile_expr(branch, prog)?;
+                    compile_expr(branch, prog, steps)?;
                     let jump_pos = prog.len();
                     push_inst(prog, Inst::Jump(0))?;
                     jump_patches.push(jump_pos);
@@ -458,18 +489,29 @@ fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) -> Result<(), String> {
         }
         Expr::Repeat { inner, min, max } => {
             let capped_min = (*min).min(256);
-            for _ in 0..capped_min {
-                compile_expr(inner, prog)?;
+            if capped_min > 0 {
+                let before = prog.len();
+                compile_expr(inner, prog, steps)?;
+                if prog.len() == before {
+                    return Ok(());
+                }
+                for _ in 1..capped_min {
+                    compile_expr(inner, prog, steps)?;
+                }
             }
             match max {
                 Some(hi) => {
                     let extra = hi.saturating_sub(capped_min).min(256);
-                    for _ in 0..extra {
+                    for i in 0..extra {
                         let split_pos = prog.len();
                         push_inst(prog, Inst::Split(0, 0))?;
                         let body_start = prog.len();
-                        compile_expr(inner, prog)?;
+                        compile_expr(inner, prog, steps)?;
                         let after = prog.len();
+                        if i == 0 && after == body_start {
+                            prog.truncate(split_pos);
+                            return Ok(());
+                        }
                         if let Some(slot) = prog.get_mut(split_pos) {
                             *slot = Inst::Split(body_start, after);
                         }
@@ -479,7 +521,11 @@ fn compile_expr(expr: &Expr, prog: &mut Vec<Inst>) -> Result<(), String> {
                     let split_pos = prog.len();
                     push_inst(prog, Inst::Split(0, 0))?;
                     let body_start = prog.len();
-                    compile_expr(inner, prog)?;
+                    compile_expr(inner, prog, steps)?;
+                    if prog.len() == body_start {
+                        prog.truncate(split_pos);
+                        return Ok(());
+                    }
                     push_inst(prog, Inst::Jump(split_pos))?;
                     let after = prog.len();
                     if let Some(slot) = prog.get_mut(split_pos) {
@@ -511,7 +557,8 @@ impl MiniRegex {
             ));
         }
         let mut program = Vec::new();
-        compile_expr(&expr, &mut program)?;
+        let mut steps = 0usize;
+        compile_expr(&expr, &mut program, &mut steps)?;
         push_inst(&mut program, Inst::Match)?;
         Ok(Self {
             program,
@@ -522,44 +569,35 @@ impl MiniRegex {
 
     pub fn is_match(&self, haystack: &str) -> bool {
         let chars: Vec<char> = haystack.chars().collect();
-        for start in 0..=chars.len() {
-            if self.matches_from(&chars, start) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn matches_from(&self, chars: &[char], start: usize) -> bool {
-        let n_inst = self.program.len();
         let mut current = Vec::new();
-        let mut visited = vec![false; n_inst];
-        self.add_state(&mut current, &mut visited, 0, chars, start);
-
-        let mut pos = start;
-        loop {
+        let mut next = Vec::new();
+        let mut visited = vec![0usize; self.program.len()];
+        let mut epoch = 0usize;
+        for pos in 0..=chars.len() {
+            epoch += 1;
             for &pc in &current {
-                if matches!(self.program.get(pc), Some(Inst::Match)) {
-                    return true;
-                }
+                visited[pc] = epoch;
+            }
+            self.add_state(&mut current, &mut visited, epoch, 0, &chars, pos);
+            if current
+                .iter()
+                .any(|&pc| matches!(self.program.get(pc), Some(Inst::Match)))
+            {
+                return true;
             }
             let Some(&ch) = chars.get(pos) else {
                 break;
             };
-            let mut next = Vec::new();
-            visited.fill(false);
+            next.clear();
+            epoch += 1;
             for &pc in &current {
                 if let Some(Inst::Atom(atom)) = self.program.get(pc)
                     && self.atom_consumes(atom, ch)
                 {
-                    self.add_state(&mut next, &mut visited, pc + 1, chars, pos + 1);
+                    self.add_state(&mut next, &mut visited, epoch, pc + 1, &chars, pos + 1);
                 }
             }
-            if next.is_empty() {
-                break;
-            }
-            current = next;
-            pos += 1;
+            std::mem::swap(&mut current, &mut next);
         }
         false
     }
@@ -583,18 +621,19 @@ impl MiniRegex {
     fn add_state(
         &self,
         list: &mut Vec<usize>,
-        visited: &mut [bool],
+        visited: &mut [usize],
+        epoch: usize,
         pc: usize,
         chars: &[char],
         pos: usize,
     ) {
         let mut stack = vec![pc];
         while let Some(cur) = stack.pop() {
-            if cur >= self.program.len() || visited.get(cur).copied().unwrap_or(true) {
+            if cur >= self.program.len() || visited.get(cur).copied().unwrap_or(epoch) == epoch {
                 continue;
             }
             if let Some(slot) = visited.get_mut(cur) {
-                *slot = true;
+                *slot = epoch;
             }
             match self.program.get(cur) {
                 Some(Inst::Jump(target)) => stack.push(*target),
@@ -651,13 +690,23 @@ mod tests {
         assert!(!anchored.is_match("## Workflow extra"));
 
         let strict = MiniRegex::new_strict(r"^a.b$").expect("strict");
-        assert!(strict.is_match("axb"));
-        assert!(!strict.is_match("axb\n"));
-        assert!(!strict.is_match("a\rb"));
-        assert!(!strict.is_match("a\u{2028}b"));
-        assert!(MiniRegex::new_strict("*bad").is_err());
-        assert!(MiniRegex::new_strict("a**").is_err());
-        assert!(MiniRegex::new_strict("[z-a]").is_err());
-        assert!(MiniRegex::new_strict("((a{100}){100})").is_err());
+        assert!(strict.is_match("axb") && !strict.is_match("axb\n"));
+        assert!(!strict.is_match("a\rb") && !strict.is_match("a\u{2028}b"));
+        let bads = "*bad a** [z-a] ((a{100}){100}) {2} ({2}) a|{2} ^* $+ \\b* \\b? ^[^\\u0000-\\u001f]+$ [\\b] \\x41 \\p{L} \\1 \\B";
+        for bad in bads.split(' ') {
+            assert!(MiniRegex::new_strict(bad).is_err(), "reject {bad}");
+        }
+        assert!(MiniRegex::new("((a{100}){100})", false).is_err());
+        let empty_rep = MiniRegex::new_strict("((((((){256}){256}){256}){256}){256})").unwrap();
+        assert!(empty_rep.is_match(""));
+        let zero_rep = MiniRegex::new_strict("(((((a{0}){256}){256}){256}){256}){256}").unwrap();
+        assert!(zero_rep.is_match("x"));
+        assert!(!MiniRegex::new_strict("[]").unwrap().is_match("a"));
+        assert!(MiniRegex::new_strict("[^]").unwrap().is_match("\n"));
+        let empty_tail = MiniRegex::new_strict("[]a]").unwrap();
+        assert!(!empty_tail.is_match("]") && !empty_tail.is_match("a]"));
+        let linear = MiniRegex::new_strict("a+b").unwrap();
+        assert!(!linear.is_match(&"a".repeat(120_000)));
+        assert!(linear.is_match(&format!("{}b", "a".repeat(120_000))));
     }
 }
