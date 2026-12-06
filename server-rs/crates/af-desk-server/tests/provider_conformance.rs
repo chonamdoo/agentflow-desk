@@ -2,7 +2,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +31,11 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "common/fake_provider.rs"]
+mod fake_provider;
+
+use fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli};
+
 const TEST_TOKEN: &str = "provider-conformance-token-0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -50,14 +55,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
-}
-
-fn write_executable(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, body).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
 }
 
 fn disable_non_test_providers(data_dir: &Path) {
@@ -231,67 +228,6 @@ fn all_policies() -> [TurnPermissionPolicy; 5] {
     ]
 }
 
-fn build_universal_fake_cli(
-    script_path: &Path,
-    pid_file: Option<&Path>,
-    grandchild_pid_file: Option<&Path>,
-    mode: &str,
-) {
-    let pid_line = match pid_file {
-        Some(p) => format!("printf '%s\\n' \"$$\" > \"{}\"", p.display()),
-        None => String::new(),
-    };
-    let slow_body = match grandchild_pid_file {
-        Some(gc_path) => format!(
-            "/bin/sleep 30 &\ngc_pid=$!\nprintf '%s\\n' \"$gc_pid\" > \"{}\"\nwait \"$gc_pid\"",
-            gc_path.display()
-        ),
-        None => "/bin/sleep 30".to_string(),
-    };
-    let (codex_body, claude_body, agy_prompt_body) = match mode {
-        "slow" => (slow_body.as_str(), slow_body.as_str(), slow_body.as_str()),
-        "fail" => (
-            "printf '%s\\n' '{\"type\":\"error\",\"message\":\"simulated failure\"}' >&2\nexit 17",
-            "printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"simulated failure\"}'\nexit 17",
-            "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"simulated failure\"}}\\n' \"$id\"\nexit 17",
-        ),
-        _ => (
-            "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-th-1\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"conformance ok\"}}'",
-            "printf '%s\\n' '{\"type\":\"result\",\"result\":\"conformance ok\",\"session_id\":\"claude-s-1\"}'",
-            "printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-s-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"conformance ok\"}}}}\\n'\nprintf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\"",
-        ),
-    };
-    let script = format!(
-        r#"#!/bin/sh
-set -eu
-{pid_line}
-if [ "${{1:-}}" = "acp" ]; then
-  while IFS= read -r line; do
-    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
-    case "$line" in
-      *'"method":"initialize"'*)
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
-      *'"method":"session/new"'*)
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-s-1"}}}}\n' "$id" ;;
-      *'"method":"session/prompt"'*)
-        {agy_prompt_body} ;;
-      *'"method":"session/close"'*)
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
-        exit 0 ;;
-    esac
-  done
-  exit 0
-fi
-if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
-  {codex_body}
-  exit 0
-fi
-{claude_body}
-"#
-    );
-    write_executable(script_path, &script);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedInstructionDelivery {
     FlagAppendSystemPromptEveryTurn,
@@ -456,7 +392,7 @@ async fn every_provider_injects_default_and_project_instructions() {
 
     let srv = spawn_test_server(&root, None).await;
     let fake_cli = root.join("ok-cli");
-    build_universal_fake_cli(&fake_cli, None, None, "ok");
+    build_universal_fake_cli(&fake_cli, &FakeCliSpec::default());
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
@@ -1059,7 +995,15 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
         let slow_pid = root.join(format!("slow-{}.pid", provider.id()));
         let slow_gc_pid = root.join(format!("slow-{}-gc.pid", provider.id()));
         let slow_bin = root.join(format!("slow-{}", provider.id()));
-        build_universal_fake_cli(&slow_bin, Some(&slow_pid), Some(&slow_gc_pid), "slow");
+        build_universal_fake_cli(
+            &slow_bin,
+            &FakeCliSpec {
+                mode: FakeCliMode::Slow,
+                pid_file: Some(&slow_pid),
+                grandchild_pid_file: Some(&slow_gc_pid),
+                ..FakeCliSpec::default()
+            },
+        );
         srv.set_test_provider_bin(Some(slow_bin));
 
         let (st, created) = http_req(
@@ -1162,7 +1106,7 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
         assert_eq!(srv.active_turn_count(), 0);
 
         let ok_bin = root.join(format!("ok-{}", provider.id()));
-        build_universal_fake_cli(&ok_bin, None, None, "ok");
+        build_universal_fake_cli(&ok_bin, &FakeCliSpec::default());
         srv.set_test_provider_bin(Some(ok_bin));
         let (st, ok_created) = http_req(
             port,
@@ -1185,7 +1129,13 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
         assert_eq!(srv.active_turn_count(), 0);
 
         let fail_bin = root.join(format!("fail-{}", provider.id()));
-        build_universal_fake_cli(&fail_bin, None, None, "fail");
+        build_universal_fake_cli(
+            &fail_bin,
+            &FakeCliSpec {
+                mode: FakeCliMode::Fail,
+                ..FakeCliSpec::default()
+            },
+        );
         srv.set_test_provider_bin(Some(fail_bin));
         let (st, fail_created) = http_req(
             port,

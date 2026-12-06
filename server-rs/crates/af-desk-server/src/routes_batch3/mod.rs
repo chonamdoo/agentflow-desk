@@ -54,6 +54,8 @@ pub struct Batch3State {
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,

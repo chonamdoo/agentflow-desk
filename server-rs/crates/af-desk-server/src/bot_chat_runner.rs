@@ -8397,6 +8397,7 @@ done
             binary: bin,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let spawn = ProcessSpec {
             args: Vec::new(),

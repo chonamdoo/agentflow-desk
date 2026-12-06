@@ -4347,6 +4347,7 @@ mod file_stream_tests {
             binary: "/bin/sh".into(),
             path: "/bin".into(),
             cwd: std::env::temp_dir(),
+            test_exec_env: None,
         };
         for (record, exit, expected) in [
             (
@@ -7069,6 +7070,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
@@ -7155,6 +7157,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
@@ -7288,6 +7291,7 @@ done
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let mut account_env = crate::providers::AccountRuntimeEnv::default();
         account_env
@@ -7411,6 +7415,7 @@ done
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();
@@ -8322,6 +8327,7 @@ exit 0\n",
             binary: leader_exit_script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
         let empty_env = crate::providers::AccountRuntimeEnv::default();

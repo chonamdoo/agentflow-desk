@@ -3994,6 +3994,7 @@ mod tests {
             binary: mock_cli,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
         let account_env = AccountRuntimeEnv::default();

@@ -892,6 +892,16 @@ impl RunningServer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_provider_exec_env(
+        &self,
+        env: Option<crate::providers::drivers::TestProviderExecEnv>,
+    ) {
+        if let Ok(mut guard) = self.state.batch3_state.test_provider_exec_env.lock() {
+            *guard = env;
+        }
+    }
+
     /// Configures the periodic progress heartbeat interval for isolated test runs.
     pub fn set_progress_heartbeat_interval(&self, interval: Option<Duration>) {
         if let Ok(mut guard) = self.state.batch3_state.progress_heartbeat_interval.lock() {
