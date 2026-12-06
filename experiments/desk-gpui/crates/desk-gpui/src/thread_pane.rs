@@ -80,7 +80,7 @@ use crate::working_card::{
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
 const THREAD_COMPOSER_FONT_SIZE_PX: f32 = 14.0;
 const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = 22.0;
-const THREAD_COMPOSER_PAD_X_PX: f32 = 2.0;
+const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
 const THREAD_COMPOSER_PAD_Y_PX: f32 = 6.0;
 const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = 40.0;
 
@@ -4581,10 +4581,15 @@ impl gpui::Element for ComposerInputHook {
                     y += line.size(line_height).height;
                 }
                 if self.caret_visible && self.selected.is_empty() {
+                    let caret_width = px(space::S0_5U);
+                    let caret_x = prepaint
+                        .caret_pos
+                        .x
+                        .min((bounds.right() - caret_width).max(bounds.left()));
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            gpui::point(prepaint.caret_pos.x, prepaint.caret_pos.y + px(2.0)),
-                            size(px(2.0), px(THREAD_COMPOSER_LINE_HEIGHT_PX - 4.0)),
+                            gpui::point(caret_x, prepaint.caret_pos.y + caret_width),
+                            size(caret_width, line_height - px(space::S1U)),
                         ),
                         rgb(self.palette.term_cursor),
                     ));
@@ -5914,9 +5919,9 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px_4()
-                    .pt_3()
-                    .pb_1()
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S3U))
+                    .pb(px(space::S1U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock()

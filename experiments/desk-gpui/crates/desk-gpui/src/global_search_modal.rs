@@ -19,7 +19,7 @@ use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
-    kbd_chip, neutral_chip, primary_action_style, radius, status_pill, type_scale,
+    kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
@@ -1214,7 +1214,8 @@ pub fn render_global_search_surface(
     let mut results_col = div()
         .w_full()
         .min_w_0()
-        .p(px(12.0))
+        .px(px(space::S3_5U))
+        .py(px(space::S3U))
         .flex()
         .flex_col()
         .gap(px(8.0));

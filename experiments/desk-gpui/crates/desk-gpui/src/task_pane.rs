@@ -1453,7 +1453,7 @@ impl Render for TaskListPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(space::S2_5U))
+                .px(px(space::S2U))
                 .pt(px(space::S2_5U))
                 .pb(px(space::S1_5U))
                 .child(
@@ -1558,7 +1558,7 @@ impl Render for TaskListPane {
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgba(palette.line))
-            .px(px(space::S3_5U))
+            .px(px(space::S2U))
             .py(px(space::S2_5U))
             .flex()
             .items_center()
@@ -1654,7 +1654,7 @@ impl Render for TaskListPane {
             root = root.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
+                    .px(px(space::S2U))
                     .py_1p5()
                     .bg(danger_bg)
                     .border_b_1()
@@ -1867,7 +1867,6 @@ impl Render for TaskListPane {
                     .flex_shrink_0()
                     .mt(px(density.section_top_margin_px))
                     .mb(px(space::S1U))
-                    .px(px(space::S2_5U))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1900,7 +1899,6 @@ impl Render for TaskListPane {
             flat_nav = flat_nav.child(
                 div()
                     .flex_shrink_0()
-                    .px(px(space::S2_5U))
                     .py(px(space::S1_5U))
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg4))
@@ -2080,7 +2078,6 @@ impl Render for TaskListPane {
                 flat_nav = flat_nav.child(
                     div()
                         .flex_shrink_0()
-                        .px(px(space::S2_5U))
                         .py(px(space::S1_5U))
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg4))
@@ -2201,7 +2198,6 @@ impl Render for TaskListPane {
                     flat_nav = flat_nav.child(
                         div()
                             .flex_shrink_0()
-                            .px(px(space::S2_5U))
                             .py(px(space::S1_5U))
                             .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg4))
@@ -2708,7 +2704,6 @@ fn render_collapsible_section_header(
         .flex_shrink_0()
         .mt(px(spec.top_margin_px))
         .mb(px(space::S1U))
-        .px(px(space::S2_5U))
         .flex()
         .items_center()
         .justify_between()
