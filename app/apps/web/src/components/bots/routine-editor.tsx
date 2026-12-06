@@ -114,6 +114,21 @@ function computePreviewCron(opts: {
   return `${minute} ${hour} * * ${dows.length > 0 ? dows.join(",") : "1-5"}`;
 }
 
+function dryRunTone(
+  state: RoutineSafeDryRunResult["state"],
+): "done" | "needs" | "failed" | "refusal" {
+  switch (state) {
+    case "DONE":
+      return "done";
+    case "FAILED":
+      return "failed";
+    case "ESTOPPED":
+      return "refusal";
+    case "NEEDS_YOU":
+      return "needs";
+  }
+}
+
 export function RoutineEditor({
   botId,
   routines,
@@ -311,6 +326,12 @@ export function RoutineEditor({
       setDryRunResultById((prev) => ({ ...prev, [routineId]: result }));
       onDryRunComplete?.(result);
     } catch (err) {
+      setDryRunResultById((prev) => {
+        if (!(routineId in prev)) return prev;
+        const next = { ...prev };
+        delete next[routineId];
+        return next;
+      });
       setErrorMsg(err instanceof Error ? err.message : "안전 테스트 실행에 실패했습니다.");
     } finally {
       setBusyId(null);
@@ -763,7 +784,7 @@ export function RoutineEditor({
             {dryRun ? (
               <div
                 data-testid={`routine-dry-run-result-${routine.routineId}`}
-                style={toneSurfaceStyle("needs")}
+                style={toneSurfaceStyle(dryRunTone(dryRun.state))}
                 className="rounded-[9px] px-2.5 py-2 text-[11px]"
               >
                 <div className="font-semibold text-foreground">
@@ -771,6 +792,21 @@ export function RoutineEditor({
                   {dryRun.routineRemainedPaused ? "멈춤 유지" : "활성 유지"})
                 </div>
                 <p className="mt-0.5 text-muted-foreground">{dryRun.summary}</p>
+                {dryRun.dryRun.nextRunLabel ? (
+                  <div className="mt-1 text-[10.5px] text-muted-foreground">
+                    다음 예정: {dryRun.dryRun.nextRunLabel}
+                  </div>
+                ) : null}
+                {dryRun.dryRun.warnings.length > 0 ? (
+                  <div className="mt-1 text-[10.5px] text-muted-foreground">
+                    경고: {dryRun.dryRun.warnings.join(", ")}
+                  </div>
+                ) : null}
+                {dryRun.dryRun.errors.length > 0 ? (
+                  <div className="mt-1 text-[10.5px] text-[var(--failed,var(--status-failed))]">
+                    오류: {dryRun.dryRun.errors.join(", ")}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

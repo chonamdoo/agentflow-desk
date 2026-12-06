@@ -219,4 +219,114 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     );
     expect(await screen.findByTestId("sidebar-automations-on")).toBeTruthy();
   });
+
+  it("sends { dryRun: true }, parses strict server payload, surfaces malformed payloads, and mutates zero query cache entries on safe dry run", async () => {
+    const validDryRunPayload = {
+      ok: true,
+      botId: "bot-1",
+      routineId: "bot-1:rt-1",
+      routineRemainedPaused: true,
+      externalWritesAttempted: 0,
+      state: "NEEDS_YOU",
+      summary: "정상(일시정지 유지 · 매일 09:00) · 외부 쓰기 0건 · 실행 없음",
+      dryRun: {
+        result: "정상(일시정지 유지 · 매일 09:00) · 외부 쓰기 0건 · 실행 없음",
+        valid: true,
+        wouldExecute: false,
+        sideEffects: false,
+        botRunCreated: false,
+        providerInvoked: false,
+        estopActive: false,
+        botArchived: false,
+        paused: true,
+        activeRunExists: false,
+        scheduleMode: "daily",
+        scheduleSummary: "매일 09:00",
+        cron: "0 9 * * *",
+        timezone: "Asia/Seoul",
+        nextRunAtMs: null,
+        nextScheduledSlotMs: 1_796_601_600_000,
+        nextRunLabel: "2026-12-07 09:00 Asia/Seoul",
+        missedPolicy: "run_once_on_wake",
+        overlapPolicy: "skip",
+        quietHours: null,
+        deepDrill: false,
+        promptPreview: "요약 작성",
+        warnings: ["routine_paused"],
+        errors: [],
+      },
+    };
+
+    let returnMalformed = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const payload = returnMalformed
+        ? {
+            ok: true,
+            botId: "bot-1",
+            routineId: "bot-1:rt-1",
+            runId: "live-run-should-reject",
+            routineRemainedPaused: true,
+            externalWritesAttempted: 0,
+            state: "DONE",
+            summary: "live run",
+          }
+        : validDryRunPayload;
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onDryRunComplete = vi.fn();
+
+    const { queryClient } = renderWithClient(
+      <RoutineEditor
+        botId="bot-1"
+        routines={[
+          {
+            routineId: "rt-1",
+            name: "일간 점검",
+            triggerKind: "cron",
+            precheckStatus: "paused",
+            lastTickResult: "paused",
+            cron: "0 9 * * *",
+          },
+        ]}
+        onDryRunComplete={onDryRunComplete}
+      />,
+    );
+
+    const setQueryDataSpy = vi.spyOn(queryClient, "setQueryData");
+    const invalidateQueriesSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    fireEvent.click(screen.getByTestId("routine-test-run-rt-1"));
+
+    const resultBanner = await screen.findByTestId("routine-dry-run-result-rt-1");
+    expect(resultBanner.textContent).toContain("외부 쓰기 0건");
+    expect(resultBanner.textContent).toContain("멈춤 유지");
+    expect(resultBanner.textContent).toContain("2026-12-07 09:00 Asia/Seoul");
+    expect(resultBanner.textContent).toContain("routine_paused");
+    expect(onDryRunComplete).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const [reqUrl, reqInit] = fetchSpy.mock.calls[0] ?? [];
+    expect(String(reqUrl)).toContain("/api/bots/bot-1/routines/rt-1/run");
+    expect(reqInit?.method).toBe("POST");
+    const headers = new Headers(reqInit?.headers);
+    expect(headers.get("content-type")).toContain("application/json");
+    expect(reqInit?.body).toBeTypeOf("string");
+    expect(JSON.parse(String(reqInit?.body))).toEqual({ dryRun: true });
+    expect(setQueryDataSpy).not.toHaveBeenCalled();
+    expect(invalidateQueriesSpy).not.toHaveBeenCalled();
+
+    returnMalformed = true;
+    fireEvent.click(screen.getByTestId("routine-test-run-rt-1"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("안전 테스트 응답 형식이 올바르지 않습니다.");
+    expect(screen.queryByTestId("routine-dry-run-result-rt-1")).toBeNull();
+    expect(onDryRunComplete).toHaveBeenCalledTimes(1);
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(setQueryDataSpy).not.toHaveBeenCalled();
+    expect(invalidateQueriesSpy).not.toHaveBeenCalled();
+  });
 });
