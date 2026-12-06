@@ -1,0 +1,36 @@
+== 모델: 세션 복수 계정 페일오버 상태 기계 (F1~F7, s26-7 PR 2b) ==
+설계(모든 불변식 활성)                                상태     5493  전이      8750  반례 0
+-- 변이: 지정한 성질의 반례가 나와야 한다
+mut_f1_drop_attempted_history 시도 계정 이력 유실    상태     5513  전이      8760  반례: F1
+    기대 성질 F1: 나옴
+mut_f1_drop_cooldown_window 한도 도달 쿨다운 기록 누락  상태     6754  전이     10889  반례: F1
+    기대 성질 F1: 나옴
+mut_f2_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략 상태     5509  전이      8788  반례: F2
+    기대 성질 F2: 나옴
+mut_f2_ignore_class_b_off AFDESK_B_OFF=1 차단 생략 상태     5502  전이      8846  반례: F2
+    기대 성질 F2: 나옴
+mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태     6521  전이     10272  반례: F2
+    기대 성질 F2: 나옴
+mut_f2_manual_untargeted_ignores_gates 무지정 switch-account opt-in/Class B 우회 상태     5493  전이      8815  반례: F2
+    기대 성질 F2: 나옴
+mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태     5470  전이      8729  반례: F3
+    기대 성질 F3: 나옴
+mut_f3_manual_switch_ignores_allowlist 수동 switch-account/추천 허용 목록 우회 상태     5456  전이      8917  반례: F3
+    기대 성질 F3: 나옴
+mut_f4_premature_failover_notice 실행·커밋 전 provider.failover 선발행 상태     5671  전이      9889  반례: F4
+    기대 성질 F4: 나옴
+mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태     5237  전이      8265  반례: F4
+    기대 성질 F4: 나옴
+mut_f5_allow_same_turn_reuse 동일 턴 내 계정 재사용 허용 상태     4728  전이      7396  반례: F5
+    기대 성질 F5: 나옴
+mut_f6_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도 상태     5802  전이      9430  반례: F6
+    기대 성질 F6: 나옴
+mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태     3839  전이      6106  반례: F7
+    기대 성질 F7: 나옴
+mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태     4516  전이      7294  반례: F7
+    기대 성질 F7: 나옴
+mut_f7_stale_anchor_floor_on_failover 페일오버 뒤 anchor_floor_position 미갱신 상태     5416  전이      8575  반례: F7
+    기대 성질 F7: 나옴
+mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태     5267  전이      8418  반례: F7
+    기대 성질 F7: 나옴
+결과: 기대대로
