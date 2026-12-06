@@ -60,6 +60,47 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
         return nil
     }
 
+    private func strList(_ v: JsonValue?) -> [String] {
+        arr(v).compactMap(str)
+    }
+
+    private func strMatrix(_ v: JsonValue?) -> [[String]] {
+        arr(v).map(strList)
+    }
+
+    private func unverifiedFailures(
+        _ actual: [DecisionUnverifiedItem],
+        expected: [JsonValue],
+        ctx: String
+    ) -> [String] {
+        guard actual.count == expected.count else {
+            return ["\(ctx): unverified count expected=\(expected.count) actual=\(actual.count)"]
+        }
+        var errs: [String] = []
+        for (idx, (act, expVal)) in zip(actual, expected).enumerated() {
+            guard let em = obj(expVal) else {
+                errs.append("\(ctx)[\(idx)]: malformed expected unverified")
+                continue
+            }
+            if act.text != str(em["text"]) {
+                errs.append("\(ctx)[\(idx)].text expected=\(String(describing: str(em["text"]))) actual=\(act.text)")
+            }
+            if act.optionId != str(em["optionId"]) {
+                errs.append("\(ctx)[\(idx)].optionId expected=\(String(describing: str(em["optionId"]))) actual=\(String(describing: act.optionId))")
+            }
+            if act.field != str(em["field"]) {
+                errs.append("\(ctx)[\(idx)].field expected=\(String(describing: str(em["field"]))) actual=\(String(describing: act.field))")
+            }
+            if act.origin != str(em["origin"]) {
+                errs.append("\(ctx)[\(idx)].origin expected=\(String(describing: str(em["origin"]))) actual=\(act.origin)")
+            }
+            if act.code != str(em["code"]) {
+                errs.append("\(ctx)[\(idx)].code expected=\(String(describing: str(em["code"]))) actual=\(String(describing: act.code))")
+            }
+        }
+        return errs
+    }
+
     func testHostile01UrlSsrf() throws {
         let fx = try loadFixture("01-url-ssrf.json")
         var failures: [String] = []
@@ -79,10 +120,11 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
         let input = try XCTUnwrap(obj(cardFx["input"]))
         let expected = try XCTUnwrap(obj(cardFx["expected"]))
         let card = try decodeRoomCard(options: try XCTUnwrap(input["options"]), evidenceJson: try XCTUnwrap(input["evidence"]))
-        XCTAssertEqual(card.evidenceState, .present)
-        XCTAssertEqual(card.options[0].claims.pros.map(\.text), arr(expected["keptProsTexts"]).compactMap(str))
-        XCTAssertEqual(card.options[0].claims.pros.flatMap(\.evidence).compactMap(\.safeExternalURL?.absoluteString), arr(expected["keptLinkUrls"]).compactMap(str))
-        XCTAssertEqual(card.decisionEvidence.unverified.first?.code, "invalid_evidence")
+        XCTAssertEqual(card.evidenceState.rawValue, str(expected["evidenceState"]))
+        XCTAssertEqual(card.options[0].claims.pros.map(\.text), strList(expected["keptProsTexts"]))
+        XCTAssertEqual(card.options[0].claims.pros.flatMap(\.evidence).compactMap(\.safeExternalURL?.absoluteString), strList(expected["keptLinkUrls"]))
+        let unvErrs = unverifiedFailures(card.decisionEvidence.unverified, expected: arr(expected["unverified"]), ctx: "01 cardCase")
+        XCTAssertTrue(unvErrs.isEmpty, unvErrs.joined(separator: "\n"))
     }
 
     func testHostile02BidiControlTag() throws {
@@ -99,20 +141,17 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
         let input = try XCTUnwrap(obj(cardFx["input"]))
         let expected = try XCTUnwrap(obj(cardFx["expected"]))
         let card = try decodeRoomCard(options: try XCTUnwrap(input["options"]), evidenceJson: try XCTUnwrap(input["evidence"]))
-        XCTAssertEqual(card.options[0].claims.impact.map(\.text), arr(expected["keptImpactTexts"]).compactMap(str))
-        XCTAssertTrue(card.options[0].claims.pros.isEmpty)
+        XCTAssertEqual(card.evidenceState.rawValue, str(expected["evidenceState"]))
+        XCTAssertEqual(card.options[0].claims.impact.map(\.text), strList(expected["keptImpactTexts"]))
+        XCTAssertEqual(card.options[0].claims.pros.map(\.text), strList(expected["keptProsTexts"]))
         XCTAssertEqual(card.decisionEvidence.recommendation?.reason, str(expected["recommendationReason"]))
-        let expUnv = arr(expected["unverified"])
-        XCTAssertEqual(card.decisionEvidence.unverified.count, expUnv.count)
-        for (act, expVal) in zip(card.decisionEvidence.unverified, expUnv) {
-            let em = try XCTUnwrap(obj(expVal))
-            XCTAssertEqual(act.text, str(em["text"]))
-            XCTAssertEqual(act.code, str(em["code"]))
-        }
+        let unvErrs = unverifiedFailures(card.decisionEvidence.unverified, expected: arr(expected["unverified"]), ctx: "02 cardCase")
+        XCTAssertTrue(unvErrs.isEmpty, unvErrs.joined(separator: "\n"))
     }
 
     func testHostile03TriangulationCanonical() throws {
         let fx = try loadFixture("03-triangulation-canonical.json")
+        let forbiddenWords = strList(fx["forbiddenWords"])
         let baseOptions: JsonValue = .array([
             .object([
                 "optionId": .string("opt-1"),
@@ -137,11 +176,16 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
             if visible != expVisible {
                 failures.append("\(id): visible expected=\(expVisible) actual=\(visible) outcome=\(String(describing: pres.triangulation?.outcomeLabel))")
             }
-            if expVisible && pres.triangulation?.outcomeLabel != expOutcome {
+            if pres.triangulation?.outcomeLabel != expOutcome {
                 failures.append("\(id): outcomeLabel expected=\(String(describing: expOutcome)) actual=\(String(describing: pres.triangulation?.outcomeLabel))")
             }
-            if expInd == nil && visible && pres.triangulation?.independenceLabel != nil {
-                failures.append("\(id): independenceLabel expected=nil actual=\(String(describing: pres.triangulation?.independenceLabel))")
+            if pres.triangulation?.independenceLabel != expInd {
+                failures.append("\(id): independenceLabel expected=\(String(describing: expInd)) actual=\(String(describing: pres.triangulation?.independenceLabel))")
+            }
+            for word in forbiddenWords {
+                if pres.triangulation?.outcomeLabel.contains(word) == true || pres.triangulation?.independenceLabel?.contains(word) == true {
+                    failures.append("\(id): forbidden word \(word) appeared in triangulation labels")
+                }
             }
             if card.evidenceState.rawValue != expState {
                 failures.append("\(id): evidenceState expected=\(expState) actual=\(card.evidenceState.rawValue)")
@@ -163,15 +207,24 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
     func testHostile04DuplicateOptionIds() throws {
         let fx = try loadFixture("04-duplicate-option-ids.json")
         let roomFx = try XCTUnwrap(obj(fx["roomCardCase"]))
-        let input = try XCTUnwrap(obj(roomFx["input"]))
-        let card = try decodeRoomCard(options: try XCTUnwrap(input["options"]), evidenceJson: try XCTUnwrap(input["evidence"]))
-        XCTAssertEqual(card.options.count, 2)
-        XCTAssertEqual(card.options[0].claims.pros.map(\.text), ["첫째 장점"])
-        XCTAssertEqual(card.options[1].claims.cons.map(\.text), ["둘째 단점"])
+        let roomInput = try XCTUnwrap(obj(roomFx["input"]))
+        let roomExp = try XCTUnwrap(obj(roomFx["expected"]))
+        let card = try decodeRoomCard(options: try XCTUnwrap(roomInput["options"]), evidenceJson: try XCTUnwrap(roomInput["evidence"]))
+        if case .int(let count)? = roomExp["optionsCount"] {
+            XCTAssertEqual(card.options.count, Int(count))
+        } else {
+            XCTFail("missing optionsCount")
+        }
+        XCTAssertEqual(card.options.map { $0.claims.pros.map(\.text) }, strMatrix(roomExp["perIndexProsTexts"]))
+        XCTAssertEqual(card.options.map { $0.claims.cons.map(\.text) }, strMatrix(roomExp["perIndexConsTexts"]))
+        let firstId = try XCTUnwrap(str(roomExp["firstWinsOptionId"]))
+        XCTAssertEqual(card.options.first(where: { $0.optionId == firstId })?.label, str(roomExp["firstWinsLabel"]))
         let pres = DecisionCardPresentation(roomCard: card)
-        XCTAssertEqual(pres.optionClaimsById["dup"]?.pros.map(\.text), ["첫째 장점"])
+        XCTAssertEqual(pres.optionClaimsById[firstId]?.pros.map(\.text), strList(roomExp["firstWinsProsTexts"]))
+        XCTAssertEqual(pres.recommendation?.optionId, str(roomExp["recommendationOptionId"]))
 
         let genuiFx = try XCTUnwrap(obj(fx["genuiChoiceCase"]))
+        let genuiExp = try XCTUnwrap(obj(genuiFx["expected"]))
         let block = try XCTUnwrap(
             GenUiActivityMapper.block(
                 from: AgUiActivityItem(id: "genui:dup", activityType: "genui", content: try XCTUnwrap(obj(genuiFx["input"])), timestamp: 1),
@@ -179,8 +232,15 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
             )
         )
         let bPres = DecisionCardPresentation(block: block)
-        XCTAssertEqual(block.options.count, 2)
-        XCTAssertEqual(bPres.optionClaimsById["dup"]?.pros.map(\.text), ["첫째 선택 장점"])
+        if case .int(let count)? = genuiExp["optionsCount"] {
+            XCTAssertEqual(block.options.count, Int(count))
+        } else {
+            XCTFail("missing genui optionsCount")
+        }
+        XCTAssertEqual(block.options.map { $0.claims.pros.map(\.text) }, strMatrix(genuiExp["perIndexProsTexts"]))
+        let gFirstId = try XCTUnwrap(str(genuiExp["firstWinsOptionId"]))
+        XCTAssertEqual(block.options.first(where: { $0.id == gFirstId })?.title, str(genuiExp["firstWinsLabel"]))
+        XCTAssertEqual(bPres.optionClaimsById[gFirstId]?.pros.map(\.text), strList(genuiExp["firstWinsProsTexts"]))
     }
 
     func testHostile05ContainerPrecedence() throws {
@@ -197,13 +257,18 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
                     agentName: "봇"
                 )
             )
-            let expIds = arr(exp["optionIds"]).compactMap(str)
-            let expTitles = arr(exp["optionTitles"]).compactMap(str)
+            let expIds = strList(exp["optionIds"])
+            let expTitles = strList(exp["optionTitles"])
             if block.options.map(\.id) != expIds {
                 failures.append("\(id): optionIds expected=\(expIds) actual=\(block.options.map(\.id))")
             }
             if block.options.map(\.title) != expTitles {
                 failures.append("\(id): optionTitles expected=\(expTitles) actual=\(block.options.map(\.title))")
+            }
+            let firstPros = block.options.first?.claims.pros.map(\.text) ?? []
+            let expFirstPros = strList(exp["firstOptionProsTexts"])
+            if firstPros != expFirstPros {
+                failures.append("\(id): firstOptionProsTexts expected=\(expFirstPros) actual=\(firstPros)")
             }
             if (block.decisionEvidence.triangulation != nil) != bool(exp["hasTriangulation"]) {
                 failures.append("\(id): hasTriangulation expected=\(String(describing: bool(exp["hasTriangulation"]))) actual=\(block.decisionEvidence.triangulation != nil)")
@@ -211,10 +276,11 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
             if (block.decisionEvidence.recommendation != nil) != bool(exp["hasRecommendation"]) {
                 failures.append("\(id): hasRecommendation expected=\(String(describing: bool(exp["hasRecommendation"]))) actual=\(block.decisionEvidence.recommendation != nil)")
             }
-            let expUnv = arr(exp["unverified"])
-            if block.decisionEvidence.unverified.count != expUnv.count {
-                failures.append("\(id): unverified count expected=\(expUnv.count) actual=\(block.decisionEvidence.unverified.count)")
+            if let expRecId = str(exp["recommendationOptionId"]),
+               block.decisionEvidence.recommendation?.optionId != expRecId {
+                failures.append("\(id): recommendationOptionId expected=\(expRecId) actual=\(String(describing: block.decisionEvidence.recommendation?.optionId))")
             }
+            failures.append(contentsOf: unverifiedFailures(block.decisionEvidence.unverified, expected: arr(exp["unverified"]), ctx: "05 \(id)"))
         }
         XCTAssertTrue(failures.isEmpty, "05-container-precedence failures:\n" + failures.joined(separator: "\n"))
     }
@@ -233,20 +299,21 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
                     agentName: "봇"
                 )
             )
-            if block.options.count != 0 {
-                failures.append("\(id): optionsCount expected=0 actual=\(block.options.count)")
+            if case .int(let expCount)? = exp["optionsCount"] {
+                if block.options.count != Int(expCount) {
+                    failures.append("\(id): optionsCount expected=\(expCount) actual=\(block.options.count)")
+                }
+            } else {
+                failures.append("\(id): missing optionsCount")
             }
-            let expImpact = arr(exp["blockImpactTexts"]).compactMap(str)
+            let expImpact = strList(exp["blockImpactTexts"])
             if block.blockClaims.impact.map(\.text) != expImpact {
                 failures.append("\(id): blockImpactTexts expected=\(expImpact) actual=\(block.blockClaims.impact.map(\.text))")
             }
             if (block.decisionEvidence.recommendation != nil) != bool(exp["hasRecommendation"]) {
                 failures.append("\(id): hasRecommendation expected=\(String(describing: bool(exp["hasRecommendation"]))) actual=\(block.decisionEvidence.recommendation != nil)")
             }
-            let expUnv = arr(exp["unverified"])
-            if block.decisionEvidence.unverified.count != expUnv.count {
-                failures.append("\(id): unverified count expected=\(expUnv.count) actual=\(block.decisionEvidence.unverified.count)")
-            }
+            failures.append(contentsOf: unverifiedFailures(block.decisionEvidence.unverified, expected: arr(exp["unverified"]), ctx: "06 \(id)"))
         }
         XCTAssertTrue(failures.isEmpty, "06-optionless-form failures:\n" + failures.joined(separator: "\n"))
     }
@@ -296,9 +363,15 @@ final class DecisionCardHostileFixturesTests: XCTestCase {
             let m = try XCTUnwrap(obj(entry))
             let id = try XCTUnwrap(str(m["id"]))
             let expState = try XCTUnwrap(str(m["expectedState"]))
+            let expNotice = str(m["expectedMissingNotice"])
             let card = try decodeRoomCard(options: plainOpts, evidenceJson: m["evidenceJson"] ?? .null)
             if card.evidenceState.rawValue != expState {
                 failures.append("envelope \(id): expected=\(expState) actual=\(card.evidenceState.rawValue)")
+            }
+            let pres = DecisionCardPresentation(roomCard: card)
+            let actualNotice: String? = pres.showsMissingEvidenceNotice ? DecisionCardCopy.missingEvidenceNotice : nil
+            if actualNotice != expNotice || (expNotice != nil && !pres.allVisibleTexts.contains(expNotice!)) {
+                failures.append("envelope \(id): missingNotice expected=\(String(describing: expNotice)) actual=\(String(describing: actualNotice))")
             }
         }
         XCTAssertTrue(failures.isEmpty, "07-malformed-line-end-and-envelope failures:\n" + failures.joined(separator: "\n"))

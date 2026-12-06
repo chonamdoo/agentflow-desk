@@ -1,8 +1,11 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
 import {
+  DecisionRoomCardEvidence,
   isSafeReadonlyWebUrl,
   parseRoomOwnerCardDecision,
   validateFileLinePath,
@@ -12,6 +15,8 @@ import {
   type GenUiFormBlock,
   normalizeServerGenUiBlock,
 } from "@/components/ui/genui";
+
+afterEach(cleanup);
 
 const HOSTILE_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -85,6 +90,12 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
 
   it("02-bidi-control-tag: strips bidi, control, and TAG chars and rejects hidden-char evidence", () => {
     const fx = loadFixture<{
+      readonly textCases: readonly {
+        readonly id: string;
+        readonly input: string;
+        readonly preserveNewlines: boolean;
+        readonly expected: string;
+      }[];
       readonly cardCase: {
         readonly input: {
           readonly options: readonly Record<string, unknown>[];
@@ -105,6 +116,54 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
         };
       };
     }>("02-bidi-control-tag.json");
+
+    for (const tc of fx.textCases) {
+      if (tc.preserveNewlines) {
+        const parsedText = parseRoomOwnerCardDecision({
+          optionsJson: JSON.stringify([
+            {
+              optionId: "opt-1",
+              actionKind: "save_research_artifact",
+              label: "저장",
+              impact: [
+                {
+                  text: "명령 출력",
+                  evidence: [{ kind: "command_output", command: "cmd", output: tc.input }],
+                },
+              ],
+            },
+          ]),
+          evidenceJson: "{}",
+        });
+        const view = render(
+          createElement(DecisionRoomCardEvidence, {
+            cardId: `bidi-${tc.id}`,
+            decision: parsedText,
+          }),
+        );
+        expect(view.container.querySelector("pre")?.textContent, tc.id).toBe(tc.expected);
+        view.unmount();
+      } else {
+        const parsedText = parseRoomOwnerCardDecision({
+          optionsJson: JSON.stringify([
+            {
+              optionId: "opt-1",
+              actionKind: "save_research_artifact",
+              label: "저장",
+              impact: [
+                {
+                  text: tc.input,
+                  evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+                },
+              ],
+            },
+          ]),
+          evidenceJson: "{}",
+        });
+        const actualText = parsedText.options[0]?.claims.impact[0]?.text ?? "";
+        expect(actualText, tc.id).toBe(tc.expected);
+      }
+    }
 
     const parsed = parseRoomOwnerCardDecision({
       optionsJson: JSON.stringify(fx.cardCase.input.options),
@@ -131,6 +190,7 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
 
   it("03-triangulation-canonical: hides mode off, rejects non-canonical strings, and resists source spoofing", () => {
     const fx = loadFixture<{
+      readonly forbiddenWords: readonly string[];
       readonly cases: readonly {
         readonly id: string;
         readonly triangulation: Record<string, unknown>;
@@ -164,8 +224,33 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
           `${c.id}: evidenceState expected=${c.expected.roomEvidenceStateWhenOnlyTriangulation} actual=${parsed.evidenceState}`,
         );
       }
-      if (c.expected.independenceLabel === null && tri?.independence !== undefined) {
-        failures.push(`${c.id}: independence expected=undefined actual=${tri.independence}`);
+      const view = render(
+        createElement(DecisionRoomCardEvidence, {
+          cardId: `tri-${c.id}`,
+          decision: parsed,
+        }),
+      );
+      const outcomeText =
+        view.container.querySelector('[data-slot="decision-triangulation-outcome"]')?.textContent ??
+        null;
+      const indText =
+        view.container.querySelector('[data-slot="decision-triangulation-independence"]')
+          ?.textContent ?? null;
+      view.unmount();
+      if (outcomeText !== c.expected.outcomeLabel) {
+        failures.push(
+          `${c.id}: outcomeLabel expected=${c.expected.outcomeLabel} actual=${outcomeText}`,
+        );
+      }
+      if (indText !== c.expected.independenceLabel) {
+        failures.push(
+          `${c.id}: independenceLabel expected=${c.expected.independenceLabel} actual=${indText}`,
+        );
+      }
+      for (const word of fx.forbiddenWords) {
+        if (outcomeText?.includes(word) || indText?.includes(word)) {
+          failures.push(`${c.id}: forbidden word "${word}" in rendered triangulation labels`);
+        }
       }
       if (
         c.expected.forbidCanonicalProposerMatch &&
@@ -238,6 +323,7 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
           readonly optionTitles: readonly string[];
           readonly hasTriangulation: boolean;
           readonly hasRecommendation: boolean;
+          readonly recommendationOptionId?: string;
           readonly firstOptionProsTexts: readonly string[];
           readonly unverified: readonly {
             readonly text: string;
@@ -267,6 +353,12 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
           `${c.id}: optionTitles mismatch actual=${JSON.stringify(items.map((i) => i.label))}`,
         );
       }
+      const firstPros = (items[0]?.pros ?? []).map((p) => p.text);
+      if (JSON.stringify(firstPros) !== JSON.stringify(c.expected.firstOptionProsTexts)) {
+        failures.push(
+          `${c.id}: firstOptionProsTexts expected=${JSON.stringify(c.expected.firstOptionProsTexts)} actual=${JSON.stringify(firstPros)}`,
+        );
+      }
       if ((ev?.triangulation !== undefined) !== c.expected.hasTriangulation) {
         failures.push(
           `${c.id}: hasTriangulation expected=${c.expected.hasTriangulation} actual=${ev?.triangulation !== undefined}`,
@@ -275,6 +367,14 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
       if ((ev?.recommendation !== undefined) !== c.expected.hasRecommendation) {
         failures.push(
           `${c.id}: hasRecommendation expected=${c.expected.hasRecommendation} actual=${ev?.recommendation !== undefined}`,
+        );
+      }
+      if (
+        c.expected.recommendationOptionId !== undefined &&
+        ev?.recommendation?.optionId !== c.expected.recommendationOptionId
+      ) {
+        failures.push(
+          `${c.id}: recommendationOptionId expected=${c.expected.recommendationOptionId} actual=${ev?.recommendation?.optionId}`,
         );
       }
       const actualUnv = (ev?.unverified ?? []).map((u) => ({
@@ -297,6 +397,7 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
         readonly id: string;
         readonly input: Record<string, unknown>;
         readonly expected: {
+          readonly optionsCount: number;
           readonly blockImpactTexts: readonly string[];
           readonly hasRecommendation: boolean;
           readonly unverified: readonly {
@@ -314,6 +415,10 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
     for (const c of fx.cases) {
       const block = normalizeServerGenUiBlock(c.input) as GenUiFormBlock;
       const ev = block.decisionEvidence;
+      const itemsLen = (block as unknown as { readonly items?: readonly unknown[] }).items?.length ?? 0;
+      if (itemsLen !== c.expected.optionsCount) {
+        failures.push(`${c.id}: optionsCount expected=${c.expected.optionsCount} actual=${itemsLen}`);
+      }
       const impactTexts = (block.blockClaims?.impact ?? []).map((x) => x.text);
       if (JSON.stringify(impactTexts) !== JSON.stringify(c.expected.blockImpactTexts)) {
         failures.push(
@@ -356,6 +461,7 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
         readonly id: string;
         readonly evidenceJson: string | null;
         readonly expectedState: string;
+        readonly expectedMissingNotice: string | null;
       }[];
     }>("07-malformed-line-end-and-envelope.json");
 
@@ -397,6 +503,21 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
       if (parsed.evidenceState !== e.expectedState) {
         failures.push(
           `envelope ${e.id}: expected=${e.expectedState} actual=${parsed.evidenceState}`,
+        );
+      }
+      const view = render(
+        createElement(DecisionRoomCardEvidence, {
+          cardId: `env-${e.id}`,
+          decision: parsed,
+        }),
+      );
+      const notice =
+        view.container.querySelector(`[data-testid="room-owner-card-missing-evidence-env-${e.id}"]`)
+          ?.textContent ?? null;
+      view.unmount();
+      if (notice !== e.expectedMissingNotice) {
+        failures.push(
+          `envelope ${e.id}: missingNotice expected=${e.expectedMissingNotice} actual=${notice}`,
         );
       }
     }

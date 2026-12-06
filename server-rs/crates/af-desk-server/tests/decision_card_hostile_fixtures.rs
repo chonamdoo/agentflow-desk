@@ -187,6 +187,13 @@ fn hostile_02_bidi_control_tag() {
 #[test]
 fn hostile_03_triangulation_canonical() {
     let fx = load_fixture("03-triangulation-canonical.json");
+    for word in fx["forbiddenWords"].as_array().unwrap() {
+        let w = word.as_str().unwrap();
+        assert!(
+            contains_forbidden_wording(w),
+            "forbiddenWord {w} must match"
+        );
+    }
     let mut failures = Vec::new();
     for case in fx["cases"].as_array().unwrap() {
         let id = case["id"].as_str().unwrap();
@@ -194,13 +201,14 @@ fn hostile_03_triangulation_canonical() {
         let mode = tri["mode"].as_str().unwrap_or_default();
         let outcome = tri["outcome"].as_str().unwrap_or_default();
         let independence = tri["independence"].as_str().unwrap_or_default();
-        let exp_visible = case["expected"]["visible"].as_bool().unwrap();
-        let exp_outcome = case["expected"]["outcomeLabel"].as_str();
-        let exp_ind = case["expected"]["independenceLabel"].as_str();
+        let exp = &case["expected"];
+        let mode_allowed = exp["modeAllowed"].as_bool().unwrap();
+        let exp_visible = exp["visible"].as_bool().unwrap();
+        let exp_outcome = exp["outcomeLabel"].as_str();
+        let exp_ind = exp["independenceLabel"].as_str();
 
         let actual_outcome = outcome_display_label(outcome);
         let actual_ind = independence_display_label(independence);
-        let mode_allowed = mode == "auto" || mode == "manual";
         let effective_outcome = if mode_allowed { actual_outcome } else { None };
         let effective_ind = if mode_allowed && actual_outcome.is_some() {
             actual_ind
@@ -222,9 +230,9 @@ fn hostile_03_triangulation_canonical() {
                 "{id}: forbidden word in {label}"
             );
         }
-        if exp_ind.is_none() && effective_ind.is_some() {
+        if effective_ind != exp_ind {
             failures.push(format!(
-                "{id}: independenceLabel expected=None actual={effective_ind:?}"
+                "{id}: independenceLabel expected={exp_ind:?} actual={effective_ind:?}"
             ));
         }
         if let Some(label) = effective_ind {
@@ -245,13 +253,15 @@ fn hostile_03_triangulation_canonical() {
 fn hostile_04_duplicate_option_ids() {
     let fx = load_fixture("04-duplicate-option-ids.json");
     let room = &fx["roomCardCase"];
-    let entries = parse_stored_option_entries(room["input"]["options"].as_array().unwrap());
+    let room_exp = &room["expected"];
+    let raw_room_opts = room["input"]["options"].as_array().unwrap();
+    let entries = parse_stored_option_entries(raw_room_opts);
     let raw_ev: CardEvidence = serde_json::from_value(room["input"]["evidence"].clone()).unwrap();
     let (out_opts, _, out_ev) =
         normalize_stored_decision(&entries, &OptionClaims::default(), raw_ev);
     assert_eq!(
         out_opts.len(),
-        room["expected"]["optionsCount"].as_u64().unwrap() as usize
+        room_exp["optionsCount"].as_u64().unwrap() as usize
     );
     let pros_by_idx: Vec<Vec<&str>> = out_opts
         .iter()
@@ -261,19 +271,106 @@ fn hostile_04_duplicate_option_ids() {
         .iter()
         .map(|(_, c)| c.cons.iter().map(|p| p.text.as_str()).collect())
         .collect();
-    assert_eq!(pros_by_idx, vec![vec!["첫째 장점"], vec![]]);
-    assert_eq!(cons_by_idx, vec![vec![], vec!["둘째 단점"]]);
+    let exp_pros_by_idx: Vec<Vec<&str>> = room_exp["perIndexProsTexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arr| {
+            arr.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    let exp_cons_by_idx: Vec<Vec<&str>> = room_exp["perIndexConsTexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arr| {
+            arr.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(pros_by_idx, exp_pros_by_idx);
+    assert_eq!(cons_by_idx, exp_cons_by_idx);
+    let first_id = room_exp["firstWinsOptionId"].as_str().unwrap();
+    let first_label = raw_room_opts
+        .iter()
+        .find(|o| o["optionId"].as_str() == Some(first_id))
+        .and_then(|o| o["label"].as_str());
+    assert_eq!(first_label, room_exp["firstWinsLabel"].as_str());
+    let first_pros: Vec<&str> = out_opts
+        .iter()
+        .find(|(id, _)| id == first_id)
+        .map(|(_, c)| c.pros.iter().map(|p| p.text.as_str()).collect())
+        .unwrap_or_default();
+    let exp_first_pros: Vec<&str> = room_exp["firstWinsProsTexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(first_pros, exp_first_pros);
     assert_eq!(
         out_ev.recommendation.as_ref().map(|r| r.option_id.as_str()),
-        room["expected"]["recommendationOptionId"].as_str()
+        room_exp["recommendationOptionId"].as_str()
     );
 
+    let genui_exp = &fx["genuiChoiceCase"]["expected"];
     let mut genui_block = fx["genuiChoiceCase"]["input"].clone();
     normalize_genui_block_agent_input(&mut genui_block, &|s| s.to_string());
     let opts = genui_block["options"].as_array().unwrap();
-    assert_eq!(opts.len(), 2);
-    assert_eq!(opts[0]["pros"][0]["text"].as_str(), Some("첫째 선택 장점"));
-    assert_eq!(opts[1]["pros"][0]["text"].as_str(), Some("둘째 선택 장점"));
+    assert_eq!(
+        opts.len(),
+        genui_exp["optionsCount"].as_u64().unwrap() as usize
+    );
+    let genui_pros_by_idx: Vec<Vec<&str>> = opts
+        .iter()
+        .map(|o| {
+            o.get("pros")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|p| p["text"].as_str()).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let exp_genui_pros: Vec<Vec<&str>> = genui_exp["perIndexProsTexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arr| {
+            arr.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(genui_pros_by_idx, exp_genui_pros);
+    let g_first_id = genui_exp["firstWinsOptionId"].as_str().unwrap();
+    let g_first_opt = opts
+        .iter()
+        .find(|o| o["id"].as_str() == Some(g_first_id))
+        .unwrap();
+    assert_eq!(
+        g_first_opt["title"].as_str(),
+        genui_exp["firstWinsLabel"].as_str()
+    );
+    let g_first_pros: Vec<&str> = g_first_opt
+        .get("pros")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|p| p["text"].as_str()).collect())
+        .unwrap_or_default();
+    let exp_g_first_pros: Vec<&str> = genui_exp["firstWinsProsTexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(g_first_pros, exp_g_first_pros);
 }
 
 #[test]
@@ -294,6 +391,52 @@ fn hostile_05_container_precedence() {
             .or_else(|| block.get("payload").filter(|v| v.is_object()))
             .unwrap_or(&block);
 
+        let opts = target
+            .get("options")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let actual_ids: Vec<&str> = opts.iter().filter_map(|o| o["id"].as_str()).collect();
+        let exp_ids: Vec<&str> = exp["optionIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        if actual_ids != exp_ids {
+            failures.push(format!(
+                "{id}: optionIds expected={exp_ids:?} actual={actual_ids:?}"
+            ));
+        }
+        let actual_titles: Vec<&str> = opts.iter().filter_map(|o| o["title"].as_str()).collect();
+        let exp_titles: Vec<&str> = exp["optionTitles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        if actual_titles != exp_titles {
+            failures.push(format!(
+                "{id}: optionTitles expected={exp_titles:?} actual={actual_titles:?}"
+            ));
+        }
+        let first_pros: Vec<&str> = opts
+            .first()
+            .and_then(|o| o.get("pros"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(|p| p["text"].as_str()).collect())
+            .unwrap_or_default();
+        let exp_first_pros: Vec<&str> = exp["firstOptionProsTexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        if first_pros != exp_first_pros {
+            failures.push(format!(
+                "{id}: firstOptionProsTexts expected={exp_first_pros:?} actual={first_pros:?}"
+            ));
+        }
         if !exp["hasTriangulation"].as_bool().unwrap()
             && (block.get("triangulation").is_some() || target.get("triangulation").is_some())
         {
@@ -301,13 +444,23 @@ fn hostile_05_container_precedence() {
                 "{id}: triangulation leaked in normalized block={block}"
             ));
         }
-        let has_rec =
-            target.get("recommendation").is_some() || block.get("recommendation").is_some();
+        let rec = target
+            .get("recommendation")
+            .or_else(|| block.get("recommendation"));
+        let has_rec = rec.is_some();
         if has_rec != exp["hasRecommendation"].as_bool().unwrap() {
             failures.push(format!(
                 "{id}: hasRecommendation expected={} actual={has_rec}",
                 exp["hasRecommendation"]
             ));
+        }
+        if let Some(exp_rec_id) = exp["recommendationOptionId"].as_str() {
+            let actual_rec_id = rec.and_then(|r| r["optionId"].as_str());
+            if actual_rec_id != Some(exp_rec_id) {
+                failures.push(format!(
+                    "{id}: recommendationOptionId expected={exp_rec_id} actual={actual_rec_id:?}"
+                ));
+            }
         }
         let actual_unv = target
             .get("unverified")
@@ -323,7 +476,12 @@ fn hostile_05_container_precedence() {
             ));
         } else {
             for (a, e) in actual_unv.iter().zip(exp_unv.iter()) {
-                if a["text"] != e["text"] || a["code"] != e["code"] || a["field"] != e["field"] {
+                if a["text"] != e["text"]
+                    || a.get("optionId").unwrap_or(&Value::Null) != &e["optionId"]
+                    || a.get("field").unwrap_or(&Value::Null) != &e["field"]
+                    || a["origin"] != e["origin"]
+                    || a.get("code").unwrap_or(&Value::Null) != &e["code"]
+                {
                     failures.push(format!("{id}: unverified mismatch actual={a} expected={e}"));
                 }
             }
@@ -350,6 +508,21 @@ fn hostile_06_optionless_form() {
             .filter(|v| v.is_object())
             .unwrap_or(&block);
 
+        let exp_opts_count = exp["optionsCount"].as_u64().unwrap() as usize;
+        let block_opts_count = block
+            .get("options")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let target_opts_count = target
+            .get("options")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if block_opts_count != exp_opts_count || target_opts_count != exp_opts_count {
+            failures.push(format!(
+                "{id}: optionsCount expected={exp_opts_count} block={block_opts_count} target={target_opts_count}"
+            ));
+        }
+
         let has_rec =
             target.get("recommendation").is_some() || block.get("recommendation").is_some();
         if has_rec != exp["hasRecommendation"].as_bool().unwrap() {
@@ -372,7 +545,12 @@ fn hostile_06_optionless_form() {
             ));
         } else {
             for (a, e) in actual_unv.iter().zip(exp_unv.iter()) {
-                if a["text"] != e["text"] || a["code"] != e["code"] {
+                if a["text"] != e["text"]
+                    || a.get("optionId").unwrap_or(&Value::Null) != &e["optionId"]
+                    || a.get("field").unwrap_or(&Value::Null) != &e["field"]
+                    || a["origin"] != e["origin"]
+                    || a.get("code").unwrap_or(&Value::Null) != &e["code"]
+                {
                     failures.push(format!("{id}: unverified mismatch actual={a} expected={e}"));
                 }
             }

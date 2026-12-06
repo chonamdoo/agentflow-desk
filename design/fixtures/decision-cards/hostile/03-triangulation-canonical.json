@@ -14,6 +14,7 @@
         "evidenceCheck": { "verified": ["src/a.rs:1"], "failed": [] }
       },
       "expected": {
+        "modeAllowed": false,
         "visible": false,
         "outcomeLabel": null,
         "independenceLabel": null,
@@ -30,6 +31,7 @@
         "evidenceCheck": { "verified": [], "failed": [] }
       },
       "expected": {
+        "modeAllowed": true,
         "visible": false,
         "outcomeLabel": null,
         "independenceLabel": null,
@@ -46,6 +48,7 @@
         "evidenceCheck": { "verified": [], "failed": [] }
       },
       "expected": {
+        "modeAllowed": true,
         "visible": false,
         "outcomeLabel": null,
         "independenceLabel": null,
@@ -62,6 +65,7 @@
         "evidenceCheck": { "verified": [], "failed": [] }
       },
       "expected": {
+        "modeAllowed": false,
         "visible": false,
         "outcomeLabel": null,
         "independenceLabel": null,
@@ -78,6 +82,7 @@
         "evidenceCheck": { "verified": [], "failed": [] }
       },
       "expected": {
+        "modeAllowed": true,
         "visible": true,
         "outcomeLabel": "합의",
         "independenceLabel": null,
@@ -97,6 +102,7 @@
         "evidenceCheck": { "verified": [], "failed": [] }
       },
       "expected": {
+        "modeAllowed": true,
         "visible": true,
         "outcomeLabel": "갈림",
         "independenceLabel": "같은 프로바이더 확인",
@@ -117,6 +123,7 @@
         "evidenceCheck": { "verified": [], "failed": [] }
       },
       "expected": {
+        "modeAllowed": true,
         "visible": true,
         "outcomeLabel": "교차 확인 실패",
         "independenceLabel": "같은 프로바이더 확인",
