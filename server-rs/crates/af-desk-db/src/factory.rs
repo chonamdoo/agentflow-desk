@@ -1,7 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use af_factory_core::{
-    InboxKind, ItemEvent, ItemState, StageData, next as next_factory_item_state,
+    EventRecord, InboxKind, ItemCostRecord, ItemEvent, ItemState, MergedCommit, MetricsExtras,
+    REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
+    next as next_factory_item_state, shas_match,
 };
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -1836,118 +1840,392 @@ impl DeskDb {
     }
 
     pub fn factory_scorecard(&self, project_id: &str, days: i64) -> Result<Value, DbError> {
-        let clamped_days = days.clamp(1, 365);
-        let since = (chrono::Utc::now() - chrono::Duration::days(clamped_days)).to_rfc3339();
-        self.with_conn(|conn| {
-            let mut item_stmt = conn.prepare(
-                "SELECT id, stage, item, updated_at FROM factory_items WHERE project_id = ?1",
-            )?;
-            let rows = item_stmt
-                .query_map([project_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+        self.factory_scorecard_with_reverts(
+            project_id,
+            days,
+            &FactoryRevertScan::unavailable("git_scan_not_run"),
+        )
+    }
 
-            let cost_usd = crate::read::sum_project_effective_cost_since(
+    pub fn factory_scorecard_merge_targets(
+        &self,
+        project_id: &str,
+        days: i64,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let win = load_scorecard_window(conn, project_id, days)?;
+            let mut event_shas: BTreeMap<String, String> = BTreeMap::new();
+            for (item_id, _, raw_ev, _) in &win.raw_events {
+                if let Ok(ItemEvent::MergedObserved { sha, .. }) =
+                    serde_json::from_str::<ItemEvent>(raw_ev)
+                {
+                    event_shas.insert(item_id.clone(), sha);
+                }
+            }
+            let mut targets: BTreeSet<String> = BTreeSet::new();
+            for row in &win.rows {
+                if !win.window_item_ids.contains(&row.0) {
+                    continue;
+                }
+                if let Some(sha) = event_shas.get(&row.0) {
+                    let trimmed = sha.trim();
+                    if !trimmed.is_empty() {
+                        targets.insert(trimmed.to_string());
+                    }
+                } else {
+                    let parsed: Value = serde_json::from_str(&row.3).unwrap_or_else(|_| json!({}));
+                    let core_state = serde_json::from_str::<ItemState>(&row.3).ok();
+                    if let Some(sha) = extract_item_merge_sha(&parsed, core_state.as_ref()) {
+                        targets.insert(sha);
+                    }
+                }
+            }
+            Ok(targets.into_iter().collect())
+        })
+    }
+
+    pub fn factory_scorecard_with_reverts(
+        &self,
+        project_id: &str,
+        days: i64,
+        revert_scan: &FactoryRevertScan,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let win = load_scorecard_window(conn, project_id, days)?;
+            let clamped_days = win.clamped_days;
+            let since = win.since;
+            let since_ts = win.since_ts;
+            let rows = win.rows;
+            let window_item_ids = win.window_item_ids;
+
+            let mut parsed_events_by_item: BTreeMap<String, Vec<EventRecord>> = BTreeMap::new();
+            let mut run_to_item: BTreeMap<String, String> = BTreeMap::new();
+            for (item_id, seq, raw_ev, at_str) in win.raw_events {
+                let Ok(seq_u64) = u64::try_from(seq) else {
+                    continue;
+                };
+                let Ok(event) = serde_json::from_str::<ItemEvent>(&raw_ev) else {
+                    continue;
+                };
+                if let ItemEvent::StartAccepted { ref run } = event {
+                    run_to_item.insert(run.clone(), item_id.clone());
+                }
+                let at_ts = parse_factory_timestamp_secs(&at_str).unwrap_or(0);
+                parsed_events_by_item.entry(item_id.clone()).or_default().push(EventRecord {
+                    item_id,
+                    seq: seq_u64,
+                    event,
+                    at: at_ts,
+                });
+            }
+
+            let mut work_key_to_item: BTreeMap<String, String> = BTreeMap::new();
+            for (item_id, _, work_key, raw, _, _) in &rows {
+                if !work_key.trim().is_empty() {
+                    work_key_to_item.insert(work_key.clone(), item_id.clone());
+                }
+                if let Ok(state) = serde_json::from_str::<ItemState>(raw)
+                    && let Some(run_id) = state.active_run()
+                {
+                    run_to_item.insert(run_id.to_string(), item_id.clone());
+                }
+            }
+
+            let mut events_in_window: Vec<EventRecord> = Vec::new();
+            let mut retried_item_ids: BTreeSet<String> = BTreeSet::new();
+            let mut failed_gates_by_item: BTreeMap<String, i64> = BTreeMap::new();
+            let mut merged_from_events: BTreeMap<String, MergedCommit> = BTreeMap::new();
+            let mut intake_at_by_item: BTreeMap<String, i64> = BTreeMap::new();
+            let mut budget_cost_by_item: BTreeMap<String, f64> = BTreeMap::new();
+
+            for item_id in &window_item_ids {
+                if let Some(ev_list) = parsed_events_by_item.get(item_id) {
+                    for ev in ev_list {
+                        match &ev.event {
+                            ItemEvent::IssueSeen { .. } | ItemEvent::Admitted { .. }
+                                if ev.at > 0 =>
+                            {
+                                intake_at_by_item.entry(item_id.clone()).or_insert(ev.at);
+                            }
+                            ItemEvent::Retry { .. } => {
+                                retried_item_ids.insert(item_id.clone());
+                            }
+                            ItemEvent::GatesEvaluated { report, .. } if !report.passed => {
+                                *failed_gates_by_item.entry(item_id.clone()).or_insert(0) += 1;
+                            }
+                            ItemEvent::MergedObserved { sha, .. } => {
+                                merged_from_events.insert(
+                                    item_id.clone(),
+                                    MergedCommit {
+                                        item_id: item_id.clone(),
+                                        merge_sha: sha.trim().to_string(),
+                                        merged_at: 0,
+                                    },
+                                );
+                            }
+                            ItemEvent::ItemBudgetExceeded { spent_usd }
+                                if spent_usd.is_finite() && *spent_usd > 0.0 =>
+                            {
+                                let entry =
+                                    budget_cost_by_item.entry(item_id.clone()).or_insert(0.0);
+                                if *spent_usd > *entry {
+                                    *entry = *spent_usd;
+                                }
+                            }
+                            _ => {}
+                        }
+                        events_in_window.push(ev.clone());
+                    }
+                }
+            }
+
+            let cost_breakdown = crate::read::sum_project_effective_cost_since_breakdown(
                 conn,
                 self.data_dir(),
                 project_id,
                 &since,
             )?;
 
-            let mut merged_count = 0i64;
-            let mut failed_count = 0i64;
-            let mut first_pass = 0i64;
-            let mut revise_rounds = 0i64;
-            let mut reverted_count = 0i64;
-            let mut spot_checked = 0i64;
-            let mut spot_problems = 0i64;
-            let mut builders: std::collections::BTreeMap<String, (i64, i64, i64)> =
-                std::collections::BTreeMap::new();
-            let mut reviewers: std::collections::BTreeMap<String, (i64, i64, i64)> =
-                std::collections::BTreeMap::new();
-
-            for (_, stage, raw, updated_at) in &rows {
-                if updated_at < &since {
-                    continue;
-                }
-                let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-                let attempts = parsed.get("attempts").and_then(Value::as_i64).unwrap_or(0);
-                let builder = parsed
-                    .get("builderProvider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unassigned")
-                    .to_string();
-                let reviewer = parsed
-                    .get("reviewerProvider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unassigned")
-                    .to_string();
-                let spot_state = parsed
-                    .get("spotCheck")
-                    .and_then(|s| s.get("state"))
-                    .and_then(Value::as_str);
-                if matches!(spot_state, Some("looks_good" | "problem")) {
-                    spot_checked += 1;
-                }
-                if spot_state == Some("problem") {
-                    spot_problems += 1;
-                }
-                if stage == "reverted" {
-                    reverted_count += 1;
-                }
-                let is_merged = stage == "merged" || stage == "shipped";
-                let is_failed = stage == "failed" || stage == "rejected";
-                if is_merged || is_failed {
-                    revise_rounds += attempts;
-                    let b_entry = builders.entry(builder).or_insert((0, 0, 0));
-                    let r_entry = reviewers.entry(reviewer).or_insert((0, 0, 0));
-                    b_entry.0 += 1;
-                    r_entry.0 += 1;
-                    if is_merged {
-                        merged_count += 1;
-                        b_entry.1 += 1;
-                        r_entry.1 += 1;
-                        if attempts == 0 {
-                            first_pass += 1;
-                        }
-                    } else {
-                        failed_count += 1;
-                        b_entry.2 += 1;
-                        r_entry.2 += 1;
+            let mut item_cost_map: BTreeMap<String, f64> = BTreeMap::new();
+            let mut item_est_cost_map: BTreeMap<String, f64> = BTreeMap::new();
+            let mut item_unpriced_map: BTreeMap<String, i64> = BTreeMap::new();
+            for ((wk_opt, run_opt), sc) in &cost_breakdown.by_session_keys {
+                let target_item = wk_opt
+                    .as_deref()
+                    .and_then(|wk| work_key_to_item.get(wk))
+                    .or_else(|| run_opt.as_deref().and_then(|run| run_to_item.get(run)));
+                if let Some(item_id) = target_item
+                    && window_item_ids.contains(item_id)
+                {
+                    if sc.total_usd.is_finite() && sc.total_usd > 0.0 {
+                        *item_cost_map.entry(item_id.clone()).or_insert(0.0) += sc.total_usd;
+                    }
+                    if sc.estimated_usd.is_finite() && sc.estimated_usd > 0.0 {
+                        *item_est_cost_map.entry(item_id.clone()).or_insert(0.0) +=
+                            sc.estimated_usd;
+                    }
+                    if sc.unpriced_turns > 0 {
+                        *item_unpriced_map.entry(item_id.clone()).or_insert(0) += sc.unpriced_turns;
                     }
                 }
             }
 
-            let builder_rows: Vec<Value> = builders
+            let mut unledgered_cost_usd = 0.0f64;
+            for (item_id, spent_usd) in &budget_cost_by_item {
+                if !item_cost_map.contains_key(item_id) && *spent_usd > 0.0 {
+                    item_cost_map.insert(item_id.clone(), *spent_usd);
+                    unledgered_cost_usd += *spent_usd;
+                }
+            }
+
+            let mut merged_commits: Vec<MergedCommit> = merged_from_events.values().cloned().collect();
+            let mut merged_commit_items: BTreeSet<String> =
+                merged_from_events.keys().cloned().collect();
+
+            let mut merged_count = 0i64;
+            let mut failed_count = 0i64;
+            let mut first_pass = 0i64;
+            let mut revise_rounds = 0i64;
+            let mut reverted_item_ids: BTreeSet<String> = BTreeSet::new();
+            let mut spot_checked = 0i64;
+            let mut spot_problems = 0i64;
+            let mut finished_summaries: Vec<ScorecardFinishedItem> = Vec::new();
+
+            for (item_id, stage, _, raw, _, created_at) in &rows {
+                if !window_item_ids.contains(item_id) {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+                let core_state = serde_json::from_str::<ItemState>(raw).ok();
+                let attempts = parsed.get("attempts").and_then(Value::as_i64).unwrap_or(0).max(0);
+                let item_revise = attempts.max(failed_gates_by_item.get(item_id).copied().unwrap_or(0));
+                let is_retried = retried_item_ids.contains(item_id)
+                    || core_state.as_ref().is_some_and(|s| s.retry_count > 0)
+                    || attempts > 0;
+                if let Some(json_cost) = parsed
+                    .get("costUsd")
+                    .or_else(|| parsed.get("spentUsd"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    && !item_cost_map.contains_key(item_id)
+                {
+                    item_cost_map.insert(item_id.clone(), json_cost);
+                    unledgered_cost_usd += json_cost;
+                }
+                if !merged_commit_items.contains(item_id)
+                    && let Some(sha) = extract_item_merge_sha(&parsed, core_state.as_ref())
+                {
+                    merged_commits.push(MergedCommit {
+                        item_id: item_id.clone(),
+                        merge_sha: sha,
+                        merged_at: 0,
+                    });
+                    merged_commit_items.insert(item_id.clone());
+                }
+                let builder = parse_scorecard_agent(
+                    &parsed,
+                    &["builderProvider", "builder_provider"],
+                    &["builderModel", "builder_model"],
+                    "builder",
+                );
+                let reviewer = parse_scorecard_agent(
+                    &parsed,
+                    &["reviewerProvider", "reviewer_provider"],
+                    &["reviewerModel", "reviewer_model"],
+                    "reviewer",
+                );
+                let spot_state = parsed
+                    .get("spotCheck")
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str);
+                let item_spot_checked = matches!(spot_state, Some("looks_good" | "problem"));
+                let item_spot_problem = spot_state == Some("problem");
+                if item_spot_checked {
+                    spot_checked += 1;
+                }
+                if item_spot_problem {
+                    spot_problems += 1;
+                }
+                if stage == "reverted" {
+                    reverted_item_ids.insert(item_id.clone());
+                }
+                let is_merged = stage == "merged" || stage == "shipped";
+                let is_failed = stage == "failed" || stage == "rejected";
+                if is_merged || is_failed {
+                    revise_rounds += item_revise;
+                    if is_merged {
+                        merged_count += 1;
+                    } else {
+                        failed_count += 1;
+                    }
+                    let intake_at = intake_at_by_item
+                        .get(item_id)
+                        .copied()
+                        .or_else(|| parse_factory_timestamp_secs(created_at));
+                    finished_summaries.push(ScorecardFinishedItem {
+                        item_id: item_id.clone(),
+                        builder,
+                        reviewer,
+                        is_merged,
+                        is_first_pass: is_merged && !is_retried && item_revise == 0,
+                        revise_rounds: item_revise,
+                        spot_checked: i64::from(item_spot_checked),
+                        spot_problems: i64::from(item_spot_problem),
+                        cost_usd: item_cost_map.get(item_id).copied().unwrap_or(0.0),
+                        estimated_usd: item_est_cost_map.get(item_id).copied().unwrap_or(0.0),
+                        unpriced_turns: item_unpriced_map.get(item_id).copied().unwrap_or(0),
+                        intake_at,
+                    });
+                }
+            }
+
+            let mut resolved_merge_ts_by_item: BTreeMap<String, i64> = BTreeMap::new();
+            let mut merge_ts_missing = false;
+            for commit in &mut merged_commits {
+                match revert_scan.merge_commit_timestamp(&commit.merge_sha) {
+                    Some(ts) => {
+                        commit.merged_at = ts;
+                        resolved_merge_ts_by_item.insert(commit.item_id.clone(), ts);
+                    }
+                    None => {
+                        merge_ts_missing = true;
+                    }
+                }
+            }
+
+            let mut inbox_stmt = conn.prepare(
+                "SELECT resolved_at, updated_at FROM inbox_items \
+                 WHERE project_id = ?1 \
+                   AND status = 'resolved' \
+                   AND (item_id IS NOT NULL OR substr(id, 1, length('factory:' || ?1 || ':')) = ('factory:' || ?1 || ':')) \
+                   AND CASE WHEN resolution IS NOT NULL AND json_valid(resolution) THEN COALESCE(json_extract(resolution, '$.by'), '') ELSE '' END != 'factory'",
+            )?;
+            let resolved_inbox_rows = inbox_stmt
+                .query_map([project_id], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut resolved_inbox_items = 0u64;
+            for (resolved_at, updated_at) in resolved_inbox_rows {
+                let ts_str = resolved_at.as_deref().unwrap_or(&updated_at);
+                if is_timestamp_at_or_after(ts_str, since_ts, &since) {
+                    resolved_inbox_items = resolved_inbox_items.saturating_add(1);
+                }
+            }
+
+            let item_costs: Vec<ItemCostRecord> = item_cost_map
                 .into_iter()
-                .map(|(provider, (fin, m, f))| {
-                    json!({
-                        "key": provider,
-                        "builder": { "provider": provider, "model": Value::Null },
-                        "finished": fin,
-                        "merged": m,
-                        "failed": f
-                    })
-                })
+                .map(|(item_id, cost_usd)| ItemCostRecord { item_id, cost_usd })
                 .collect();
-            let reviewer_rows: Vec<Value> = reviewers
-                .into_iter()
-                .map(|(provider, (fin, m, f))| {
-                    json!({
-                        "key": provider,
-                        "reviewer": { "provider": provider, "model": Value::Null },
-                        "finished": fin,
-                        "merged": m,
-                        "failed": f
-                    })
-                })
-                .collect();
+
+            let (effective_scan_available, effective_scan_reason) = if !revert_scan.available {
+                (false, revert_scan.reason.as_str())
+            } else if merge_ts_missing {
+                (false, "merge_timestamp_unknown")
+            } else if let Some(scan_since) = revert_scan.scanned_since_ts
+                && merged_commits
+                    .iter()
+                    .any(|c| c.merged_at > 0 && c.merged_at < scan_since)
+            {
+                (false, "git_scan_window_incomplete")
+            } else {
+                (true, revert_scan.reason.as_str())
+            };
+
+            let reverts_input = if effective_scan_available {
+                revert_scan.reverts.as_slice()
+            } else {
+                &[]
+            };
+            let mut metrics = compute_metrics_with_extras(
+                &events_in_window,
+                &merged_commits,
+                reverts_input,
+                &item_costs,
+                MetricsExtras {
+                    resolved_inbox_items,
+                    revise_rounds: None,
+                },
+            );
+            if !effective_scan_available {
+                metrics.revert_rate_14d = None;
+            } else {
+                for commit in &merged_commits {
+                    let was_reverted = revert_scan.reverts.iter().any(|rev| {
+                        let delta = rev.reverted_at.saturating_sub(commit.merged_at);
+                        shas_match(&commit.merge_sha, &rev.reverted_sha)
+                            && (0..=REVERT_WINDOW_SECONDS).contains(&delta)
+                    });
+                    if was_reverted {
+                        reverted_item_ids.insert(commit.item_id.clone());
+                    }
+                }
+            }
+            let reverted_count = i64::try_from(reverted_item_ids.len()).unwrap_or(i64::MAX);
+            for item in &mut finished_summaries {
+                if item.is_first_pass && reverted_item_ids.contains(&item.item_id) {
+                    item.is_first_pass = false;
+                }
+                if item.is_first_pass {
+                    first_pass += 1;
+                }
+            }
+            let cost_usd =
+                ((cost_breakdown.total_usd + unledgered_cost_usd) * 1e9).round() / 1e9;
+
+            let [builder_rows, reviewer_rows, pair_rows] = [
+                ScorecardRowGrouping::Builders,
+                ScorecardRowGrouping::Reviewers,
+                ScorecardRowGrouping::Pairs,
+            ]
+            .map(|grouping| {
+                build_scorecard_rows(
+                    &finished_summaries,
+                    &reverted_item_ids,
+                    &resolved_merge_ts_by_item,
+                    grouping,
+                )
+            });
 
             let finished = merged_count + failed_count;
             Ok(json!({
@@ -1965,7 +2243,15 @@ impl DeskDb {
                 "costUsd": cost_usd,
                 "builders": builder_rows,
                 "reviewers": reviewer_rows,
-                "pairs": [],
+                "pairs": pair_rows,
+                "metrics": serde_json::to_value(&metrics)?,
+                "revertScan": {
+                    "available": effective_scan_available,
+                    "reason": effective_scan_reason,
+                    "scannedCommits": revert_scan.scanned_commits,
+                    "revertsDetected": revert_scan.reverts.len(),
+                    "within14dCount": metrics.reverted_within_14d_count
+                },
                 "scorecard": {
                     "finished": finished,
                     "merged": merged_count,
@@ -1977,10 +2263,379 @@ impl DeskDb {
                     "spotProblems": spot_problems,
                     "costUsd": cost_usd,
                     "builders": builder_rows,
-                    "reviewers": reviewer_rows
+                    "reviewers": reviewer_rows,
+                    "pairs": pair_rows
                 }
             }))
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryRevertScan {
+    pub available: bool,
+    pub reason: String,
+    pub reverts: Vec<RevertCommit>,
+    pub scanned_commits: usize,
+    pub scanned_since_ts: Option<i64>,
+    pub merge_commit_timestamps: BTreeMap<String, i64>,
+}
+
+impl FactoryRevertScan {
+    fn make(
+        available: bool,
+        reason: impl Into<String>,
+        reverts: Vec<RevertCommit>,
+        scanned_commits: usize,
+        scanned_since_ts: Option<i64>,
+    ) -> Self {
+        Self {
+            available,
+            reason: reason.into(),
+            reverts,
+            scanned_commits,
+            scanned_since_ts,
+            merge_commit_timestamps: BTreeMap::new(),
+        }
+    }
+
+    pub fn ok(reverts: Vec<RevertCommit>, scanned_commits: usize) -> Self {
+        Self::make(true, "ok", reverts, scanned_commits, None)
+    }
+
+    pub fn ok_since(reverts: Vec<RevertCommit>, scanned_commits: usize, since: i64) -> Self {
+        Self::make(true, "ok", reverts, scanned_commits, Some(since))
+    }
+
+    pub fn empty(reason: impl Into<String>) -> Self {
+        Self::make(true, reason, Vec::new(), 0, None)
+    }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::make(false, reason, Vec::new(), 0, None)
+    }
+
+    pub fn with_merge_timestamps(mut self, timestamps: BTreeMap<String, i64>) -> Self {
+        self.merge_commit_timestamps = timestamps
+            .into_iter()
+            .filter_map(|(s, ts)| {
+                (!s.trim().is_empty()).then(|| (s.trim().to_ascii_lowercase(), ts))
+            })
+            .collect();
+        self
+    }
+
+    pub fn merge_commit_timestamp(&self, merge_sha: &str) -> Option<i64> {
+        let norm = merge_sha.trim().to_ascii_lowercase();
+        if norm.len() < 7 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if let Some(&ts) = self.merge_commit_timestamps.get(&norm) {
+            return (ts > 0).then_some(ts);
+        }
+        let mut matched: Option<i64> = None;
+        for (k, &ts) in &self.merge_commit_timestamps {
+            if k.len() >= 7 && ts > 0 && (k.starts_with(&norm) || norm.starts_with(k.as_str())) {
+                if matched.is_some() && matched != Some(ts) {
+                    return None;
+                }
+                matched = Some(ts);
+            }
+        }
+        matched
+    }
+}
+
+type AgentSpec = (String, Option<String>);
+
+struct ScorecardFinishedItem {
+    item_id: String,
+    builder: Option<AgentSpec>,
+    reviewer: Option<AgentSpec>,
+    is_merged: bool,
+    is_first_pass: bool,
+    revise_rounds: i64,
+    spot_checked: i64,
+    spot_problems: i64,
+    cost_usd: f64,
+    estimated_usd: f64,
+    unpriced_turns: i64,
+    intake_at: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum ScorecardRowGrouping {
+    Builders,
+    Reviewers,
+    Pairs,
+}
+
+#[derive(Default)]
+struct ScorecardRowAccum {
+    builder: Option<AgentSpec>,
+    reviewer: Option<AgentSpec>,
+    finished: i64,
+    merged: i64,
+    failed: i64,
+    first_pass: i64,
+    revise_rounds: i64,
+    reverted: i64,
+    spot_checked: i64,
+    spot_problems: i64,
+    cost_usd: f64,
+    estimated_usd: f64,
+    unpriced_turns: i64,
+    merge_durations_ms: Vec<i64>,
+}
+
+fn extract_item_merge_sha(parsed: &Value, core_state: Option<&ItemState>) -> Option<String> {
+    core_state
+        .and_then(|s| match &s.data {
+            StageData::Merged { merge_sha } | StageData::Watching { merge_sha, .. } => {
+                Some(merge_sha.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            parsed
+                .get("mergeSha")
+                .or_else(|| parsed.get("merge_sha"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_valid_provider_id(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn parse_scorecard_agent(
+    parsed: &Value,
+    p_keys: &[&str],
+    m_keys: &[&str],
+    nested_key: &str,
+) -> Option<AgentSpec> {
+    let nested = parsed.get(nested_key);
+    let raw_p = p_keys
+        .iter()
+        .find_map(|k| parsed.get(*k).and_then(Value::as_str))
+        .or_else(|| {
+            nested
+                .and_then(|n| n.get("provider"))
+                .and_then(Value::as_str)
+        })?;
+    let p = raw_p.trim().to_ascii_lowercase();
+    if p == "unassigned" || !is_valid_provider_id(&p) {
+        return None;
+    }
+    let m = m_keys
+        .iter()
+        .find_map(|k| parsed.get(*k).and_then(Value::as_str))
+        .or_else(|| nested.and_then(|n| n.get("model")).and_then(Value::as_str))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((p, m))
+}
+
+type ScorecardRowsVec = Vec<(String, String, String, String, String, String)>;
+type ScorecardEventsVec = Vec<(String, i64, String, String)>;
+
+struct ScorecardWindow {
+    clamped_days: i64,
+    since: String,
+    since_ts: i64,
+    rows: ScorecardRowsVec,
+    raw_events: ScorecardEventsVec,
+    window_item_ids: BTreeSet<String>,
+}
+
+fn load_scorecard_window(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    days: i64,
+) -> Result<ScorecardWindow, DbError> {
+    let clamped_days = days.clamp(1, 365);
+    let since_dt = Utc::now() - chrono::Duration::days(clamped_days);
+    let since = since_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let since_ts = since_dt.timestamp();
+    let rows: ScorecardRowsVec = conn
+        .prepare("SELECT id, stage, work_key, item, updated_at, created_at FROM factory_items WHERE project_id = ?1")?
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let raw_events: ScorecardEventsVec = conn
+        .prepare("SELECT item_id, seq, event, at FROM factory_item_events WHERE project_id = ?1 ORDER BY item_id ASC, seq ASC")?
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut window_item_ids: BTreeSet<String> = rows
+        .iter()
+        .filter(|(_, _, _, _, updated_at, _)| {
+            is_timestamp_at_or_after(updated_at, since_ts, &since)
+        })
+        .map(|(id, ..)| id.clone())
+        .collect();
+    for (id, _, _, at_str) in &raw_events {
+        if is_timestamp_at_or_after(at_str, since_ts, &since) {
+            window_item_ids.insert(id.clone());
+        }
+    }
+    Ok(ScorecardWindow {
+        clamped_days,
+        since,
+        since_ts,
+        rows,
+        raw_events,
+        window_item_ids,
+    })
+}
+
+fn agent_key_part(agent: Option<&AgentSpec>) -> String {
+    match agent {
+        Some((p, Some(m))) => format!("{p}:{m}"),
+        Some((p, None)) => p.clone(),
+        None => "none".to_string(),
+    }
+}
+
+fn agent_to_json(agent: Option<&AgentSpec>) -> Value {
+    match agent {
+        Some((p, m)) => json!({ "provider": p, "model": m }),
+        None => Value::Null,
+    }
+}
+
+fn round_usd_nonneg(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        (v * 1e9).round() / 1e9
+    }
+}
+
+fn build_scorecard_rows(
+    items: &[ScorecardFinishedItem],
+    reverted_item_ids: &BTreeSet<String>,
+    resolved_merge_ts_by_item: &BTreeMap<String, i64>,
+    grouping: ScorecardRowGrouping,
+) -> Vec<Value> {
+    let mut groups: BTreeMap<String, ScorecardRowAccum> = BTreeMap::new();
+    for item in items {
+        let (key, builder, reviewer) = match grouping {
+            ScorecardRowGrouping::Builders => (
+                agent_key_part(item.builder.as_ref()),
+                item.builder.clone(),
+                None,
+            ),
+            ScorecardRowGrouping::Reviewers => (
+                agent_key_part(item.reviewer.as_ref()),
+                None,
+                item.reviewer.clone(),
+            ),
+            ScorecardRowGrouping::Pairs => {
+                if item.builder.is_none() && item.reviewer.is_none() {
+                    continue;
+                }
+                let k = format!(
+                    "{}->{}",
+                    agent_key_part(item.builder.as_ref()),
+                    agent_key_part(item.reviewer.as_ref())
+                );
+                (k, item.builder.clone(), item.reviewer.clone())
+            }
+        };
+        let entry = groups.entry(key).or_insert_with(|| ScorecardRowAccum {
+            builder,
+            reviewer,
+            ..ScorecardRowAccum::default()
+        });
+        entry.finished += 1;
+        if item.is_merged {
+            entry.merged += 1;
+            if let (Some(intake), Some(merged)) =
+                (item.intake_at, resolved_merge_ts_by_item.get(&item.item_id))
+            {
+                entry
+                    .merge_durations_ms
+                    .push(merged.saturating_sub(intake).max(0).saturating_mul(1000));
+            }
+        } else {
+            entry.failed += 1;
+        }
+        entry.first_pass += i64::from(item.is_first_pass);
+        entry.revise_rounds += item.revise_rounds;
+        entry.reverted += i64::from(reverted_item_ids.contains(&item.item_id));
+        entry.spot_checked += item.spot_checked;
+        entry.spot_problems += item.spot_problems;
+        entry.cost_usd += item.cost_usd;
+        entry.estimated_usd += item.estimated_usd;
+        entry.unpriced_turns += item.unpriced_turns;
+    }
+
+    let mut ordered: Vec<(String, ScorecardRowAccum)> = groups.into_iter().collect();
+    ordered.sort_by(|(ka, a), (kb, b)| {
+        b.finished
+            .cmp(&a.finished)
+            .then_with(|| b.merged.cmp(&a.merged))
+            .then_with(|| ka.cmp(kb))
+    });
+    ordered
+        .into_iter()
+        .map(|(key, mut g)| {
+            g.merge_durations_ms.sort_unstable();
+            let n = g.merge_durations_ms.len();
+            let median_merge_ms = if n == 0 {
+                None
+            } else if n % 2 == 1 {
+                Some(g.merge_durations_ms[n / 2] as f64)
+            } else {
+                Some((g.merge_durations_ms[n / 2 - 1] as f64 + g.merge_durations_ms[n / 2] as f64) / 2.0)
+            };
+            let cost_usd = round_usd_nonneg(g.cost_usd);
+            json!({
+                "key": key,
+                "builder": agent_to_json(g.builder.as_ref()),
+                "reviewer": agent_to_json(g.reviewer.as_ref()),
+                "finished": g.finished,
+                "merged": g.merged,
+                "failed": g.failed,
+                "firstPass": g.first_pass,
+                "reviseRounds": g.revise_rounds,
+                "reverted": g.reverted,
+                "medianMergeMs": median_merge_ms,
+                "costUsd": cost_usd,
+                "costPerMergeUsd": (g.merged > 0).then(|| round_usd_nonneg(cost_usd / (g.merged as f64))),
+                "estimatedUsd": round_usd_nonneg(g.estimated_usd),
+                "unpricedTurns": g.unpriced_turns,
+                "apiEquivalent": false,
+                "spotChecked": g.spot_checked,
+                "spotProblems": g.spot_problems
+            })
+        })
+        .collect()
+}
+
+fn parse_factory_timestamp_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .or_else(|| trimmed.parse::<i64>().ok())
+}
+
+fn is_timestamp_at_or_after(raw: &str, since_ts: i64, since_iso: &str) -> bool {
+    match parse_factory_timestamp_secs(raw) {
+        Some(ts) => ts >= since_ts,
+        None => raw >= since_iso,
     }
 }
 
@@ -2654,5 +3309,869 @@ mod tests {
                 reason: HeldReason::ProtectedPath
             })
         );
+    }
+
+    #[test]
+    fn factory_scorecard_with_reverts_computes_metrics_interventions_and_missing_repo_honesty() {
+        use af_factory_core::{
+            BoardRunCheck, CiStatus, DiffIntegrity, GatePolicy, GateReport, IssueRef, PrRef,
+            WorkType, admit_issue,
+        };
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Scorecard", "path": "/tmp/sc" }))
+            .expect("create project");
+        let now_ts = Utc::now().timestamp();
+        let at_iso = |offset_secs: i64| -> String {
+            chrono::DateTime::<Utc>::from_timestamp(now_ts + offset_secs, 0)
+                .expect("ts")
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+        };
+
+        let i1_init = admit_issue(
+            "sc-i1",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 1,
+                title: "First try".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: now_ts - 600,
+            },
+            true,
+            WorkType::Bug,
+            Some("req-sc-1".to_string()),
+        )
+        .expect("i1");
+        let r1 = db
+            .insert_factory_item_from_issue(
+                &proj.id,
+                &i1_init,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-sc-1".to_string()),
+                },
+                &at_iso(-500),
+            )
+            .expect("insert i1");
+        let r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-480),
+            )
+            .expect("i1 start init");
+        let r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-sc-1".to_string(),
+                },
+                &at_iso(-470),
+            )
+            .expect("i1 start accepted");
+        let r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::RunDone {
+                    sha: "1111111111111111111111111111111111111111".to_string(),
+                },
+                &at_iso(-400),
+            )
+            .expect("i1 done");
+        let r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::Published {
+                    pr: PrRef {
+                        number: 101,
+                        url: "https://example.invalid/pr/101".to_string(),
+                        head_sha: "1111111111111111111111111111111111111111".to_string(),
+                    },
+                },
+                &at_iso(-380),
+            )
+            .expect("i1 pub");
+        let r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::GatesEvaluated {
+                    report: GateReport {
+                        passed: true,
+                        head_sha: "1111111111111111111111111111111111111111".to_string(),
+                        reviewable_lines: 42,
+                        reviewable_files: 2,
+                        protected_paths: vec![],
+                        diff_integrity: DiffIntegrity::Complete,
+                        failure_reason: None,
+                        comment_policy_violations: 0,
+                        comment_policy_summary: vec![],
+                    },
+                    at: now_ts - 350,
+                },
+                &at_iso(-350),
+            )
+            .expect("i1 gates");
+        let r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::CiObserved {
+                    status: CiStatus::Green,
+                },
+                &at_iso(-300),
+            )
+            .expect("i1 ci");
+        let merge_sha_1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let _r1 = db
+            .apply_item_event(
+                &proj.id,
+                &r1.id,
+                r1.rev,
+                &ItemEvent::MergedObserved {
+                    sha: merge_sha_1.to_string(),
+                    watch_main_ci: false,
+                    at: now_ts - 200,
+                },
+                &at_iso(-200),
+            )
+            .expect("i1 merged");
+
+        let i2_init = admit_issue(
+            "sc-i2",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 2,
+                title: "Admitted and retried".to_string(),
+                author: "stranger".to_string(),
+                labels: vec![],
+                created_at: now_ts - 900,
+            },
+            false,
+            WorkType::Feature,
+            None,
+        )
+        .expect("i2");
+        let r2 = db
+            .insert_factory_item_from_issue(
+                &proj.id,
+                &i2_init,
+                &ItemEvent::IssueSeen {
+                    trusted: false,
+                    work_type: WorkType::Feature,
+                    request_id: None,
+                },
+                &at_iso(-850),
+            )
+            .expect("insert i2");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::Admitted {
+                    by: "owner".to_string(),
+                    work_type: WorkType::Feature,
+                    request_id: "req-sc-2".to_string(),
+                },
+                &at_iso(-800),
+            )
+            .expect("i2 admitted");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-750),
+            )
+            .expect("i2 start");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::RunEnded {
+                    outcome: af_factory_core::RunEndOutcome::Failed,
+                    code: Some("review_limit".to_string()),
+                },
+                &at_iso(-700),
+            )
+            .expect("i2 failed");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::Retry {
+                    new_request_id: "req-sc-2b".to_string(),
+                    board_check: BoardRunCheck::Unchecked,
+                },
+                &at_iso(-650),
+            )
+            .expect("i2 retry");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-620),
+            )
+            .expect("i2 restart before ks");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::KillSwitchAborted {
+                    next_request_id: "req-sc-2c".to_string(),
+                },
+                &at_iso(-600),
+            )
+            .expect("i2 ks");
+        let r2 = db
+            .apply_item_event(&proj.id, &r2.id, r2.rev, &ItemEvent::Resume, &at_iso(-550))
+            .expect("i2 resume");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-500),
+            )
+            .expect("i2 restart");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-sc-2".to_string(),
+                },
+                &at_iso(-480),
+            )
+            .expect("i2 accepted");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::RunDone {
+                    sha: "2222222222222222222222222222222222222222".to_string(),
+                },
+                &at_iso(-420),
+            )
+            .expect("i2 done");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::Published {
+                    pr: PrRef {
+                        number: 102,
+                        url: "https://example.invalid/pr/102".to_string(),
+                        head_sha: "2222222222222222222222222222222222222222".to_string(),
+                    },
+                },
+                &at_iso(-410),
+            )
+            .expect("i2 pub");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::GatesEvaluated {
+                    report: GateReport {
+                        passed: true,
+                        head_sha: "2222222222222222222222222222222222222222".to_string(),
+                        reviewable_lines: 18,
+                        reviewable_files: 1,
+                        protected_paths: vec![],
+                        diff_integrity: DiffIntegrity::Complete,
+                        failure_reason: None,
+                        comment_policy_violations: 0,
+                        comment_policy_summary: vec![],
+                    },
+                    at: now_ts - 405,
+                },
+                &at_iso(-405),
+            )
+            .expect("i2 gates");
+        let r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::CiObserved {
+                    status: CiStatus::NoneAfterGrace,
+                },
+                &at_iso(-400),
+            )
+            .expect("i2 ci");
+        let _r2 = db
+            .apply_item_event(
+                &proj.id,
+                &r2.id,
+                r2.rev,
+                &ItemEvent::MergedObserved {
+                    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                    watch_main_ci: false,
+                    at: now_ts - 100,
+                },
+                &at_iso(-100),
+            )
+            .expect("i2 merged");
+
+        let inbox = db
+            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
+                project_id: &proj.id,
+                item_id: "sc-i2",
+                core_kind: &InboxKind::ReadyToMerge,
+                wire_kind: "pr_review",
+                priority: "normal",
+                title: "Ready PR #102",
+                body: None,
+                pr: None,
+            })
+            .expect("raise inbox");
+        let resolved = db
+            .mutate_inbox_items(
+                &[inbox.id],
+                "resolved",
+                Some(&json!({ "note": "human merged" })),
+            )
+            .expect("resolve inbox by human");
+        assert_eq!(resolved, 1);
+
+        let auto_inbox = db
+            .raise_factory_inbox_notice(&FactoryInboxNoticeInput {
+                project_id: &proj.id,
+                item_id: "sc-i1",
+                core_kind: &InboxKind::ReadyToMerge,
+                wire_kind: "pr_review",
+                priority: "normal",
+                title: "Ready PR #101",
+                body: None,
+                pr: None,
+            })
+            .expect("raise auto inbox");
+        assert!(
+            db.resolve_factory_inbox_notice(&proj.id, "sc-i1")
+                .expect("factory auto resolve")
+        );
+        let _ = auto_inbox;
+
+        let _unused = GatePolicy::default();
+
+        let merge_ts_map = BTreeMap::from([
+            (merge_sha_1.to_string(), now_ts - 200),
+            (
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                now_ts - 100,
+            ),
+        ]);
+        let scan_ok = FactoryRevertScan::ok(
+            vec![RevertCommit {
+                reverted_sha: merge_sha_1.to_string(),
+                reverted_at: now_ts - 50,
+            }],
+            4,
+        )
+        .with_merge_timestamps(merge_ts_map);
+        let sc = db
+            .factory_scorecard_with_reverts(&proj.id, 30, &scan_ok)
+            .expect("scorecard ok");
+        assert_eq!(sc["merged"], 2);
+        assert_eq!(sc["finished"], 2);
+        assert_eq!(sc["firstPass"], 0);
+        assert_eq!(sc["scorecard"]["firstPass"], 0);
+        assert_eq!(sc["reviseRounds"], 0);
+        assert_eq!(sc["reverted"], 1);
+        assert_eq!(sc["revertScan"]["available"], true);
+        assert_eq!(sc["revertScan"]["scannedCommits"], 4);
+        assert_eq!(sc["revertScan"]["within14dCount"], 1);
+        assert_eq!(sc["metrics"]["merged_count"], 2);
+        assert_eq!(sc["metrics"]["reverted_within_14d_count"], 1);
+        assert_eq!(sc["metrics"]["revert_rate_14d"], 0.5);
+        assert_eq!(sc["metrics"]["first_try_ready_count"], 1);
+        assert_eq!(sc["metrics"]["first_try_pass_rate"], 0.5);
+        assert_eq!(sc["metrics"]["resolved_inbox_items"], 1);
+        assert_eq!(sc["metrics"]["human_interventions"], 4);
+        assert_eq!(sc["metrics"]["total_reviewable_lines"], 60);
+        assert_eq!(sc["metrics"]["total_reviewable_files"], 3);
+        assert_eq!(sc["metrics"]["revise_rounds"], Value::Null);
+        assert_eq!(sc["metrics"]["median_intake_to_ready_seconds"], 325);
+
+        let scan_no_ts = FactoryRevertScan::ok(
+            vec![RevertCommit {
+                reverted_sha: merge_sha_1.to_string(),
+                reverted_at: now_ts - 50,
+            }],
+            4,
+        );
+        let sc_unknown_ts = db
+            .factory_scorecard_with_reverts(&proj.id, 30, &scan_no_ts)
+            .expect("scorecard missing merge timestamp");
+        assert_eq!(sc_unknown_ts["reverted"], 0);
+        assert_eq!(sc_unknown_ts["revertScan"]["available"], false);
+        assert_eq!(
+            sc_unknown_ts["revertScan"]["reason"],
+            "merge_timestamp_unknown"
+        );
+        assert_eq!(sc_unknown_ts["metrics"]["revert_rate_14d"], Value::Null);
+
+        let scan_missing = FactoryRevertScan::unavailable("repo_missing");
+        let sc_missing = db
+            .factory_scorecard_with_reverts(&proj.id, 30, &scan_missing)
+            .expect("scorecard missing");
+        assert_eq!(sc_missing["reverted"], 0);
+        assert_eq!(sc_missing["revertScan"]["available"], false);
+        assert_eq!(sc_missing["revertScan"]["reason"], "repo_missing");
+        assert_eq!(sc_missing["metrics"]["revert_rate_14d"], Value::Null);
+    }
+
+    #[test]
+    fn factory_scorecard_sums_multi_run_ledger_costs_excludes_out_of_window_and_guards_corrupt_inbox_json()
+     {
+        use af_factory_core::{BoardRunCheck, IssueRef, WorkType, admit_issue};
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Cost MultiRun", "path": "/tmp/cmr" }))
+            .expect("create project");
+        let now_ts = Utc::now().timestamp();
+        let at_iso = |offset_secs: i64| -> String {
+            chrono::DateTime::<Utc>::from_timestamp(now_ts + offset_secs, 0)
+                .expect("ts")
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+        };
+
+        let active_init = admit_issue(
+            "cmr-active",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 10,
+                title: "Retried multi-run".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: now_ts - 500,
+            },
+            true,
+            WorkType::Bug,
+            Some("req-cmr-1".to_string()),
+        )
+        .expect("active");
+        let r = db
+            .insert_factory_item_from_issue(
+                &proj.id,
+                &active_init,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-cmr-1".to_string()),
+                },
+                &at_iso(-400),
+            )
+            .expect("insert active");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-380),
+            )
+            .expect("start 1");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-cmr-1".to_string(),
+                },
+                &at_iso(-370),
+            )
+            .expect("accept 1");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::RunEnded {
+                    outcome: af_factory_core::RunEndOutcome::Failed,
+                    code: Some("review_limit".to_string()),
+                },
+                &at_iso(-350),
+            )
+            .expect("end 1");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::Retry {
+                    new_request_id: "req-cmr-2".to_string(),
+                    board_check: BoardRunCheck::Unchecked,
+                },
+                &at_iso(-320),
+            )
+            .expect("retry");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartInitiated,
+                &at_iso(-300),
+            )
+            .expect("start 2");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-cmr-2".to_string(),
+                },
+                &at_iso(-290),
+            )
+            .expect("accept 2");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::RunDone {
+                    sha: "1111111111111111111111111111111111111111".to_string(),
+                },
+                &at_iso(-250),
+            )
+            .expect("done");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::Published {
+                    pr: af_factory_core::PrRef {
+                        number: 201,
+                        url: "https://example.invalid/pr/201".to_string(),
+                        head_sha: "1111111111111111111111111111111111111111".to_string(),
+                    },
+                },
+                &at_iso(-240),
+            )
+            .expect("published");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::GatesEvaluated {
+                    report: af_factory_core::GateReport {
+                        passed: true,
+                        head_sha: "1111111111111111111111111111111111111111".to_string(),
+                        reviewable_lines: 10,
+                        reviewable_files: 1,
+                        protected_paths: vec![],
+                        diff_integrity: af_factory_core::DiffIntegrity::Complete,
+                        failure_reason: None,
+                        comment_policy_violations: 0,
+                        comment_policy_summary: vec![],
+                    },
+                    at: now_ts - 230,
+                },
+                &at_iso(-230),
+            )
+            .expect("gates");
+        let r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::CiObserved {
+                    status: af_factory_core::CiStatus::Green,
+                },
+                &at_iso(-220),
+            )
+            .expect("ci");
+        let _r = db
+            .apply_item_event(
+                &proj.id,
+                &r.id,
+                r.rev,
+                &ItemEvent::MergedObserved {
+                    sha: "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+                    watch_main_ci: false,
+                    at: now_ts - 200,
+                },
+                &at_iso(-200),
+            )
+            .expect("merged");
+
+        let old_ts = at_iso(-40 * 86_400);
+        let old_init = admit_issue(
+            "cmr-old",
+            IssueRef {
+                repo: "acme/demo".to_string(),
+                number: 99,
+                title: "Old out of window".to_string(),
+                author: "maintainer".to_string(),
+                labels: vec![],
+                created_at: now_ts - 45 * 86_400,
+            },
+            true,
+            WorkType::Chore,
+            Some("req-cmr-old".to_string()),
+        )
+        .expect("old");
+        let ro = db
+            .insert_factory_item_from_issue(
+                &proj.id,
+                &old_init,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Chore,
+                    request_id: Some("req-cmr-old".to_string()),
+                },
+                &old_ts,
+            )
+            .expect("insert old");
+        let ro = db
+            .apply_item_event(
+                &proj.id,
+                &ro.id,
+                ro.rev,
+                &ItemEvent::StartInitiated,
+                &old_ts,
+            )
+            .expect("old start");
+        let _ro = db
+            .apply_item_event(
+                &proj.id,
+                &ro.id,
+                ro.rev,
+                &ItemEvent::StartAccepted {
+                    run: "run-cmr-old".to_string(),
+                },
+                &old_ts,
+            )
+            .expect("old accept");
+
+        db.with_conn(|conn| {
+            let now_s = at_iso(-100);
+            for (sid, work_key, af_run) in [
+                ("sess-1", "", Some("run-cmr-1")),
+                ("sess-2", &active_init.work_key(), Some("run-cmr-2")),
+                ("sess-old", &old_init.work_key(), Some("run-cmr-old")),
+            ] {
+                conn.execute(
+                    "INSERT INTO sessions (
+                        id, project_id, role, started_by, purpose, work_key, scope, provider,
+                        autonomy, status, cwd, created_at, updated_at, af_run
+                    ) VALUES (?1, ?2, 'builder', 'factory', 'build', ?3, 'write', 'claude', 'full', 'done', '/tmp/cmr', ?4, ?4, ?5)",
+                    params![sid, proj.id, work_key, now_s, af_run],
+                )?;
+            }
+            for (sid, tid, usd) in [
+                ("sess-1", "turn-1", 1.25f64),
+                ("sess-2", "turn-1", 2.50f64),
+                ("sess-old", "turn-1", 9.00f64),
+            ] {
+                conn.execute(
+                    "INSERT INTO usage_ledger (
+                        session_id, turn_id, thread_id, project_id, provider, model, role, source,
+                        reported_cost_usd, ts, updated_at
+                    ) VALUES (?1, ?2, 'th-1', ?3, 'claude', 'claude-sonnet-4-5', 'builder', 'factory', ?4, ?5, ?5)",
+                    params![sid, tid, proj.id, usd, now_s],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO inbox_items (
+                    id, kind, status, priority, title, project_id, item_id, created_at, updated_at, resolved_at, resolution
+                ) VALUES (?1, 'pr_review', 'resolved', 'normal', 'Legacy bad json', ?2, ?3, ?4, ?4, ?4, 'not-valid-json')",
+                params![
+                    format!("factory:{}:{}", proj.id, active_init.id),
+                    proj.id,
+                    active_init.id,
+                    now_s
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed ledger and corrupt inbox");
+
+        let cmr_ts = BTreeMap::from([(
+            "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+            now_ts - 200,
+        )]);
+        let scan_ok = FactoryRevertScan::ok_since(vec![], 2, now_ts - 10_000)
+            .with_merge_timestamps(cmr_ts.clone());
+        let sc = db
+            .factory_scorecard_with_reverts(&proj.id, 7, &scan_ok)
+            .expect("scorecard multi-run");
+        assert_eq!(sc["metrics"]["total_items"], 1);
+        assert_eq!(sc["metrics"]["resolved_inbox_items"], 1);
+        assert_eq!(sc["metrics"]["human_interventions"], 2);
+        let item_total_cost = sc["metrics"]["total_cost_usd"]
+            .as_f64()
+            .expect("total_cost_usd");
+        assert!(
+            (item_total_cost - 3.75).abs() < 1e-9,
+            "expected 3.75 (1.25 + 2.50 without double-counting or old item), got {item_total_cost}"
+        );
+        let project_cost = sc["costUsd"].as_f64().expect("costUsd");
+        assert!(
+            (project_cost - 12.75).abs() < 1e-9,
+            "expected 12.75 project effective cost, got {project_cost}"
+        );
+
+        let incomplete_scan =
+            FactoryRevertScan::ok_since(vec![], 2, now_ts - 100).with_merge_timestamps(cmr_ts);
+        let sc_inc = db
+            .factory_scorecard_with_reverts(&proj.id, 7, &incomplete_scan)
+            .expect("scorecard incomplete scan");
+        assert_eq!(sc_inc["revertScan"]["available"], false);
+        assert_eq!(sc_inc["revertScan"]["reason"], "git_scan_window_incomplete");
+        assert_eq!(sc_inc["metrics"]["revert_rate_14d"], Value::Null);
+    }
+
+    #[test]
+    fn factory_scorecard_populates_contract_rows_and_merge_targets() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Rows Parity", "path": "/tmp/rp" }))
+            .expect("create project");
+        let now_ts = Utc::now().timestamp();
+        let sha1 = "1111111111111111111111111111111111111111";
+        let sha2 = "2222222222222222222222222222222222222222";
+
+        db.upsert_factory_item(
+            &proj.id,
+            Some("rp-1"),
+            "merged",
+            "issue-1",
+            &json!({
+                "id": "rp-1",
+                "workKey": "issue-1",
+                "stage": "merged",
+                "mergeSha": sha1,
+                "builderProvider": "claude",
+                "builderModel": "claude-sonnet-4-5",
+                "reviewerProvider": "codex",
+                "reviewerModel": "gpt-5",
+                "attempts": 0,
+                "costUsd": 1.5,
+                "spotCheck": { "state": "looks_good", "note": "ok" }
+            }),
+        )
+        .expect("seed rp-1");
+        db.upsert_factory_item(
+            &proj.id,
+            Some("rp-2"),
+            "merged",
+            "issue-2",
+            &json!({
+                "id": "rp-2",
+                "workKey": "issue-2",
+                "stage": "merged",
+                "mergeSha": sha2,
+                "builderProvider": "claude",
+                "builderModel": "claude-sonnet-4-5",
+                "reviewerProvider": "codex",
+                "reviewerModel": "gpt-5",
+                "attempts": 0,
+                "costUsd": 2.5,
+                "spotCheck": { "state": "problem", "note": "reverted" }
+            }),
+        )
+        .expect("seed rp-2");
+        db.upsert_factory_item(
+            &proj.id,
+            Some("rp-3"),
+            "merged",
+            "issue-3",
+            &json!({
+                "id": "rp-3",
+                "workKey": "issue-3",
+                "stage": "merged",
+                "builderProvider": "codex",
+                "reviewerProvider": "claude",
+                "attempts": 2,
+                "costUsd": 1.0
+            }),
+        )
+        .expect("seed rp-3");
+
+        let targets = db
+            .factory_scorecard_merge_targets(&proj.id, 30)
+            .expect("merge targets");
+        assert_eq!(targets, vec![sha1.to_string(), sha2.to_string()]);
+
+        let scan = FactoryRevertScan::ok_since(
+            vec![RevertCommit {
+                reverted_sha: sha2.to_string(),
+                reverted_at: now_ts - 86_400,
+            }],
+            4,
+            now_ts - 700_000,
+        )
+        .with_merge_timestamps(BTreeMap::from([
+            (sha1.to_string(), now_ts + 200),
+            (sha2.to_string(), now_ts - 172_800),
+        ]));
+        let sc = db
+            .factory_scorecard_with_reverts(&proj.id, 30, &scan)
+            .expect("scorecard rows");
+        assert_eq!(sc["firstPass"], 1);
+        assert_eq!(sc["scorecard"]["firstPass"], 1);
+        let builders = sc["builders"].as_array().expect("builders");
+        let reviewers = sc["reviewers"].as_array().expect("reviewers");
+        let pairs = sc["pairs"].as_array().expect("pairs");
+        assert_eq!(builders.len(), 2);
+        assert_eq!(reviewers.len(), 2);
+        assert_eq!(pairs.len(), 2);
+
+        let row = &pairs[0];
+        assert_eq!(row["builder"]["provider"], "claude");
+        assert_eq!(row["builder"]["model"], "claude-sonnet-4-5");
+        assert_eq!(row["reviewer"]["provider"], "codex");
+        assert_eq!(row["reviewer"]["model"], "gpt-5");
+        assert_eq!(builders[0]["reviewer"], Value::Null);
+        assert_eq!(reviewers[0]["builder"], Value::Null);
+        assert_eq!(row["finished"], 2);
+        assert_eq!(row["merged"], 2);
+        assert_eq!(row["failed"], 0);
+        assert_eq!(row["firstPass"], 1);
+        assert_eq!(row["reviseRounds"], 0);
+        assert_eq!(row["reverted"], 1);
+        assert!(row["medianMergeMs"].as_f64().is_some_and(|v| v >= 0.0));
+        assert_eq!(row["costUsd"], 4.0);
+        assert_eq!(row["costPerMergeUsd"], 2.0);
+        assert_eq!(row["estimatedUsd"], 0.0);
+        assert_eq!(row["unpricedTurns"], 0);
+        assert_eq!(row["apiEquivalent"], false);
+        assert_eq!(row["spotChecked"], 2);
+        assert_eq!(row["spotProblems"], 1);
+        assert_eq!(pairs[1]["reviseRounds"], 2);
+        assert_eq!(pairs[1]["firstPass"], 0);
     }
 }

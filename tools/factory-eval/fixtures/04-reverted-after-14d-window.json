@@ -1,0 +1,88 @@
+{
+  "name": "reverted-after-14d-window",
+  "events": [
+    {
+      "item_id": "fx-04-item-1",
+      "seq": 1,
+      "event": {
+        "type": "issue_seen",
+        "trusted": true,
+        "work_type": "docs",
+        "request_id": "fx-req-04"
+      },
+      "at": 1700030000
+    },
+    {
+      "item_id": "fx-04-item-1",
+      "seq": 2,
+      "event": {
+        "type": "start_initiated"
+      },
+      "at": 1700030010
+    },
+    {
+      "item_id": "fx-04-item-1",
+      "seq": 3,
+      "event": {
+        "type": "gates_evaluated",
+        "report": {
+          "passed": true,
+          "head_sha": "4444444444444444444444444444444444444444",
+          "reviewable_lines": 40,
+          "reviewable_files": 1,
+          "protected_paths": [],
+          "diff_integrity": "complete",
+          "failure_reason": null,
+          "comment_policy_violations": 0,
+          "comment_policy_summary": []
+        },
+        "at": 1700030100
+      },
+      "at": 1700030100
+    },
+    {
+      "item_id": "fx-04-item-1",
+      "seq": 4,
+      "event": {
+        "type": "ci_observed",
+        "status": "green"
+      },
+      "at": 1700030200
+    },
+    {
+      "item_id": "fx-04-item-1",
+      "seq": 5,
+      "event": {
+        "type": "merged_observed",
+        "sha": "dddd4444eeee5555ffff66660000111122223333",
+        "watch_main_ci": false,
+        "at": 1700030300
+      },
+      "at": 1700030300
+    }
+  ],
+  "merged": [
+    {
+      "item_id": "fx-04-item-1",
+      "merge_sha": "dddd4444eeee5555ffff66660000111122223333",
+      "merged_at": 1700030300
+    }
+  ],
+  "reverts": [
+    {
+      "reverted_sha": "dddd4444eeee5555",
+      "reverted_at": 1701239901
+    }
+  ],
+  "costs": [
+    {
+      "item_id": "fx-04-item-1",
+      "cost_usd": 0.65
+    }
+  ],
+  "resolved_inbox_items": 1,
+  "hidden_tests": {
+    "passed": 2,
+    "total": 2
+  }
+}

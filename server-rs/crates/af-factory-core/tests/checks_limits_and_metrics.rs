@@ -4,13 +4,14 @@ use af_factory_core::{
     FactoryLimits, GateReport, HeldReason, IssueRef, ItemCostRecord, ItemEvent, ItemStage,
     LimitValidationError, LocalDay, LoopPhase, LoopState, MAX_PROTECTED_GLOB_LEN,
     MAX_PROTECTED_GLOB_SEGMENTS, MAX_PROTECTED_GLOB_WILDCARDS, MAX_VISION_MARKDOWN_BYTES,
-    MAX_VISION_PROTECTED_PATHS, MergedCommit, Observations, PauseReason, PrRef,
+    MAX_VISION_PROTECTED_PATHS, MergedCommit, MetricsExtras, Observations, PauseReason, PrRef,
     REVERT_WINDOW_SECONDS, Rejected, RevertCommit, RunEndOutcome, VisionProtectedPathError,
     WorkType, admit_issue, check_protected_paths, classify_by_labels, compute_metrics,
-    counts_as_consecutive_failure, evaluate_ci, evaluate_gates, evaluate_gates_with_vision,
-    is_issue_eligible_for_intake, is_protected_path, is_protected_path_with_vision,
-    is_transient_start_code, is_trusted_author, merge_vision_protected_paths, next,
-    parse_reverted_sha_from_commit_message, parse_vision_protected_paths, plan, shas_match,
+    compute_metrics_with_extras, counts_as_consecutive_failure, evaluate_ci, evaluate_gates,
+    evaluate_gates_with_vision, is_issue_eligible_for_intake, is_protected_path,
+    is_protected_path_with_vision, is_transient_start_code, is_trusted_author,
+    merge_vision_protected_paths, next, parse_reverted_sha_from_commit_message,
+    parse_reverted_shas_from_commit_message, parse_vision_protected_paths, plan, shas_match,
     sort_queued_items, validate_limits_for_mode,
 };
 use af_review_gate::manifest::DiffIntegrity;
@@ -1078,4 +1079,287 @@ fn comment_policy_gate_priority_and_legacy_gate_report_deserialization() {
         serde_json::to_string(&HeldReason::CommentPolicy).expect("serialize"),
         "\"comment_policy\""
     );
+}
+
+#[test]
+fn metrics_counts_all_human_interventions_including_resume_and_resolved_inbox_without_guessing_revise_rounds()
+ {
+    let events = vec![
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 1,
+            event: ItemEvent::Admitted {
+                by: "owner".to_string(),
+                work_type: WorkType::Bug,
+                request_id: "req-1".to_string(),
+            },
+            at: 100,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 2,
+            event: ItemEvent::StartInitiated,
+            at: 120,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 3,
+            event: ItemEvent::KillSwitchAborted {
+                next_request_id: "req-1b".to_string(),
+            },
+            at: 140,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 4,
+            event: ItemEvent::Resume,
+            at: 160,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 5,
+            event: ItemEvent::Retry {
+                new_request_id: "req-1c".to_string(),
+                board_check: BoardRunCheck::Unchecked,
+            },
+            at: 180,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 6,
+            event: ItemEvent::GatesEvaluated {
+                report: GateReport {
+                    passed: false,
+                    head_sha: "sha1".to_string(),
+                    reviewable_lines: 50,
+                    reviewable_files: 2,
+                    protected_paths: Vec::new(),
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: Some(HeldReason::TooLarge),
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
+                },
+                at: 200,
+            },
+            at: 200,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 7,
+            event: ItemEvent::HeadMoved {
+                sha: "sha2".to_string(),
+            },
+            at: 210,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 8,
+            event: ItemEvent::GatesEvaluated {
+                report: GateReport {
+                    passed: true,
+                    head_sha: "sha2".to_string(),
+                    reviewable_lines: 35,
+                    reviewable_files: 1,
+                    protected_paths: Vec::new(),
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
+                },
+                at: 220,
+            },
+            at: 220,
+        },
+        EventRecord {
+            item_id: "h1".to_string(),
+            seq: 9,
+            event: ItemEvent::CiObserved {
+                status: CiStatus::Green,
+            },
+            at: 400,
+        },
+    ];
+    let costs = vec![
+        ItemCostRecord {
+            item_id: "h1".to_string(),
+            cost_usd: 1.5,
+        },
+        ItemCostRecord {
+            item_id: "h1".to_string(),
+            cost_usd: f64::NAN,
+        },
+        ItemCostRecord {
+            item_id: "h1".to_string(),
+            cost_usd: -2.0,
+        },
+    ];
+    let default_metrics = compute_metrics(&events, &[], &[], &costs);
+    assert_eq!(default_metrics.human_interventions, 3);
+    assert_eq!(default_metrics.resolved_inbox_items, 0);
+    assert_eq!(default_metrics.revise_rounds, None);
+    assert_eq!(default_metrics.total_reviewable_lines, 35);
+    assert_eq!(default_metrics.total_reviewable_files, 1);
+    assert!((default_metrics.total_cost_usd - 1.5).abs() < 1e-12);
+    assert_eq!(default_metrics.intake_to_ready_seconds, vec![300]);
+    assert_eq!(default_metrics.median_intake_to_ready_seconds, Some(300));
+    assert_eq!(default_metrics.revert_rate_14d, None);
+
+    let with_inbox = compute_metrics_with_extras(
+        &events,
+        &[],
+        &[],
+        &costs,
+        MetricsExtras {
+            resolved_inbox_items: 2,
+            revise_rounds: None,
+        },
+    );
+    assert_eq!(with_inbox.human_interventions, 5);
+    assert_eq!(with_inbox.resolved_inbox_items, 2);
+    assert_eq!(with_inbox.revise_rounds, None);
+
+    let legacy_json = r#"{
+        "total_items": 1,
+        "attempted_count": 1,
+        "merged_count": 0,
+        "reverted_within_14d_count": 0,
+        "revert_rate_14d": null,
+        "ready_count": 1,
+        "first_try_ready_count": 1,
+        "first_try_pass_rate": 1.0,
+        "human_interventions": 0,
+        "intake_to_ready_seconds": [10],
+        "median_intake_to_ready_seconds": 10,
+        "total_reviewable_lines": 5,
+        "total_reviewable_files": 1,
+        "total_cost_usd": 0.25
+    }"#;
+    let decoded: af_factory_core::FactoryMetrics =
+        serde_json::from_str(legacy_json).expect("deserialize legacy metrics");
+    assert_eq!(decoded.resolved_inbox_items, 0);
+    assert_eq!(decoded.revise_rounds, None);
+}
+
+#[test]
+fn metrics_parses_multiple_reverts_and_checks_14d_window_boundaries() {
+    let msg = "Revert batch\n\nThis reverts commit AAAA111122223333.\nThis reverts commit BBBB444455556666.\nThis reverts commit aaaa111122223333\nThis reverts commit badsha\n";
+    let shas = parse_reverted_shas_from_commit_message(msg);
+    assert_eq!(
+        shas,
+        vec![
+            "aaaa111122223333".to_string(),
+            "bbbb444455556666".to_string()
+        ]
+    );
+    assert_eq!(
+        parse_reverted_sha_from_commit_message(msg),
+        Some("aaaa111122223333".to_string())
+    );
+
+    let merge_revert_msg = "Revert \"Merge pull request #1 from test/feat\"\n\nThis reverts commit 45c9c3af1452ca428388f46450f8b16adf2d05d0, reversing\nchanges made to 2ca5ad724bbfb0818f16b4a1580182a2d84a1b42.\n";
+    assert_eq!(
+        parse_reverted_shas_from_commit_message(merge_revert_msg),
+        vec!["45c9c3af1452ca428388f46450f8b16adf2d05d0".to_string()]
+    );
+    assert_eq!(
+        parse_reverted_sha_from_commit_message(merge_revert_msg),
+        Some("45c9c3af1452ca428388f46450f8b16adf2d05d0".to_string())
+    );
+
+    let merged = vec![
+        MergedCommit {
+            item_id: "m1".to_string(),
+            merge_sha: "aaaa1111222233334444".to_string(),
+            merged_at: 10_000,
+        },
+        MergedCommit {
+            item_id: "m2".to_string(),
+            merge_sha: "bbbb4444555566667777".to_string(),
+            merged_at: 10_000,
+        },
+        MergedCommit {
+            item_id: "m3".to_string(),
+            merge_sha: "cccc8888999900001111".to_string(),
+            merged_at: 10_000,
+        },
+        MergedCommit {
+            item_id: "m4".to_string(),
+            merge_sha: "dddd1111222233334444".to_string(),
+            merged_at: 10_000,
+        },
+    ];
+    let reverts = vec![
+        RevertCommit {
+            reverted_sha: "aaaa11112222".to_string(),
+            reverted_at: 10_000,
+        },
+        RevertCommit {
+            reverted_sha: "bbbb44445555".to_string(),
+            reverted_at: 9_999,
+        },
+        RevertCommit {
+            reverted_sha: "cccc88889999".to_string(),
+            reverted_at: 10_000 + REVERT_WINDOW_SECONDS + 1,
+        },
+        RevertCommit {
+            reverted_sha: "dddd11112222".to_string(),
+            reverted_at: 10_000 + REVERT_WINDOW_SECONDS,
+        },
+    ];
+    let summary = compute_metrics(&[], &merged, &reverts, &[]);
+    assert_eq!(summary.merged_count, 4);
+    assert_eq!(summary.reverted_within_14d_count, 2);
+    let rate = summary.revert_rate_14d.expect("revert rate");
+    assert!((rate - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn metrics_median_handles_odd_even_and_empty_latencies() {
+    let empty = compute_metrics(&[], &[], &[], &[]);
+    assert_eq!(empty.median_intake_to_ready_seconds, None);
+    assert_eq!(empty.first_try_pass_rate, None);
+    assert_eq!(empty.revert_rate_14d, None);
+
+    let make_item = |id: &str, start: i64, ready: i64| -> Vec<EventRecord> {
+        vec![
+            EventRecord {
+                item_id: id.to_string(),
+                seq: 1,
+                event: ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some(format!("req-{id}")),
+                },
+                at: start,
+            },
+            EventRecord {
+                item_id: id.to_string(),
+                seq: 2,
+                event: ItemEvent::StartInitiated,
+                at: start + 1,
+            },
+            EventRecord {
+                item_id: id.to_string(),
+                seq: 3,
+                event: ItemEvent::CiObserved {
+                    status: CiStatus::Green,
+                },
+                at: ready,
+            },
+        ]
+    };
+
+    let mut odd_events = Vec::new();
+    odd_events.extend(make_item("o1", 100, 150));
+    odd_events.extend(make_item("o2", 100, 400));
+    odd_events.extend(make_item("o3", 100, 200));
+    let odd = compute_metrics(&odd_events, &[], &[], &[]);
+    assert_eq!(odd.intake_to_ready_seconds, vec![50, 100, 300]);
+    assert_eq!(odd.median_intake_to_ready_seconds, Some(100));
+
+    let mut even_events = odd_events;
+    even_events.extend(make_item("o4", 100, 220));
+    let even = compute_metrics(&even_events, &[], &[], &[]);
+    assert_eq!(even.intake_to_ready_seconds, vec![50, 100, 120, 300]);
+    assert_eq!(even.median_intake_to_ready_seconds, Some(110));
 }

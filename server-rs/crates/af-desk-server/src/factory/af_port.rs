@@ -191,7 +191,7 @@ fn validate_safe_token(value: &str, field: &str) -> Result<String, PortError> {
     Ok(trimmed.to_string())
 }
 
-fn validate_git_ref(value: &str, field: &str) -> Result<String, PortError> {
+pub(crate) fn validate_git_ref(value: &str, field: &str) -> Result<String, PortError> {
     let clean = validate_safe_token(value, field)?;
     if clean.contains("..") {
         return Err(PortError::InvalidInput(format!(

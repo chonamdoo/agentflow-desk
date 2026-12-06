@@ -1,0 +1,105 @@
+{
+  "name": "admitted-and-retried",
+  "events": [
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 1,
+      "event": {
+        "type": "admitted",
+        "by": "maintainer",
+        "work_type": "feature",
+        "request_id": "fx-req-02a"
+      },
+      "at": 1700010000
+    },
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 2,
+      "event": {
+        "type": "start_initiated"
+      },
+      "at": 1700010020
+    },
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 3,
+      "event": {
+        "type": "run_ended",
+        "outcome": "failed",
+        "code": "review_limit"
+      },
+      "at": 1700010200
+    },
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 4,
+      "event": {
+        "type": "retry",
+        "new_request_id": "fx-req-02b",
+        "board_check": {
+          "status": "unchecked"
+        }
+      },
+      "at": 1700010300
+    },
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 5,
+      "event": {
+        "type": "gates_evaluated",
+        "report": {
+          "passed": true,
+          "head_sha": "2222222222222222222222222222222222222222",
+          "reviewable_lines": 80,
+          "reviewable_files": 2,
+          "protected_paths": [],
+          "diff_integrity": "complete",
+          "failure_reason": null,
+          "comment_policy_violations": 0,
+          "comment_policy_summary": []
+        },
+        "at": 1700010500
+      },
+      "at": 1700010500
+    },
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 6,
+      "event": {
+        "type": "ci_observed",
+        "status": "none_after_grace"
+      },
+      "at": 1700010900
+    },
+    {
+      "item_id": "fx-02-item-1",
+      "seq": 7,
+      "event": {
+        "type": "merged_observed",
+        "sha": "bbbb2222cccc3333dddd4444eeee5555ffff6666",
+        "watch_main_ci": false,
+        "at": 1700011200
+      },
+      "at": 1700011200
+    }
+  ],
+  "merged": [
+    {
+      "item_id": "fx-02-item-1",
+      "merge_sha": "bbbb2222cccc3333dddd4444eeee5555ffff6666",
+      "merged_at": 1700011200
+    }
+  ],
+  "reverts": [],
+  "costs": [
+    {
+      "item_id": "fx-02-item-1",
+      "cost_usd": 2.40
+    }
+  ],
+  "resolved_inbox_items": 0,
+  "hidden_tests": {
+    "passed": 3,
+    "total": 4
+  }
+}

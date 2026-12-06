@@ -104,6 +104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-factory-eval"
+version = "0.1.0"
+dependencies = [
+ "af-factory-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "af-journey-runner"
 version = "0.1.0"
 dependencies = [

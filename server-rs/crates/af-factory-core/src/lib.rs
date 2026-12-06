@@ -28,9 +28,9 @@ pub use limits::{
     PUBLISH_MAX_ATTEMPTS, validate_limits_for_mode,
 };
 pub use metrics::{
-    EventRecord, FactoryMetrics, ItemCostRecord, MIN_SHA_PREFIX_LEN, MergedCommit,
-    REVERT_WINDOW_SECONDS, RevertCommit, compute_metrics, parse_reverted_sha_from_commit_message,
-    shas_match,
+    EventRecord, FactoryMetrics, ItemCostRecord, MIN_SHA_PREFIX_LEN, MergedCommit, MetricsExtras,
+    REVERT_WINDOW_SECONDS, RevertCommit, compute_metrics, compute_metrics_with_extras,
+    parse_reverted_sha_from_commit_message, parse_reverted_shas_from_commit_message, shas_match,
 };
 pub use plan::{
     AbortCause, Effect, InboxKind, InboxPriority, LoopPhase, LoopState, Observations, PauseReason,

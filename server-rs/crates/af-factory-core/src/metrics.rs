@@ -35,6 +35,12 @@ pub struct ItemCostRecord {
     pub cost_usd: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MetricsExtras {
+    pub resolved_inbox_items: u64,
+    pub revise_rounds: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactoryMetrics {
     pub total_items: u64,
@@ -46,11 +52,15 @@ pub struct FactoryMetrics {
     pub first_try_ready_count: u64,
     pub first_try_pass_rate: Option<f64>,
     pub human_interventions: u64,
+    #[serde(default)]
+    pub resolved_inbox_items: u64,
     pub intake_to_ready_seconds: Vec<u64>,
     pub median_intake_to_ready_seconds: Option<u64>,
     pub total_reviewable_lines: u64,
     pub total_reviewable_files: u64,
     pub total_cost_usd: f64,
+    #[serde(default)]
+    pub revise_rounds: Option<u64>,
 }
 
 pub fn shas_match(left: &str, right: &str) -> bool {
@@ -65,8 +75,9 @@ pub fn shas_match(left: &str, right: &str) -> bool {
     a == b || a.starts_with(&b) || b.starts_with(&a)
 }
 
-pub fn parse_reverted_sha_from_commit_message(message: &str) -> Option<String> {
+pub fn parse_reverted_shas_from_commit_message(message: &str) -> Vec<String> {
     const PREFIX: &str = "This reverts commit ";
+    let mut out = Vec::new();
     for line in message.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix(PREFIX) else {
@@ -76,12 +87,21 @@ pub fn parse_reverted_sha_from_commit_message(message: &str) -> Option<String> {
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .trim_end_matches('.');
+            .trim_end_matches(['.', ',']);
         if token.len() >= 7 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(token.to_ascii_lowercase());
+            let normalized = token.to_ascii_lowercase();
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
         }
     }
-    None
+    out
+}
+
+pub fn parse_reverted_sha_from_commit_message(message: &str) -> Option<String> {
+    parse_reverted_shas_from_commit_message(message)
+        .into_iter()
+        .next()
 }
 
 pub fn compute_metrics(
@@ -89,6 +109,16 @@ pub fn compute_metrics(
     merged: &[MergedCommit],
     reverts: &[RevertCommit],
     costs: &[ItemCostRecord],
+) -> FactoryMetrics {
+    compute_metrics_with_extras(events, merged, reverts, costs, MetricsExtras::default())
+}
+
+pub fn compute_metrics_with_extras(
+    events: &[EventRecord],
+    merged: &[MergedCommit],
+    reverts: &[RevertCommit],
+    costs: &[ItemCostRecord],
+    extras: MetricsExtras,
 ) -> FactoryMetrics {
     let mut seen_items: BTreeSet<&str> = BTreeSet::new();
     let mut attempted_items: BTreeSet<&str> = BTreeSet::new();
@@ -210,6 +240,8 @@ pub fn compute_metrics(
         }
     }
 
+    let human_interventions = human_interventions.saturating_add(extras.resolved_inbox_items);
+
     FactoryMetrics {
         total_items: u64::try_from(seen_items.len()).unwrap_or(u64::MAX),
         attempted_count,
@@ -220,11 +252,13 @@ pub fn compute_metrics(
         first_try_ready_count,
         first_try_pass_rate,
         human_interventions,
+        resolved_inbox_items: extras.resolved_inbox_items,
         intake_to_ready_seconds,
         median_intake_to_ready_seconds,
         total_reviewable_lines,
         total_reviewable_files,
         total_cost_usd,
+        revise_rounds: extras.revise_rounds,
     }
 }
 
