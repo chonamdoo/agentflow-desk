@@ -149,6 +149,18 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub fn ui_host(&self) -> &str {
+        &self.auth.ui_host
+    }
+
+    pub fn ui_base_url(&self) -> String {
+        self.auth.ui_base_url()
+    }
+
+    pub fn ui_launch_url(&self) -> String {
+        self.auth.ui_launch_url()
+    }
+
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
         Arc::new(AfAttachRead::new(self.af_attach.clone()))
     }
@@ -846,6 +858,18 @@ pub struct RunningServer {
 impl RunningServer {
     pub fn port(&self) -> u16 {
         self.local_addr.port()
+    }
+
+    pub fn ui_host(&self) -> &str {
+        self.state.ui_host()
+    }
+
+    pub fn ui_base_url(&self) -> String {
+        self.state.ui_base_url()
+    }
+
+    pub fn ui_launch_url(&self) -> String {
+        self.state.ui_launch_url()
     }
 
     pub fn ssh_attach_port(&self) -> Option<u16> {

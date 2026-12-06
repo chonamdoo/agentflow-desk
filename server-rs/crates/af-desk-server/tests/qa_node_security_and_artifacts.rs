@@ -51,6 +51,27 @@ async fn send_raw_request(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> (StatusCode, Value) {
+    let default_host = format!("127.0.0.1:{port}");
+    send_raw_request_inner(
+        port,
+        method,
+        path,
+        (&default_host, bearer, cookie),
+        content_type,
+        body,
+    )
+    .await
+}
+
+async fn send_raw_request_inner(
+    port: u16,
+    method: &str,
+    path: &str,
+    auth: (&str, Option<&str>, Option<&str>),
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
+    let (host_hdr, bearer, cookie) = auth;
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -64,7 +85,7 @@ async fn send_raw_request(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", format!("127.0.0.1:{port}"));
+        .header("host", host_hdr);
     if let Some(tok) = bearer {
         builder = builder.header("authorization", format!("Bearer {tok}"));
     }
@@ -274,12 +295,27 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     assert_eq!(st, StatusCode::UNAUTHORIZED, "unauth must fail: {unauth}");
 
     let cookie_header = format!("codeden_token_{port}={TEST_TOKEN}");
-    let (st, cookie_resp) = send_raw_request(
+    let (st, cookie_127_resp) = send_raw_request(
         port,
         "POST",
         "/api/qa-node/claim",
         None,
         Some(&cookie_header),
+        Some("application/json"),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "cookie auth must be refused on 127.0.0.1: {cookie_127_resp}"
+    );
+    let ui_host_header = format!("{}:{port}", state.ui_host());
+    let (st, cookie_resp) = send_raw_request_inner(
+        port,
+        "POST",
+        "/api/qa-node/claim",
+        (&ui_host_header, None, Some(&cookie_header)),
         Some("application/json"),
         b"{}".to_vec(),
     )

@@ -1640,6 +1640,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
     cfg.allowed_origins = vec!["http://localhost:5173".to_string()];
     let server = spawn_server(cfg, None).await.expect("spawn server");
     let port = server.port();
+    let ui_host_port = format!("{}:{port}", server.ui_host());
 
     assert!(!is_loopback_ip("::7f00:1".parse().unwrap()));
     assert!(is_loopback_ip("::1".parse().unwrap()));
@@ -1647,7 +1648,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
     assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
 
     let mut non_ascii_cookie_req = format!(
-        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: note="
+        "GET /api/host/status HTTP/1.1\r\nHost: {ui_host_port}\r\nConnection: close\r\nCookie: note="
     )
     .into_bytes();
     non_ascii_cookie_req.push(0xff);
@@ -1666,7 +1667,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
         b"bad\ttab".as_slice(),
     ] {
         let mut invalid_first_req = format!(
-            "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: codeden_token_{port}="
+            "GET /api/host/status HTTP/1.1\r\nHost: {ui_host_port}\r\nConnection: close\r\nCookie: codeden_token_{port}="
         )
         .into_bytes();
         invalid_first_req.extend_from_slice(bad_cookie_val);
@@ -1680,7 +1681,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
     }
 
     let single_quote_req = format!(
-        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: codeden_token_{port}=\"; codeden_token_{port}={TEST_TOKEN}\r\n\r\n"
+        "GET /api/host/status HTTP/1.1\r\nHost: {ui_host_port}\r\nConnection: close\r\nCookie: codeden_token_{port}=\"; codeden_token_{port}={TEST_TOKEN}\r\n\r\n"
     );
     let single_quote_resp = send_raw_http(port, single_quote_req.as_bytes()).await;
     assert!(
@@ -2038,7 +2039,10 @@ async fn auth_csp_redirect_and_security_match_ts() {
         port,
         Method::GET,
         "/api/host/status",
-        &[(COOKIE.as_str(), &encoded_cookie)],
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (COOKIE.as_str(), &encoded_cookie),
+        ],
         None,
     )
     .await;
@@ -2106,7 +2110,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
         "Forbidden origin"
     );
 
-    let cookie_auth = send_http(
+    let cookie_on_127 = send_http(
         port,
         Method::GET,
         "/api/host/status",
@@ -2114,6 +2118,22 @@ async fn auth_csp_redirect_and_security_match_ts() {
             COOKIE.as_str(),
             &format!("codeden_token_{port}={TEST_TOKEN}"),
         )],
+        None,
+    )
+    .await;
+    assert_eq!(cookie_on_127.status, 401);
+
+    let cookie_auth = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (
+                COOKIE.as_str(),
+                &format!("codeden_token_{port}={TEST_TOKEN}"),
+            ),
+        ],
         None,
     )
     .await;
@@ -2146,11 +2166,36 @@ async fn auth_csp_redirect_and_security_match_ts() {
     assert!(non_ascii_res.starts_with("HTTP/1.1 403"));
     assert!(non_ascii_res.contains("Forbidden origin"));
 
-    let redirect_reply = send_http(
+    let redirect_127_reply = send_http(
         port,
         Method::GET,
         &format!("/dashboard?foo=bar%20baz&token={TEST_TOKEN}"),
         &[],
+        None,
+    )
+    .await;
+    assert_eq!(redirect_127_reply.status, 302);
+    assert!(redirect_127_reply.headers.get(SET_COOKIE).is_none());
+    assert_eq!(
+        redirect_127_reply
+            .headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("http://{ui_host_port}/dashboard?foo=bar%20baz&token={TEST_TOKEN}").as_str())
+    );
+    assert_eq!(
+        redirect_127_reply
+            .headers
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+
+    let redirect_reply = send_http(
+        port,
+        Method::GET,
+        &format!("/dashboard?foo=bar%20baz&token={TEST_TOKEN}"),
+        &[(HOST.as_str(), &ui_host_port)],
         None,
     )
     .await;
@@ -2172,12 +2217,19 @@ async fn auth_csp_redirect_and_security_match_ts() {
                 .as_str()
         )
     );
+    assert_eq!(
+        redirect_reply
+            .headers
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
 
     let dot_redirect = send_http(
         port,
         Method::GET,
         &format!("/folder/../?foo=bar%20baz&token={TEST_TOKEN}"),
-        &[],
+        &[(HOST.as_str(), &ui_host_port)],
         None,
     )
     .await;
@@ -2194,7 +2246,10 @@ async fn auth_csp_redirect_and_security_match_ts() {
         port,
         Method::GET,
         &format!("/?token={TEST_TOKEN}"),
-        &[(AUTHORIZATION.as_str(), "Bearer cds_expired")],
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (AUTHORIZATION.as_str(), "Bearer cds_expired"),
+        ],
         None,
     )
     .await;
@@ -2916,6 +2971,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
 
     let server = spawn_server(cfg, None).await.expect("spawn proxy server");
     let port = server.port();
+    let ui_host_port = format!("{}:{port}", server.ui_host());
 
     let cds_health = send_http(
         port,
@@ -2942,6 +2998,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         Method::POST,
         &format!("/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4&token={TEST_TOKEN}"),
         &[
+            (HOST.as_str(), &ui_host_port),
             (AUTHORIZATION.as_str(), "Bearer wrong-stale-token"),
             ("x-signature-ed25519", "ed-sig"),
             ("x-webhook-signature", "wh-sig"),
@@ -2949,7 +3006,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
             ("x-telegram-bot-api-secret-token", "tg-sec"),
             ("x-hub-signature-256", "hub-256-val"),
             ("x-slack-signature", "sl-sig"),
-            (ORIGIN.as_str(), &format!("http://127.0.0.1:{port}")),
+            (ORIGIN.as_str(), &format!("http://{ui_host_port}")),
             (COOKIE.as_str(), &format!("codeden_token_{port}={TEST_TOKEN}; extra=1")),
             (CONTENT_TYPE.as_str(), "application/json"),
         ],
@@ -2982,7 +3039,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(
         csp_headers
             .iter()
-            .all(|c| c.contains(&format!("ws://127.0.0.1:{port}")))
+            .all(|c| c.contains(&format!("ws://{ui_host_port}")))
     );
     assert!(
         csp_headers
@@ -3142,7 +3199,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .await
         .expect("connect ws hints");
     let ws_hints_req = format!(
-        "GET /ws?hints=1&token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /ws?hints=1&token={TEST_TOKEN} HTTP/1.1\r\nHost: {ui_host_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     ws_hints_stream
         .write_all(ws_hints_req.as_bytes())
@@ -3189,7 +3246,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .await
         .expect("connect ws reject");
     let ws_reject_req = format!(
-        "GET /ws?reject=1&token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /ws?reject=1&token={TEST_TOKEN} HTTP/1.1\r\nHost: {ui_host_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     ws_reject_stream
         .write_all(ws_reject_req.as_bytes())
@@ -3252,7 +3309,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .await
         .expect("connect ws");
     let ws_req = format!(
-        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 7\r\n\r\nws-init"
+        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: {ui_host_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 7\r\n\r\nws-init"
     );
     ws_stream
         .write_all(ws_req.as_bytes())
@@ -3314,14 +3371,11 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
             "/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4&token={TEST_TOKEN}"
         )
     );
-    assert_eq!(
-        rec[2].host.as_deref(),
-        Some(expected_upstream_host.as_str())
-    );
+    assert_eq!(rec[2].host.as_deref(), Some(ui_host_port.as_str()));
     assert_eq!(rec[2].auth.as_deref(), Some("Bearer wrong-stale-token"));
     assert_eq!(
         rec[2].origin.as_deref(),
-        Some(format!("http://127.0.0.1:{upstream_port}").as_str())
+        Some(format!("http://{ui_host_port}").as_str())
     );
     assert_eq!(
         rec[2].cookie.as_deref(),
@@ -3345,10 +3399,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .iter()
         .find(|r| r.uri == format!("/ws?token={TEST_TOKEN}"))
         .expect("ws capture");
-    assert_eq!(
-        ws_capture.host.as_deref(),
-        Some(expected_upstream_host.as_str())
-    );
+    assert_eq!(ws_capture.host.as_deref(), Some(ui_host_port.as_str()));
     assert!(ws_capture.auth.is_none());
     assert_eq!(ws_capture.body, "ws-init");
     drop(rec);
@@ -3436,8 +3487,9 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .await
         .expect("spawn dead ws proxy");
     let dead_srv_port = dead_server.port();
+    let dead_ui_host_port = format!("{}:{dead_srv_port}", dead_server.ui_host());
     let ws_502_raw = format!(
-        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{dead_srv_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: {dead_ui_host_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     let ws_502_res = send_raw_http(dead_srv_port, ws_502_raw.as_bytes()).await;
     assert!(ws_502_res.starts_with("HTTP/1.1 502"));
@@ -3659,6 +3711,16 @@ async fn cli_prints_ready_json_locks_home_and_exits_zero_on_resume() {
     let ready_json: Value = serde_json::from_str(ready_line.trim()).expect("parse ready json");
     let bound_port = ready_json["port"].as_u64().expect("port number") as u16;
     assert_eq!(ready_json["ready"], json!(true));
+    assert_eq!(
+        ready_json["url"],
+        json!(format!("http://127.0.0.1:{bound_port}"))
+    );
+    let ui_host = ready_json["uiHost"].as_str().expect("uiHost string");
+    assert!(ui_host.ends_with(".localhost"));
+    assert_eq!(
+        ready_json["uiUrl"],
+        json!(format!("http://{ui_host}:{bound_port}"))
+    );
     assert!(lock_home.join("desk.server.lock").exists());
 
     let resume_reply = send_http(
@@ -3728,13 +3790,32 @@ async fn query_token_sets_uri_encoded_cookie_and_authenticates_non_unreserved_to
     cfg.token = raw_token.to_string();
     let handle = spawn_server(cfg, None).await.expect("spawn server");
     let port = handle.port();
+    let ui_host_port = format!("{}:{port}", handle.ui_host());
 
     let query_val = encode_uri_component(raw_token);
-    let login_res = send_http(
+    let redirect_127 = send_http(
         port,
         Method::GET,
         &format!("/?token={query_val}"),
         &[],
+        None,
+    )
+    .await;
+    assert_eq!(redirect_127.status, 302);
+    assert!(redirect_127.headers.get(SET_COOKIE).is_none());
+    assert_eq!(
+        redirect_127
+            .headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("http://{ui_host_port}/?token={query_val}").as_str())
+    );
+
+    let login_res = send_http(
+        port,
+        Method::GET,
+        &format!("/?token={query_val}"),
+        &[(HOST.as_str(), &ui_host_port)],
         None,
     )
     .await;
@@ -3752,11 +3833,24 @@ async fn query_token_sets_uri_encoded_cookie_and_authenticates_non_unreserved_to
     );
     let cookie_pair = set_cookie.split(';').next().expect("cookie pair");
 
-    let authed_status = send_http(
+    let refused_on_127 = send_http(
         port,
         Method::GET,
         "/api/host/status",
         &[(COOKIE.as_str(), cookie_pair)],
+        None,
+    )
+    .await;
+    assert_eq!(refused_on_127.status, 401);
+
+    let authed_status = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (COOKIE.as_str(), cookie_pair),
+        ],
         None,
     )
     .await;
@@ -3987,6 +4081,7 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
         Method::GET,
         "/api/remote-image",
         &[
+            (HOST.as_str(), &format!("{}:{port}", server.ui_host())),
             ("upgrade", "h2c"),
             (
                 COOKIE.as_str(),
@@ -6335,9 +6430,19 @@ fn port_80_bare_origin_allowlist_and_acao_fidelity() {
     assert!(auth_80.allowed_origins.contains("http://127.0.0.1"));
     assert!(auth_80.allowed_origins.contains("http://localhost"));
     assert!(auth_80.allowed_origins.contains("http://[::1]"));
+    assert!(
+        auth_80
+            .allowed_origins
+            .contains(&format!("http://{}", auth_80.ui_host))
+    );
     assert!(auth_80.allowed_origins.contains("http://127.0.0.1:80"));
     assert!(auth_80.allowed_origins.contains("http://localhost:80"));
     assert!(auth_80.allowed_origins.contains("http://[::1]:80"));
+    assert!(
+        auth_80
+            .allowed_origins
+            .contains(&format!("http://{}:80", auth_80.ui_host))
+    );
     assert!(!auth_80.allowed_origins.contains("http://evil.test"));
 
     let auth_non80 = AuthConfig::new(TEST_TOKEN.to_string(), 4317, &[]);
@@ -7807,4 +7912,227 @@ async fn round2_hyper_server_regressions() {
 
     let _ = up_tx.send(true);
     let _ = up_task.await;
+}
+
+#[tokio::test]
+async fn per_launch_secret_localhost_isolates_cookie_and_sets_referrer_policy() {
+    let web_dir = temp_path("f4c-web", "dir");
+    std::fs::create_dir_all(&web_dir).expect("mkdir web_dir");
+    std::fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><html><body>ok</body></html>",
+    )
+    .expect("write index.html");
+    let mut cfg_a = test_config(0, HostMode::Normal);
+    cfg_a.web_dir = Some(web_dir.clone());
+    let srv_a = spawn_server(cfg_a, None).await.expect("spawn server A");
+    let srv_b = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn server B");
+    assert_ne!(srv_a.ui_host(), srv_b.ui_host());
+    assert!(srv_a.ui_host().ends_with(".localhost"));
+    assert!(srv_a.ui_launch_url().starts_with(&format!(
+        "http://{}:{}/?token=",
+        srv_a.ui_host(),
+        srv_a.port()
+    )));
+
+    let port = srv_a.port();
+    let ui_host = srv_a.ui_host().to_string();
+    let ui_host_port = format!("{ui_host}:{port}");
+
+    for loopback_host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        let redir = send_http(
+            port,
+            Method::GET,
+            &format!("/?token={TEST_TOKEN}"),
+            &[(HOST.as_str(), &loopback_host)],
+            None,
+        )
+        .await;
+        assert_eq!(redir.status, 302, "expected 302 for {loopback_host}");
+        assert!(
+            redir.headers.get(SET_COOKIE).is_none(),
+            "cookie must never be issued on {loopback_host}"
+        );
+        assert_eq!(
+            redir.headers.get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://{ui_host_port}/?token={TEST_TOKEN}").as_str())
+        );
+        assert_eq!(
+            redir
+                .headers
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+    }
+
+    let api_query_127 = send_http(
+        port,
+        Method::GET,
+        &format!("/api/host/status?token={TEST_TOKEN}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(api_query_127.status, 200);
+    assert!(api_query_127.headers.get(SET_COOKIE).is_none());
+
+    let ui_login = send_http(
+        port,
+        Method::GET,
+        &format!("/?token={TEST_TOKEN}"),
+        &[(HOST.as_str(), &ui_host_port)],
+        None,
+    )
+    .await;
+    assert_eq!(ui_login.status, 302);
+    assert_eq!(
+        ui_login.headers.get(LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    assert_eq!(
+        ui_login
+            .headers
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let set_cookie = ui_login
+        .headers
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("set-cookie on secret localhost");
+    assert_eq!(
+        set_cookie,
+        format!("codeden_token_{port}={TEST_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+    );
+    let cookie_pair = format!("codeden_token_{port}={TEST_TOKEN}");
+
+    let ui_page = send_http(
+        port,
+        Method::GET,
+        "/",
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (COOKIE.as_str(), &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(ui_page.status, 200);
+    assert_eq!(
+        ui_page
+            .headers
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert!(
+        ui_page
+            .headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains(&format!("ws://{ui_host_port}")))
+    );
+
+    let ui_origin_ok = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (ORIGIN.as_str(), &format!("http://{ui_host_port}")),
+            (COOKIE.as_str(), &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(ui_origin_ok.status, 200);
+
+    for bad_host in [
+        format!("other.localhost:{port}"),
+        format!(
+            "{}.localhost:{port}",
+            srv_b.ui_host().trim_end_matches(".localhost")
+        ),
+        format!("{ui_host}:{}", port.saturating_add(1)),
+        ui_host.clone(),
+    ] {
+        let res = send_http(
+            port,
+            Method::GET,
+            "/api/host/status",
+            &[(HOST.as_str(), &bad_host), (COOKIE.as_str(), &cookie_pair)],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 403, "expected 403 for host {bad_host}");
+        assert_eq!(String::from_utf8_lossy(&res.body), "Forbidden host");
+    }
+
+    let bad_origin = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[
+            (HOST.as_str(), &ui_host_port),
+            (ORIGIN.as_str(), &format!("http://other.localhost:{port}")),
+            (COOKIE.as_str(), &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_origin.status, 403);
+    assert_eq!(
+        String::from_utf8_lossy(&bad_origin.body),
+        "Forbidden origin"
+    );
+
+    for non_ui_host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        let cookie_refused = send_http(
+            port,
+            Method::GET,
+            "/api/host/status",
+            &[
+                (HOST.as_str(), &non_ui_host),
+                (COOKIE.as_str(), &cookie_pair),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            cookie_refused.status, 401,
+            "cookie auth must be refused on {non_ui_host}"
+        );
+
+        let bearer_ok = send_http(
+            port,
+            Method::GET,
+            "/api/host/status",
+            &[
+                (HOST.as_str(), &non_ui_host),
+                (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            bearer_ok.status, 200,
+            "bearer auth must still work on {non_ui_host}"
+        );
+    }
+
+    srv_a.shutdown().await;
+    srv_b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&web_dir);
 }

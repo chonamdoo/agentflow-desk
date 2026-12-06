@@ -5,7 +5,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::header::{
     ACCEPT, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN, AUTHORIZATION,
-    CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE,
+    CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
+    UPGRADE,
 };
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -48,15 +49,36 @@ const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-
 pub struct AuthConfig {
     pub token: String,
     pub port: u16,
+    pub ui_host: String,
     pub allowed_origins: HashSet<String>,
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn generate_ui_host() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return format!("af{}.localhost", encode_lower_hex(&bytes));
+    }
+    format!("af{}.localhost", uuid::Uuid::new_v4().simple())
 }
 
 impl AuthConfig {
     pub fn new(token: String, port: u16, extra_origins: &[String]) -> Self {
+        let ui_host = generate_ui_host();
         let mut allowed_origins: HashSet<String> = [
             format!("http://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
             format!("http://[::1]:{port}"),
+            format!("http://{ui_host}:{port}"),
         ]
         .into_iter()
         .collect();
@@ -64,6 +86,7 @@ impl AuthConfig {
             allowed_origins.insert("http://127.0.0.1".to_string());
             allowed_origins.insert("http://localhost".to_string());
             allowed_origins.insert("http://[::1]".to_string());
+            allowed_origins.insert(format!("http://{ui_host}"));
         }
         for origin in extra_origins {
             let trimmed = origin.trim();
@@ -74,8 +97,33 @@ impl AuthConfig {
         Self {
             token,
             port,
+            ui_host,
             allowed_origins,
         }
+    }
+
+    pub fn ui_authority(&self) -> String {
+        if self.port == 80 {
+            self.ui_host.clone()
+        } else {
+            format!("{}:{}", self.ui_host, self.port)
+        }
+    }
+
+    pub fn ui_base_url(&self) -> String {
+        format!("http://{}:{}", self.ui_host, self.port)
+    }
+
+    pub fn ui_launch_url(&self) -> String {
+        format!(
+            "{}/?token={}",
+            self.ui_base_url(),
+            encode_uri_component(&self.token)
+        )
+    }
+
+    pub fn is_active_ui_host(&self, normalized_host: &str) -> bool {
+        normalized_host.eq_ignore_ascii_case(&self.ui_authority())
     }
 
     pub fn cookie_name(&self) -> String {
@@ -180,6 +228,11 @@ pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> 
         if let Ok(val) = HeaderValue::from_str(&csp) {
             response.headers_mut().insert(csp_name, val);
         }
+    }
+    if !response.headers().contains_key(REFERRER_POLICY) {
+        response
+            .headers_mut()
+            .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     }
     response
 }
@@ -379,11 +432,12 @@ pub fn authorize_request_with_verifiers_and_mode(
     }
 
     let raw_host = raw_host_header.unwrap_or("");
-    let normalized_host = match standard_ingress {
+    let (normalized_host, is_active_ui_host) = match standard_ingress {
         StandardIngress::Local => {
             let norm = normalize_host_header(raw_host);
             let host_name = hostname_of(&norm);
-            if norm.is_empty() || !is_loopback_host(&host_name) {
+            let active_ui = config.is_active_ui_host(&norm);
+            if norm.is_empty() || (!is_loopback_host(&host_name) && !active_ui) {
                 return AuthDecision::Respond(text_response(
                     StatusCode::FORBIDDEN,
                     "Forbidden host",
@@ -391,7 +445,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     skip_csp,
                 ));
             }
-            norm
+            (norm, active_ui)
         }
         StandardIngress::TailscaleServe {
             host: expected_host,
@@ -406,7 +460,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     skip_csp,
                 ));
             }
-            norm
+            (norm, false)
         }
     };
 
@@ -567,20 +621,57 @@ pub fn authorize_request_with_verifiers_and_mode(
                 skip_csp,
             ));
         }
+        let is_ui_navigation = parts.method == Method::GET
+            && !decoded_path.starts_with("/api/")
+            && decoded_path != "/ws"
+            && !decoded_path.starts_with("/ws/")
+            && !is_ws_upgrade;
+        if !is_active_ui_host {
+            if is_ui_navigation {
+                let location = build_ui_redirect_location(
+                    &config.ui_authority(),
+                    &resolved_path,
+                    parts.uri.query(),
+                );
+                let builder = Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, location)
+                    .header(CACHE_CONTROL, "no-store");
+                if let Ok(resp) = builder.body(Full::new(Bytes::new())) {
+                    return AuthDecision::Respond(if skip_csp {
+                        enforce_cors_credentials_guard(resp)
+                    } else {
+                        with_csp_header(resp, raw_host_header)
+                    });
+                }
+                return AuthDecision::Respond(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
+            return AuthDecision::Allow {
+                set_cookie: None,
+                strip_query_token: false,
+                resolved_path,
+                decoded_path,
+                attach_session: None,
+                actor: "desktop_owner:local-human".to_string(),
+            };
+        }
         let cookie_header = format!(
             "{}={}; Path=/; HttpOnly; SameSite=Strict",
             config.cookie_name(),
             encode_uri_component(&config.token)
         );
-        if parts.method == Method::GET
-            && !decoded_path.starts_with("/api/")
-            && decoded_path != "/ws"
-        {
+        if is_ui_navigation {
             let location = strip_query_param(&resolved_path, parts.uri.query(), "token");
             let builder = Response::builder()
                 .status(StatusCode::FOUND)
                 .header(LOCATION, location)
-                .header(SET_COOKIE, cookie_header);
+                .header(SET_COOKIE, cookie_header)
+                .header(CACHE_CONTROL, "no-store");
             if let Ok(resp) = builder.body(Full::new(Bytes::new())) {
                 return AuthDecision::Respond(if skip_csp {
                     enforce_cors_credentials_guard(resp)
@@ -662,7 +753,8 @@ pub fn authorize_request_with_verifiers_and_mode(
         }
         BearerHeader::Present(None) => {}
         BearerHeader::Absent => {
-            if let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
+            if is_active_ui_host
+                && let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
                 && tokens_equal(&cookie_token, &config.token)
             {
                 return AuthDecision::Allow {
@@ -1189,6 +1281,18 @@ fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> 
         }
     }
     None
+}
+
+fn build_ui_redirect_location(authority: &str, resolved_path: &str, query: Option<&str>) -> String {
+    let normalized_path = if resolved_path.starts_with("//") {
+        format!("/{}", resolved_path.trim_start_matches('/'))
+    } else {
+        resolved_path.to_string()
+    };
+    match query {
+        Some(q) if !q.is_empty() => format!("http://{authority}{normalized_path}?{q}"),
+        _ => format!("http://{authority}{normalized_path}"),
+    }
 }
 
 pub fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> String {
