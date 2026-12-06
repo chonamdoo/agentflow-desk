@@ -2295,13 +2295,17 @@ fn held_comment_policy_and_gate_holds_recover_on_head_moved_without_failure_coun
                         DiffIntegrity::Complete
                     },
                     failure_reason: Some(reason),
-                    comment_policy_violations: 0,
-                    comment_policy_summary: Vec::new(),
+                    comment_policy_violations: 1,
+                    comment_policy_summary: vec!["src/lib.rs:2 (explanatory_comment)".to_string()],
                 },
                 at: 2000,
             },
         )
         .expect("held gate");
+        assert!(matches!(
+            held_gate.data,
+            StageData::Held { reason: actual, .. } if actual == reason
+        ));
         let recovered = next(
             &held_gate,
             ItemEvent::HeadMoved {
@@ -2323,13 +2327,20 @@ fn held_comment_policy_and_gate_holds_recover_on_head_moved_without_failure_coun
                 protected_paths: vec![".github/workflows/ci.yml".to_string()],
                 diff_integrity: DiffIntegrity::Complete,
                 failure_reason: Some(HeldReason::ProtectedPath),
-                comment_policy_violations: 0,
-                comment_policy_summary: Vec::new(),
+                comment_policy_violations: 1,
+                comment_policy_summary: vec!["src/lib.rs:2 (explanatory_comment)".to_string()],
             },
             at: 2000,
         },
     )
     .expect("held protected");
+    assert!(matches!(
+        held_protected.data,
+        StageData::Held {
+            reason: HeldReason::ProtectedPath,
+            ..
+        }
+    ));
     assert!(matches!(
         next(
             &held_protected,

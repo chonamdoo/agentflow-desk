@@ -2207,25 +2207,28 @@ async fn af_invoker_port_local_git_ro_sets_lc_all_c_and_distinguishes_cat_file_e
         .join("objects")
         .join(&head_sha[..2])
         .join(&head_sha[2..]);
-    if obj_path.exists() {
-        let mut perms = fs::metadata(&obj_path).expect("meta").permissions();
-        perms.set_mode(0o644);
-        fs::set_permissions(&obj_path, perms).expect("chmod");
-        fs::write(&obj_path, b"corrupt-object-bytes").expect("corrupt object");
+    assert!(
+        obj_path.exists(),
+        "expected loose git object at {}",
+        obj_path.display()
+    );
+    let mut perms = fs::metadata(&obj_path).expect("meta").permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&obj_path, perms).expect("chmod");
+    fs::write(&obj_path, b"corrupt-object-bytes").expect("corrupt object");
 
-        let corrupt_err = port
-            .diff(&project, &base_sha, &head_sha)
-            .await
-            .expect_err("corrupt object must fail as CommandFailed");
-        assert!(
-            matches!(
-                corrupt_err,
-                PortError::CommandFailed {
-                    code: Some(128),
-                    ref message
-                } if !message.is_empty()
-            ),
-            "expected CommandFailed for corrupt object, got {corrupt_err:?}"
-        );
-    }
+    let corrupt_err = port
+        .diff(&project, &base_sha, &head_sha)
+        .await
+        .expect_err("corrupt object must fail as CommandFailed");
+    assert!(
+        matches!(
+            corrupt_err,
+            PortError::CommandFailed {
+                code: Some(128),
+                ref message
+            } if !message.is_empty()
+        ),
+        "expected CommandFailed for corrupt object, got {corrupt_err:?}"
+    );
 }

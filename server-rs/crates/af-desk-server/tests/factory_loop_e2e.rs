@@ -3360,7 +3360,7 @@ async fn comment_policy_off_and_allowed_comments_pass_and_priority_orders_higher
         "main",
         &prot_and_comment_sha,
         Ok(
-            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1,2 @@\n+# comment\n+name: ci\n"
+            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1,2 @@\n+# comment\n+name: ci\ndiff --git a/src/prot_comment.rs b/src/prot_comment.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/prot_comment.rs\n@@ -0,0 +1,2 @@\n+// forbidden comment alongside protected path\n+pub fn prot() {}\n"
                 .to_string(),
         ),
     );
@@ -3382,6 +3382,28 @@ async fn comment_policy_off_and_allowed_comments_pass_and_priority_orders_higher
             ..
         }
     ));
+    for (item_id, expected_reason) in [("item-963", "too_large"), ("item-964", "protected_path")] {
+        let reports = env_on
+            .db()
+            .list_factory_review_gate_reports(&env_on.pid, item_id)
+            .expect("priority gate reports");
+        assert_eq!(reports.len(), 1, "expected 1 report for {item_id}");
+        let gate_report = &reports[0]["report"]["gateReport"];
+        assert_eq!(gate_report["failure_reason"], expected_reason);
+        assert!(
+            gate_report["comment_policy_violations"]
+                .as_u64()
+                .is_some_and(|n| n >= 1),
+            "expected comment_policy_violations >= 1 for {item_id}: {gate_report}"
+        );
+        assert!(
+            !gate_report["comment_policy_summary"]
+                .as_array()
+                .expect("summary array")
+                .is_empty(),
+            "expected non-empty comment_policy_summary for {item_id}: {gate_report}"
+        );
+    }
     let p2 = env_on.pass().await;
     assert_eq!(p2.ready_items, 1);
     assert_eq!(env_on.item(962).state.stage(), ItemStage::Ready);
