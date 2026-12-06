@@ -15,7 +15,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(QaPane, SOURCES;
     "typical", Typical, typical, || sv(&["로컬 바로 점검", "QA 노드 연결됨", "원격 PR 검증"]), None;
     "empty", Empty, empty, || sv(&["로컬 바로 점검", "PR 없음 · 원격 노드 대기"]), None;
     "dense", Dense, dense, || sv(&["로컬 바로 점검", "Android", "iOS", "시도 #1", "시도 #2"]), None;
-    "blocked", Blocked, blocked, || sv(&["로컬 바로 점검", "원격 QA 노드가 연결되지 않아 실행할 수 없습니다."]), None;
+    "blocked", Blocked, blocked, || sv(&["로컬 바로 점검", "QA 노드 오프라인", "접기", "+ 원격 PR 검증 요청 만들기", "원격 QA 노드가 연결되지 않아 실행할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["로컬 바로 점검", LONG_ERROR]), None;
 );
 
@@ -29,6 +29,30 @@ fn noop_callbacks() -> QaPaneCallbacks {
         on_cancel_job: Arc::new(|_, _, _| {}),
         on_rerun_job: Arc::new(|_, _| {}),
     }
+}
+
+fn pass_attempt(attempt: u32) -> Value {
+    json!({
+        "platform": "android",
+        "attempt": attempt,
+        "state": "reported",
+        "bindingChain": {
+            "approvedSha": "23fe971cc691",
+            "checkoutSha": "23fe971cc691",
+            "builtSha": "23fe971cc691",
+            "installedSha": "abcdef012345",
+            "runId": "qa-run-1",
+            "matched": true
+        },
+        "result": {
+            "status": "PASS",
+            "builtCommitSha": "23fe971cc691",
+            "artifactSha256": "abcdef012345",
+            "installedSha256": "abcdef012345",
+            "deviceName": "Pixel 8",
+            "osVersion": "Android 15"
+        }
+    })
 }
 
 fn sample_request(state: &str, attempts: Value) -> QaRequest {
@@ -89,7 +113,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             },
             cx,
         );
-        let attempts = json!([{"platform": "android", "attempt": 1, "state": "reported", "result": {"status": "PASS"}}]);
+        let attempts = json!([pass_attempt(1)]);
         p.set_requests(vec![sample_request("approved", attempts)], cx);
     })
 }
@@ -112,7 +136,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         p.manual_checklist_expanded = true;
         let attempts = json!([
             {"platform": "android", "attempt": 1, "state": "reported", "cause": "build_error", "reasonCode": "gradle_failed", "result": {"status": "FAIL"}},
-            {"platform": "android", "attempt": 2, "state": "reported", "result": {"status": "PASS"}},
+            pass_attempt(2),
             {"platform": "ios", "attempt": 1, "state": "running"}
         ]);
         p.set_requests(vec![sample_request("approved", attempts)], cx);
@@ -121,10 +145,10 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
 
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |p, cx| {
+        p.set_context(Some("proj-1".into()), Some("run-42".into()), None, cx);
         p.node_online = false;
         p.remote_pr_expanded = true;
         p.error_message = Some("원격 QA 노드가 연결되지 않아 실행할 수 없습니다.".into());
-        p.set_context(Some("proj-1".into()), Some("run-42".into()), None, cx);
     })
 }
 
