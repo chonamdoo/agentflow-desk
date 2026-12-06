@@ -13,8 +13,8 @@ use af_redact::{
     redact_text_secrets_untruncated_json, redacted_marker,
 };
 use bytes::Bytes;
-use http::header::AUTHORIZATION;
-use http::{Method, StatusCode};
+use http::header::{ALLOW, AUTHORIZATION};
+use http::{HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
@@ -32,16 +32,75 @@ use crate::routes_wave0::json_response_opts;
 pub const MCP_SERVER_NAME: &str = "agentflow-desk-mcp";
 const MCP_VERSION_2025: &str = "2025-11-25";
 const MCP_VERSION_2026: &str = "2026-07-28";
+const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    MCP_VERSION_2025,
+    MCP_VERSION_2026,
+];
 
 /// Returns the canonical `tools/list` payload exposed by `agentflow-desk-mcp`.
 pub fn mcp_tools_list_payload() -> Value {
     let mut tools = vec![
-        json!({ "name": "desk.snapshot", "description": "Read desk head seq and summary" }),
-        json!({ "name": "desk.projects.list", "description": "List active projects" }),
-        json!({ "name": "desk.sessions.list", "description": "List active sessions" }),
-        json!({ "name": "desk.bots.list", "description": "List bots" }),
-        json!({ "name": "desk.bots.estop", "description": "Get or toggle emergency stop" }),
-        json!({ "name": "desk.inbox.list", "description": "List inbox items" }),
+        json!({
+            "name": "desk.snapshot",
+            "description": "Read desk head seq and summary",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "desk.projects.list",
+            "description": "List active projects",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "desk.sessions.list",
+            "description": "List active sessions",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "desk.bots.list",
+            "description": "List bots",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "desk.bots.estop",
+            "description": "Get or toggle emergency stop",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "active": { "type": "boolean" },
+                    "estop": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "desk.inbox.list",
+            "description": "List inbox items",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
     ];
     tools.extend(crate::work_items::mcp_work_item_tool_descriptors());
     let extra = json!([
@@ -294,11 +353,60 @@ fn jsonrpc_ok(id: Value, result: Value, ctx: &Batch4HttpContext<'_>) -> Response
     )
 }
 
+fn empty_response(status: StatusCode, ctx: &Batch4HttpContext<'_>) -> Response<Full<Bytes>> {
+    let resp = Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+    if ctx.skip_csp {
+        crate::auth::enforce_cors_credentials_guard(resp)
+    } else {
+        crate::auth::with_csp_header(resp, ctx.csp_host)
+    }
+}
+
+fn is_valid_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+fn is_valid_client_response(obj: &Map<String, Value>) -> bool {
+    match (obj.get("result"), obj.get("error")) {
+        (Some(result), None) => {
+            result.is_object() && obj.get("id").is_some_and(is_valid_request_id)
+        }
+        (None, Some(Value::Object(error))) => {
+            error
+                .get("code")
+                .is_some_and(|code| code.is_i64() || code.is_u64())
+                && error.get("message").is_some_and(Value::is_string)
+                && obj
+                    .get("id")
+                    .is_some_and(|id| id.is_null() || is_valid_request_id(id))
+        }
+        _ => false,
+    }
+}
+
+fn response_id_or_null(obj: &Map<String, Value>) -> Value {
+    obj.get("id")
+        .filter(|v| is_valid_request_id(v))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn is_tool_failure_status(val: &Value) -> bool {
+    matches!(
+        val.get("status").and_then(Value::as_str),
+        Some("denied" | "outcome_unknown" | "unverified" | "invalid_image" | "error")
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct McpToolOutput {
     pub structured: Value,
     pub images: Vec<PngImageBlock>,
     invalid_image_count: usize,
+    is_error: bool,
 }
 
 impl McpToolOutput {
@@ -307,6 +415,16 @@ impl McpToolOutput {
             structured,
             images: Vec::new(),
             invalid_image_count: 0,
+            is_error: false,
+        }
+    }
+
+    pub fn tool_error(structured: Value) -> Self {
+        Self {
+            structured,
+            images: Vec::new(),
+            invalid_image_count: 0,
+            is_error: true,
         }
     }
 
@@ -315,6 +433,7 @@ impl McpToolOutput {
             structured,
             images: vec![image],
             invalid_image_count: 0,
+            is_error: false,
         }
     }
 
@@ -323,6 +442,7 @@ impl McpToolOutput {
             structured,
             images,
             invalid_image_count: 0,
+            is_error: false,
         }
     }
 
@@ -331,6 +451,7 @@ impl McpToolOutput {
             structured,
             images: Vec::new(),
             invalid_image_count: 1,
+            is_error: true,
         }
     }
 
@@ -348,7 +469,7 @@ impl McpToolOutput {
         json!({
             "content": content,
             "structuredContent": safe_structured,
-            "isError": false
+            "isError": self.is_error
         })
     }
 }
@@ -396,7 +517,11 @@ pub fn redact_mcp_output(val: Value) -> Value {
 }
 
 fn bearer_token(headers: &http::HeaderMap) -> Option<String> {
-    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let raw = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() {
+        return None;
+    }
     if raw.len() < 7 || !raw.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
         return None;
     }
@@ -580,34 +705,11 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
         );
     };
 
-    if *method == Method::DELETE {
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    if *method == Method::GET {
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "name": "agentflow-desk-mcp",
-                "versions": [MCP_VERSION_2025, MCP_VERSION_2026]
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
     if *method != Method::POST {
-        return jsonrpc_err(
-            Value::Null,
-            StatusCode::METHOD_NOT_ALLOWED,
-            -32601,
-            "Method not allowed",
-            None,
-            ctx,
-        );
+        let mut resp = empty_response(StatusCode::METHOD_NOT_ALLOWED, ctx);
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("POST"));
+        return resp;
     }
 
     let req: Value = match serde_json::from_slice(ctx.body) {
@@ -615,7 +717,7 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
         Err(err) => {
             return jsonrpc_err(
                 Value::Null,
-                StatusCode::BAD_REQUEST,
+                StatusCode::OK,
                 -32700,
                 &format!("Parse error: {err}"),
                 None,
@@ -624,52 +726,124 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
         }
     };
 
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let Some(rpc_method) = req.get("method").and_then(Value::as_str) else {
+    let Some(obj) = req.as_object() else {
         return jsonrpc_err(
-            id,
-            StatusCode::BAD_REQUEST,
+            Value::Null,
+            StatusCode::OK,
             -32600,
-            "Missing method",
+            "Invalid Request: expected JSON-RPC 2.0 object",
             None,
             ctx,
         );
     };
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return jsonrpc_err(
+            response_id_or_null(obj),
+            StatusCode::OK,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+            None,
+            ctx,
+        );
+    }
+
+    let Some(method_val) = obj.get("method") else {
+        if is_valid_client_response(obj) {
+            return empty_response(StatusCode::ACCEPTED, ctx);
+        }
+        return jsonrpc_err(
+            response_id_or_null(obj),
+            StatusCode::OK,
+            -32600,
+            "Invalid Request: missing method",
+            None,
+            ctx,
+        );
+    };
+    let Some(rpc_method) = method_val.as_str().filter(|m| !m.is_empty()) else {
+        return jsonrpc_err(
+            response_id_or_null(obj),
+            StatusCode::OK,
+            -32600,
+            "Invalid Request: method must be a non-empty string",
+            None,
+            ctx,
+        );
+    };
+
+    let Some(raw_id) = obj.get("id") else {
+        let invalid_params = obj
+            .get("params")
+            .is_some_and(|p| !p.is_null() && !p.is_object());
+        if invalid_params {
+            return jsonrpc_err(
+                Value::Null,
+                StatusCode::OK,
+                -32600,
+                "Invalid Request: params must be an object",
+                None,
+                ctx,
+            );
+        }
+        return empty_response(StatusCode::ACCEPTED, ctx);
+    };
+
+    if !is_valid_request_id(raw_id) {
+        return jsonrpc_err(
+            Value::Null,
+            StatusCode::OK,
+            -32600,
+            "Invalid Request: id must be a string or integer",
+            None,
+            ctx,
+        );
+    }
+    let id = raw_id.clone();
+
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return jsonrpc_err(
+                id,
+                StatusCode::OK,
+                -32602,
+                "Invalid params: params must be an object",
+                None,
+                ctx,
+            );
+        }
+    };
 
     match rpc_method {
         "initialize" => {
-            let requested = params
+            let negotiated = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
+                .filter(|v| SUPPORTED_MCP_VERSIONS.contains(v))
                 .unwrap_or(MCP_VERSION_2025);
-            let negotiated = if requested == MCP_VERSION_2026 {
-                MCP_VERSION_2026
-            } else {
-                MCP_VERSION_2025
-            };
             jsonrpc_ok(
                 id,
                 json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": {}
+                        "tools": { "listChanged": false }
                     },
                     "serverInfo": {
-                        "name": "agentflow-desk-mcp",
+                        "name": MCP_SERVER_NAME,
                         "version": ctx.version
                     }
                 }),
                 ctx,
             )
         }
-        "notifications/initialized" | "ping" => jsonrpc_ok(id, json!({}), ctx),
+        "ping" => jsonrpc_ok(id, json!({}), ctx),
         "tools/list" => jsonrpc_ok(id, mcp_tools_list_payload_for_caller(&caller), ctx),
         "tools/call" => handle_tool_call(id, &params, &caller, ctx).await,
         _ => jsonrpc_err(
             id,
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             -32601,
             &format!("Method not found: {rpc_method}"),
             None,
@@ -784,7 +958,7 @@ async fn execute_computer_mcp_tool(
     args: &Value,
     caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
-) -> Result<Value, DbError> {
+) -> Result<McpToolOutput, DbError> {
     let bot_id = resolve_required_bot_id(caller, args, ctx).await?;
     let approval_id = args
         .get("approvalId")
@@ -802,26 +976,39 @@ async fn execute_computer_mcp_tool(
         approval_id,
     };
 
-    ctx.computer_use
+    match ctx
+        .computer_use
         .execute_action(ctx.db, ctx.realtime, &bot_id, req)
         .await
-        .map_err(|err| match err {
-            ComputerRouteError::BadRequest { code, message } => {
-                DbError::InvalidInput { code, message }
-            }
-            ComputerRouteError::NotFound { code, message } => DbError::NotFound { code, message },
-            ComputerRouteError::Conflict { code, message } => DbError::Conflict { code, message },
-            ComputerRouteError::Internal { message, .. } => DbError::InvalidInput {
-                code: "computer_use_error",
-                message,
-            },
-        })
-        .and_then(|resp| {
-            serde_json::to_value(resp).map_err(|err| DbError::InvalidInput {
+    {
+        Ok(resp) => {
+            let val = serde_json::to_value(resp).map_err(|err| DbError::InvalidInput {
                 code: "computer_serialize_error",
                 message: err.to_string(),
-            })
-        })
+            })?;
+            if is_tool_failure_status(&val) {
+                Ok(McpToolOutput::tool_error(val))
+            } else {
+                Ok(McpToolOutput::structured(val))
+            }
+        }
+        Err(ComputerRouteError::BadRequest { code, message }) => {
+            Err(DbError::InvalidInput { code, message })
+        }
+        Err(ComputerRouteError::NotFound { code, message }) => {
+            Err(DbError::NotFound { code, message })
+        }
+        Err(ComputerRouteError::Conflict { code, message }) => {
+            Err(DbError::Conflict { code, message })
+        }
+        Err(ComputerRouteError::Internal { code, message }) => {
+            Ok(McpToolOutput::tool_error(json!({
+                "status": "error",
+                "code": code,
+                "message": message
+            })))
+        }
+    }
 }
 
 fn qa_error_to_db_error(err: QaError) -> DbError {
@@ -1085,12 +1272,7 @@ async fn execute_qa_mobile_screenshot(
 ) -> Result<McpToolOutput, DbError> {
     let (platform, id) = require_qa_platform_and_id(args)?;
     mobile::check_id(platform, &id).map_err(qa_error_to_db_error)?;
-    let requested_bot = args
-        .get("botId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let requested_bot = parse_optional_bot_id(args)?;
     let bot_id_opt = resolve_authorized_bot_id(caller, requested_bot, false, ctx).await?;
     let target = format!("qa.mobile:{}:{id}", platform.name());
     let canonical_params = json!({
@@ -1108,15 +1290,24 @@ async fn execute_qa_mobile_screenshot(
     .await?;
 
     if policy.decision.effect != DecisionEffect::Allow {
-        return Ok(McpToolOutput::structured(json!({
+        return Ok(McpToolOutput::tool_error(json!({
             "status": "denied",
             "reason": policy.decision.reason_code
         })));
     }
 
-    let png = mobile::screenshot(platform, &id)
-        .await
-        .map_err(qa_error_to_db_error)?;
+    let png = match mobile::screenshot(platform, &id).await {
+        Ok(png) => png,
+        Err(err) => {
+            return Ok(McpToolOutput::tool_error(json!({
+                "status": "error",
+                "code": err.code,
+                "message": err.message,
+                "platform": platform.name(),
+                "id": id
+            })));
+        }
+    };
     ctx.realtime.publish_event(
         0,
         "qa.mobile.activity",
@@ -1139,7 +1330,7 @@ async fn execute_qa_mobile_boot(
     args: &Value,
     caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
-) -> Result<Value, DbError> {
+) -> Result<McpToolOutput, DbError> {
     let (platform, id) = require_qa_platform_and_id(args)?;
     match platform {
         mobile::Platform::Android => {
@@ -1155,12 +1346,7 @@ async fn execute_qa_mobile_boot(
         }
     }
 
-    let requested_bot = args
-        .get("botId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let requested_bot = parse_optional_bot_id(args)?;
     let bot_id_opt = resolve_authorized_bot_id(caller, requested_bot, false, ctx).await?;
     let approval_id_opt = args
         .get("approvalId")
@@ -1185,17 +1371,17 @@ async fn execute_qa_mobile_boot(
 
     match policy.decision.effect {
         DecisionEffect::Deny => {
-            return Ok(json!({
+            return Ok(McpToolOutput::tool_error(json!({
                 "status": "denied",
                 "reason": policy.decision.reason_code
-            }));
+            })));
         }
         DecisionEffect::Ask => {
             let Some(canonical_bot_id) = policy.canonical_bot_id else {
-                return Ok(json!({
+                return Ok(McpToolOutput::structured(json!({
                     "status": "approval_required",
                     "reason": policy.decision.reason_code
-                }));
+                })));
             };
             if let Some(aid) = approval_id_opt {
                 let bid = canonical_bot_id.clone();
@@ -1213,10 +1399,10 @@ async fn execute_qa_mobile_boot(
                         | DbError::InvalidInput { code, .. } => code.to_string(),
                         other => other.to_string(),
                     };
-                    return Ok(json!({
+                    return Ok(McpToolOutput::tool_error(json!({
                         "status": "denied",
                         "reason": reason
-                    }));
+                    })));
                 }
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             } else {
@@ -1243,19 +1429,25 @@ async fn execute_qa_mobile_boot(
                 })
                 .await?;
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                return Ok(json!({
+                return Ok(McpToolOutput::structured(json!({
                     "status": "approval_required",
                     "approvalId": created.get("approvalId").cloned().unwrap_or(Value::Null),
                     "reason": policy.decision.reason_code
-                }));
+                })));
             }
         }
         DecisionEffect::Allow => {}
     }
 
-    mobile::boot(platform, &id)
-        .await
-        .map_err(qa_error_to_db_error)?;
+    if let Err(err) = mobile::boot(platform, &id).await {
+        return Ok(McpToolOutput::tool_error(json!({
+            "status": "error",
+            "code": err.code,
+            "message": err.message,
+            "platform": platform.name(),
+            "id": id
+        })));
+    }
     ctx.realtime.publish_event(
         0,
         "qa.mobile.activity",
@@ -1267,12 +1459,12 @@ async fn execute_qa_mobile_boot(
             "action": "boot",
         }),
     );
-    Ok(json!({
+    Ok(McpToolOutput::structured(json!({
         "status": "executed",
         "ok": true,
         "platform": platform.name(),
         "id": id
-    }))
+    })))
 }
 
 fn db_error_to_jsonrpc(
@@ -1283,7 +1475,7 @@ fn db_error_to_jsonrpc(
     match err {
         DbError::InvalidInput { code, message } => jsonrpc_err(
             id,
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             -32602,
             &message,
             Some(json!({ "code": code })),
@@ -1291,7 +1483,7 @@ fn db_error_to_jsonrpc(
         ),
         DbError::NotFound { code, message } => jsonrpc_err(
             id,
-            StatusCode::NOT_FOUND,
+            StatusCode::OK,
             -32004,
             &message,
             Some(json!({ "code": code })),
@@ -1299,7 +1491,7 @@ fn db_error_to_jsonrpc(
         ),
         DbError::Conflict { code, message } => jsonrpc_err(
             id,
-            StatusCode::CONFLICT,
+            StatusCode::OK,
             -32009,
             &message,
             Some(json!({ "code": code })),
@@ -1307,20 +1499,13 @@ fn db_error_to_jsonrpc(
         ),
         DbError::Forbidden { code, message } => jsonrpc_err(
             id,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
             -32003,
             &message,
             Some(json!({ "code": code })),
             ctx,
         ),
-        other => jsonrpc_err(
-            id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            -32000,
-            &other.to_string(),
-            None,
-            ctx,
-        ),
+        other => jsonrpc_err(id, StatusCode::OK, -32000, &other.to_string(), None, ctx),
     }
 }
 
@@ -1338,7 +1523,7 @@ async fn handle_tool_call(
     else {
         return jsonrpc_err(
             id,
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             -32602,
             "Missing or invalid tool name",
             None,
@@ -1371,7 +1556,7 @@ async fn handle_tool_call(
         Some(_) => {
             return jsonrpc_err(
                 id,
-                StatusCode::BAD_REQUEST,
+                StatusCode::OK,
                 -32602,
                 "Tool arguments must be an object",
                 None,
@@ -1460,9 +1645,7 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured),
         "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
-        "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx)
-            .await
-            .map(McpToolOutput::structured),
+        "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
             if let Some(work_item_res) =
                 crate::work_items::execute_mcp_work_items_tool(tool, &args, caller, ctx.db).await
@@ -1477,13 +1660,11 @@ async fn handle_tool_call(
                     Err(err) => Err(err),
                 }
             } else if let Some(computer_method) = map_computer_mcp_tool(tool) {
-                execute_computer_mcp_tool(computer_method, &args, caller, ctx)
-                    .await
-                    .map(McpToolOutput::structured)
+                execute_computer_mcp_tool(computer_method, &args, caller, ctx).await
             } else {
                 return jsonrpc_err(
                     id,
-                    StatusCode::BAD_REQUEST,
+                    StatusCode::OK,
                     -32602,
                     &format!("Unknown tool: {tool}"),
                     None,
@@ -1640,7 +1821,8 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::OK);
+        assert!(bad_platform.get("result").is_none());
         assert_eq!(bad_platform["error"]["code"], -32602);
         assert_eq!(bad_platform["error"]["data"]["code"], "invalid_qa_platform");
 
@@ -1659,7 +1841,8 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::OK);
+        assert!(missing_id.get("result").is_none());
         assert_eq!(missing_id["error"]["code"], -32602);
         assert_eq!(missing_id["error"]["data"]["code"], "invalid_qa_device_id");
 
@@ -1678,7 +1861,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::OK);
+        assert!(bad_android_boot.get("result").is_none());
+        assert_eq!(bad_android_boot["error"]["code"], -32602);
         assert_eq!(
             bad_android_boot["error"]["data"]["code"],
             "invalid_qa_device_id"
@@ -1699,7 +1884,8 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::OK);
+        assert!(bad_ios_id.get("result").is_none());
         assert_eq!(bad_ios_id["error"]["code"], -32602);
 
         let (st, boot_needs_approval) = call_mcp(
@@ -1722,6 +1908,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(boot_needs_approval["result"]["isError"], false);
         assert_eq!(
             boot_needs_approval["result"]["structuredContent"]["status"],
             "approval_required"
@@ -1780,6 +1967,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(pending_retry["result"]["isError"], true);
         assert_eq!(
             pending_retry["result"]["structuredContent"]["status"],
             "denied"
@@ -1852,6 +2040,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(second_reuse["result"]["isError"], true);
         assert_eq!(
             second_reuse["result"]["structuredContent"]["status"],
             "denied"
@@ -1893,7 +2082,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::OK);
+        assert!(impersonate_cu.get("result").is_none());
+        assert_eq!(impersonate_cu["error"]["code"], -32003);
         assert_eq!(
             impersonate_cu["error"]["data"]["code"],
             "mcp_bot_scope_mismatch"
@@ -1919,7 +2110,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::OK);
+        assert!(impersonate_qa.get("result").is_none());
+        assert_eq!(impersonate_qa["error"]["code"], -32003);
         assert_eq!(
             impersonate_qa["error"]["data"]["code"],
             "mcp_bot_scope_mismatch"
@@ -1941,7 +2134,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::OK);
+        assert!(unbound_err.get("result").is_none());
+        assert_eq!(unbound_err["error"]["code"], -32003);
         assert_eq!(
             unbound_err["error"]["data"]["code"],
             "mcp_bot_scope_required"
@@ -2048,7 +2243,12 @@ mod tests {
                 }),
             )
             .await;
-            assert_eq!(st, StatusCode::FORBIDDEN, "tool={tool_name} resp={resp}");
+            assert_eq!(st, StatusCode::OK, "tool={tool_name} resp={resp}");
+            assert!(resp.get("result").is_none(), "tool={tool_name} resp={resp}");
+            assert_eq!(
+                resp["error"]["code"], -32003,
+                "tool={tool_name} resp={resp}"
+            );
             assert_eq!(
                 resp["error"]["data"]["code"], "mcp_session_scope_mismatch",
                 "tool={tool_name} resp={resp}"
@@ -2071,7 +2271,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_empty, StatusCode::FORBIDDEN);
+        assert_eq!(st_empty, StatusCode::OK);
+        assert!(empty_resp.get("result").is_none());
+        assert_eq!(empty_resp["error"]["code"], -32003);
         assert_eq!(
             empty_resp["error"]["data"]["code"],
             "mcp_session_scope_mismatch"
@@ -2145,7 +2347,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_spoof, StatusCode::FORBIDDEN);
+        assert_eq!(st_spoof, StatusCode::OK);
+        assert!(spoof_resp.get("result").is_none());
+        assert_eq!(spoof_resp["error"]["code"], -32003);
         assert_eq!(
             spoof_resp["error"]["data"]["code"],
             "mcp_user_confirmed_forbidden"
@@ -2171,7 +2375,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_drop, StatusCode::FORBIDDEN);
+        assert_eq!(st_drop, StatusCode::OK);
+        assert!(drop_resp.get("result").is_none());
+        assert_eq!(drop_resp["error"]["code"], -32003);
         assert_eq!(drop_resp["error"]["data"]["code"], "mcp_user_only_status");
 
         let (st_mut_c, mut_c_resp) = call_mcp_with_token(
@@ -2195,7 +2401,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_mut_c, StatusCode::FORBIDDEN);
+        assert_eq!(st_mut_c, StatusCode::OK);
+        assert!(mut_c_resp.get("result").is_none());
+        assert_eq!(mut_c_resp["error"]["code"], -32003);
         assert_eq!(
             mut_c_resp["error"]["data"]["code"],
             "mcp_constraint_immutable"
@@ -2222,7 +2430,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_self_done, StatusCode::FORBIDDEN, "resp={self_done_resp}");
+        assert_eq!(st_self_done, StatusCode::OK, "resp={self_done_resp}");
+        assert!(self_done_resp.get("result").is_none());
+        assert_eq!(self_done_resp["error"]["code"], -32003);
         assert_eq!(
             self_done_resp["error"]["data"]["code"],
             "mcp_user_only_status"
@@ -2250,11 +2460,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            st_create_done,
-            StatusCode::FORBIDDEN,
-            "resp={create_done_resp}"
-        );
+        assert_eq!(st_create_done, StatusCode::OK, "resp={create_done_resp}");
+        assert!(create_done_resp.get("result").is_none());
+        assert_eq!(create_done_resp["error"]["code"], -32003);
         assert_eq!(
             create_done_resp["error"]["data"]["code"],
             "mcp_user_only_status"
@@ -2296,11 +2504,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            st_terminal_mut,
-            StatusCode::FORBIDDEN,
-            "resp={terminal_mut_resp}"
-        );
+        assert_eq!(st_terminal_mut, StatusCode::OK, "resp={terminal_mut_resp}");
+        assert!(terminal_mut_resp.get("result").is_none());
+        assert_eq!(terminal_mut_resp["error"]["code"], -32003);
         assert_eq!(
             terminal_mut_resp["error"]["data"]["code"],
             "mcp_terminal_status_locked"
@@ -2326,7 +2532,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_reopen, StatusCode::FORBIDDEN);
+        assert_eq!(st_reopen, StatusCode::OK);
+        assert!(reopen_resp.get("result").is_none());
+        assert_eq!(reopen_resp["error"]["code"], -32003);
         assert_eq!(
             reopen_resp["error"]["data"]["code"],
             "mcp_terminal_status_locked"
@@ -2354,11 +2562,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            st_same_trans,
-            StatusCode::FORBIDDEN,
-            "resp={same_trans_resp}"
-        );
+        assert_eq!(st_same_trans, StatusCode::OK, "resp={same_trans_resp}");
+        assert!(same_trans_resp.get("result").is_none());
+        assert_eq!(same_trans_resp["error"]["code"], -32003);
         assert_eq!(
             same_trans_resp["error"]["data"]["code"],
             "mcp_terminal_status_locked"
@@ -2385,11 +2591,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            st_same_upsert,
-            StatusCode::FORBIDDEN,
-            "resp={same_upsert_resp}"
-        );
+        assert_eq!(st_same_upsert, StatusCode::OK, "resp={same_upsert_resp}");
+        assert!(same_upsert_resp.get("result").is_none());
+        assert_eq!(same_upsert_resp["error"]["code"], -32003);
         assert_eq!(
             same_upsert_resp["error"]["data"]["code"],
             "mcp_terminal_status_locked"
@@ -2445,7 +2649,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_arch_upsert, StatusCode::CONFLICT, "resp={arch_upsert}");
+        assert_eq!(st_arch_upsert, StatusCode::OK, "resp={arch_upsert}");
+        assert!(arch_upsert.get("result").is_none());
+        assert_eq!(arch_upsert["error"]["code"], -32009);
         assert_eq!(arch_upsert["error"]["data"]["code"], "session_archived");
 
         let (st_arch_trans, arch_trans) = call_mcp_with_token(
@@ -2468,7 +2674,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_arch_trans, StatusCode::CONFLICT, "resp={arch_trans}");
+        assert_eq!(st_arch_trans, StatusCode::OK, "resp={arch_trans}");
+        assert!(arch_trans.get("result").is_none());
+        assert_eq!(arch_trans["error"]["code"], -32009);
         assert_eq!(arch_trans["error"]["data"]["code"], "session_archived");
 
         let _ = fs::remove_dir_all(&temp);
@@ -2543,7 +2751,15 @@ mod tests {
             .await;
             assert_eq!(
                 st_deny,
-                StatusCode::FORBIDDEN,
+                StatusCode::OK,
+                "tool={forbidden_tool} resp={deny_resp}"
+            );
+            assert!(
+                deny_resp.get("result").is_none(),
+                "tool={forbidden_tool} resp={deny_resp}"
+            );
+            assert_eq!(
+                deny_resp["error"]["code"], -32003,
                 "tool={forbidden_tool} resp={deny_resp}"
             );
             assert_eq!(
@@ -2604,7 +2820,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_batch_fail, StatusCode::BAD_REQUEST, "resp={batch_fail}");
+        assert_eq!(st_batch_fail, StatusCode::OK, "resp={batch_fail}");
+        assert!(batch_fail.get("result").is_none(), "resp={batch_fail}");
+        assert_eq!(batch_fail["error"]["code"], -32602, "resp={batch_fail}");
         assert_eq!(
             db.list_session_work_items(&sess_a.id)
                 .expect("list after rollback")
@@ -2674,7 +2892,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_cross, StatusCode::FORBIDDEN, "resp={cross_resp}");
+        assert_eq!(st_cross, StatusCode::OK, "resp={cross_resp}");
+        assert!(cross_resp.get("result").is_none(), "resp={cross_resp}");
+        assert_eq!(cross_resp["error"]["code"], -32003, "resp={cross_resp}");
         assert_eq!(
             cross_resp["error"]["data"]["code"],
             "mcp_session_scope_mismatch"

@@ -225,6 +225,7 @@ fn c06_valid_png_capture_emits_typed_image_block_without_png_base64() {
     assert_eq!(output.images[0].height(), 16);
 
     let result = output.into_tool_call_result();
+    assert_eq!(result["isError"], false);
     let structured = &result["structuredContent"];
     assert_eq!(structured["status"], "executed");
     assert_eq!(structured["platform"], "android");
@@ -290,6 +291,7 @@ fn c06_capture_strips_text_metadata_chunks_and_gate_rejects_text_injected_blocks
     let output = build_qa_mobile_screenshot_output("ios", "SIM-UDID-1", &poisoned);
     assert_eq!(output.images.len(), 1);
     let result = output.into_tool_call_result();
+    assert_eq!(result["isError"], false);
     let structured = &result["structuredContent"];
     assert_eq!(structured["status"], "executed");
     assert_eq!(structured["width"], 8);
@@ -371,6 +373,7 @@ fn c06_invalid_or_corrupted_png_capture_emits_invalid_image_marker_without_leak(
             "{label}: invalid capture must not produce verified images"
         );
         let result = output.into_tool_call_result();
+        assert_eq!(result["isError"], true, "{label}");
         let structured = &result["structuredContent"];
         assert_eq!(structured["status"], "invalid_image", "{label}");
         assert_eq!(structured["platform"], "android", "{label}");

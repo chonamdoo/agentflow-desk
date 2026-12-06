@@ -3148,6 +3148,7 @@ if __name__ == "__main__":
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(mcp_list["result"]["isError"], false);
         assert_eq!(
             mcp_list["result"]["structuredContent"]["status"],
             "executed"
@@ -3174,6 +3175,7 @@ if __name__ == "__main__":
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(mcp_blocked["result"]["isError"], true);
         assert_eq!(
             mcp_blocked["result"]["structuredContent"]["status"],
             "denied"

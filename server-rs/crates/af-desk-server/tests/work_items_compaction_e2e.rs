@@ -474,7 +474,9 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("attempt self-reported completion via MCP");
-    assert_eq!(st_fake_mcp, StatusCode::FORBIDDEN, "resp={fake_mcp}");
+    assert_eq!(st_fake_mcp, StatusCode::OK, "resp={fake_mcp}");
+    assert!(fake_mcp.get("result").is_none(), "resp={fake_mcp}");
+    assert_eq!(fake_mcp["error"]["code"], -32003, "resp={fake_mcp}");
     assert_eq!(
         fake_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_user_only_status")
@@ -501,7 +503,9 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("attempt user_confirmed spoof via MCP");
-    assert_eq!(st_spoof_mcp, StatusCode::FORBIDDEN, "resp={spoof_mcp}");
+    assert_eq!(st_spoof_mcp, StatusCode::OK, "resp={spoof_mcp}");
+    assert!(spoof_mcp.get("result").is_none(), "resp={spoof_mcp}");
+    assert_eq!(spoof_mcp["error"]["code"], -32003, "resp={spoof_mcp}");
     assert_eq!(
         spoof_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_user_confirmed_forbidden")
@@ -527,7 +531,9 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("attempt dropped_by_user via MCP");
-    assert_eq!(st_drop_mcp, StatusCode::FORBIDDEN, "resp={drop_mcp}");
+    assert_eq!(st_drop_mcp, StatusCode::OK, "resp={drop_mcp}");
+    assert!(drop_mcp.get("result").is_none(), "resp={drop_mcp}");
+    assert_eq!(drop_mcp["error"]["code"], -32003, "resp={drop_mcp}");
     assert_eq!(
         drop_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_user_only_status")
@@ -554,7 +560,9 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("attempt verbatimConstraint overwrite via MCP");
-    assert_eq!(st_mut_c_mcp, StatusCode::FORBIDDEN, "resp={mut_c_mcp}");
+    assert_eq!(st_mut_c_mcp, StatusCode::OK, "resp={mut_c_mcp}");
+    assert!(mut_c_mcp.get("result").is_none(), "resp={mut_c_mcp}");
+    assert_eq!(mut_c_mcp["error"]["code"], -32003, "resp={mut_c_mcp}");
     assert_eq!(
         mut_c_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_constraint_immutable")
@@ -593,7 +601,9 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("attempt terminal reopen via MCP");
-    assert_eq!(st_reopen_mcp, StatusCode::FORBIDDEN, "resp={reopen_mcp}");
+    assert_eq!(st_reopen_mcp, StatusCode::OK, "resp={reopen_mcp}");
+    assert!(reopen_mcp.get("result").is_none(), "resp={reopen_mcp}");
+    assert_eq!(reopen_mcp["error"]["code"], -32003, "resp={reopen_mcp}");
     assert_eq!(
         reopen_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_terminal_status_locked")
@@ -621,9 +631,13 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("attempt terminal field overwrite via MCP");
+    assert_eq!(st_mutate_term_mcp, StatusCode::OK, "resp={mutate_term_mcp}");
+    assert!(
+        mutate_term_mcp.get("result").is_none(),
+        "resp={mutate_term_mcp}"
+    );
     assert_eq!(
-        st_mutate_term_mcp,
-        StatusCode::FORBIDDEN,
+        mutate_term_mcp["error"]["code"], -32003,
         "resp={mutate_term_mcp}"
     );
     assert_eq!(
@@ -1000,9 +1014,13 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("mcp upsert on archived session");
+    assert_eq!(st_arch_mcp_upsert, StatusCode::OK, "resp={arch_mcp_upsert}");
+    assert!(
+        arch_mcp_upsert.get("result").is_none(),
+        "resp={arch_mcp_upsert}"
+    );
     assert_eq!(
-        st_arch_mcp_upsert,
-        StatusCode::CONFLICT,
+        arch_mcp_upsert["error"]["code"], -32009,
         "resp={arch_mcp_upsert}"
     );
     assert_eq!(
@@ -1110,7 +1128,9 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     )
     .await
     .expect("mcp transition on archived project");
-    assert_eq!(st_pmcp, StatusCode::CONFLICT, "resp={pmcp}");
+    assert_eq!(st_pmcp, StatusCode::OK, "resp={pmcp}");
+    assert!(pmcp.get("result").is_none(), "resp={pmcp}");
+    assert_eq!(pmcp["error"]["code"], -32009, "resp={pmcp}");
     assert_eq!(
         pmcp["error"]["data"]["code"].as_str(),
         Some("session_archived")
@@ -1271,7 +1291,9 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "method": "tools/call",
         "params": {"name": "desk.bots.estop", "arguments": {}},
     })
-    assert st_estop == 403, f"estop status={st_estop} resp={estop_resp}"
+    assert st_estop == 200, f"estop status={st_estop} resp={estop_resp}"
+    assert "result" not in estop_resp, estop_resp
+    assert estop_resp["error"]["code"] == -32003, estop_resp
     assert estop_resp["error"]["data"]["code"] == "mcp_tool_not_allowed_for_scope", estop_resp
 
     st_batch, batch_resp = post({
@@ -1306,7 +1328,9 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
             },
         },
     })
-    assert st_bad_batch == 400, f"invalid batch status={st_bad_batch} resp={bad_batch_resp}"
+    assert st_bad_batch == 200, f"invalid batch status={st_bad_batch} resp={bad_batch_resp}"
+    assert "result" not in bad_batch_resp, bad_batch_resp
+    assert bad_batch_resp["error"]["code"] == -32602, bad_batch_resp
 
     st_trans, trans_resp = post({
         "jsonrpc": "2.0",
@@ -1328,7 +1352,9 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
             "arguments": {"itemId": "wi-3", "status": "verified_done", "evidenceRef": "self-claimed"},
         },
     })
-    assert st_self_done == 403, f"verified_done status={st_self_done} resp={self_done_resp}"
+    assert st_self_done == 200, f"verified_done status={st_self_done} resp={self_done_resp}"
+    assert "result" not in self_done_resp, self_done_resp
+    assert self_done_resp["error"]["code"] == -32003, self_done_resp
     assert self_done_resp["error"]["data"]["code"] == "mcp_user_only_status", self_done_resp
 
     st_cross, cross_resp = post({
@@ -1340,7 +1366,9 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
             "arguments": {"sessionId": other_sid},
         },
     })
-    assert st_cross == 403, f"cross session status={st_cross} resp={cross_resp}"
+    assert st_cross == 200, f"cross session status={st_cross} resp={cross_resp}"
+    assert "result" not in cross_resp, cross_resp
+    assert cross_resp["error"]["code"] == -32003, cross_resp
     assert cross_resp["error"]["data"]["code"] == "mcp_session_scope_mismatch", cross_resp
 
     st_list, list_resp = post({

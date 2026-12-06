@@ -336,8 +336,16 @@ async fn t8_mcp_bot_and_session_tokens_cannot_release_estop_but_install_token_ca
             let (st, refused) = mcp_estop(h.port, token, arguments.clone()).await;
             assert_eq!(
                 st,
-                StatusCode::FORBIDDEN,
-                "{token} must not release with {arguments}: {refused}"
+                StatusCode::OK,
+                "{token} must return JSON-RPC error on HTTP 200 with {arguments}: {refused}"
+            );
+            assert!(
+                refused.get("result").is_none(),
+                "{token} must not return result with {arguments}: {refused}"
+            );
+            assert_eq!(
+                refused["error"]["code"], -32003,
+                "{token} must return -32003 with {arguments}: {refused}"
             );
             assert_eq!(refused["error"]["data"]["code"], "desktop_owner_required");
             assert!(h.estop_flag(), "estop must stay engaged after {token}");

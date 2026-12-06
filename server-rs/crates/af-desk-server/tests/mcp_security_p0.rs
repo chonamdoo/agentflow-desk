@@ -357,7 +357,15 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
         .await;
         assert_eq!(
             st_idor,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+            "tool={tool_name} target={target_bot} resp={resp_idor}"
+        );
+        assert!(
+            resp_idor.get("result").is_none(),
+            "tool={tool_name} target={target_bot} resp={resp_idor}"
+        );
+        assert_eq!(
+            resp_idor["error"]["code"], -32003,
             "tool={tool_name} target={target_bot} resp={resp_idor}"
         );
         assert_eq!(resp_idor["error"]["data"]["code"], "mcp_bot_scope_mismatch");
@@ -431,7 +439,15 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
         .await;
         assert_eq!(
             st_sess_bot,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+            "tool={tool_name} resp={resp_sess_bot}"
+        );
+        assert!(
+            resp_sess_bot.get("result").is_none(),
+            "tool={tool_name} resp={resp_sess_bot}"
+        );
+        assert_eq!(
+            resp_sess_bot["error"]["code"], -32003,
             "tool={tool_name} resp={resp_sess_bot}"
         );
         assert_eq!(
@@ -482,7 +498,15 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
             .await;
             assert_eq!(
                 st_deny,
-                StatusCode::FORBIDDEN,
+                StatusCode::OK,
+                "tok={tok} tool={tool_name} resp={resp_deny}"
+            );
+            assert!(
+                resp_deny.get("result").is_none(),
+                "tok={tok} tool={tool_name} resp={resp_deny}"
+            );
+            assert_eq!(
+                resp_deny["error"]["code"], -32003,
                 "tok={tok} tool={tool_name} resp={resp_deny}"
             );
             assert_eq!(
