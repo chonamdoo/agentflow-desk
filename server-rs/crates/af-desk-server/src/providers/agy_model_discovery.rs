@@ -1,21 +1,28 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+use af_desk_db::validation::truncate_utf8_chars;
+use af_redact::{
+    redact_sensitive_text_untruncated, scan_secret_spans, strip_untrusted_control_and_bidi_chars,
+};
 use serde_json::{Value, json};
 
 use crate::agy_acp::{
     ACP_CLIENT_NAME, ACP_CLIENT_TITLE, ACP_CLIENT_VERSION, ACP_PROTOCOL_VERSION, AGY_ACP_ARGS,
-    AGY_ACP_STRIP_ENV_KEYS,
+    AGY_ACP_STRIP_ENV_KEYS, MAX_ACP_ERROR_CHARS,
 };
 use crate::model_discovery::DISCOVERY_TIMEOUT;
+use crate::providers::ProviderAdapter;
+use crate::providers::agy::AgyAdapter;
+pub use crate::providers::agy_usage_probe::{
+    AGY_PROBE_STRIP_PARENT_ENV_KEYS as AGY_DISCOVERY_STRIP_PARENT_ENV_KEYS,
+    AGY_PROBE_STRIP_PARENT_ENV_PREFIX as AGY_DISCOVERY_STRIP_PARENT_ENV_PREFIX, CLASS_B_OFF_ENV,
+    is_class_b_off, is_class_b_off_value, is_parent_session_env_key,
+};
 
 pub const AGY_ACP_MODEL_DISCOVERY_ENABLED: bool = false;
-pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const AGY_MODEL_DISCOVERY_ACP_ARGS: [&str; 3] = AGY_ACP_ARGS;
 pub const AGY_MODELS_SUBCOMMAND_ARGS: [&str; 1] = ["models"];
-pub const AGY_DISCOVERY_STRIP_PARENT_ENV_KEYS: [&str; 3] =
-    ["CLAUDECODE", "CODEX_THREAD_ID", "AF_HOST_SESSION"];
-pub const AGY_DISCOVERY_STRIP_PARENT_ENV_PREFIX: &str = "ANTIGRAVITY_";
 pub const AGY_REVIEWER_ALLOWED_MODEL_PREFIX: &str = "gemini-";
 pub const AGY_DISCOVERY_CLIENT_NAME: &str = ACP_CLIENT_NAME;
 pub const AGY_DISCOVERY_CLIENT_TITLE: &str = ACP_CLIENT_TITLE;
@@ -27,17 +34,28 @@ pub(crate) const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
 pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const MAX_ACP_DISCOVERY_LINES: usize = 2048;
 pub(crate) const MAX_ACP_DISCOVERY_MODELS: usize = 64;
+pub(crate) const MAX_ACP_MODEL_ID_CHARS: usize = 128;
+pub(crate) const MAX_ACP_MODEL_LABEL_CHARS: usize = 160;
+pub(crate) const MAX_ACP_EFFORTS_PER_MODEL: usize = 16;
+pub(crate) const MAX_ACP_EFFORT_TOKEN_CHARS: usize = 32;
 
 const MODEL_PLACEHOLDER_PREFIX: &str = "MODEL_PLACEHOLDER_";
 const KNOWN_EFFORT_SUFFIXES: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
-pub fn is_class_b_off_value(raw: Option<&str>) -> bool {
-    raw.map(|v| v.trim() == "1").unwrap_or(false)
+pub fn sanitize_discovery_error(raw: &str) -> String {
+    let stripped = strip_untrusted_control_and_bidi_chars(raw, false);
+    let redacted = redact_sensitive_text_untruncated(stripped.trim());
+    truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string()
 }
 
-pub fn is_class_b_off() -> bool {
-    let val = std::env::var(CLASS_B_OFF_ENV).ok();
-    is_class_b_off_value(val.as_deref())
+pub fn verify_acp_discovery_protocol_version(init: &Value) -> Result<(), String> {
+    match init.get("protocolVersion").and_then(Value::as_u64) {
+        Some(AGY_DISCOVERY_PROTOCOL_VERSION) => Ok(()),
+        other => Err(format!(
+            "agy ACP discovery received unsupported protocolVersion ({}); expected {AGY_DISCOVERY_PROTOCOL_VERSION}",
+            other.map_or_else(|| "missing".to_string(), |version| version.to_string())
+        )),
+    }
 }
 
 pub fn is_agy_reviewer_allowed_model(model_id: &str) -> bool {
@@ -45,6 +63,8 @@ pub fn is_agy_reviewer_allowed_model(model_id: &str) -> bool {
     model_id == trimmed
         && trimmed.len() > AGY_REVIEWER_ALLOWED_MODEL_PREFIX.len()
         && trimmed.starts_with(AGY_REVIEWER_ALLOWED_MODEL_PREFIX)
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        && strip_untrusted_control_and_bidi_chars(trimmed, false) == trimmed
         && !is_placeholder_model_key(trimmed)
 }
 
@@ -57,6 +77,12 @@ pub fn agy_discovery_env_removals<'a>(
     for key in AGY_ACP_STRIP_ENV_KEYS
         .iter()
         .chain(AGY_DISCOVERY_STRIP_PARENT_ENV_KEYS.iter())
+        .chain(
+            AgyAdapter::DESCRIPTOR
+                .account_env
+                .subscription_env_removals
+                .iter(),
+        )
         .copied()
     {
         if !extra_env.is_some_and(|map| map.contains_key(key)) && seen.insert(key.to_string()) {
@@ -64,7 +90,7 @@ pub fn agy_discovery_env_removals<'a>(
         }
     }
     for key in parent_keys {
-        if key.starts_with(AGY_DISCOVERY_STRIP_PARENT_ENV_PREFIX)
+        if is_parent_session_env_key(key)
             && !extra_env.is_some_and(|map| map.contains_key(key))
             && seen.insert(key.to_string())
         {
@@ -146,6 +172,63 @@ fn find_config_option<'a>(setup: &'a Value, config_id: &str) -> Option<&'a Value
     config_option_matches(setup, config_id).then_some(setup)
 }
 
+fn sanitize_acp_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || is_placeholder_model_key(trimmed)
+        || trimmed.chars().count() > MAX_ACP_MODEL_ID_CHARS
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || strip_untrusted_control_and_bidi_chars(trimmed, false) != trimmed
+        || trimmed.contains('@')
+        || trimmed.contains("://")
+        || trimmed.contains("[REDACTED")
+    {
+        return None;
+    }
+    let scan = scan_secret_spans(trimmed);
+    if scan.fail_closed || !scan.spans.is_empty() {
+        return None;
+    }
+    if redact_sensitive_text_untruncated(trimmed) != trimmed {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_acp_model_label(raw: Option<&str>, fallback_id: &str) -> String {
+    let Some(text) = raw else {
+        return fallback_id.to_string();
+    };
+    let stripped = strip_untrusted_control_and_bidi_chars(text, false);
+    let redacted = redact_sensitive_text_untruncated(stripped.trim());
+    let cleaned = redacted.trim();
+    if cleaned.is_empty() {
+        fallback_id.to_string()
+    } else {
+        truncate_utf8_chars(cleaned, MAX_ACP_MODEL_LABEL_CHARS).to_string()
+    }
+}
+
+fn sanitize_acp_effort_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_ACP_EFFORT_TOKEN_CHARS
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || strip_untrusted_control_and_bidi_chars(trimmed, false) != trimmed
+    {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if !crate::providers::drivers::is_safe_effort_token(&normalized) {
+        return None;
+    }
+    let scan = scan_secret_spans(&normalized);
+    if scan.fail_closed || !scan.spans.is_empty() {
+        return None;
+    }
+    Some(normalized)
+}
+
 fn push_base_model(
     out: &mut Vec<AgyDiscoveredBaseModel>,
     seen: &mut HashSet<String>,
@@ -154,31 +237,26 @@ fn push_base_model(
     if out.len() >= MAX_ACP_DISCOVERY_MODELS {
         return;
     }
-    let Some(raw_id) = entry
+    let Some(id) = entry
         .get("value")
         .or_else(|| entry.get("id"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && !is_placeholder_model_key(id))
+        .and_then(sanitize_acp_model_id)
     else {
         return;
     };
-    if !seen.insert(raw_id.to_string()) {
+    if !seen.insert(id.clone()) {
         return;
     }
-    let label = entry
-        .get("name")
-        .or_else(|| entry.get("label"))
-        .or_else(|| entry.get("title"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or(raw_id)
-        .to_string();
-    out.push(AgyDiscoveredBaseModel {
-        id: raw_id.to_string(),
-        label,
-    });
+    let label = sanitize_acp_model_label(
+        entry
+            .get("name")
+            .or_else(|| entry.get("label"))
+            .or_else(|| entry.get("title"))
+            .and_then(Value::as_str),
+        &id,
+    );
+    out.push(AgyDiscoveredBaseModel { id, label });
 }
 
 pub fn extract_acp_base_models(setup: &Value) -> Vec<AgyDiscoveredBaseModel> {
@@ -191,14 +269,12 @@ pub fn extract_acp_base_models(setup: &Value) -> Vec<AgyDiscoveredBaseModel> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for entry in entries {
-        push_base_model(&mut out, &mut seen, entry);
-        for nested in entry
-            .get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            push_base_model(&mut out, &mut seen, nested);
+        if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+            for child in nested {
+                push_base_model(&mut out, &mut seen, child);
+            }
+        } else {
+            push_base_model(&mut out, &mut seen, entry);
         }
     }
     out
@@ -214,17 +290,19 @@ pub fn extract_acp_config_current_value(setup: &Value, config_id: &str) -> Optio
 }
 
 fn push_effort_value(out: &mut Vec<String>, seen: &mut HashSet<String>, entry: &Value) {
-    let Some(raw) = entry
+    if out.len() >= MAX_ACP_EFFORTS_PER_MODEL {
+        return;
+    }
+    let Some(token) = entry
         .get("value")
         .or_else(|| entry.get("id"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .and_then(sanitize_acp_effort_token)
     else {
         return;
     };
-    if seen.insert(raw.to_string()) {
-        out.push(raw.to_string());
+    if seen.insert(token.clone()) {
+        out.push(token);
     }
 }
 
@@ -236,18 +314,17 @@ pub fn extract_acp_thought_levels(setup: &Value) -> AgyThoughtLevelSpec {
     let mut seen = HashSet::new();
     if let Some(entries) = option.get("options").and_then(Value::as_array) {
         for entry in entries {
-            push_effort_value(&mut efforts, &mut seen, entry);
-            for nested in entry
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                push_effort_value(&mut efforts, &mut seen, nested);
+            if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+                for child in nested {
+                    push_effort_value(&mut efforts, &mut seen, child);
+                }
+            } else {
+                push_effort_value(&mut efforts, &mut seen, entry);
             }
         }
     }
     let default_effort = extract_acp_config_current_value(setup, THOUGHT_LEVEL_CONFIG_ID)
+        .and_then(|cur| sanitize_acp_effort_token(&cur))
         .filter(|cur| efforts.iter().any(|candidate| candidate == cur));
     AgyThoughtLevelSpec {
         efforts,

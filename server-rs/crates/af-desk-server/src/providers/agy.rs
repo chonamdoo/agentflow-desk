@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 
 use crate::agy_account::{AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, resolve_agy_account_env};
-use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan};
+use crate::agy_acp::{
+    AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES,
+};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
 use crate::model_discovery::{
-    ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary, terminate_child,
+    ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary,
 };
 use crate::providers::agy_model_discovery::{
     AGY_ACP_MODEL_DISCOVERY_ENABLED, AGY_MODEL_DISCOVERY_ACP_ARGS, AGY_MODELS_SUBCOMMAND_ARGS,
@@ -21,7 +23,7 @@ use crate::providers::agy_model_discovery::{
     MAX_ACP_DISCOVERY_LINES, MODEL_CONFIG_ID, agy_discovery_env_removals,
     build_acp_discovered_model_value, build_acp_initialize_request, build_acp_session_new_request,
     build_acp_set_model_request, extract_acp_base_models, extract_acp_config_current_value,
-    extract_acp_thought_levels,
+    extract_acp_thought_levels, sanitize_discovery_error, verify_acp_discovery_protocol_version,
 };
 use crate::providers::agy_usage_probe::{
     AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS, AGY_USAGE_PROBE_CACHE_TTL, AgyProbeCommand,
@@ -910,12 +912,25 @@ pub async fn discover_agy_models_with_options(
     extra_env: Option<&BTreeMap<String, String>>,
     options: &AgyModelDiscoveryOptions,
 ) -> Result<Vec<Value>, String> {
-    if options.is_acp_active()
-        && let Ok(models) =
-            discover_agy_models_via_promptless_acp(bin_path, child_env, extra_env, options.timeout)
+    let deadline = Instant::now() + options.timeout;
+    if options.is_acp_active() {
+        let acp_budget = (options.timeout * 2) / 3;
+        let acp_timeout = if acp_budget.is_zero() {
+            options.timeout
+        } else {
+            acp_budget
+        };
+        if let Ok(models) =
+            discover_agy_models_via_promptless_acp(bin_path, child_env, extra_env, acp_timeout)
                 .await
-    {
-        return Ok(models);
+        {
+            return Ok(models);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out discovering agy models".to_string());
+        }
+        return discover_agy_models_cli(bin_path, child_env, extra_env, remaining).await;
     }
     discover_agy_models_cli(bin_path, child_env, extra_env, options.timeout).await
 }
@@ -964,6 +979,7 @@ impl Drop for ScratchDiscoveryDir {
     }
 }
 
+#[derive(Debug)]
 enum AcpRoundtripError {
     RpcError(String),
     Fatal(String),
@@ -998,6 +1014,7 @@ fn apply_agy_discovery_env(
             cmd.env(k, v);
         }
     }
+    crate::publish_credential::strip_publish_credential_env(cmd);
 }
 
 async fn discover_agy_models_cli(
@@ -1018,82 +1035,128 @@ async fn discover_agy_models_cli(
     }
     apply_agy_discovery_env(&mut cmd, child_env, extra_env);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        sanitize_discovery_error(&format!("Failed to spawn {}: {err}", bin_path.display()))
+    })?;
     let child_pgid = child.id();
-    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, Duration::from_millis(250));
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Missing stdout pipe for agy models".to_string())?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Missing stderr pipe for agy models".to_string())?;
+    let reap_grace = pgid_reap_grace_duration();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let outcome = tokio::time::timeout(timeout, async {
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
-        let (out_res, err_res, status_res) = tokio::join!(
-            stdout_pipe.read_to_end(&mut stdout_buf),
-            stderr_pipe.read_to_end(&mut stderr_buf),
-            child.wait(),
-        );
-        out_res.map_err(|err| format!("Failed reading agy models stdout: {err}"))?;
-        err_res.map_err(|err| format!("Failed reading agy models stderr: {err}"))?;
-        let status = status_res.map_err(|err| format!("Failed waiting for agy models: {err}"))?;
-        Ok::<_, String>((status, stdout_buf, stderr_buf))
+        let out_fut = read_capped_stream(stdout_pipe, MAX_PROBE_OUTPUT_BYTES);
+        let err_fut = read_capped_stream(stderr_pipe, MAX_PROBE_OUTPUT_BYTES);
+        let (status_res, out_text, err_text) = tokio::join!(child.wait(), out_fut, err_fut);
+        let status = status_res.map_err(|err| {
+            sanitize_discovery_error(&format!("Failed waiting for agy models: {err}"))
+        })?;
+        Ok::<_, String>((status, out_text, err_text))
     })
     .await;
-    if outcome.is_err() {
-        terminate_child(&mut child).await;
+    match outcome {
+        Ok(inner) => {
+            reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let (status, stdout, stderr) = inner?;
+            if !status.success() {
+                let detail = sanitize_discovery_error(&stderr);
+                return Err(if detail.is_empty() {
+                    format!("agy models exited with status {:?}", status.code())
+                } else {
+                    detail
+                });
+            }
+            parse_agy_models_output(&stdout)
+        }
+        Err(_) => {
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
+            pgid_guard.disarm();
+            Err("Timed out discovering agy models".to_string())
+        }
     }
-    reap_child_process_group(child_pgid, Duration::from_millis(250)).await;
-    pgid_guard.disarm();
-    let (status, stdout_buf, stderr_buf) =
-        outcome.map_err(|_| "Timed out discovering agy models".to_string())??;
-    let stdout = String::from_utf8_lossy(&stdout_buf);
-    let stderr = String::from_utf8_lossy(&stderr_buf);
-    if !status.success() {
-        let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            format!("agy models exited with status {:?}", status.code())
-        } else {
-            detail.to_string()
-        });
-    }
-    parse_agy_models_output(&stdout)
 }
 
 async fn write_acp_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
-    let mut encoded = serde_json::to_string(payload)
-        .map_err(|err| format!("Failed serializing ACP discovery request: {err}"))?;
+    let mut encoded = serde_json::to_string(payload).map_err(|err| {
+        sanitize_discovery_error(&format!("Failed serializing ACP discovery request: {err}"))
+    })?;
     encoded.push('\n');
-    stdin
-        .write_all(encoded.as_bytes())
-        .await
-        .map_err(|err| format!("Failed writing ACP discovery request: {err}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|err| format!("Failed flushing ACP discovery request: {err}"))
+    stdin.write_all(encoded.as_bytes()).await.map_err(|err| {
+        sanitize_discovery_error(&format!("Failed writing ACP discovery request: {err}"))
+    })?;
+    stdin.flush().await.map_err(|err| {
+        sanitize_discovery_error(&format!("Failed flushing ACP discovery request: {err}"))
+    })
 }
 
-async fn acp_discovery_roundtrip(
+async fn read_bounded_acp_discovery_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    partial: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<String>, AcpRoundtripError> {
+    loop {
+        let available = reader.fill_buf().await.map_err(|err| {
+            AcpRoundtripError::Fatal(sanitize_discovery_error(&format!(
+                "Failed reading ACP discovery output: {err}"
+            )))
+        })?;
+        if available.is_empty() {
+            if partial.is_empty() {
+                return Ok(None);
+            }
+            let mut line = std::mem::take(partial);
+            while line
+                .last()
+                .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+            {
+                line.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let payload_len = partial.len() + newline.unwrap_or(available.len());
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if payload_len > max_bytes {
+            reader.consume(take);
+            partial.clear();
+            return Err(AcpRoundtripError::Fatal(format!(
+                "agy ACP discovery output exceeded {max_bytes} byte line limit"
+            )));
+        }
+        partial.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            let mut line = std::mem::take(partial);
+            while line
+                .last()
+                .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+            {
+                line.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+    }
+}
+
+async fn acp_discovery_roundtrip<R: AsyncRead + Unpin>(
     stdin: &mut ChildStdin,
-    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    reader: &mut BufReader<R>,
+    partial: &mut Vec<u8>,
     request_id: u64,
     payload: &Value,
-) -> Result<(Value, Vec<Value>), AcpRoundtripError> {
+    expected_session_id: Option<&str>,
+) -> Result<(Value, Vec<(Option<String>, Value)>), AcpRoundtripError> {
     write_acp_json_line(stdin, payload)
         .await
         .map_err(AcpRoundtripError::Fatal)?;
-    let mut update_setups: Vec<Value> = Vec::new();
+    let mut update_setups: Vec<(Option<String>, Value)> = Vec::new();
 
     for _ in 0..MAX_ACP_DISCOVERY_LINES {
-        let Some(line) = lines.next_line().await.map_err(|err| {
-            AcpRoundtripError::Fatal(format!("Failed reading ACP discovery output: {err}"))
-        })?
+        let Some(line) =
+            read_bounded_acp_discovery_line(reader, partial, MAX_ACP_LINE_BYTES).await?
         else {
             return Err(AcpRoundtripError::Fatal(
                 "Unexpected EOF during agy ACP discovery".to_string(),
@@ -1107,7 +1170,7 @@ async fn acp_discovery_roundtrip(
             continue;
         };
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
-            if let Some(incoming_id) = msg.get("id") {
+            if let Some(incoming_id) = msg.get("id").filter(|id| !id.is_null()) {
                 if method == "authenticate" {
                     return Err(AcpRoundtripError::Fatal(
                         "agy ACP discovery refused authentication request".to_string(),
@@ -1126,22 +1189,29 @@ async fn acp_discovery_roundtrip(
                     .map_err(AcpRoundtripError::Fatal)?;
                 continue;
             }
-            if method == "session/update"
-                && let Some(update) = msg.pointer("/params/update")
-                && (update.get("configOptions").is_some()
-                    || update
-                        .get("id")
-                        .or_else(|| update.get("configId"))
-                        .is_some())
-            {
-                update_setups.push(update.clone());
+            if method == "session/update" {
+                let notif_sid = msg.pointer("/params/sessionId").and_then(Value::as_str);
+                if let Some(expected_sid) = expected_session_id
+                    && notif_sid != Some(expected_sid)
+                {
+                    continue;
+                }
+                if let Some(update) = msg.pointer("/params/update")
+                    && (update.get("configOptions").is_some()
+                        || update
+                            .get("id")
+                            .or_else(|| update.get("configId"))
+                            .is_some())
+                {
+                    update_setups.push((notif_sid.map(ToString::to_string), update.clone()));
+                }
             }
             continue;
         }
         if msg.get("id").and_then(Value::as_u64) == Some(request_id) {
             if let Some(err) = msg.get("error") {
-                return Err(AcpRoundtripError::RpcError(format!(
-                    "agy ACP discovery RPC error: {err}"
+                return Err(AcpRoundtripError::RpcError(sanitize_discovery_error(
+                    &format!("agy ACP discovery RPC error: {err}"),
                 )));
             }
             let result = msg.get("result").cloned().unwrap_or(Value::Null);
@@ -1173,11 +1243,12 @@ async fn discover_agy_models_via_promptless_acp(
     }
     apply_agy_discovery_env(&mut cmd, child_env, extra_env);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        sanitize_discovery_error(&format!("Failed to spawn {}: {err}", bin_path.display()))
+    })?;
     let child_pgid = child.id();
-    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, Duration::from_millis(250));
+    let reap_grace = pgid_reap_grace_duration();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
     let mut stdin = child
         .stdin
         .take()
@@ -1186,19 +1257,23 @@ async fn discover_agy_models_via_promptless_acp(
         .stdout
         .take()
         .ok_or_else(|| "Missing stdout pipe for agy ACP discovery".to_string())?;
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut partial = Vec::new();
 
     let cwd_str = scratch_dir.path().display().to_string();
     let result = tokio::time::timeout(timeout, async {
         let init_req = build_acp_initialize_request(1);
-        acp_discovery_roundtrip(&mut stdin, &mut lines, 1, &init_req)
-            .await
-            .map_err(AcpRoundtripError::into_message)?;
+        let (init_resp, _) =
+            acp_discovery_roundtrip(&mut stdin, &mut reader, &mut partial, 1, &init_req, None)
+                .await
+                .map_err(AcpRoundtripError::into_message)?;
+        verify_acp_discovery_protocol_version(&init_resp)?;
 
         let new_req = build_acp_session_new_request(2, &cwd_str);
-        let (opened, open_updates) = acp_discovery_roundtrip(&mut stdin, &mut lines, 2, &new_req)
-            .await
-            .map_err(AcpRoundtripError::into_message)?;
+        let (opened, raw_open_updates) =
+            acp_discovery_roundtrip(&mut stdin, &mut reader, &mut partial, 2, &new_req, None)
+                .await
+                .map_err(AcpRoundtripError::into_message)?;
         let session_id = opened
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1206,6 +1281,12 @@ async fn discover_agy_models_via_promptless_acp(
             .filter(|id| !id.is_empty())
             .ok_or_else(|| "agy ACP session/new omitted sessionId".to_string())?
             .to_string();
+        let open_updates: Vec<Value> = raw_open_updates
+            .into_iter()
+            .filter_map(|(sid, update)| {
+                (sid.as_deref() == Some(session_id.as_str())).then_some(update)
+            })
+            .collect();
 
         let base_models = {
             let direct = extract_acp_base_models(&opened);
@@ -1257,8 +1338,19 @@ async fn discover_agy_models_via_promptless_acp(
                 let req_id = next_id;
                 next_id += 1;
                 let set_req = build_acp_set_model_request(req_id, &session_id, &base.id);
-                match acp_discovery_roundtrip(&mut stdin, &mut lines, req_id, &set_req).await {
-                    Ok((resp, update_setups)) => {
+                match acp_discovery_roundtrip(
+                    &mut stdin,
+                    &mut reader,
+                    &mut partial,
+                    req_id,
+                    &set_req,
+                    Some(&session_id),
+                )
+                .await
+                {
+                    Ok((resp, raw_updates)) => {
+                        let update_setups: Vec<Value> =
+                            raw_updates.into_iter().map(|(_, u)| u).collect();
                         let observed = extract_acp_config_current_value(&resp, MODEL_CONFIG_ID)
                             .or_else(|| {
                                 update_setups.iter().rev().find_map(|u| {
@@ -1296,9 +1388,21 @@ async fn discover_agy_models_via_promptless_acp(
     .await;
 
     drop(stdin);
-    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
-    terminate_child(&mut child).await;
-    reap_child_process_group(child_pgid, Duration::from_millis(250)).await;
+    let exited_cleanly = if result.is_ok() {
+        tokio::time::timeout(Duration::from_millis(250), child.wait())
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    if exited_cleanly {
+        reap_child_process_group(child_pgid, reap_grace).await;
+    } else {
+        let wait_limit = reap_grace + Duration::from_secs(1);
+        tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+            let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+        });
+    }
     pgid_guard.disarm();
 
     match result {
@@ -1314,10 +1418,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{ChildDiscoveryEnv, discover_agy_models_with_options};
-    use crate::providers::agy_model_discovery::{
-        AgyModelDiscoveryOptions, agy_discovery_env_removals,
+    use tokio::io::BufReader;
+
+    use super::{
+        ChildDiscoveryEnv, discover_agy_models_via_promptless_acp,
+        discover_agy_models_with_options, read_bounded_acp_discovery_line,
     };
+    use crate::agy_acp::MAX_ACP_ERROR_CHARS;
+    use crate::providers::agy_model_discovery::{
+        AgyModelDiscoveryOptions, agy_discovery_env_removals, sanitize_discovery_error,
+    };
+    use crate::publish_credential::PUBLISH_GIT_PASSWORD_ENV;
 
     #[test]
     fn agy_discovery_env_removals_strips_parent_session_and_antigravity_vars() {
@@ -1330,6 +1441,11 @@ mod tests {
             "ANTIGRAVITY_CONVERSATION_ID",
             "ANTIGRAVITY_CSRF_TOKEN",
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
             "AGY_HOME",
         ];
         let mut extra = BTreeMap::new();
@@ -1344,6 +1460,11 @@ mod tests {
             "ANTIGRAVITY_CONVERSATION_ID",
             "ANTIGRAVITY_CSRF_TOKEN",
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
         ] {
             assert!(
                 removals.iter().any(|k| k == expected),
@@ -1378,8 +1499,8 @@ mod tests {
             &fake_agy,
             format!(
                 "#!/bin/sh\n\
-printf 'CLAUDECODE=%s\\nCODEX_THREAD_ID=%s\\nAF_HOST_SESSION=%s\\nANTIGRAVITY_CONVERSATION_ID=%s\\nAGY_CLI_FORCE_FILE_TOKEN_STORAGE=%s\\nAUTO_UPDATE=%s\\n' \
-\"$CLAUDECODE\" \"$CODEX_THREAD_ID\" \"$AF_HOST_SESSION\" \"$ANTIGRAVITY_CONVERSATION_ID\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$AGY_CLI_DISABLE_AUTO_UPDATE\" > '{}'\n\
+printf 'CLAUDECODE=%s\\nCODEX_THREAD_ID=%s\\nAF_HOST_SESSION=%s\\nANTIGRAVITY_CONVERSATION_ID=%s\\nAGY_CLI_FORCE_FILE_TOKEN_STORAGE=%s\\nGEMINI_API_KEY=%s\\nGOOGLE_APPLICATION_CREDENTIALS=%s\\nGOOGLE_API_KEY=%s\\nGOOGLE_CLOUD_PROJECT=%s\\nGOOGLE_CLOUD_LOCATION=%s\\nAF_PUBLISH_GIT_PASSWORD=%s\\nAUTO_UPDATE=%s\\n' \
+\"$CLAUDECODE\" \"$CODEX_THREAD_ID\" \"$AF_HOST_SESSION\" \"$ANTIGRAVITY_CONVERSATION_ID\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$GEMINI_API_KEY\" \"$GOOGLE_APPLICATION_CREDENTIALS\" \"$GOOGLE_API_KEY\" \"$GOOGLE_CLOUD_PROJECT\" \"$GOOGLE_CLOUD_LOCATION\" \"$AF_PUBLISH_GIT_PASSWORD\" \"$AGY_CLI_DISABLE_AUTO_UPDATE\" > '{}'\n\
 while IFS= read -r line; do\n\
   case \"$line\" in\n\
     *'\"method\":\"initialize\"'*)\n\
@@ -1408,6 +1529,32 @@ done\n",
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
             "1".to_string(),
         );
+        polluted.insert(
+            "GEMINI_API_KEY".to_string(),
+            "leaked-gemini-key".to_string(),
+        );
+        polluted.insert(
+            "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
+            "/tmp/leaked-sa.json".to_string(),
+        );
+        polluted.insert(
+            "GOOGLE_API_KEY".to_string(),
+            "leaked-google-key".to_string(),
+        );
+        polluted.insert(
+            "GOOGLE_CLOUD_PROJECT".to_string(),
+            "leaked-project".to_string(),
+        );
+        polluted.insert(
+            "GOOGLE_CLOUD_LOCATION".to_string(),
+            "us-central1".to_string(),
+        );
+
+        let mut extra_with_publish = BTreeMap::new();
+        extra_with_publish.insert(
+            PUBLISH_GIT_PASSWORD_ENV.to_string(),
+            "leaked-publish-pass".to_string(),
+        );
 
         let child_env = ChildDiscoveryEnv {
             path: format!("{}:/bin:/usr/bin", bin_dir.display()),
@@ -1418,35 +1565,118 @@ done\n",
             subscription_only: false,
         };
         let opts = AgyModelDiscoveryOptions::for_test(true, Duration::from_secs(5));
-        let models = discover_agy_models_with_options(&fake_agy, &child_env, None, &opts)
-            .await
-            .expect("acp discovery with polluted parent env");
+        let models = discover_agy_models_with_options(
+            &fake_agy,
+            &child_env,
+            Some(&extra_with_publish),
+            &opts,
+        )
+        .await
+        .expect("acp discovery with polluted parent env");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "gemini-4-neon");
         assert_eq!(models[0]["reasoningEffort"], true);
 
         let recorded = fs::read_to_string(&env_log).expect("env log");
-        assert!(recorded.contains("CLAUDECODE=\n"), "recorded={recorded}");
+        for expected in [
+            "CLAUDECODE=\n",
+            "CODEX_THREAD_ID=\n",
+            "AF_HOST_SESSION=\n",
+            "ANTIGRAVITY_CONVERSATION_ID=\n",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=\n",
+            "GEMINI_API_KEY=\n",
+            "GOOGLE_APPLICATION_CREDENTIALS=\n",
+            "GOOGLE_API_KEY=\n",
+            "GOOGLE_CLOUD_PROJECT=\n",
+            "GOOGLE_CLOUD_LOCATION=\n",
+            "AF_PUBLISH_GIT_PASSWORD=\n",
+            "AUTO_UPDATE=true\n",
+        ] {
+            assert!(
+                recorded.contains(expected),
+                "missing expected '{expected}' in recorded={recorded}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_acp_discovery_line_rejects_oversized_line() {
+        let mut reader =
+            BufReader::new(std::io::Cursor::new(b"short\n0123456789abcdef\n".to_vec()));
+        let mut partial = Vec::new();
+        let first = read_bounded_acp_discovery_line(&mut reader, &mut partial, 8)
+            .await
+            .expect("first line fits");
+        assert_eq!(first.as_deref(), Some("short"));
+
+        let err = read_bounded_acp_discovery_line(&mut reader, &mut partial, 8)
+            .await
+            .expect_err("oversized line must fail closed");
+        assert!(err.into_message().contains("byte line limit"));
+    }
+
+    #[tokio::test]
+    async fn acp_discovery_redacts_secrets_in_rpc_error_and_truncates() {
+        let fake_secret = "sk-ant-api03-secretTokenValue0123456789abcdefghijklmnopqrstuvwxyz";
+        let sanitized = sanitize_discovery_error(&format!(
+            "Authorization: Bearer {fake_secret} {}",
+            "x".repeat(MAX_ACP_ERROR_CHARS + 500)
+        ));
+        assert!(!sanitized.contains(fake_secret), "sanitized={sanitized}");
+        assert!(sanitized.chars().count() <= MAX_ACP_ERROR_CHARS);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "af-agy-disc-rpc-redact-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        let fake_agy = bin_dir.join("agy");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\n\
+while IFS= read -r line; do\n\
+  case \"$line\" in\n\
+    *'\"method\":\"initialize\"'*)\n\
+      echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32000,\"message\":\"auth failed Authorization: Bearer {fake_secret}\"}}}}'\n\
+      ;;\n\
+  esac\n\
+done\n"
+            ),
+        )
+        .expect("write fake agy");
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let child_env = ChildDiscoveryEnv {
+            path: format!("{}:/bin:/usr/bin", bin_dir.display()),
+            home: home_dir,
+            user: None,
+            extra: BTreeMap::new(),
+            remove: Vec::new(),
+            subscription_only: false,
+        };
+        let err = discover_agy_models_via_promptless_acp(
+            &fake_agy,
+            &child_env,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("rpc error must return Err");
         assert!(
-            recorded.contains("CODEX_THREAD_ID=\n"),
-            "recorded={recorded}"
+            !err.contains(fake_secret),
+            "ACP JSON-RPC error leaked secret: {err}"
         );
-        assert!(
-            recorded.contains("AF_HOST_SESSION=\n"),
-            "recorded={recorded}"
-        );
-        assert!(
-            recorded.contains("ANTIGRAVITY_CONVERSATION_ID=\n"),
-            "recorded={recorded}"
-        );
-        assert!(
-            recorded.contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=\n"),
-            "recorded={recorded}"
-        );
-        assert!(
-            recorded.contains("AUTO_UPDATE=true\n"),
-            "recorded={recorded}"
-        );
+        assert!(err.chars().count() <= MAX_ACP_ERROR_CHARS);
 
         let _ = fs::remove_dir_all(&root);
     }

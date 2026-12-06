@@ -359,7 +359,10 @@ impl<'a> Batch3Context<'a> {
                     message: "This subscription model is unavailable".into(),
                 });
             };
-            let policy = if selected.efforts.is_empty() {
+            let agy_class_b_disabled = selected.provider
+                == crate::providers::SupportedProvider::Agy.id()
+                && crate::providers::agy_model_discovery::is_class_b_off();
+            let policy = if selected.efforts.is_empty() || agy_class_b_disabled {
                 EffortValidationPolicy::Unsupported
             } else {
                 EffortValidationPolicy::AllowedList(&selected.efforts)
@@ -420,6 +423,8 @@ impl<'a> Batch3Context<'a> {
                 provider,
                 requested_model,
                 raw_effort,
+                provider.descriptor().models.reasoning_effort,
+                crate::providers::agy_model_discovery::is_class_b_off(),
             )?;
             let lookup_model = (!sanitized_model.eq_ignore_ascii_case("default"))
                 .then_some(sanitized_model.as_str());
@@ -497,32 +502,61 @@ fn reject_agy_suffixed_model_with_effort(
     provider: crate::providers::SupportedProvider,
     model_id: Option<&str>,
     raw: Option<&Value>,
+    descriptor_reasoning_effort: bool,
+    class_b_off: bool,
 ) -> Result<(), DbError> {
-    let has_explicit_effort = raw
+    if provider != crate::providers::SupportedProvider::Agy {
+        return Ok(());
+    }
+    let Some(mid) = model_id.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(());
+    };
+    let Some(eff) = raw
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let has_cached_live_agy = provider == crate::providers::SupportedProvider::Agy
-        && model_discovery
-            .cached_model_efforts(provider, None)
-            .is_some();
-    if provider == crate::providers::SupportedProvider::Agy
-        && has_explicit_effort
-        && let Some(mid) = model_id
-        && (provider.descriptor().models.reasoning_effort || has_cached_live_agy)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let has_cached_live_agy = model_discovery
+        .cached_model_efforts(provider, None)
+        .is_some();
+    if !has_cached_live_agy && (class_b_off || !descriptor_reasoning_effort) {
+        return Ok(());
+    }
+    let cached_for_model = model_discovery.cached_model_efforts(provider, Some(mid));
+    let is_known_base_with_efforts = cached_for_model
+        .as_ref()
+        .is_some_and(|effs| !effs.is_empty());
+    let base_models: Vec<String> = if is_known_base_with_efforts {
+        vec![mid.to_string()]
+    } else {
+        Vec::new()
+    };
+    let levels: Vec<String> = if let Some(effs) = cached_for_model.filter(|e| !e.is_empty()) {
+        effs
+    } else if let Some(base_effs) = mid
+        .rsplit_once('-')
+        .and_then(|(base, _)| model_discovery.cached_model_efforts(provider, Some(base)))
+        .filter(|e| !e.is_empty())
     {
-        let base_efforts = mid
-            .trim()
-            .rsplit_once('-')
-            .and_then(|(base, _)| model_discovery.cached_model_efforts(provider, Some(base)))
-            .unwrap_or_default();
-        if crate::providers::agy_model_discovery::has_effort_suffix_matching(mid, &base_efforts) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_effort",
-                message: "Effort-suffixed agy model IDs cannot be combined with a separate effort"
-                    .into(),
-            });
-        }
+        base_effs
+    } else {
+        CANONICAL_REASONING_EFFORTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    if let Err(message) = crate::providers::agy_model_discovery::validate_agy_model_effort_pair(
+        mid,
+        Some(eff),
+        &base_models,
+        &levels,
+    ) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message,
+        });
     }
     Ok(())
 }
@@ -534,24 +568,61 @@ fn validate_provider_effort_patch(
     raw: Option<&Value>,
     allow_legacy_cold_create: bool,
 ) -> Result<TurnEffortPatch, DbError> {
-    reject_agy_suffixed_model_with_effort(model_discovery, provider, model_id, raw)?;
+    validate_provider_effort_patch_with_options(
+        model_discovery,
+        provider,
+        model_id,
+        raw,
+        allow_legacy_cold_create,
+        provider.descriptor().models.reasoning_effort,
+        crate::providers::agy_model_discovery::is_class_b_off(),
+    )
+}
+
+fn validate_provider_effort_patch_with_options(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider: crate::providers::SupportedProvider,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+    allow_legacy_cold_create: bool,
+    descriptor_reasoning_effort: bool,
+    class_b_off: bool,
+) -> Result<TurnEffortPatch, DbError> {
+    reject_agy_suffixed_model_with_effort(
+        model_discovery,
+        provider,
+        model_id,
+        raw,
+        descriptor_reasoning_effort,
+        class_b_off,
+    )?;
     let cached = model_discovery.cached_model_efforts(provider, model_id);
-    if !provider.descriptor().models.reasoning_effort {
-        if provider == crate::providers::SupportedProvider::Agy {
-            if let Some(efforts) = cached {
-                return if efforts.is_empty() {
-                    parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
-                } else {
-                    parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
-                };
-            }
-            if model_discovery
-                .cached_model_efforts(provider, None)
-                .is_some()
-            {
-                return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
-            }
+    if provider == crate::providers::SupportedProvider::Agy {
+        let has_cached_live_agy = model_discovery
+            .cached_model_efforts(provider, None)
+            .is_some();
+        if class_b_off {
+            return if !has_cached_live_agy && allow_legacy_cold_create {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
+            } else {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+            };
         }
+        if has_cached_live_agy {
+            return match cached {
+                Some(efforts) if !efforts.is_empty() => {
+                    parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+                }
+                _ => parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported),
+            };
+        }
+        return if descriptor_reasoning_effort || allow_legacy_cold_create {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
+        } else {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+        };
+    }
+    if !descriptor_reasoning_effort {
         if allow_legacy_cold_create {
             return parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback);
         }
@@ -691,4 +762,170 @@ pub async fn try_handle_batch3(
         return Some(resp);
     }
     studios_workbench_factory::handle(method, trimmed, ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    use super::{TurnEffortPatch, validate_provider_effort_patch_with_options};
+    use crate::model_discovery::ModelDiscoveryCache;
+    use crate::providers::SupportedProvider;
+
+    fn cache_with_agy_models(
+        models: serde_json::Value,
+    ) -> (std::path::PathBuf, ModelDiscoveryCache) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "af-routes-batch3-effort-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let payload = json!({
+            "version": 2,
+            "providers": {
+                "agy": {
+                    "provider": "agy",
+                    "fingerprint": {
+                        "binaryPath": "/bin/agy",
+                        "fileSizeBytes": 128,
+                        "mtimeUnixSecs": 1,
+                    },
+                    "status": "live",
+                    "fetchedAt": "2026-12-06T00:00:00Z",
+                    "models": models,
+                }
+            }
+        });
+        fs::write(
+            dir.join("provider-models-cache.json"),
+            serde_json::to_string_pretty(&payload).expect("encode cache"),
+        )
+        .expect("write cache");
+        let cache = ModelDiscoveryCache::new_with_env(Some(&dir), Some(dir.clone()), None);
+        (dir, cache)
+    }
+
+    #[test]
+    fn agy_effort_validation_enforces_unlisted_class_b_off_base_suffix_and_cold_create() {
+        let (dir, live_cache) = cache_with_agy_models(json!([
+            {
+                "id": "gemini-4-neon",
+                "label": "Gemini 4 Neon",
+                "efforts": ["low", "high"],
+                "defaultEffort": "high",
+                "isDefault": true,
+                "reasoningEffort": true
+            },
+            {
+                "id": "gemini-5-max",
+                "label": "Gemini 5 Max",
+                "efforts": ["low", "high"],
+                "defaultEffort": "high",
+                "isDefault": false,
+                "reasoningEffort": true
+            },
+            {
+                "id": "gemini-pro-orchestrator",
+                "label": "Gemini Pro Orchestrator",
+                "efforts": [],
+                "defaultEffort": null,
+                "isDefault": false,
+                "reasoningEffort": false
+            }
+        ]));
+
+        assert_eq!(
+            validate_provider_effort_patch_with_options(
+                &live_cache,
+                SupportedProvider::Agy,
+                Some("gemini-5-max"),
+                Some(&json!("low")),
+                true,
+                true,
+                false,
+            )
+            .expect("discovered base model ending in -max must be allowed"),
+            TurnEffortPatch::Set("low".to_string())
+        );
+
+        let suffixed_err = validate_provider_effort_patch_with_options(
+            &live_cache,
+            SupportedProvider::Agy,
+            Some("gemini-4-neon-high"),
+            Some(&json!("low")),
+            true,
+            true,
+            false,
+        )
+        .expect_err("suffixed model with separate effort must be rejected");
+        assert!(
+            format!("{suffixed_err:?}").contains("Effort-suffixed"),
+            "err={suffixed_err:?}"
+        );
+
+        assert!(
+            validate_provider_effort_patch_with_options(
+                &live_cache,
+                SupportedProvider::Agy,
+                Some("gemini-unlisted-model"),
+                Some(&json!("low")),
+                true,
+                true,
+                false,
+            )
+            .is_err(),
+            "unlisted agy model must be rejected even when descriptor reasoning_effort is true"
+        );
+
+        assert!(
+            validate_provider_effort_patch_with_options(
+                &live_cache,
+                SupportedProvider::Agy,
+                Some("gemini-4-neon"),
+                Some(&json!("low")),
+                true,
+                true,
+                true,
+            )
+            .is_err(),
+            "class_b_off=true must fail closed and reject cached ACP efforts"
+        );
+
+        let cold_cache = ModelDiscoveryCache::new_with_env(None, None, None);
+        assert_eq!(
+            validate_provider_effort_patch_with_options(
+                &cold_cache,
+                SupportedProvider::Agy,
+                Some("gemini-4-neon-high"),
+                Some(&json!("medium")),
+                true,
+                false,
+                false,
+            )
+            .expect("default-OFF legacy cold create preserves canonical fallback"),
+            TurnEffortPatch::Set("medium".to_string())
+        );
+        assert!(
+            validate_provider_effort_patch_with_options(
+                &cold_cache,
+                SupportedProvider::Agy,
+                Some("gemini-4-neon-high"),
+                Some(&json!("medium")),
+                false,
+                false,
+                false,
+            )
+            .is_err(),
+            "default-OFF cold PATCH/messages must reject effort"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

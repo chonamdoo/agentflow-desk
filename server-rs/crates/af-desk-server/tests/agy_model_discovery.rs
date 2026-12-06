@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::model_discovery::ModelDiscoveryCache;
@@ -13,9 +13,10 @@ use af_desk_server::providers::agy::discover_agy_models_for_isolated_path;
 use af_desk_server::providers::agy_model_discovery::{
     AGY_ACP_MODEL_DISCOVERY_ENABLED, AGY_DISCOVERY_CLIENT_NAME, AGY_MODEL_DISCOVERY_ACP_ARGS,
     AGY_MODELS_SUBCOMMAND_ARGS, AgyDiscoveredBaseModel, AgyModelDiscoveryOptions,
-    AgyThoughtLevelSpec, build_acp_discovered_model_value, has_effort_suffix_matching,
-    is_agy_reviewer_allowed_model, is_class_b_off_value, is_valid_agy_model_effort_pair,
-    validate_agy_model_effort_pair,
+    AgyThoughtLevelSpec, build_acp_discovered_model_value, extract_acp_base_models,
+    extract_acp_thought_levels, has_effort_suffix_matching, is_agy_reviewer_allowed_model,
+    is_class_b_off, is_class_b_off_value, is_valid_agy_model_effort_pair,
+    validate_agy_model_effort_pair, verify_acp_discovery_protocol_version,
 };
 use af_desk_server::providers::{ModelRefreshPolicy, SupportedProvider};
 use af_desk_server::server::spawn_server_with_isolated_discovery;
@@ -125,6 +126,17 @@ async fn wait_for_turn_completed(port: u16, session_id: &str, expected_assistant
     }
 }
 
+fn has_set_config_option_rpc(log: &str, config_id: &str, expected_value: &str) -> bool {
+    log.lines().any(|line| {
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            return false;
+        };
+        msg.get("method").and_then(Value::as_str) == Some("session/set_config_option")
+            && msg.pointer("/params/configId").and_then(Value::as_str) == Some(config_id)
+            && msg.pointer("/params/value").and_then(Value::as_str) == Some(expected_value)
+    })
+}
+
 #[tokio::test]
 async fn model_discovery_default_switch_is_off_and_uses_agy_models_only() {
     const {
@@ -189,6 +201,12 @@ async fn model_discovery_class_b_off_disables_acp_even_when_opted_in() {
     assert!(is_class_b_off_value(Some("1")));
     assert!(!is_class_b_off_value(Some("0")));
     assert!(!is_class_b_off_value(None));
+    let env_backed_opts = AgyModelDiscoveryOptions {
+        acp_discovery_enabled: true,
+        class_b_off: None,
+        timeout: Duration::from_secs(3),
+    };
+    assert_eq!(env_backed_opts.is_acp_active(), !is_class_b_off());
 
     let root = unique_temp_dir("class-b-off");
     let bin_dir = root.join("bin");
@@ -258,8 +276,13 @@ fi\n\
 if [ \"$mode\" = \"hang\" ]; then\n\
   /bin/sleep 30 &\n\
   gc_pid=$!\n\
-  printf '%s\\n' \"$gc_pid\" > '{}.gc.pid'\n\
+  printf '%s\\n' \"$gc_pid\" > '{}.gc.pid.tmp' && /bin/mv '{}.gc.pid.tmp' '{}.gc.pid'\n\
   wait \"$gc_pid\"\n\
+fi\n\
+if [ \"$mode\" = \"malformed\" ]; then\n\
+  printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"truncated\\n'\n\
+  printf 'not-json-at-all\\n'\n\
+  exit 0\n\
 fi\n\
 while IFS= read -r line; do\n\
   printf '%s\\n' \"$line\" >> '{}'\n\
@@ -272,6 +295,17 @@ while IFS= read -r line; do\n\
       if [ \"$mode\" = \"auth\" ]; then\n\
         echo '{{\"jsonrpc\":\"2.0\",\"id\":700,\"method\":\"authenticate\",\"params\":{{}}}}'\n\
         continue\n\
+      fi\n\
+      if [ \"$mode\" = \"bad_proto\" ]; then\n\
+        echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":2}}}}'\n\
+        continue\n\
+      fi\n\
+      if [ \"$mode\" = \"missing_proto\" ]; then\n\
+        echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"agentInfo\":{{\"name\":\"Antigravity ACP Server\"}}}}}}'\n\
+        continue\n\
+      fi\n\
+      if [ \"$mode\" = \"null_id_and_cross_sid\" ]; then\n\
+        echo '{{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"session/request_permission\",\"params\":{{}}}}'\n\
       fi\n\
       echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1,\"agentInfo\":{{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.25\"}}}}}}'\n\
       ;;\n\
@@ -306,6 +340,9 @@ while IFS= read -r line; do\n\
           echo '{{\"jsonrpc\":\"2.0\",\"id\":'\"$req_id\"',\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"gemini-pro-orchestrator-neon\"}}]}}}}'\n\
           ;;\n\
         *'\"value\":\"gemini-pro-orchestrator\"'*)\n\
+          if [ \"$mode\" = \"null_id_and_cross_sid\" ]; then\n\
+            echo '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"other-session\",\"update\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"gemini-pro-orchestrator\"}},{{\"id\":\"thought_level\",\"currentValue\":\"high\",\"options\":[{{\"value\":\"low\"}},{{\"value\":\"high\"}}]}}]}}}}}}'\n\
+          fi\n\
           echo '{{\"jsonrpc\":\"2.0\",\"id\":'\"$req_id\"',\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"gemini-pro-orchestrator\"}}]}}}}'\n\
           ;;\n\
         *'\"value\":\"gemini-pro-orchestrator-argon\"'*)\n\
@@ -330,6 +367,8 @@ while IFS= read -r line; do\n\
 done\n",
             argv_log.display(),
             env_log.display(),
+            mode_file.display(),
+            mode_file.display(),
             mode_file.display(),
             mode_file.display(),
             mode_file.display(),
@@ -447,6 +486,10 @@ async fn model_discovery_acp_emits_8_base_models_with_per_model_thought_levels_a
     assert!(!is_agy_reviewer_allowed_model("gemini-"));
     assert!(!is_agy_reviewer_allowed_model("MODEL_PLACEHOLDER_M1"));
     assert!(!is_agy_reviewer_allowed_model(" gemini-4-neon"));
+    assert!(!is_agy_reviewer_allowed_model("gemini-4 neon"));
+    assert!(!is_agy_reviewer_allowed_model("gemini-4-neon\n"));
+    assert!(!is_agy_reviewer_allowed_model("gemini-4\x07-neon"));
+    assert!(!is_agy_reviewer_allowed_model("gemini-4\u{202E}neon"));
     assert!(!is_agy_reviewer_allowed_model(""));
 
     let argv_lines: Vec<String> = fs::read_to_string(&argv_log)
@@ -830,6 +873,13 @@ done\n",
         })),
     )
     .await;
+    if is_class_b_off() {
+        assert_eq!(st_base_low, StatusCode::BAD_REQUEST, "body={created_low}");
+        assert_eq!(created_low["error"]["code"], "invalid_effort");
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
     assert_eq!(st_base_low, StatusCode::CREATED, "body={created_low}");
     let low_sid = created_low["sessionId"].as_str().expect("low sid");
     let (st_send_low, _) = http_req(
@@ -844,13 +894,11 @@ done\n",
 
     let recorded_low = fs::read_to_string(&turn_log).expect("turn rpc log");
     assert!(
-        recorded_low.contains("\"configId\":\"model\"")
-            && recorded_low.contains("\"value\":\"gemini-4-neon\""),
+        has_set_config_option_rpc(&recorded_low, "model", "gemini-4-neon"),
         "expected base model config set in: {recorded_low}"
     );
     assert!(
-        recorded_low.contains("\"configId\":\"thought_level\"")
-            && recorded_low.contains("\"value\":\"low\""),
+        has_set_config_option_rpc(&recorded_low, "thought_level", "low"),
         "expected separate effort \"low\" NOT to be dropped in: {recorded_low}"
     );
 
@@ -882,13 +930,11 @@ done\n",
 
     let recorded_xhigh = fs::read_to_string(&turn_log).expect("turn rpc log xhigh");
     assert!(
-        recorded_xhigh.contains("\"configId\":\"model\"")
-            && recorded_xhigh.contains("\"value\":\"gemini-4-neon\""),
+        has_set_config_option_rpc(&recorded_xhigh, "model", "gemini-4-neon"),
         "expected base model switch in: {recorded_xhigh}"
     );
     assert!(
-        recorded_xhigh.contains("\"configId\":\"thought_level\"")
-            && recorded_xhigh.contains("\"value\":\"xhigh\""),
+        has_set_config_option_rpc(&recorded_xhigh, "thought_level", "xhigh"),
         "expected post-switch effort \"xhigh\" NOT to be dropped when initial model lacked thought_level: {recorded_xhigh}"
     );
 
@@ -911,18 +957,37 @@ async fn model_discovery_acp_failure_timeout_auth_eof_mismatch_and_partial_error
         write_fake_acp_8_models_script(&bin_dir, &argv_log, &rpc_log, &env_log, &mode_file);
     let path = isolated_path_str(&bin_dir);
 
-    for mode in ["fail", "hang", "auth", "eof_mid_loop"] {
+    for mode in [
+        "fail",
+        "hang",
+        "auth",
+        "eof_mid_loop",
+        "bad_proto",
+        "missing_proto",
+        "malformed",
+    ] {
         fs::write(&mode_file, mode).expect("write mode");
-        let opts = AgyModelDiscoveryOptions::for_test(true, Duration::from_millis(300));
+        let budget = if mode == "hang" {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(900)
+        };
+        let opts = AgyModelDiscoveryOptions::for_test(true, budget);
+        let started = Instant::now();
         let fallback =
             discover_agy_models_for_isolated_path(&agy_bin, &path, home_dir.clone(), None, &opts)
                 .await
                 .expect("fallback to agy models");
+        let elapsed = started.elapsed();
         assert_eq!(fallback.len(), 2, "mode={mode}");
         assert_eq!(fallback[0]["id"], "gemini-4-neon-high");
         assert_eq!(fallback[0]["efforts"], json!([]));
         assert_eq!(fallback[0]["reasoningEffort"], false);
         if mode == "hang" {
+            assert!(
+                elapsed < Duration::from_millis(2500),
+                "hang fallback must stay within shared budget; elapsed={elapsed:?}"
+            );
             let gc_pid_file = PathBuf::from(format!("{}.gc.pid", mode_file.display()));
             let gc_pid = fs::read_to_string(&gc_pid_file)
                 .expect("grandchild pid recorded")
@@ -1023,5 +1088,137 @@ async fn model_discovery_refuses_unexpected_permissions_and_reads_no_credential_
     assert!(!rpc_text.contains("session/prompt"));
 
     let _ = fs::set_permissions(&oauth_cred, fs::Permissions::from_mode(0o600));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn model_discovery_acp_grouped_options_sanitization_stderr_redaction_and_null_id() {
+    assert!(verify_acp_discovery_protocol_version(&json!({"protocolVersion": 1})).is_ok());
+    assert!(verify_acp_discovery_protocol_version(&json!({"protocolVersion": 2})).is_err());
+    assert!(verify_acp_discovery_protocol_version(&json!({})).is_err());
+
+    let fake_secret = "sk-ant-api03-secretTokenValue0123456789abcdefghijklmnopqrstuvwxyz";
+    let huge_id = "g".repeat(140);
+    let grouped_setup = json!({
+        "configOptions": [
+            {
+                "id": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {
+                        "id": "group-fast",
+                        "name": "Fast Group",
+                        "options": [
+                            {
+                                "value": "gemini-4-neon",
+                                "name": format!("Gemini \u{202E}4\x07 Authorization: Bearer {fake_secret}")
+                            },
+                            { "value": "gemini bad space", "name": "Bad Space" },
+                            { "value": "gemini-ctrl\x07", "name": "Bad Control" },
+                            { "value": "gemini-\u{202E}bidi", "name": "Bad Bidi" },
+                            { "value": fake_secret, "name": "Secret ID" },
+                            { "value": huge_id, "name": "Oversized ID" }
+                        ]
+                    },
+                    {
+                        "id": "group-empty",
+                        "options": []
+                    }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "currentValue": "HIGH",
+                "options": [
+                    {
+                        "id": "group-levels",
+                        "options": [
+                            { "value": "LOW" },
+                            { "value": "High" },
+                            { "value": "low" },
+                            { "value": "bad;level" },
+                            { "value": "lvl\x07" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let parsed_models = extract_acp_base_models(&grouped_setup);
+    assert_eq!(parsed_models.len(), 1, "parsed_models={parsed_models:?}");
+    assert_eq!(parsed_models[0].id, "gemini-4-neon");
+    assert!(!parsed_models[0].label.contains(fake_secret));
+    assert!(!parsed_models[0].label.contains('\u{202E}'));
+    assert!(!parsed_models[0].label.contains('\x07'));
+
+    let parsed_levels = extract_acp_thought_levels(&grouped_setup);
+    assert_eq!(parsed_levels.efforts, vec!["low", "high"]);
+    assert_eq!(parsed_levels.default_effort.as_deref(), Some("high"));
+
+    let many_levels: Vec<Value> = (0..25)
+        .map(|i| json!({ "value": format!("lvl{i}") }))
+        .collect();
+    let capped_levels = extract_acp_thought_levels(&json!({
+        "configOptions": [{ "id": "thought_level", "options": many_levels }]
+    }));
+    assert_eq!(capped_levels.efforts.len(), 16);
+
+    let root = unique_temp_dir("null-id-and-stderr");
+    let bin_dir = root.join("bin");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&home_dir).expect("home");
+    let argv_log = root.join("argv.log");
+    let rpc_log = root.join("rpc.log");
+    let env_log = root.join("env.log");
+    let mode_file = root.join("mode.txt");
+    fs::write(&mode_file, "null_id_and_cross_sid").expect("mode");
+
+    let agy_bin =
+        write_fake_acp_8_models_script(&bin_dir, &argv_log, &rpc_log, &env_log, &mode_file);
+    let path = isolated_path_str(&bin_dir);
+    let opts = AgyModelDiscoveryOptions::for_test(true, Duration::from_secs(5));
+    let models =
+        discover_agy_models_for_isolated_path(&agy_bin, &path, home_dir.clone(), None, &opts)
+            .await
+            .expect("discovery ignores null-id notification and cross-session update");
+    assert_eq!(models.len(), 8);
+    let orch = models
+        .iter()
+        .find(|m| m["id"] == "gemini-pro-orchestrator")
+        .expect("orchestrator");
+    assert_eq!(orch["efforts"], json!([]));
+    assert_eq!(orch["reasoningEffort"], false);
+    let rpc_text = fs::read_to_string(&rpc_log).expect("rpc log");
+    assert!(
+        !rpc_text.contains("-32601"),
+        "null-id notification must not trigger -32601 refusal: {rpc_text}"
+    );
+
+    let err_bin_dir = root.join("err-bin");
+    let err_bin = write_fake_agy(
+        &err_bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+printf 'cli auth failed Authorization: Bearer {fake_secret} %s\\n' '{}' >&2\n\
+exit 1\n",
+            "z".repeat(2500)
+        ),
+    );
+    let err_path = isolated_path_str(&err_bin_dir);
+    let cli_opts = AgyModelDiscoveryOptions::for_test(false, Duration::from_secs(3));
+    let cli_err =
+        discover_agy_models_for_isolated_path(&err_bin, &err_path, home_dir, None, &cli_opts)
+            .await
+            .expect_err("failing agy models must return Err");
+    assert!(
+        !cli_err.contains(fake_secret),
+        "CLI discovery stderr leaked secret: {cli_err}"
+    );
+    assert!(
+        cli_err.chars().count() <= 2000,
+        "CLI discovery error must be truncated; len={}",
+        cli_err.chars().count()
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
