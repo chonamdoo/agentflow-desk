@@ -2272,7 +2272,10 @@ esac
                 http_req(port, Method::GET, &format!("/api/rooms/{room_id}"), None).await;
             assert_eq!(st, StatusCode::OK, "{body}");
             let state = body["state"].as_str().unwrap_or("");
-            if state == "COMPLETED" || state == "AWAITING_OWNER" || state == "FAILED" {
+            if matches!(
+                state,
+                "COMPLETED" | "AWAITING_OWNER" | "FAILED" | "HALTED_LOOP" | "HALTED_BUDGET"
+            ) {
                 return body;
             }
             assert!(
@@ -2363,9 +2366,12 @@ esac
         "{agy_room_ask}"
     );
     assert!(
-        agy_room_msgs[1]["content"]
-            .as_str()
-            .is_some_and(|c| c.contains("<handoff ") && c.contains("ROOM_REPLY")),
+        agy_room_msgs[1]["content"].as_str().is_some_and(|c| {
+            c.contains("<handoff ")
+                && c.contains("<room_control ")
+                && c.contains("<handoff_summary>")
+                && c.contains("ROOM_REPLY")
+        }),
         "agy room text tags must remain literal: {agy_room_ask}"
     );
 
@@ -2398,10 +2404,19 @@ esac
 
     let agy_room_ho = wait_room_terminal("room-agy-handoff").await;
     assert_eq!(agy_room_ho["state"], "COMPLETED", "{agy_room_ho}");
+    let agy_ho_msgs = agy_room_ho["messages"].as_array().expect("msgs");
     assert_eq!(
-        agy_room_ho["messages"].as_array().expect("msgs").len(),
+        agy_ho_msgs.len(),
         2,
         "agy <handoff>-only tag must not forward to bot-target: {agy_room_ho}"
+    );
+    assert!(agy_ho_msgs[1]["handoffTo"].is_null(), "{agy_room_ho}");
+    assert!(agy_ho_msgs[1]["handoffSummary"].is_null(), "{agy_room_ho}");
+    assert!(
+        agy_ho_msgs[1]["content"].as_str().is_some_and(|c| {
+            c.contains("<handoff ") && c.contains("<handoff_summary>") && c.contains("ROOM_REPLY")
+        }),
+        "agy <handoff> and <handoff_summary> tags must remain literal: {agy_room_ho}"
     );
     assert!(
         !non_agy_call_log.exists(),
@@ -2439,6 +2454,17 @@ esac
     assert_eq!(
         ctrl_pipe["messages"][1]["handoffSummary"], "SUMMARY_PROBE",
         "positive control: identical pipeline replyTarget payload on ResponseTags must parse <handoff_summary>: {ctrl_pipe}"
+    );
+    assert!(
+        ctrl_pipe["messages"][1]["content"]
+            .as_str()
+            .is_some_and(|c| {
+                c.contains("ROOM_REPLY")
+                    && !c.contains("<handoff ")
+                    && !c.contains("<room_control ")
+                    && !c.contains("<handoff_summary>")
+            }),
+        "positive control: ResponseTags room must strip routing tags: {ctrl_pipe}"
     );
 
     let (st, sent_ctrl_bot) = http_req(
@@ -2504,6 +2530,17 @@ esac
         ctrl_room_ask["messages"][1]["handoffSummary"], "SUMMARY_PROBE",
         "positive control: identical <handoff_summary> on ResponseTags must parse: {ctrl_room_ask}"
     );
+    assert!(
+        ctrl_room_ask["messages"][1]["content"]
+            .as_str()
+            .is_some_and(|c| {
+                c.contains("ROOM_REPLY")
+                    && !c.contains("<handoff ")
+                    && !c.contains("<room_control ")
+                    && !c.contains("<handoff_summary>")
+            }),
+        "positive control: ResponseTags coordinator ask must strip routing tags: {ctrl_room_ask}"
+    );
 
     let (st, created_ctrl_ho) = http_req(
         port,
@@ -2537,6 +2574,16 @@ esac
         "positive control: identical <handoff> payload on ResponseTags must forward to bot-target: {ctrl_room_ho}"
     );
     assert_eq!(ctrl_ho_msgs[1]["handoffTo"], "bot-target", "{ctrl_room_ho}");
+    assert_eq!(
+        ctrl_ho_msgs[1]["handoffSummary"], "SUMMARY_PROBE",
+        "{ctrl_room_ho}"
+    );
+    assert!(
+        ctrl_ho_msgs[1]["content"].as_str().is_some_and(|c| {
+            c.contains("ROOM_REPLY") && !c.contains("<handoff ") && !c.contains("<handoff_summary>")
+        }),
+        "positive control: ResponseTags coordinator handoff must strip routing tags: {ctrl_room_ho}"
+    );
     assert_eq!(
         ctrl_ho_msgs[2]["senderBotId"], "bot-target",
         "{ctrl_room_ho}"

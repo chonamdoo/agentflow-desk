@@ -81,6 +81,20 @@ fn t3_callsite_each_bypass_vector_is_individually_detected_with_exact_line() {
         ("room-negated-mcp-else", room, 6, "fn parse_room_response(t: &str) {}\npub fn f(r: BotRouting, t: &str) {\n    if !(r == BotRouting::DeskMcpTools) {\n        let _ = t;\n    } else {\n        parse_room_response(t);\n    }\n}\n"),
         ("fn-boundary-resets-flag", bot, 8, "fn parse_subagent_plan(t: &str) {}\npub fn first(r: BotRouting) -> bool {\n    let m = r == BotRouting::DeskMcpTools;\n    m\n}\npub fn second(m: bool, t: &str) {\n    if !m {\n        parse_subagent_plan(t);\n    }\n}\n"),
         ("inner-agy-branch-inside-non-mcp-guard", bot, 6, "fn parse_subagent_plan(t: &str) {}\npub fn f(r: BotRouting, p: SupportedProvider, t: &str) {\n    let m = r == BotRouting::DeskMcpTools;\n    if !m {\n        if matches!(p, SupportedProvider::Agy) {\n            parse_subagent_plan(t);\n        }\n    }\n}\n"),
+        ("match-scrutinee-literal-response-tags", bot, 4, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    match BotRouting::ResponseTags {\n        BotRouting::ResponseTags => parse_subagent_plan(t),\n        _ => {}\n    }\n}\n"),
+        ("match-scrutinee-claude-descriptor", bot, 4, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    match SupportedProvider::Claude.descriptor().capabilities.bot_routing {\n        BotRouting::ResponseTags => parse_subagent_plan(t),\n        _ => {}\n    }\n}\n"),
+        ("match-scrutinee-from-id-claude", bot, 4, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    match SupportedProvider::from_id(\"claude\").unwrap().descriptor().capabilities.bot_routing {\n        BotRouting::ResponseTags => parse_subagent_plan(t),\n        _ => {}\n    }\n}\n"),
+        ("match-scrutinee-desk-mcp-inside-non-mcp", bot, 6, "fn parse_subagent_plan(t: &str) {}\npub fn f(r: BotRouting, t: &str) {\n    let m = r == BotRouting::DeskMcpTools;\n    if !m {\n        match BotRouting::DeskMcpTools {\n            BotRouting::ResponseTags => parse_subagent_plan(t),\n            _ => {}\n        }\n    }\n}\n"),
+        ("nested-impl-inside-non-mcp-guard", bot, 6, "fn parse_subagent_plan(t: &str) {}\npub fn f(r: BotRouting) {\n    let m = r == BotRouting::DeskMcpTools;\n    if !m {\n        struct Escape;\n        impl Escape { fn call_for_agy(t: &str) { parse_subagent_plan(t); } }\n    }\n}\n"),
+        ("nested-mod-fn-inside-non-mcp-guard", bot, 5, "fn parse_subagent_plan(t: &str) {}\npub fn f(r: BotRouting) {\n    let m = r == BotRouting::DeskMcpTools;\n    if !m {\n        mod escape { pub fn call(t: &str) { super::parse_subagent_plan(t); } }\n    }\n}\n"),
+        ("escaping-closure-inside-non-mcp-guard", bot, 5, "fn parse_subagent_plan(t: &str) {}\npub fn f(r: BotRouting) {\n    let m = r == BotRouting::DeskMcpTools;\n    if !m {\n        let _cb = |t: &str| parse_subagent_plan(t);\n    }\n}\n"),
+        ("inner-non-mcp-overrides-outer-agy-branch", bot, 6, "fn parse_subagent_plan(t: &str) {}\npub fn f(p: SupportedProvider, other: BotRouting, t: &str) {\n    let m = other == BotRouting::DeskMcpTools;\n    if matches!(p, SupportedProvider::Agy) {\n        if !m {\n            parse_subagent_plan(t);\n        }\n    }\n}\n"),
+        ("from-id-claude-is-ok-and", bot, 5, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    let m = SupportedProvider::from_id(\"claude\").is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);\n    if !m {\n        parse_subagent_plan(t);\n    }\n}\n"),
+        ("from-id-claude-unwrap-descriptor", bot, 5, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    let m = SupportedProvider::from_id(\"claude\").unwrap().descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools;\n    if !m {\n        parse_subagent_plan(t);\n    }\n}\n"),
+        ("from-id-omp-is-ok-and", bot, 5, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    let m = SupportedProvider::from_id(\"omp\").is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);\n    if !m {\n        parse_subagent_plan(t);\n    }\n}\n"),
+        ("supported-provider-omp-enum", bot, 5, "fn parse_subagent_plan(t: &str) {}\npub fn f(t: &str) {\n    let m = SupportedProvider::Omp.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools;\n    if !m {\n        parse_subagent_plan(t);\n    }\n}\n"),
+        ("response-tags-if-else-branch", bot, 6, "fn parse_subagent_plan(t: &str) -> Option<()> { None }\npub fn f(r: BotRouting, t: &str) -> Option<()> {\n    if r == BotRouting::ResponseTags {\n        None\n    } else {\n        parse_subagent_plan(t)\n    }\n}\n"),
+        ("inner-shadow-inside-block-still-fails", bot, 7, "fn parse_subagent_plan(t: &str) {}\npub fn f(r: BotRouting, t: &str) {\n    let uses_mcp = r == BotRouting::DeskMcpTools;\n    {\n        let uses_mcp = false;\n        if !uses_mcp {\n            parse_subagent_plan(t);\n        }\n    }\n}\n"),
     ];
 
     for (label, rel, expected_line, body) in cases {
@@ -103,7 +117,7 @@ fn t3_callsite_each_bypass_vector_is_individually_detected_with_exact_line() {
     write_file(
         &clean_dir,
         bot,
-        "fn parse_subagent_plan(t: &str) -> Option<String> { Some(t.to_string()) }\npub fn guarded(id: &str, t: &str) -> Option<String> {\n    let uses_mcp = SupportedProvider::from_id(id)\n        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);\n    if !uses_mcp {\n        let plan = parse_subagent_plan(t);\n        return plan;\n    }\n    None\n}\npub fn matched(r: BotRouting, t: &str) -> Option<String> {\n    match r {\n        BotRouting::ResponseTags => parse_subagent_plan(t),\n        BotRouting::DeskMcpTools => None,\n    }\n}\npub fn other(plan: &str) -> &str { plan }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok_in_test() { let _ = parse_subagent_plan(\"ok\"); }\n}\n",
+        "fn parse_subagent_plan(t: &str) -> Option<String> { Some(t.to_string()) }\npub fn guarded(id: &str, t: &str) -> Option<String> {\n    let uses_mcp = SupportedProvider::from_id(id)\n        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);\n    {\n        let uses_mcp = false;\n        let _ = uses_mcp;\n    }\n    if !uses_mcp {\n        let plan = parse_subagent_plan(t);\n        return plan;\n    }\n    None\n}\npub fn response_tags_if(r: BotRouting, t: &str) -> Option<String> {\n    if r == BotRouting::ResponseTags {\n        parse_subagent_plan(t)\n    } else {\n        None\n    }\n}\npub fn matched(r: BotRouting, t: &str) -> Option<String> {\n    match r {\n        BotRouting::ResponseTags => parse_subagent_plan(t),\n        BotRouting::DeskMcpTools => None,\n    }\n}\npub fn other(plan: &str) -> &str { plan }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok_in_test() { let _ = parse_subagent_plan(\"ok\"); }\n}\n",
     );
     write_file(
         &clean_dir,
@@ -143,6 +157,26 @@ fn t3_descriptor_each_bypass_vector_is_individually_detected() {
             "desc-text-only-omitted-default",
             "pub const C: Caps = Caps { bot_routing: BotRouting::DeskMcpTools, ..Default::default() };\n",
         ),
+        (
+            "desc-decoy-plus-helper-caps",
+            "pub const DECOY: Decoy = Decoy { bot_routing: BotRouting::DeskMcpTools, text_only_one_shot: false };\nimpl ProviderAdapter for AgyAdapter { const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor { capabilities: helper_caps() }; }\n",
+        ),
+        (
+            "desc-macro-rules-response-tags",
+            "macro_rules! mk { () => { pub const C: Caps = Caps { bot_routing: BotRouting::ResponseTags, text_only_one_shot: true }; }; }\nmk!();\n",
+        ),
+        (
+            "desc-impl-macro",
+            "impl ProviderAdapter for AgyAdapter { evil_desc!(); }\n",
+        ),
+        (
+            "desc-use-alias-br-response-tags",
+            "use crate::providers::BotRouting as BR;\npub const C: Caps = Caps { bot_routing: BR::ResponseTags, text_only_one_shot: false };\n",
+        ),
+        (
+            "desc-use-glob-response-tags",
+            "use crate::providers::BotRouting::*;\npub const C: Caps = Caps { bot_routing: ResponseTags, text_only_one_shot: false };\n",
+        ),
     ];
 
     for (label, body) in cases {
@@ -180,7 +214,7 @@ fn t3_descriptor_each_bypass_vector_is_individually_detected() {
     write_file(
         &clean_dir,
         agy_rel,
-        "pub const C: Caps = Caps { bot_routing: BotRouting::DeskMcpTools, text_only_one_shot: false };\n#[cfg(test)]\nmod tests {\n    fn ignored() { let _ = BotRouting::ResponseTags; }\n}\n",
+        "pub struct AgyAdapter;\nimpl ProviderAdapter for AgyAdapter {\n    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {\n        capabilities: Capabilities { bot_routing: BotRouting::DeskMcpTools, text_only_one_shot: false },\n    };\n}\n#[cfg(test)]\nmod tests {\n    fn ignored() { let _ = BotRouting::ResponseTags; }\n}\n",
     );
     let clean_v = run_t3_check(
         &clean_dir,
