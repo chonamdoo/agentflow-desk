@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
+use af_desk_db::rooms::RoomSendMode as DbRoomSendMode;
 use af_desk_db::settings::normalize_autonomy_level;
 use af_desk_server::bot_chat_runner::BotChatOrigin;
 use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
 use af_desk_server::providers::{BotWriteMode, SupportedProvider};
+use af_desk_server::room_runner::RoomModeKind;
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use af_factory_core::limits::AutonomyMode;
 
@@ -230,21 +232,38 @@ impl D3bRow {
     }
 }
 
-pub const D1_SIZES: [usize; 6] = [3, 2, 4, 2, 4, 5];
-pub const D2A_SIZES: [usize; 4] = [3, 3, 2, 4];
-pub const D2B_SIZES: [usize; 4] = [3, 3, 2, 2];
-pub const D3B_SIZES: [usize; 2] = [4, 5];
+pub const D1_SIZES: [usize; 6] = [
+    SupportedProvider::ALL.len(),
+    SessionRoleAxis::ALL.len(),
+    SessionAutonomy::ALL.len(),
+    SessionTrigger::ALL.len(),
+    WhenBusyMode::ALL.len(),
+    D1Fault::ALL.len(),
+];
+pub const D2A_SIZES: [usize; 4] = [
+    SupportedProvider::ALL.len(),
+    BotOriginAxis::ALL.len(),
+    BOT_WRITE_MODES.len(),
+    D2aFault::ALL.len(),
+];
+pub const D2B_SIZES: [usize; 4] = [
+    SupportedProvider::ALL.len(),
+    RoomModeAxis::ALL.len(),
+    RoomSendMode::ALL.len(),
+    D2bFault::ALL.len(),
+];
+pub const D3B_SIZES: [usize; 2] = [FACTORY_AUTONOMY_MODES.len(), D3bGate::ALL.len()];
 
 pub fn d1_pairwise_rows() -> Vec<D1Row> {
-    let mut rows = Vec::with_capacity(20);
+    let mut rows = Vec::with_capacity(D1Fault::ALL.len() * SessionAutonomy::ALL.len());
     for (f, &fault) in D1Fault::ALL.iter().enumerate() {
         for (a, &autonomy) in SessionAutonomy::ALL.iter().enumerate() {
             rows.push(D1Row {
-                provider: SupportedProvider::ALL[(a + 2 * f) % 3],
-                role: SessionRoleAxis::ALL[(a + usize::from(f >= 2)) % 2],
+                provider: SupportedProvider::ALL[(a + 2 * f) % SupportedProvider::ALL.len()],
+                role: SessionRoleAxis::ALL[(a + usize::from(f >= 2)) % SessionRoleAxis::ALL.len()],
                 autonomy,
-                trigger: SessionTrigger::ALL[(a / 2 + f) % 2],
-                when_busy: WhenBusyMode::ALL[(a + f) % 4],
+                trigger: SessionTrigger::ALL[(a / 2 + f) % SessionTrigger::ALL.len()],
+                when_busy: WhenBusyMode::ALL[(a + f) % WhenBusyMode::ALL.len()],
                 fault,
             });
         }
@@ -253,13 +272,13 @@ pub fn d1_pairwise_rows() -> Vec<D1Row> {
 }
 
 pub fn d2a_pairwise_rows() -> Vec<D2aRow> {
-    let mut rows = Vec::with_capacity(12);
+    let mut rows = Vec::with_capacity(D2aFault::ALL.len() * SupportedProvider::ALL.len());
     for (f, &fault) in D2aFault::ALL.iter().enumerate() {
         for (p, &provider) in SupportedProvider::ALL.iter().enumerate() {
             rows.push(D2aRow {
                 provider,
-                origin: BotOriginAxis::ALL[(p + f) % 3],
-                write_mode: BOT_WRITE_MODES[(p + f) % 2],
+                origin: BotOriginAxis::ALL[(p + f) % BotOriginAxis::ALL.len()],
+                write_mode: BOT_WRITE_MODES[(p + f) % BOT_WRITE_MODES.len()],
                 fault,
             });
         }
@@ -268,14 +287,15 @@ pub fn d2a_pairwise_rows() -> Vec<D2aRow> {
 }
 
 pub fn d2b_pairwise_rows() -> Vec<D2bRow> {
-    let mut rows = Vec::with_capacity(9);
+    let room_count = RoomModeAxis::ALL.len();
+    let mut rows = Vec::with_capacity(SupportedProvider::ALL.len() * room_count);
     for (p, &provider) in SupportedProvider::ALL.iter().enumerate() {
         for (k, &room_mode) in RoomModeAxis::ALL.iter().enumerate() {
             rows.push(D2bRow {
                 provider,
                 room_mode,
-                send_mode: RoomSendMode::ALL[usize::from((p + 2 * k) % 3 == 0)],
-                fault: D2bFault::ALL[usize::from((p + k) % 3 != 0)],
+                send_mode: RoomSendMode::ALL[usize::from((p + 2 * k) % room_count == 0)],
+                fault: D2bFault::ALL[usize::from((p + k) % room_count != 0)],
             });
         }
     }
@@ -284,7 +304,7 @@ pub fn d2b_pairwise_rows() -> Vec<D2bRow> {
 
 pub fn d3a_pairwise_rows() -> Vec<D3aRow> {
     let providers = af_delegation_providers();
-    let mut rows = Vec::with_capacity(9);
+    let mut rows = Vec::with_capacity(WORKER_AUTONOMY_PRESETS.len() * D3aFault::ALL.len());
     for (q, &preset) in WORKER_AUTONOMY_PRESETS.iter().enumerate() {
         for (f, &fault) in D3aFault::ALL.iter().enumerate() {
             rows.push(D3aRow {
@@ -298,7 +318,7 @@ pub fn d3a_pairwise_rows() -> Vec<D3aRow> {
 }
 
 pub fn d3b_pairwise_rows() -> Vec<D3bRow> {
-    let mut rows = Vec::with_capacity(20);
+    let mut rows = Vec::with_capacity(FACTORY_AUTONOMY_MODES.len() * D3bGate::ALL.len());
     for autonomy_mode in FACTORY_AUTONOMY_MODES {
         for gate in D3bGate::ALL {
             rows.push(D3bRow {
@@ -480,5 +500,40 @@ pub fn verify_production_enum_exhaustiveness() {
     ];
     for (o, expected) in origins {
         assert_eq!(BotOriginAxis::from_origin(&o), expected);
+    }
+    for kind in [
+        RoomModeKind::Standup,
+        RoomModeKind::Coordinator,
+        RoomModeKind::Pipeline,
+    ] {
+        let axis = match kind {
+            RoomModeKind::Standup => RoomModeAxis::Standup,
+            RoomModeKind::Coordinator => RoomModeAxis::Coordinator,
+            RoomModeKind::Pipeline => RoomModeAxis::Pipeline,
+        };
+        assert_eq!(RoomModeAxis::ALL[axis as usize], axis);
+    }
+    for mode in [
+        DbRoomSendMode::Default,
+        DbRoomSendMode::Steer,
+        DbRoomSendMode::StopAndSend,
+    ] {
+        let mapped = match mode {
+            DbRoomSendMode::Default => None,
+            DbRoomSendMode::Steer => Some(RoomSendMode::Steer),
+            DbRoomSendMode::StopAndSend => Some(RoomSendMode::StopAndSend),
+        };
+        if let Some(axis) = mapped {
+            assert_eq!(RoomSendMode::ALL[axis as usize], axis);
+        }
+    }
+    for mode in WhenBusyMode::ALL {
+        let wire = match mode {
+            WhenBusyMode::Queue => "queue",
+            WhenBusyMode::Reject => "reject",
+            WhenBusyMode::Steer => "steer",
+            WhenBusyMode::Interrupt => "interrupt",
+        };
+        assert!(!wire.is_empty());
     }
 }

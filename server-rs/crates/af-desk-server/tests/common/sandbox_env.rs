@@ -10,6 +10,7 @@ use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::setup_status::SetupProbeEnv;
+use af_desk_server::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -30,6 +31,7 @@ pub const FORBIDDEN_ENV_PREFIXES: [&str; 7] = [
     "CODEX_",
     "AGY_",
 ];
+const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 const POSIX_UTILITY_ALLOWLIST: [&str; 11] = [
     "sh", "cat", "sed", "sleep", "env", "mkdir", "rmdir", "rm", "dirname", "basename", "kill",
 ];
@@ -47,6 +49,33 @@ pub fn has_forbidden_env_prefix(key: &str) -> bool {
     FORBIDDEN_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
+pub fn is_allowed_child_env_key(key: &str) -> bool {
+    ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&key)
+        || key == SESSION_WORK_ITEMS_TOKEN_ENV_VAR
+        || matches!(
+            key,
+            "PATH"
+                | "HOME"
+                | "AFDESK_DATA_DIR"
+                | "AFDESK_INVOCATION_ID"
+                | "AFDESK_PARENT_INVOCATION_ID"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "XDG_DATA_HOME"
+                | "NO_PROXY"
+                | "no_proxy"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "all_proxy"
+                | "PWD"
+                | "SHLVL"
+                | "_"
+        )
+}
+
 pub fn strip_forbidden_env_vars(env: &mut BTreeMap<String, String>) -> Vec<String> {
     env.retain(|key, _| !has_forbidden_env_prefix(key));
     FORBIDDEN_ENV_PREFIXES
@@ -57,11 +86,18 @@ pub fn strip_forbidden_env_vars(env: &mut BTreeMap<String, String>) -> Vec<Strin
 
 pub fn build_sanitized_child_env(
     parent_env: impl IntoIterator<Item = (String, String)>,
+    extra_test_env: &[(&str, &str)],
     bin_dir: &Path,
     home_dir: &Path,
     data_dir: &Path,
 ) -> (BTreeMap<String, String>, Vec<String>) {
-    let mut env: BTreeMap<String, String> = parent_env.into_iter().collect();
+    let mut env: BTreeMap<String, String> = parent_env
+        .into_iter()
+        .filter(|(k, _)| ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&k.as_str()))
+        .collect();
+    for (k, v) in extra_test_env {
+        env.insert((*k).to_string(), (*v).to_string());
+    }
     let stripped_prefixes = strip_forbidden_env_vars(&mut env);
     let home = home_dir.display();
     for (k, v) in [
@@ -124,13 +160,22 @@ fn populate_posix_allowlist_bin(bin_dir: &Path) {
     }
 }
 
+struct TempRootGuard(PathBuf);
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct SandboxHarness {
     pub root: PathBuf,
     pub bin_dir: PathBuf,
     pub home_dir: PathBuf,
     pub data_dir: PathBuf,
     pub repo_dir: PathBuf,
-    pub server: RunningServer,
+    server: Option<RunningServer>,
+    _root_guard: TempRootGuard,
 }
 
 impl SandboxHarness {
@@ -163,13 +208,13 @@ impl SandboxHarness {
         }
         populate_posix_allowlist_bin(&bin_dir);
 
-        let raw_parent = std::env::vars().chain(
-            extra_parent_env
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        let (child_env, stripped_env_prefixes) = build_sanitized_child_env(
+            std::env::vars(),
+            extra_parent_env,
+            &bin_dir,
+            &home_dir,
+            &data_dir,
         );
-        let (child_env, stripped_env_prefixes) =
-            build_sanitized_child_env(raw_parent, &bin_dir, &home_dir, &data_dir);
 
         let cfg = Config {
             port: 0,
@@ -204,16 +249,28 @@ impl SandboxHarness {
         );
         server.set_test_provider_exec_env(Some(TestProviderExecEnv {
             bin_dir: bin_dir.clone(),
+            home_dir: home_dir.clone(),
             child_env,
             stripped_env_prefixes,
         }));
         Self {
-            root,
+            root: root.clone(),
             bin_dir,
             home_dir,
             data_dir,
             repo_dir,
-            server,
+            server: Some(server),
+            _root_guard: TempRootGuard(root),
+        }
+    }
+
+    pub fn server(&self) -> &RunningServer {
+        self.server.as_ref().expect("sandbox server active")
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
         }
     }
 
@@ -277,7 +334,7 @@ impl SandboxHarness {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let url = format!("http://127.0.0.1:{}{path}", self.server.port());
+        let url = format!("http://127.0.0.1:{}{path}", self.server().port());
         self.request_url(method, &url, body)
             .await
             .expect("loopback request")
@@ -291,7 +348,8 @@ impl SandboxHarness {
                 .await;
             assert_eq!(st, StatusCode::OK);
             let status = snap["session"]["status"].as_str().unwrap_or("");
-            if status != "running" && status != "starting" && self.server.active_turn_count() == 0 {
+            if status != "running" && status != "starting" && self.server().active_turn_count() == 0
+            {
                 return snap;
             }
             assert!(
@@ -300,11 +358,5 @@ impl SandboxHarness {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
-}
-
-impl Drop for SandboxHarness {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }

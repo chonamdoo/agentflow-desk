@@ -184,8 +184,37 @@ pub(crate) struct TurnHandles<'a> {
 #[derive(Debug, Clone)]
 pub struct TestProviderExecEnv {
     pub bin_dir: PathBuf,
+    pub home_dir: PathBuf,
     pub child_env: BTreeMap<String, String>,
     pub stripped_env_prefixes: Vec<String>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn test_provider_home_dir(state: &Batch3State) -> Option<PathBuf> {
+    state
+        .test_provider_exec_env
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|exec_env| exec_env.home_dir.clone())
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) fn test_provider_home_dir(_state: &Batch3State) -> Option<PathBuf> {
+    None
+}
+
+pub(crate) fn resolve_provider_agy_home_and_env(
+    state: &Batch3State,
+    data_dir: &Path,
+) -> (PathBuf, Option<String>) {
+    if let Some(isolated_home) = test_provider_home_dir(state) {
+        return (isolated_home, None);
+    }
+    (
+        resolve_user_home_dir(data_dir),
+        std::env::var("AGY_HOME").ok(),
+    )
 }
 
 /// Resolved provider binary, enriched `PATH`, and working directory for spawning a turn.
@@ -217,6 +246,18 @@ impl ProviderCli {
         data_dir: &Path,
         cwd: &Path,
     ) -> Result<Self, CliTurnError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let test_exec_env = state
+            .test_provider_exec_env
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        #[cfg(any(test, feature = "test-support"))]
+        let home_dir = test_exec_env
+            .as_ref()
+            .map(|e| e.home_dir.clone())
+            .unwrap_or_else(|| resolve_user_home_dir(data_dir));
+        #[cfg(not(any(test, feature = "test-support")))]
         let home_dir = resolve_user_home_dir(data_dir);
         let env_path = std::env::var("PATH").ok();
         let binary = resolve_test_or_system_binary(state, bin_name, &home_dir, env_path.as_deref())
@@ -229,32 +270,12 @@ impl ProviderCli {
                 )
             })?;
         #[cfg(any(test, feature = "test-support"))]
-        let test_exec_env = state
-            .test_provider_exec_env
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
-        let has_single_bin = state
-            .test_provider_bin
-            .lock()
-            .ok()
-            .is_some_and(|guard| guard.is_some())
-            || std::env::var("AFDESK_TEST_PROVIDER_BIN")
-                .ok()
-                .is_some_and(|raw| !raw.trim().is_empty());
-        #[cfg(any(test, feature = "test-support"))]
-        let isolated_path = test_exec_env
+        let path = test_exec_env
             .as_ref()
-            .map(|e| e.bin_dir.display().to_string());
-        #[cfg(not(any(test, feature = "test-support")))]
-        let isolated_path: Option<String> = None;
-        let path = isolated_path
-            .or_else(|| {
-                (!has_single_bin)
-                    .then(test_provider_bin_dir_override)
-                    .flatten()
-            })
+            .map(|e| e.bin_dir.display().to_string())
             .unwrap_or_else(|| build_enriched_path(Some(&home_dir), env_path.as_deref()));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let path = build_enriched_path(Some(&home_dir), env_path.as_deref());
         Ok(Self {
             binary,
             path,
@@ -1184,16 +1205,10 @@ pub(crate) fn resolve_binary_for_name(
     None
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     let candidate = dir.join(bin_name);
     is_executable_file(&candidate).then_some(candidate)
-}
-
-fn test_provider_bin_dir_override() -> Option<String> {
-    std::env::var("AFDESK_TEST_PROVIDER_BIN_DIR")
-        .ok()
-        .map(|raw| raw.trim().to_string())
-        .filter(|trimmed| !trimmed.is_empty())
 }
 
 pub(crate) fn resolve_test_or_system_binary(
@@ -1202,14 +1217,20 @@ pub(crate) fn resolve_test_or_system_binary(
     home_dir: &Path,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Ok(guard) = state.test_provider_bin.lock()
-        && let Some(path) = guard.as_ref()
+    if let Some(path) = state
+        .test_provider_bin
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
     {
         return Some(path.clone());
     }
     #[cfg(any(test, feature = "test-support"))]
-    if let Ok(guard) = state.test_provider_exec_env.lock()
-        && let Some(exec_env) = guard.as_ref()
+    if let Some(exec_env) = state
+        .test_provider_exec_env
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
     {
         return resolve_in_exclusive_dir(&exec_env.bin_dir, bin_name);
     }
@@ -1218,9 +1239,6 @@ pub(crate) fn resolve_test_or_system_binary(
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed));
         }
-    }
-    if let Some(override_dir) = test_provider_bin_dir_override() {
-        return resolve_in_exclusive_dir(Path::new(&override_dir), bin_name);
     }
     resolve_binary_for_name(
         bin_name,
@@ -1258,28 +1276,6 @@ pub fn resolve_provider_binary(
     )
 }
 
-fn resolve_provider_binary_with_overrides(
-    provider: SupportedProvider,
-    override_bin: Option<&str>,
-    override_dir: Option<&str>,
-    home_dir: Option<&Path>,
-    env_path: Option<&str>,
-    system_dirs: &[&Path],
-) -> Option<PathBuf> {
-    if let Some(trimmed) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(trimmed));
-    }
-    if let Some(trimmed) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return resolve_in_exclusive_dir(Path::new(trimmed), provider.descriptor().binary_name);
-    }
-    resolve_binary_for_name(
-        provider.descriptor().binary_name,
-        home_dir,
-        env_path,
-        system_dirs,
-    )
-}
-
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
 pub fn resolve_provider_binary_with_system_dirs(
     provider: SupportedProvider,
@@ -1287,12 +1283,14 @@ pub fn resolve_provider_binary_with_system_dirs(
     env_path: Option<&str>,
     system_dirs: &[&Path],
 ) -> Option<PathBuf> {
-    let override_bin = std::env::var("AFDESK_TEST_PROVIDER_BIN").ok();
-    let override_dir = test_provider_bin_dir_override();
-    resolve_provider_binary_with_overrides(
-        provider,
-        override_bin.as_deref(),
-        override_dir.as_deref(),
+    if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
+        let trimmed = override_bin.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    resolve_binary_for_name(
+        provider.descriptor().binary_name,
         home_dir,
         env_path,
         system_dirs,
@@ -3129,50 +3127,110 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     fn test_provider_exec_env_fails_closed_without_system_fallback() {
         let dir =
             std::env::temp_dir().join(format!("af-drivers-exec-env-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("bin dir");
-        let (stub, non_exec) = (dir.join("claude"), dir.join("agy"));
-        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("stub");
-        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("non-exec");
+        let other_dir = dir.join("other-path");
+        std::fs::create_dir_all(&other_dir).expect("dirs");
+        let (stub, non_exec, outside) =
+            (dir.join("claude"), dir.join("agy"), other_dir.join("codex"));
+        for p in [&stub, &non_exec, &outside] {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").expect("write");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            for p in [&stub, &outside] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
             std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod");
         }
         let state = Batch3State::default();
         *state.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
             bin_dir: dir.clone(),
+            home_dir: dir.clone(),
             child_env: BTreeMap::new(),
             stripped_env_prefixes: Vec::new(),
         });
+        let probe_path = format!("{}:/bin:/usr/bin", other_dir.display());
         assert_eq!(
-            resolve_test_or_system_binary(&state, "claude", &dir, Some("/bin:/usr/bin")),
-            Some(stub.clone())
+            resolve_test_or_system_binary(&state, "claude", &dir, Some(&probe_path)),
+            Some(stub)
         );
         for missing in ["codex", "sh", "agy"] {
             assert_eq!(
-                resolve_test_or_system_binary(&state, missing, &dir, Some("/bin:/usr/bin")),
+                resolve_test_or_system_binary(&state, missing, &dir, Some(&probe_path)),
                 None
             );
         }
-        let dir_str = dir.to_string_lossy().to_string();
-        let sys = [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
-        for (p, exp) in [
-            (SupportedProvider::Claude, Some(stub)),
-            (SupportedProvider::Codex, None),
-            (SupportedProvider::Agy, None),
+        let (resolved_home, env_agy_home) = resolve_provider_agy_home_and_env(&state, &other_dir);
+        assert_eq!(resolved_home, dir);
+        assert_eq!(env_agy_home, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_provider_exec_env_clears_parent_env_and_strips_forbidden_spec_env() {
+        let dir =
+            std::env::temp_dir().join(format!("af-drivers-spec-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("dump-env");
+        std::fs::write(&script, "#!/bin/sh\nenv | sed -n 's/=.*//p'\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let mut child_env = BTreeMap::new();
+        child_env.insert("HOME".to_string(), dir.display().to_string());
+        let cli = ProviderCli {
+            binary: script,
+            path: "/bin:/usr/bin".to_string(),
+            cwd: dir.clone(),
+            test_exec_env: Some(TestProviderExecEnv {
+                bin_dir: dir.clone(),
+                home_dir: dir.clone(),
+                child_env,
+                stripped_env_prefixes: vec![
+                    "ANTHROPIC_".to_string(),
+                    "CLAUDE_".to_string(),
+                    "CODEX_".to_string(),
+                    "AGY_".to_string(),
+                ],
+            }),
+        };
+        let mut spec_env = BTreeMap::new();
+        spec_env.insert("ANTHROPIC_API_KEY".to_string(), "blocked".to_string());
+        spec_env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/blocked/claude".to_string(),
+        );
+        spec_env.insert("CODEX_HOME".to_string(), "/blocked/codex".to_string());
+        spec_env.insert("AGY_HOME".to_string(), "/blocked/agy".to_string());
+        spec_env.insert("AFDESK_TEST_ALLOWED".to_string(), "1".to_string());
+        let spec = ProcessSpec {
+            args: Vec::new(),
+            env: spec_env,
+            env_remove: Vec::new(),
+        };
+        let out = cli.command_from_spec(&spec).output().await.expect("run");
+        assert!(out.status.success());
+        let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(names.iter().any(|k| k == "AFDESK_TEST_ALLOWED"));
+        for forbidden in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "AGY_HOME",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_PKG_NAME",
         ] {
-            assert_eq!(
-                resolve_provider_binary_with_overrides(
-                    p,
-                    None,
-                    Some(&dir_str),
-                    Some(&dir),
-                    Some("/bin:/usr/bin"),
-                    &sys
-                ),
-                exp
+            assert!(
+                !names.iter().any(|k| k == forbidden),
+                "child env must not contain {forbidden}: {names:?}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

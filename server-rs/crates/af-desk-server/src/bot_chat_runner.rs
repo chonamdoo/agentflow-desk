@@ -24,7 +24,6 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
-use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::claude::ingest_claude_value;
@@ -2187,12 +2186,11 @@ impl BotCliTurn {
         let agy_env = if SupportedProvider::from_id(&spec.provider)
             .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
         {
-            let home = resolve_user_home_dir(&runtime.data_dir);
             Some(
                 resolve_agy_env_for_session(
+                    &runtime.state,
                     &runtime.db,
                     &runtime.data_dir,
-                    &home,
                     spec.account_id.as_deref(),
                 )
                 .await,

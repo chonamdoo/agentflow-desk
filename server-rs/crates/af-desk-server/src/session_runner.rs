@@ -2772,12 +2772,45 @@ fn is_default_host_account_alias(req_id: &str) -> bool {
     trimmed.is_empty() || trimmed.starts_with("default:")
 }
 
+#[cfg(test)]
 pub(crate) async fn resolve_session_account_isolation(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
     account_id: Option<&str>,
     turn: Option<(&str, &str)>,
+) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
+    resolve_session_account_isolation_with_agy_home(db, data_dir, provider, account_id, turn, None)
+        .await
+}
+
+pub(crate) async fn resolve_session_account_isolation_for_state(
+    state: &Batch3State,
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    turn: Option<(&str, &str)>,
+) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
+    let isolated_home = drivers::test_provider_home_dir(state);
+    resolve_session_account_isolation_with_agy_home(
+        db,
+        data_dir,
+        provider,
+        account_id,
+        turn,
+        isolated_home.as_deref(),
+    )
+    .await
+}
+
+async fn resolve_session_account_isolation_with_agy_home(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    turn: Option<(&str, &str)>,
+    isolated_home: Option<&Path>,
 ) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
     let official = SupportedProvider::from_id(provider)
         .map_err(|err| CliTurnError::new("unsupported_provider", err.to_string()))?;
@@ -2851,8 +2884,13 @@ pub(crate) async fn resolve_session_account_isolation(
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
     let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
-        let home_dir = resolve_user_home_dir(data_dir);
-        let env_agy_home = std::env::var("AGY_HOME").ok();
+        let (home_dir, env_agy_home) = match isolated_home {
+            Some(home) => (home.to_path_buf(), None),
+            None => (
+                resolve_user_home_dir(data_dir),
+                std::env::var("AGY_HOME").ok(),
+            ),
+        };
         resolve_agy_account_env(
             data_dir,
             &home_dir,
@@ -2889,9 +2927,9 @@ pub(crate) async fn resolve_session_account_isolation(
 }
 
 pub(crate) async fn resolve_agy_env_for_session(
+    state: &Batch3State,
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    home_dir: &Path,
     account_id: Option<&str>,
 ) -> BTreeMap<String, String> {
     let accounts = run_db(db, |d| d.list_provider_accounts())
@@ -2899,10 +2937,10 @@ pub(crate) async fn resolve_agy_env_for_session(
         .unwrap_or_default();
     let matched =
         select_active_account_for_provider(&accounts, SupportedProvider::Agy.id(), account_id);
-    let env_agy_home = std::env::var("AGY_HOME").ok();
+    let (home_dir, env_agy_home) = drivers::resolve_provider_agy_home_and_env(state, data_dir);
     resolve_agy_account_env(
         data_dir,
-        home_dir,
+        &home_dir,
         env_agy_home.as_deref(),
         matched.as_ref(),
     )
@@ -5301,7 +5339,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         };
 
         let (account_env, account_env_remove, resolved_account_id) =
-            match resolve_session_account_isolation(
+            match resolve_session_account_isolation_for_state(
+                &state,
                 &db,
                 &data_dir,
                 provider.id(),

@@ -18,7 +18,6 @@ use af_redact::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{
     ActionProposalSpec, RoomRoute, RoomRouteAction, RoomRouteSpec, RoutingCall, RoutingToolset,
     validate_action_proposal,
@@ -165,7 +164,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoomModeKind {
+pub enum RoomModeKind {
     Standup,
     Coordinator,
     Pipeline,
@@ -1303,9 +1302,9 @@ async fn resolve_room_account_env(
     .await?;
     let mut env = resolved.env;
     if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
-        let home = resolve_user_home_dir(&runtime.data_dir);
         for (k, v) in
-            resolve_agy_env_for_session(&runtime.db, &runtime.data_dir, &home, account_id).await
+            resolve_agy_env_for_session(&runtime.state, &runtime.db, &runtime.data_dir, account_id)
+                .await
         {
             env.entry(k).or_insert(v);
         }

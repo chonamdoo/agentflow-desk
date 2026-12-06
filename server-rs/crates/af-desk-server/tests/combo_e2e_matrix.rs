@@ -23,7 +23,7 @@ use common::matrix::{
 };
 use common::sandbox_env::{
     CLOSED_LOOPBACK_PROXY_URL, FORBIDDEN_ENV_PREFIXES, SandboxError, SandboxHarness,
-    has_forbidden_env_prefix, validate_loopback_url,
+    has_forbidden_env_prefix, is_allowed_child_env_key, validate_loopback_url,
 };
 
 async fn run_session_turn(
@@ -73,6 +73,10 @@ fn assert_row_removal_breaks<const K: usize>(domain: &str, sizes: [usize; K], ro
 
 #[tokio::test]
 async fn harness_rejects_unstubbed_binary() {
+    assert!(
+        Path::new("/bin/ls").is_file() || Path::new("/usr/bin/ls").is_file(),
+        "host must have /bin/ls or /usr/bin/ls for fail-closed probe"
+    );
     for omitted in SupportedProvider::ALL {
         let harness = SandboxHarness::start(&format!("unstubbed-{}", omitted.id())).await;
         let stubbed: Vec<_> = SupportedProvider::ALL
@@ -90,6 +94,17 @@ async fn harness_rejects_unstubbed_binary() {
             "omitted provider binary {} must be absent from sandbox bin dir",
             omitted.descriptor().binary_name
         );
+        assert_eq!(
+            harness.server().test_resolve_provider_binary("ls"),
+            None,
+            "sandbox must refuse host binary absent from isolated bin dir"
+        );
+        assert_eq!(
+            harness
+                .server()
+                .test_resolve_provider_binary(omitted.descriptor().binary_name),
+            None
+        );
 
         let snap = run_session_turn(&harness, omitted, "must fail closed").await;
         assert_eq!(snap["session"]["status"], "idle");
@@ -99,12 +114,13 @@ async fn harness_rejects_unstubbed_binary() {
             snap["items"][1]["item"]["error"]["code"],
             "binary_not_found"
         );
-        assert_eq!(harness.server.active_turn_count(), 0);
+        assert_eq!(harness.server().active_turn_count(), 0);
 
         let ok_snap = run_session_turn(&harness, stubbed[0], "stubbed ok").await;
         assert_eq!(ok_snap["session"]["status"], "idle");
         assert_eq!(ok_snap["turns"][0]["status"], "completed");
-        assert_eq!(harness.server.active_turn_count(), 0);
+        assert_eq!(harness.server().active_turn_count(), 0);
+        harness.shutdown().await;
     }
 
     let mode_check = SandboxHarness::start("fake-modes").await;
@@ -127,10 +143,16 @@ async fn harness_rejects_unstubbed_binary() {
         },
     );
     assert!(slow_script.is_file());
+    mode_check.shutdown().await;
 }
 
 #[tokio::test]
 async fn harness_child_env_is_sanitized() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+            && std::env::var_os("CARGO_PKG_NAME").is_some(),
+        "cargo test must expose parent CARGO_* env vars for env_clear proof"
+    );
     let canaries = [
         ("ANTHROPIC_API_KEY", "canary-anthropic"),
         ("OPENAI_API_KEY", "canary-openai"),
@@ -142,6 +164,24 @@ async fn harness_child_env_is_sanitized() {
     ];
     assert_eq!(canaries.len(), FORBIDDEN_ENV_PREFIXES.len());
     let harness = SandboxHarness::start_with_extra_parent_env("env-sanitized", &canaries).await;
+
+    let (session_agy_home, bot_room_agy_home) = harness.server().test_resolved_agy_homes().await;
+    let host_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    for resolved in [&session_agy_home, &bot_room_agy_home] {
+        let resolved_path = Path::new(resolved);
+        assert!(
+            resolved_path.starts_with(&harness.home_dir),
+            "server AGY_HOME {resolved} must stay under sandbox home {}",
+            harness.home_dir.display()
+        );
+        if let Some(ref hh) = host_home {
+            assert!(
+                !resolved_path.starts_with(hh),
+                "server AGY_HOME {resolved} must never probe host HOME {}",
+                hh.display()
+            );
+        }
+    }
 
     for provider in SupportedProvider::ALL {
         let env_log = harness
@@ -168,12 +208,29 @@ async fn harness_child_env_is_sanitized() {
             .collect();
         assert!(!names.is_empty());
         let leaked: Vec<&str> = names
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|n| has_forbidden_env_prefix(n))
             .collect();
         assert!(
             leaked.is_empty(),
             "provider {} leaked forbidden env vars: {leaked:?}",
+            provider.id()
+        );
+        for parent_var in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"] {
+            assert!(
+                !names.contains(&parent_var),
+                "provider {} inherited parent env var {parent_var}: {names:?}",
+                provider.id()
+            );
+        }
+        let unexpected: Vec<&str> = names
+            .into_iter()
+            .filter(|n| !is_allowed_child_env_key(n))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "provider {} exposed non-allowlisted child env vars: {unexpected:?}",
             provider.id()
         );
 
@@ -200,6 +257,7 @@ async fn harness_child_env_is_sanitized() {
             );
         }
     }
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -246,6 +304,7 @@ async fn harness_rejects_non_loopback_host() {
     let (st, snap) = harness.request(Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(snap["providers"].is_array());
+    harness.shutdown().await;
 }
 
 #[test]
