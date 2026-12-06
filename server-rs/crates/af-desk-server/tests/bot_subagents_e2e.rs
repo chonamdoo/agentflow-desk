@@ -948,26 +948,28 @@ exit 0
 }
 
 #[tokio::test]
-async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop_flushes_usage() {
-    let fx = ChildServerFixture::start("gemini-cur-estop").await;
+async fn claude_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop_flushes_usage() {
+    let fx = ChildServerFixture::start("claude-cur-estop").await;
     let argv_log = fx.root.join("argv.log");
     let env_log = fx.root.join("env.log");
+    let planner_prompt_log = fx.root.join("planner-prompt.log");
     let estop_marker = fx.root.join("estop.hang");
+    let retired_gemini_marker = fx.root.join("retired-gemini.invoked");
 
     let data_dir = fx.root.join("data");
     fs::write(
         data_dir.join("secrets.json"),
-        r#"{"gem_vault_1":"gem-api-key-test","cur_vault_1":"cur-api-key-test"}"#,
+        r#"{"claude_vault_1":"claude-api-key-test","cur_vault_1":"cur-api-key-test"}"#,
     )
     .expect("write vault secrets");
 
     for acc in [
         json!({
-            "id": "acc-gem-key",
-            "providerKind": "gemini",
-            "label": "Gemini Key",
+            "id": "acc-claude-key",
+            "providerKind": "claude",
+            "label": "Claude Key",
             "authMode": "api_key",
-            "vaultSecretRef": "vault:gem_vault_1"
+            "vaultSecretRef": "vault:claude_vault_1"
         }),
         json!({
             "id": "acc-cur-key",
@@ -985,21 +987,43 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
 
     write_executable(
         &fx.bin_dir.join("codex"),
-        "#!/bin/sh\n\
-         set -eu\n\
-         for arg do last=$arg; done\n\
-         case \"$last\" in\n\
-           *\"[하위 에이전트 분석 결과]\"*)\n\
-             printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"synth-go\"}'\n\
-             printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"sg\",\"type\":\"agent_message\",\"text\":\"Gemini+Cursor 종합 완료\"}}'\n\
-             printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}'\n\
-             ;;\n\
-           *)\n\
-             printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"plan-go\"}'\n\
-             printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"pg\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"제미니 조사\\\"},{\\\"slot\\\":1,\\\"task\\\":\\\"커서 점검\\\"}]}</subagent_plan>\"}}'\n\
-             printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}'\n\
-             ;;\n\
-         esac\n",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             for arg do last=$arg; done\n\
+             case \"$last\" in\n\
+               *\"[하위 에이전트 분석 결과]\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"synth-go\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"sg\",\"type\":\"agent_message\",\"text\":\"Claude+Cursor 종합 완료\"}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":20}}}}'\n\
+                 ;;\n\
+               *)\n\
+                 printf '%s\\n' \"$last\" >> \"{}\"\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"plan-go\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"pg\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{{\\\"tasks\\\":[{{\\\"slot\\\":0,\\\"task\\\":\\\"클로드 조사\\\"}},{{\\\"slot\\\":1,\\\"task\\\":\\\"커서 점검\\\"}}]}}</subagent_plan>\"}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":40,\"output_tokens\":10}}}}'\n\
+                 ;;\n\
+             esac\n",
+            planner_prompt_log.display()
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'claude:%s\\n' \"$*\" >> \"{}\"\n\
+             printf 'ANTHROPIC_API_KEY=%s\\n' \"${{ANTHROPIC_API_KEY:-}}\" >> \"{}\"\n\
+             if [ -f \"{}\" ]; then\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"result\":\"partial claude\",\"usage\":{{\"input_tokens\":300,\"output_tokens\":50,\"thinking_tokens\":10}}}}'\n\
+               while true; do /bin/sleep 0.05; done\n\
+             fi\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"<subagent_handback>{{\\\"reason\\\":\\\"쓰기 승인 필요\\\",\\\"proposedAction\\\":\\\"edit config\\\"}}</subagent_handback>\",\"usage\":{{\"input_tokens\":300,\"output_tokens\":50,\"thinking_tokens\":10}}}}'\n",
+            argv_log.display(),
+            env_log.display(),
+            estop_marker.display()
+        ),
     );
 
     write_executable(
@@ -1007,16 +1031,9 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
-             printf 'gemini:%s\\n' \"$*\" >> \"{}\"\n\
-             printf 'GEMINI_API_KEY=%s\\n' \"${{GEMINI_API_KEY:-}}\" >> \"{}\"\n\
-             if [ -f \"{}\" ]; then\n\
-               printf '%s\\n' '{{\"response\":\"partial\",\"usageMetadata\":{{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":10}}}}'\n\
-               while true; do /bin/sleep 0.05; done\n\
-             fi\n\
-             printf '%s\\n' '{{\"response\":\"<subagent_handback>{{\\\"reason\\\":\\\"쓰기 승인 필요\\\",\\\"proposedAction\\\":\\\"edit config\\\"}}</subagent_handback>\",\"usageMetadata\":{{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":10}}}}'\n",
-            argv_log.display(),
-            env_log.display(),
-            estop_marker.display()
+             touch \"{}\"\n\
+             exit 99\n",
+            retired_gemini_marker.display()
         ),
     );
 
@@ -1067,15 +1084,16 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
             Some(json!({
                 "botId": "go-bot",
                 "slug": "go-bot",
-                "displayName": "GC Bot",
+                "displayName": "CC Bot",
                 "agentHarness": "codex",
                 "subagentConfig": {
                     "mode": "manual",
                     "maxConcurrency": 2,
                     "failoverOnLimit": false,
                     "subAgents": [
-                        { "harness": "gemini", "accountId": "acc-gem-key", "model": "gemini-4-neon", "role": "제미니" },
-                        { "harness": "cursor", "accountId": "acc-cur-key", "model": "cursor-fast", "role": "커서" }
+                        { "harness": "claude", "accountId": "acc-claude-key", "model": "claude-sonnet-5-5", "role": "클로드" },
+                        { "harness": "cursor", "accountId": "acc-cur-key", "model": "cursor-fast", "role": "커서" },
+                        { "harness": "gemini", "model": "gemini-4-neon", "role": "은퇴 제미니" }
                     ]
                 }
             })),
@@ -1087,28 +1105,37 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
         .api(
             Method::POST,
             "/api/bots/go-bot/messages",
-            Some(json!({ "content": "제미니와 커서로 분석해 줘" })),
+            Some(json!({ "content": "클로드와 커서로 분석해 줘" })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
 
     let chat = fx
-        .wait_bot_messages_terminal("go-bot", Some("Gemini+Cursor 종합 완료"))
+        .wait_bot_messages_terminal("go-bot", Some("Claude+Cursor 종합 완료"))
         .await;
     let tool_events = chat["messages"][1]["toolEvents"]
         .as_array()
         .expect("toolEvents");
     assert_eq!(tool_events.len(), 2, "{tool_events:?}");
-    assert_eq!(tool_events[0]["provider"], "gemini");
+    assert_eq!(tool_events[0]["provider"], "claude");
     assert_eq!(tool_events[0]["status"], "handed_back");
     assert_eq!(tool_events[1]["provider"], "cursor");
     assert_eq!(tool_events[1]["status"], "done");
+    assert!(!retired_gemini_marker.exists());
+    let planner_prompt = fs::read_to_string(&planner_prompt_log).expect("planner prompt log");
+    assert!(
+        planner_prompt.contains("- slot 0: harness=claude,")
+            && planner_prompt.contains("- slot 1: harness=cursor,")
+            && !planner_prompt.contains("harness=gemini")
+            && !planner_prompt.contains("은퇴 제미니"),
+        "{planner_prompt}"
+    );
 
     let argv_text = fs::read_to_string(&argv_log).expect("argv log");
     assert!(
-        argv_text.contains("gemini:")
-            && argv_text.contains("--approval-mode plan")
-            && argv_text.contains("--sandbox")
+        argv_text.contains("claude:")
+            && argv_text.contains("--tools  --setting-sources  --no-session-persistence")
+            && !argv_text.contains("--dangerously-skip-permissions")
             && argv_text.contains("<subagent_handback>"),
         "{argv_text}"
     );
@@ -1120,7 +1147,7 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
     );
     let env_text = fs::read_to_string(&env_log).expect("env log");
     assert!(
-        env_text.contains("GEMINI_API_KEY=gem-api-key-test"),
+        env_text.contains("ANTHROPIC_API_KEY=claude-api-key-test"),
         "{env_text}"
     );
     assert!(
@@ -1151,7 +1178,7 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
     tokio::time::timeout(TIMEOUT, async {
         loop {
             let log_now = fs::read_to_string(&argv_log).unwrap_or_default();
-            if log_now.matches("gemini:").count() >= 2 && log_now.matches("cursor:").count() >= 2 {
+            if log_now.matches("claude:").count() >= 2 && log_now.matches("cursor:").count() >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1191,7 +1218,7 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
 #[tokio::test]
 async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_race() {
     let fx = ChildServerFixture::start("sync-estop-usage").await;
-    let gem_emitted = fx.root.join("gem.emitted");
+    let claude_emitted = fx.root.join("claude.emitted");
     let cur_emitted = fx.root.join("cur.emitted");
 
     write_executable(
@@ -1199,19 +1226,19 @@ async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_rac
         "#!/bin/sh\n\
          set -eu\n\
          printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"plan-sync\"}'\n\
-         printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"ps\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"제미니 측정\\\"},{\\\"slot\\\":1,\\\"task\\\":\\\"커서 측정\\\"}]}</subagent_plan>\"}}'\n\
+         printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"ps\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"클로드 측정\\\"},{\\\"slot\\\":1,\\\"task\\\":\\\"커서 측정\\\"}]}</subagent_plan>\"}}'\n\
          printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}'\n",
     );
 
     write_executable(
-        &fx.bin_dir.join("gemini"),
+        &fx.bin_dir.join("claude"),
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
-             printf '%s\\n' '{{\"response\":\"partial\",\"usageMetadata\":{{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":10}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"partial\",\"usage\":{{\"input_tokens\":300,\"output_tokens\":50,\"thinking_tokens\":10}}}}'\n\
              touch \"{}\"\n\
              while true; do /bin/sleep 0.05; done\n",
-            gem_emitted.display()
+            claude_emitted.display()
         ),
     );
 
@@ -1241,7 +1268,7 @@ async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_rac
                     "maxConcurrency": 2,
                     "failoverOnLimit": false,
                     "subAgents": [
-                        { "harness": "gemini", "model": "gemini-4-neon", "role": "제미니" },
+                        { "harness": "claude", "model": "claude-sonnet-5-5", "role": "클로드" },
                         { "harness": "cursor", "model": "cursor-fast", "role": "커서" }
                     ]
                 }
@@ -1270,7 +1297,7 @@ async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_rac
     assert_eq!(st, StatusCode::OK);
 
     tokio::time::timeout(TIMEOUT, async {
-        while !gem_emitted.exists() || !cur_emitted.exists() {
+        while !claude_emitted.exists() || !cur_emitted.exists() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })

@@ -739,7 +739,8 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
 }
 
 #[tokio::test]
-async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_persists_tool_events() {
+async fn bot_instructions_mention_does_not_auto_delegate_and_explicit_korean_mention_delegates_with_tool_events()
+ {
     let fixture = Fixture::start().await;
     fixture.release_rewrite();
 
@@ -804,25 +805,83 @@ async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_pers
                 }
             }
         }
-        panic!("WS closed before instruction-driven delegation completed");
+        panic!("WS closed before instructions-only turn completed");
     })
     .await
-    .expect("instruction-driven delegation completed");
+    .expect("instructions-only turn completed");
 
     assert_eq!(
         fs::read_to_string(fixture.root.join("count"))
             .expect("invocations")
             .trim(),
-        "3"
+        "1"
+    );
+    let direct_prompt = fixture.invocation(1, "prompt");
+    assert!(
+        !direct_prompt.contains("[협업 봇 @딥 드릴 분석 결과]"),
+        "{direct_prompt}"
+    );
+    let (st_dd_hist, dd_history) = fixture
+        .request(Method::GET, "/api/bots/deep-drill/messages", Value::Null)
+        .await;
+    assert_eq!(st_dd_hist, StatusCode::OK, "{dd_history}");
+    assert_eq!(
+        dd_history["messages"]
+            .as_array()
+            .expect("deep-drill history")
+            .len(),
+        0
     );
 
-    let pass1_prompt = fixture.invocation(1, "prompt");
+    let (status2, created2) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research-auto/messages",
+            json!({
+                "conversationId": "conv-explicit-korean-mention",
+                "clientMessageId": "auto-deleg-2",
+                "content": "@딥드릴을 B2B SaaS 온보딩 시장 조사"
+            }),
+        )
+        .await;
+    assert_eq!(status2, StatusCode::CREATED, "{created2}");
+    let message_id2 = created2["assistantMessage"]["messageId"].clone();
+
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = ws.next().await {
+            let Message::Text(text) = frame.expect("WS frame") else {
+                continue;
+            };
+            let data: Value = serde_json::from_str(&text).expect("WS event JSON");
+            for event in data["events"].as_array().into_iter().flatten() {
+                let payload = &event["payload"];
+                if event["type"] == "bot.chat.message"
+                    && payload["messageId"] == message_id2
+                    && payload["phase"] == "done"
+                {
+                    return;
+                }
+            }
+        }
+        panic!("WS closed before explicit Korean mention delegation completed");
+    })
+    .await
+    .expect("explicit Korean mention delegation completed");
+
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("count"))
+            .expect("invocations")
+            .trim(),
+        "4"
+    );
+
+    let pass1_prompt = fixture.invocation(2, "prompt");
     assert!(
         pass1_prompt.ends_with("B2B SaaS 온보딩 시장 조사"),
         "{pass1_prompt}"
     );
 
-    let pass2_prompt = fixture.invocation(2, "prompt");
+    let pass2_prompt = fixture.invocation(3, "prompt");
     assert_eq!(
         pass2_prompt
             .rsplit_once("[User Message]\n")
@@ -831,7 +890,7 @@ async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_pers
         "Analyze primary B2B SaaS onboarding benchmarks."
     );
 
-    let host_prompt = fixture.invocation(3, "prompt");
+    let host_prompt = fixture.invocation(4, "prompt");
     assert!(
         host_prompt
             .contains("[협업 봇 @딥 드릴 분석 결과]\nDeep Drill onboarding primary benchmarks."),
@@ -842,7 +901,7 @@ async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_pers
     let (st_hist, history) = fixture
         .request(
             Method::GET,
-            "/api/bots/market-research-auto/messages",
+            "/api/bots/market-research-auto/messages?conversationId=conv-explicit-korean-mention",
             Value::Null,
         )
         .await;
