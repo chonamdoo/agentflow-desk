@@ -10,8 +10,9 @@ use crate::a2ui::{A2UiActionPayload, validate_and_classify_a2ui_surface};
 use crate::client::{DeskClient, decode_json_response};
 use crate::decision_evidence::{
     CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, deserialize_claims_lossy,
-    filter_stored_claims_only, normalize_genui_container_in_place, normalize_stored_decision,
-    parse_block_claims_from_container, parse_card_evidence_from_container, parse_claims_lossy,
+    filter_stored_claims_only, normalize_genui_container_in_place_with_options,
+    normalize_stored_decision, parse_block_claims_from_container,
+    parse_card_evidence_from_container, parse_claims_lossy,
 };
 use crate::error::DeskError;
 
@@ -906,6 +907,8 @@ struct GenUiBlockWire {
     approval_id: Option<String>,
     #[serde(default)]
     submitted_values: Option<Value>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 impl From<GenUiBlockWire> for GenUiBlock {
@@ -973,7 +976,13 @@ impl From<GenUiBlockWire> for GenUiBlock {
             _ => nested_payload
                 .cloned()
                 .or_else(|| wire.content.clone())
-                .unwrap_or(Value::Null),
+                .unwrap_or_else(|| {
+                    if wire.extra.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Object(wire.extra)
+                    }
+                }),
         };
 
         let submitted_values = wire.submitted_values.filter(|v| !v.is_null()).or_else(|| {
@@ -1186,8 +1195,15 @@ impl GenUiBlock {
 
     /// Extracts choice list options, preferring `content.options` (which includes `selected`), with `Stored` evidence filtering.
     pub fn options(&self) -> Vec<GenUiOption> {
+        if self.kind == GenUiKind::Form {
+            return Vec::new();
+        }
         let mut opts: Vec<GenUiOption> = extract_vec_field(self.content.as_ref(), "options")
-            .or_else(|| extract_vec_field(Some(&self.payload), "options"))
+            .filter(|list: &Vec<GenUiOption>| !list.is_empty())
+            .or_else(|| {
+                extract_vec_field(Some(&self.payload), "options")
+                    .filter(|list: &Vec<GenUiOption>| !list.is_empty())
+            })
             .or_else(|| extract_vec_field(Some(&self.payload), "items"))
             .unwrap_or_default();
         for opt in &mut opts {
@@ -1201,14 +1217,15 @@ impl GenUiBlock {
     /// Returns a copy with `AgentInput` evidence normalization applied to inline decision containers.
     pub fn with_agent_input_evidence_normalized(&self) -> Self {
         let mut next = self.clone();
+        let allow_options = self.kind != GenUiKind::Form;
         if let Some(Value::Object(content)) = next.content.as_mut() {
             if let Some(Value::Object(nested_payload)) = content.get_mut("payload") {
-                normalize_genui_container_in_place(nested_payload);
+                normalize_genui_container_in_place_with_options(nested_payload, allow_options);
             }
-            normalize_genui_container_in_place(content);
+            normalize_genui_container_in_place_with_options(content, allow_options);
         }
         if let Some(payload) = next.payload.as_object_mut() {
-            normalize_genui_container_in_place(payload);
+            normalize_genui_container_in_place_with_options(payload, allow_options);
         }
         next
     }
@@ -1228,16 +1245,22 @@ impl GenUiBlock {
     fn decision_container(&self) -> Option<&serde_json::Map<String, Value>> {
         let content_obj = self.content.as_ref().and_then(Value::as_object);
         let payload_obj = self.payload.as_object();
-        if let Some(c) = content_obj
-            && c.get("options").is_some_and(Value::is_array)
-        {
-            return Some(c);
-        }
-        if let Some(p) = payload_obj
-            && (p.get("options").is_some_and(Value::is_array)
-                || p.get("items").is_some_and(Value::is_array))
-        {
-            return Some(p);
+        let has_non_empty_array = |obj: &serde_json::Map<String, Value>, key: &str| {
+            obj.get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        };
+        if self.kind != GenUiKind::Form {
+            if let Some(c) = content_obj
+                && has_non_empty_array(c, "options")
+            {
+                return Some(c);
+            }
+            if let Some(p) = payload_obj
+                && (has_non_empty_array(p, "options") || has_non_empty_array(p, "items"))
+            {
+                return Some(p);
+            }
         }
         let has_ev = |obj: &serde_json::Map<String, Value>| {
             [
@@ -1269,32 +1292,36 @@ impl GenUiBlock {
         let Some(container) = self.decision_container() else {
             return (Vec::new(), OptionClaims::default(), CardEvidence::default());
         };
-        let raw_opts = container
-            .get("options")
-            .and_then(Value::as_array)
-            .or_else(|| container.get("items").and_then(Value::as_array));
-        let option_entries: Vec<(String, OptionClaims)> = raw_opts
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let obj = item.as_object()?;
-                        let id = obj
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string();
-                        let claims = OptionClaims {
-                            impact: parse_claims_lossy(obj.get("impact")),
-                            pros: parse_claims_lossy(obj.get("pros")),
-                            cons: parse_claims_lossy(obj.get("cons")),
-                        };
-                        Some((id, claims))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let option_entries: Vec<(String, OptionClaims)> = if self.kind == GenUiKind::Form {
+            Vec::new()
+        } else {
+            let raw_opts = container
+                .get("options")
+                .and_then(Value::as_array)
+                .or_else(|| container.get("items").and_then(Value::as_array));
+            raw_opts
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let obj = item.as_object()?;
+                            let id = obj
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string();
+                            let claims = OptionClaims {
+                                impact: parse_claims_lossy(obj.get("impact")),
+                                pros: parse_claims_lossy(obj.get("pros")),
+                                cons: parse_claims_lossy(obj.get("cons")),
+                            };
+                            Some((id, claims))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let raw_block = parse_block_claims_from_container(container);
         let raw_evidence = parse_card_evidence_from_container(container);
         normalize_stored_decision(&option_entries, &raw_block, raw_evidence)

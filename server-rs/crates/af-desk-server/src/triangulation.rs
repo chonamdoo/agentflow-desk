@@ -48,7 +48,7 @@ pub fn is_triangulation_owner_actor(actor: &str) -> bool {
 }
 
 pub fn outcome_display_label(outcome: &str) -> Option<&'static str> {
-    match outcome.trim() {
+    match outcome {
         "agree" => Some("합의"),
         "split" => Some("갈림"),
         "abstain" => Some("교차 확인 실패"),
@@ -57,7 +57,7 @@ pub fn outcome_display_label(outcome: &str) -> Option<&'static str> {
 }
 
 pub fn independence_display_label(independence: &str) -> Option<&'static str> {
-    match independence.trim() {
+    match independence {
         "cross_provider" => Some("다른 프로바이더 교차 확인"),
         "same_provider" => Some("같은 프로바이더 확인"),
         _ => None,
@@ -65,7 +65,7 @@ pub fn independence_display_label(independence: &str) -> Option<&'static str> {
 }
 
 pub fn is_agreement_outcome(outcome: &str) -> bool {
-    outcome.trim() == "agree"
+    outcome == "agree"
 }
 
 pub fn contains_forbidden_wording(text: &str) -> bool {
@@ -1148,5 +1148,39 @@ mod tests {
         let nr = run_evidence_check(&items[..1], &[], None);
         assert_eq!(nr.failed, vec!["file:src/ok.rs:1-3 (no_repo_root)"]);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_wire_labels_reject_whitespace_and_case_variants() {
+        assert_eq!(outcome_display_label("agree"), Some("합의"));
+        assert_eq!(outcome_display_label("split"), Some("갈림"));
+        assert_eq!(outcome_display_label("abstain"), Some("교차 확인 실패"));
+        for bad in [" agree ", "AGREE", " AGREE ", "Split", "abstain "] {
+            assert_eq!(outcome_display_label(bad), None, "outcome `{bad}`");
+        }
+        assert!(!is_agreement_outcome(" agree "));
+        assert!(!is_agreement_outcome("AGREE"));
+        assert!(is_agreement_outcome("agree"));
+
+        assert_eq!(
+            independence_display_label("cross_provider"),
+            Some("다른 프로바이더 교차 확인")
+        );
+        assert_eq!(
+            independence_display_label("same_provider"),
+            Some("같은 프로바이더 확인")
+        );
+        for bad in [
+            " cross_provider ",
+            "CROSS_PROVIDER",
+            " CROSS_PROVIDER ",
+            "same_provider ",
+        ] {
+            assert_eq!(
+                independence_display_label(bad),
+                None,
+                "independence `{bad}`"
+            );
+        }
     }
 }

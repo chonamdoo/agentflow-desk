@@ -211,10 +211,20 @@ fn r2_hardening_form_rec_guard_corrupt_evidence_sanitized_ids_and_dismiss_parity
     let form_with_rec: GenUiBlock = de(
         r#"{"blockId":"blk-fr","kind":"form","title":"설정 입력","content":{"fields":[{"id":"b","label":"브랜치"}],"options":[{"id":"a","title":"안 A"}],"recommendation":{"optionId":"a","reason":"임의 추천","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}}"#,
     );
+    assert!(form_with_rec.options().is_empty());
     let form_ev = form_with_rec.decision_evidence();
+    assert!(form_ev.recommendation.is_none());
+    assert_eq!(form_ev.unverified.len(), 1);
+    assert_eq!(
+        form_ev.unverified[0].code.as_deref(),
+        Some("option_mismatch")
+    );
+    let raw_form_rec_ev: CardEvidence = de(
+        r#"{"recommendation":{"optionId":"a","reason":"임의 추천","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}"#,
+    );
     let form_claims = form_with_rec.block_claims();
     let form_ref = GenUiDecisionEvidenceRef {
-        evidence: &form_ev,
+        evidence: &raw_form_rec_ev,
         block_claims: &form_claims,
     };
     assert!(!genui_form_has_evidence(form_ref));
@@ -225,13 +235,16 @@ fn r2_hardening_form_rec_guard_corrupt_evidence_sanitized_ids_and_dismiss_parity
         evidence: &form_tri_ev,
         block_claims: &OptionClaims::default(),
     }));
-    let rec_a = form_ev.recommendation.as_ref().expect("rec_a");
+    let rec_a = raw_form_rec_ev.recommendation.as_ref().expect("rec_a");
     assert!(build_recommendation_view(rec_a, &HashMap::new()).is_none());
     assert!(
         build_recommendation_view(rec_a, &HashMap::from([("other".into(), "다른 안".into())]))
             .is_none()
     );
-    assert_eq!(valid_recommended_option_id(&form_ev, &HashMap::new()), None);
+    assert_eq!(
+        valid_recommended_option_id(&raw_form_rec_ev, &HashMap::new()),
+        None
+    );
 
     let filtered_card: RoomOwnerCard = de(
         r#"{"cardId":"c-filt","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"f","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"},{\"optionId\":\"opt-2\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"코딩\"}]","evidenceJson":"{\"recommendation\":{\"optionId\":\"opt-2\",\"reason\":\"코딩 추천\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":1}]}}"}"#,
