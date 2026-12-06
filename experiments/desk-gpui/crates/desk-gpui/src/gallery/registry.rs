@@ -224,6 +224,60 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, Blocked, LongText],
     },
+    AfStartModal => {
+        key: "modal.af-start",
+        entries: fixtures::af_start_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    AfWorkflowModal => {
+        key: "modal.af-workflow",
+        entries: fixtures::af_workflow_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    WorkflowModal => {
+        key: "modal.workflow",
+        entries: fixtures::workflow_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    WorkflowProgress => {
+        key: "workflow.progress",
+        entries: fixtures::workflow_progress::ENTRIES,
+        frame: Center,
+        required: [Typical, Busy, Blocked, LongText],
+    },
+    AgentConfig => {
+        key: "agent.config",
+        entries: fixtures::agent_config_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    ModelPicker => {
+        key: "component.model-picker",
+        entries: fixtures::model_picker::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    SelectableText => {
+        key: "component.selectable-text",
+        entries: fixtures::selectable_text::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, LongText],
+    },
+    TurnDiff => {
+        key: "thread.turn-diff",
+        entries: fixtures::turn_diff::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    BotImportViews => {
+        key: "modal.bot-import",
+        entries: fixtures::bot_import_views::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +461,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     FactoryIncidents => [FactoryAutonomy],
     StudiosThink => [],
     Settings => [SettingsGeneral],
-    AgentConfig => [],
+    AgentConfig => [AgentConfig],
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
