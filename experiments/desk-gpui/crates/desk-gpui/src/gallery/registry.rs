@@ -107,6 +107,28 @@ impl StateClass {
         StateClass::Blocked,
         StateClass::Busy,
     ];
+
+    pub const fn default_min_nodes(self) -> usize {
+        match self {
+            StateClass::Typical => TYPICAL_MIN_NODES,
+            StateClass::Empty
+            | StateClass::Dense
+            | StateClass::LongText
+            | StateClass::Blocked
+            | StateClass::Busy => NON_TYPICAL_MIN_NODES,
+        }
+    }
+
+    pub const fn min_nodes_lower_bound(self) -> usize {
+        match self {
+            StateClass::Typical => TYPICAL_MIN_NODES_FLOOR,
+            StateClass::Empty
+            | StateClass::Dense
+            | StateClass::LongText
+            | StateClass::Blocked
+            | StateClass::Busy => NON_TYPICAL_MIN_NODES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,13 +202,15 @@ pub struct GalleryEntry {
 }
 
 pub const TYPICAL_MIN_NODES: usize = 20;
+pub const TYPICAL_MIN_NODES_FLOOR: usize = 10;
+pub const NON_TYPICAL_MIN_NODES: usize = 1;
 
 impl GalleryEntry {
     pub fn node_floor(&self) -> usize {
-        self.min_nodes.unwrap_or(match self.class {
-            StateClass::Typical => TYPICAL_MIN_NODES,
-            _ => 1,
-        })
+        match self.min_nodes {
+            Some(min_nodes) => min_nodes.max(self.class.min_nodes_lower_bound()),
+            None => self.class.default_min_nodes(),
+        }
     }
 
     pub fn name(&self) -> String {
@@ -336,6 +360,16 @@ pub fn entry_gaps(
         if !seen.insert(entry.state) {
             gaps.push(format!("{} is registered twice", entry.name()));
         }
+        if let Some(min_nodes) = entry.min_nodes {
+            let lower = entry.class.min_nodes_lower_bound();
+            if min_nodes < lower {
+                gaps.push(format!(
+                    "{} has min_nodes={min_nodes} below the {:?} lower bound {lower}",
+                    entry.name(),
+                    entry.class
+                ));
+            }
+        }
     }
     gaps
 }
@@ -345,8 +379,9 @@ mod tests {
     use gpui::{IntoElement, div};
 
     use super::{
-        FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, TYPICAL_MIN_NODES, ThemeSet,
-        ViewportSet, class_gaps, entry_gaps, gaps_over,
+        FixtureCx, GalleryEntry, GalleryView, NON_TYPICAL_MIN_NODES, ScreenId, StateClass,
+        TYPICAL_MIN_NODES, TYPICAL_MIN_NODES_FLOOR, ThemeSet, ViewportSet, class_gaps, entry_gaps,
+        gaps_over,
     };
 
     fn blank(_: &mut FixtureCx) -> GalleryView {
@@ -394,16 +429,96 @@ mod tests {
     }
 
     #[test]
-    fn node_floor_defaults_by_class_and_honours_the_entry() {
+    fn node_floor_defaults_by_class_and_enforces_lower_bound() {
         let typical = entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC);
         let busy = entry(ScreenId::BotsChat, "busy", StateClass::Busy, SRC);
-        let pinned = GalleryEntry {
-            min_nodes: Some(5),
-            ..entry(ScreenId::BotsChat, "pinned", StateClass::Typical, SRC)
+        let pinned_valid = GalleryEntry {
+            min_nodes: Some(TYPICAL_MIN_NODES_FLOOR + 1),
+            ..entry(ScreenId::BotsChat, "pinned-valid", StateClass::Typical, SRC)
+        };
+        let pinned_above_default = GalleryEntry {
+            min_nodes: Some(TYPICAL_MIN_NODES + 5),
+            ..entry(ScreenId::BotsChat, "pinned-high", StateClass::Typical, SRC)
+        };
+        let pinned_too_low = GalleryEntry {
+            min_nodes: Some(TYPICAL_MIN_NODES_FLOOR - 1),
+            ..entry(ScreenId::BotsChat, "pinned-low", StateClass::Typical, SRC)
+        };
+        let busy_zero = GalleryEntry {
+            min_nodes: Some(0),
+            ..entry(ScreenId::BotsChat, "busy-zero", StateClass::Busy, SRC)
+        };
+        let busy_pinned = GalleryEntry {
+            min_nodes: Some(12),
+            ..entry(ScreenId::BotsChat, "busy-pinned", StateClass::Busy, SRC)
         };
         assert_eq!(typical.node_floor(), TYPICAL_MIN_NODES);
-        assert_eq!(busy.node_floor(), 1);
-        assert_eq!(pinned.node_floor(), 5);
+        assert_eq!(busy.node_floor(), NON_TYPICAL_MIN_NODES);
+        assert_eq!(pinned_valid.node_floor(), TYPICAL_MIN_NODES_FLOOR + 1);
+        assert_eq!(pinned_above_default.node_floor(), TYPICAL_MIN_NODES + 5);
+        assert_eq!(pinned_too_low.node_floor(), TYPICAL_MIN_NODES_FLOOR);
+        assert_eq!(busy_zero.node_floor(), NON_TYPICAL_MIN_NODES);
+        assert_eq!(busy_pinned.node_floor(), 12);
+    }
+
+    #[test]
+    fn min_nodes_below_typical_lower_bound_is_a_gap() {
+        let entries = [
+            GalleryEntry {
+                min_nodes: Some(TYPICAL_MIN_NODES_FLOOR - 1),
+                ..entry(ScreenId::BotsChat, "too-low", StateClass::Typical, SRC)
+            },
+            GalleryEntry {
+                min_nodes: Some(0),
+                ..entry(ScreenId::BotsChat, "zero", StateClass::Typical, SRC)
+            },
+            GalleryEntry {
+                min_nodes: Some(TYPICAL_MIN_NODES_FLOOR),
+                ..entry(ScreenId::BotsChat, "at-floor", StateClass::Typical, SRC)
+            },
+        ];
+        assert_eq!(
+            entry_gaps(ScreenId::BotsChat, &entries, &[]),
+            vec![
+                format!(
+                    "bots.chat/too-low has min_nodes={} below the Typical lower bound {TYPICAL_MIN_NODES_FLOOR}",
+                    TYPICAL_MIN_NODES_FLOOR - 1
+                ),
+                format!(
+                    "bots.chat/zero has min_nodes=0 below the Typical lower bound {TYPICAL_MIN_NODES_FLOOR}"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn min_nodes_zero_on_any_non_typical_class_is_a_gap() {
+        for class in StateClass::ALL
+            .into_iter()
+            .filter(|class| *class != StateClass::Typical)
+        {
+            let zero = [
+                entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+                GalleryEntry {
+                    min_nodes: Some(0),
+                    ..entry(ScreenId::BotsChat, "non-typical", class, SRC)
+                },
+            ];
+            assert_eq!(
+                entry_gaps(ScreenId::BotsChat, &zero, &[class]),
+                vec![format!(
+                    "bots.chat/non-typical has min_nodes=0 below the {class:?} lower bound {NON_TYPICAL_MIN_NODES}"
+                )]
+            );
+            let at_floor = [
+                entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+                GalleryEntry {
+                    min_nodes: Some(NON_TYPICAL_MIN_NODES),
+                    ..entry(ScreenId::BotsChat, "non-typical", class, SRC)
+                },
+            ];
+            assert!(entry_gaps(ScreenId::BotsChat, &at_floor, &[class]).is_empty());
+        }
     }
 
     #[test]
