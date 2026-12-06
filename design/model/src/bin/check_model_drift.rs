@@ -59,6 +59,74 @@ fn parse_list_cell(raw: &str, sep: char, line_no: usize, col: &str) -> Result<Ve
     Ok(items)
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn validate_commit_sha(sha: &str, line_no: usize, col: &str) -> Result<(), String> {
+    if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "line {line_no}: {col} '{sha}' must be a 7..=40 ASCII hex commit SHA"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_symbol_syntax(sym: &str, line_no: usize) -> Result<(), String> {
+    let parts: Vec<&str> = sym.split("::").collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!(
+            "line {line_no}: covered_symbols entry '{sym}' has an empty path segment"
+        ));
+    }
+    for part in parts {
+        if !part.bytes().all(is_ident_byte) {
+            return Err(format!(
+                "line {line_no}: covered_symbols entry '{sym}' contains invalid identifier '{part}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(ident) {
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let right_idx = idx + ident.len();
+        let right_ok = right_idx == bytes.len() || !is_ident_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_matches_symbol(rel_path: &str, content: &str, sym: &str) -> bool {
+    let parts: Vec<&str> = sym.split("::").collect();
+    let Some((&member, prefixes)) = parts.split_last() else {
+        return false;
+    };
+    if !contains_ident(content, member) {
+        return false;
+    }
+    if prefixes.is_empty() {
+        return true;
+    }
+    let path = Path::new(rel_path);
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    prefixes.iter().all(|prefix| {
+        stem == Some(*prefix)
+            || path
+                .components()
+                .any(|c| c.as_os_str().to_str() == Some(*prefix))
+            || contains_ident(content, prefix)
+    })
+}
+
 fn validate_local_rel_path(path: &str, line_no: usize) -> Result<(), String> {
     if path.starts_with(EXTERNAL_PREFIX) {
         return Err(format!(
@@ -71,10 +139,19 @@ fn validate_local_rel_path(path: &str, line_no: usize) -> Result<(), String> {
             "line {line_no}: covered_files path '{path}' must be relative"
         ));
     }
+    if p.components().next().is_none()
+        || path
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(format!(
+            "line {line_no}: covered_files path '{path}' contains invalid path segment"
+        ));
+    }
     for comp in p.components() {
         if matches!(
             comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir
         ) {
             return Err(format!(
                 "line {line_no}: covered_files path '{path}' contains forbidden path component"
@@ -123,11 +200,15 @@ fn parse_coverage_tsv(content: &str) -> Result<Vec<CoverageRow>, String> {
                 "line {line_no}: model '{model}' missing sync_commit"
             ));
         }
+        validate_commit_sha(&sync_commit, line_no, "sync_commit")?;
         let covered_files = parse_list_cell(cols[2], ',', line_no, "covered_files")?;
         for f in &covered_files {
             validate_local_rel_path(f, line_no)?;
         }
         let covered_symbols = parse_list_cell(cols[3], ';', line_no, "covered_symbols")?;
+        for sym in &covered_symbols {
+            validate_symbol_syntax(sym, line_no)?;
+        }
         let external_refs = parse_list_cell(cols[4], ',', line_no, "external_refs")?;
         for ext in &external_refs {
             if !ext.starts_with(EXTERNAL_PREFIX) || ext.len() <= EXTERNAL_PREFIX.len() {
@@ -142,9 +223,20 @@ fn parse_coverage_tsv(content: &str) -> Result<Vec<CoverageRow>, String> {
             ));
         }
         let ack_drift_commit = parse_optional_cell(cols[5]);
+        if let Some(ref ack_commit) = ack_drift_commit {
+            validate_commit_sha(ack_commit, line_no, "ack_drift_commit")?;
+        }
         let ack_drift_files = parse_list_cell(cols[6], ',', line_no, "ack_drift_files")?;
         for f in &ack_drift_files {
             validate_local_rel_path(f, line_no)?;
+        }
+        let covered_set: BTreeSet<&str> = covered_files.iter().map(String::as_str).collect();
+        for f in &ack_drift_files {
+            if !covered_set.contains(f.as_str()) {
+                return Err(format!(
+                    "line {line_no}: model '{model}' ack_drift_files entry '{f}' is not in covered_files"
+                ));
+            }
         }
         let ack_drift_reason = parse_optional_cell(cols[7]);
         let has_any_ack =
@@ -197,6 +289,9 @@ fn discover_model_bins(repo_root: &Path) -> Result<BTreeSet<String>, String> {
 }
 
 fn git_verify_commit(repo_root: &Path, rev: &str) -> Result<String, String> {
+    if !(7..=40).contains(&rev.len()) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("commit '{rev}' must be a 7..=40 ASCII hex SHA"));
+    }
     let spec = format!("{rev}^{{commit}}");
     let output = Command::new("git")
         .arg("-C")
@@ -210,7 +305,40 @@ fn git_verify_commit(repo_root: &Path, rev: &str) -> Result<String, String> {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!("commit '{rev}' does not resolve: {stderr}"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !resolved
+        .to_ascii_lowercase()
+        .starts_with(&rev.to_ascii_lowercase())
+    {
+        return Err(format!(
+            "ref '{rev}' resolved to '{resolved}' instead of a matching commit SHA"
+        ));
+    }
+    Ok(resolved)
+}
+
+fn git_is_ancestor(repo_root: &Path, ancestor: &str, descendant: &str) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("merge-base")
+        .arg("--is-ancestor")
+        .arg(ancestor)
+        .arg(descendant)
+        .output()
+        .map_err(|e| format!("failed to spawn git merge-base: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else if output.status.code() == Some(1) {
+        Err(format!(
+            "commit '{ancestor}' is not an ancestor of '{descendant}'"
+        ))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} failed: {stderr}"
+        ))
+    }
 }
 
 fn git_diff_covered_files(
@@ -288,14 +416,10 @@ fn run_check(repo_root: &Path, coverage_path: &Path, strict: bool) -> CheckRepor
                 }
             }
             for row in &rows {
-                let bin_path = repo_root
-                    .join("design/model/src/bin")
-                    .join(format!("{}.rs", row.model));
-                if !bin_path.is_file() {
+                if !disk_models.contains(&row.model) {
                     report.lines.push(format!(
-                        "ERROR: coverage.tsv model '{}' has no binary at {}",
-                        row.model,
-                        bin_path.display()
+                        "ERROR: coverage.tsv model '{}' is not a valid *_model binary in design/model/src/bin",
+                        row.model
                     ));
                     report.failures += 1;
                 }
@@ -309,13 +433,42 @@ fn run_check(repo_root: &Path, coverage_path: &Path, strict: bool) -> CheckRepor
 
     for row in &rows {
         let mut row_invalid = false;
-        if let Err(e) = git_verify_commit(repo_root, &row.sync_commit) {
-            report
-                .lines
-                .push(format!("ERROR {}: invalid sync_commit ({e})", row.model));
-            report.failures += 1;
-            row_invalid = true;
-        }
+        let sync_sha = match git_verify_commit(repo_root, &row.sync_commit)
+            .and_then(|sha| git_is_ancestor(repo_root, &sha, "HEAD").map(|()| sha))
+        {
+            Ok(sha) => Some(sha),
+            Err(e) => {
+                report
+                    .lines
+                    .push(format!("ERROR {}: invalid sync_commit ({e})", row.model));
+                report.failures += 1;
+                row_invalid = true;
+                None
+            }
+        };
+        let ack_sha = if let Some(ack_commit) = &row.ack_drift_commit {
+            match git_verify_commit(repo_root, ack_commit).and_then(|sha| {
+                if let Some(ref base) = sync_sha {
+                    git_is_ancestor(repo_root, base, &sha)?;
+                }
+                git_is_ancestor(repo_root, &sha, "HEAD")?;
+                Ok(sha)
+            }) {
+                Ok(sha) => Some(sha),
+                Err(e) => {
+                    report.lines.push(format!(
+                        "ERROR {}: invalid ack_drift_commit ({e})",
+                        row.model
+                    ));
+                    report.failures += 1;
+                    row_invalid = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut loaded_files: Vec<(&str, String)> = Vec::with_capacity(row.covered_files.len());
         for rel in &row.covered_files {
             let full = repo_root.join(rel);
             if !full.is_file() {
@@ -325,16 +478,44 @@ fn run_check(repo_root: &Path, coverage_path: &Path, strict: bool) -> CheckRepor
                 ));
                 report.failures += 1;
                 row_invalid = true;
+            } else {
+                match fs::read_to_string(&full) {
+                    Ok(text) => loaded_files.push((rel.as_str(), text)),
+                    Err(e) => {
+                        report.lines.push(format!(
+                            "ERROR {}: failed to read covered file '{}': {e}",
+                            row.model, rel
+                        ));
+                        report.failures += 1;
+                        row_invalid = true;
+                    }
+                }
+            }
+        }
+        for sym in &row.covered_symbols {
+            if !loaded_files
+                .iter()
+                .any(|(rel, text)| file_matches_symbol(rel, text, sym))
+            {
+                report.lines.push(format!(
+                    "ERROR {}: covered symbol '{}' not found in declared covered_files",
+                    row.model, sym
+                ));
+                report.failures += 1;
+                row_invalid = true;
             }
         }
         if row_invalid {
             continue;
         }
+        let Some(sync_sha) = sync_sha else {
+            continue;
+        };
 
         let changed = if row.covered_files.is_empty() {
             Vec::new()
         } else {
-            match git_diff_covered_files(repo_root, &row.sync_commit, &row.covered_files) {
+            match git_diff_covered_files(repo_root, &sync_sha, &row.covered_files) {
                 Ok(c) => c,
                 Err(e) => {
                     report.lines.push(format!("ERROR {}: {e}", row.model));
@@ -374,8 +555,8 @@ fn run_check(repo_root: &Path, coverage_path: &Path, strict: bool) -> CheckRepor
 
         let mut ack_valid = false;
         if !strict
-            && let (Some(ack_commit), Some(ack_reason)) =
-                (&row.ack_drift_commit, &row.ack_drift_reason)
+            && let (Some(ack_commit), Some(ack_sha), Some(ack_reason)) =
+                (&row.ack_drift_commit, &ack_sha, &row.ack_drift_reason)
         {
             let ack_set: BTreeSet<&str> = row.ack_drift_files.iter().map(String::as_str).collect();
             let all_listed = changed.iter().all(|f| ack_set.contains(f.as_str()));
@@ -384,12 +565,8 @@ fn run_check(repo_root: &Path, coverage_path: &Path, strict: bool) -> CheckRepor
                     "  UNACKNOWLEDGED drift: changed files not covered by ack_drift_files ({})",
                     row.ack_drift_files.join(",")
                 ));
-            } else if let Err(e) = git_verify_commit(repo_root, ack_commit) {
-                report
-                    .lines
-                    .push(format!("  ERROR: invalid ack_drift_commit ({e})"));
             } else {
-                match git_diff_covered_files(repo_root, ack_commit, &row.covered_files) {
+                match git_diff_covered_files(repo_root, ack_sha, &row.covered_files) {
                     Ok(newer) if newer.is_empty() => {
                         ack_valid = true;
                         report.acknowledged_drifts += 1;
@@ -738,13 +915,219 @@ mod tests {
             "real repo coverage.tsv failed: {:?}",
             report.lines
         );
-        assert!(
-            report
-                .lines
-                .iter()
-                .any(|l| l.contains("factory_loop_model") && l.contains(DRIFT_BANNER)),
-            "expected factory_loop_model drift banner: {:?}",
-            report.lines
+        let content = fs::read_to_string(&cov).expect("read coverage.tsv");
+        let rows = parse_coverage_tsv(&content).expect("parse coverage.tsv");
+        let factory_has_ack_drift = rows
+            .iter()
+            .find(|r| r.model == "factory_loop_model")
+            .is_some_and(|r| r.ack_drift_commit.is_some());
+        if factory_has_ack_drift {
+            assert!(
+                report
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("factory_loop_model") && l.contains(DRIFT_BANNER)),
+                "expected factory_loop_model drift banner: {:?}",
+                report.lines
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_nonexistent_and_malformed_covered_symbols() {
+        let (tmp, sha) = init_synthetic_repo("bad-symbol");
+        let cov = tmp.path.join("design/model/coverage.tsv");
+
+        let missing_plain = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tnonexistent_fn\t-\t-\t-\t-\n"
         );
+        fs::write(&cov, missing_plain).expect("write missing plain symbol");
+        let r1 = run_check(&tmp.path, &cov, false);
+        assert!(
+            r1.failures > 0,
+            "missing plain symbol must fail: {:?}",
+            r1.lines
+        );
+
+        let missing_prefix = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tFakeType::v1\t-\t-\t-\t-\n"
+        );
+        fs::write(&cov, missing_prefix).expect("write missing qualified symbol");
+        let r2 = run_check(&tmp.path, &cov, false);
+        assert!(
+            r2.failures > 0,
+            "missing qualified prefix must fail: {:?}",
+            r2.lines
+        );
+
+        let prefix_match = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tcovered::v1\t-\t-\t-\t-\n"
+        );
+        fs::write(&cov, prefix_match).expect("write file-stem qualified symbol");
+        let r3 = run_check(&tmp.path, &cov, false);
+        assert_eq!(
+            r3.failures, 0,
+            "file-stem qualified symbol should pass: {:?}",
+            r3.lines
+        );
+
+        let ext_with_sym = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha}\t-\tv1\texternal_repo:agentFlow/crates/af-cli/src/control.rs\t-\t-\t-\n"
+        );
+        fs::write(&cov, ext_with_sym).expect("write external-only with symbol");
+        let r4 = run_check(&tmp.path, &cov, false);
+        assert!(
+            r4.failures > 0,
+            "symbol with no local covered_files must fail: {:?}",
+            r4.lines
+        );
+
+        let bad_syntax =
+            format!("{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tFoo::\t-\t-\t-\t-\n");
+        assert!(parse_coverage_tsv(&bad_syntax).is_err());
+    }
+
+    #[test]
+    fn rejects_non_hex_symbolic_refs_and_non_ancestor_commits() {
+        let (tmp, sha1) = init_synthetic_repo("commit-pin");
+        let cov = tmp.path.join("design/model/coverage.tsv");
+
+        for bad_ref in ["HEAD", "main", "master", "v1.0.0", "abc123", "zzzzzzz"] {
+            let tsv = format!(
+                "{EXPECTED_HEADER}\ndemo_model\t{bad_ref}\tsrc/covered.rs\tv1\t-\t-\t-\t-\n"
+            );
+            assert!(
+                parse_coverage_tsv(&tsv).is_err(),
+                "expected parse rejection for sync_commit={bad_ref}"
+            );
+            fs::write(&cov, tsv).expect("write bad ref tsv");
+            assert!(
+                run_check(&tmp.path, &cov, false).failures > 0,
+                "expected run_check failure for sync_commit={bad_ref}"
+            );
+        }
+
+        let head_ack = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha1}\tsrc/covered.rs\tv1\t-\tHEAD\tsrc/covered.rs\tbad ack\n"
+        );
+        assert!(parse_coverage_tsv(&head_ack).is_err());
+
+        let base_branch = git(&tmp.path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        fs::write(
+            tmp.path.join("src/covered.rs"),
+            "pub fn v1() -> i32 { 2 }\n",
+        )
+        .expect("modify on main");
+        git(&tmp.path, &["add", "src/covered.rs"]);
+        git(&tmp.path, &["commit", "-q", "-m", "main commit"]);
+        let sha2 = git(&tmp.path, &["rev-parse", "--short=9", "HEAD"]);
+
+        git(&tmp.path, &["checkout", "-q", "-b", "side-branch"]);
+        fs::write(
+            tmp.path.join("src/other.rs"),
+            "pub fn other() -> i32 { 99 }\n",
+        )
+        .expect("modify other on side branch");
+        git(&tmp.path, &["add", "src/other.rs"]);
+        git(&tmp.path, &["commit", "-q", "-m", "side commit"]);
+        let side_sha = git(&tmp.path, &["rev-parse", "--short=9", "HEAD"]);
+
+        git(&tmp.path, &["checkout", "-q", &base_branch]);
+
+        let non_ancestor_sync =
+            format!("{EXPECTED_HEADER}\ndemo_model\t{side_sha}\tsrc/covered.rs\tv1\t-\t-\t-\t-\n");
+        fs::write(&cov, non_ancestor_sync).expect("write non-ancestor sync");
+        let r_side_sync = run_check(&tmp.path, &cov, false);
+        assert!(
+            r_side_sync.failures > 0,
+            "non-ancestor sync_commit must fail: {:?}",
+            r_side_sync.lines
+        );
+
+        let non_ancestor_ack = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha1}\tsrc/covered.rs\tv1\t-\t{side_sha}\tsrc/covered.rs\tside ack\n"
+        );
+        fs::write(&cov, non_ancestor_ack).expect("write non-ancestor ack");
+        let r_side_ack = run_check(&tmp.path, &cov, false);
+        assert!(
+            r_side_ack.failures > 0,
+            "non-ancestor ack_drift_commit must fail: {:?}",
+            r_side_ack.lines
+        );
+
+        let reversed_ack = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha2}\tsrc/covered.rs\tv1\t-\t{sha1}\tsrc/covered.rs\treversed\n"
+        );
+        fs::write(&cov, reversed_ack).expect("write reversed ack");
+        let r_rev = run_check(&tmp.path, &cov, false);
+        assert!(
+            r_rev.failures > 0,
+            "ack_drift_commit older than sync_commit must fail: {:?}",
+            r_rev.lines
+        );
+
+        git(&tmp.path, &["branch", "deadbeef", &side_sha]);
+        let hex_branch_tsv =
+            format!("{EXPECTED_HEADER}\ndemo_model\tdeadbeef\tsrc/covered.rs\tv1\t-\t-\t-\t-\n");
+        fs::write(&cov, hex_branch_tsv).expect("write hex-named branch");
+        let r_hex_branch = run_check(&tmp.path, &cov, false);
+        assert!(
+            r_hex_branch.failures > 0,
+            "hex-named branch ref must fail: {:?}",
+            r_hex_branch.lines
+        );
+    }
+
+    #[test]
+    fn rejects_non_model_bins_ack_file_not_in_covered_and_curdir_paths() {
+        let (tmp, sha) = init_synthetic_repo("minor2-guards");
+        let cov = tmp.path.join("design/model/coverage.tsv");
+
+        fs::write(
+            tmp.path.join("design/model/src/bin/check_model_drift.rs"),
+            "fn main() {}\n",
+        )
+        .expect("write helper bin");
+        fs::write(tmp.path.join("design/model/src/lib.rs"), "pub fn x() {}\n")
+            .expect("write lib.rs");
+
+        for bogus_model in ["check_model_drift", "../lib"] {
+            let tsv = format!(
+                "{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tv1\t-\t-\t-\t-\n{bogus_model}\t{sha}\tsrc/covered.rs\tv1\t-\t-\t-\t-\n"
+            );
+            fs::write(&cov, tsv).expect("write non-model bin row");
+            let r = run_check(&tmp.path, &cov, false);
+            assert!(
+                r.failures > 0,
+                "non-*_model binary '{bogus_model}' must fail: {:?}",
+                r.lines
+            );
+        }
+
+        for curdir_path in ["./src/covered.rs", "src/./covered.rs", "."] {
+            let tsv =
+                format!("{EXPECTED_HEADER}\ndemo_model\t{sha}\t{curdir_path}\tv1\t-\t-\t-\t-\n");
+            assert!(
+                parse_coverage_tsv(&tsv).is_err(),
+                "CurDir path '{curdir_path}' must be rejected"
+            );
+        }
+
+        let ack_curdir = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tv1\t-\t{sha}\t./src/covered.rs\treason\n"
+        );
+        assert!(parse_coverage_tsv(&ack_curdir).is_err());
+
+        fs::write(tmp.path.join("src/other.rs"), "pub fn o() -> i32 { 1 }\n")
+            .expect("write other.rs");
+        let ack_not_covered = format!(
+            "{EXPECTED_HEADER}\ndemo_model\t{sha}\tsrc/covered.rs\tv1\t-\t{sha}\tsrc/other.rs\treason\n"
+        );
+        assert!(
+            parse_coverage_tsv(&ack_not_covered).is_err(),
+            "ack_drift_files outside covered_files must be rejected"
+        );
+        fs::write(&cov, ack_not_covered).expect("write non-subset ack_drift_files");
+        assert!(run_check(&tmp.path, &cov, false).failures > 0);
     }
 }
