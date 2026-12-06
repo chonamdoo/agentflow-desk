@@ -446,7 +446,8 @@ fn method_receiving(src: &str, tokens: &[Token], px_at: usize, px_close: usize) 
     let dot = name.checked_sub(1)?;
     let is_method = tokens[open].is_punct(src, "(")
         && tokens[name].kind == Kind::Ident
-        && tokens[dot].is_punct(src, ".");
+        && tokens[dot].is_punct(src, ".")
+        && !(dot > 0 && tokens[dot - 1].is_punct(src, "."));
     if !is_method {
         return None;
     }
@@ -476,6 +477,7 @@ fn numeric_helper(src: &str, tokens: &[Token], i: usize) -> Option<HelperSite> {
     }
     let is_unit_call = i > 0
         && tokens[i - 1].is_punct(src, ".")
+        && !(i >= 2 && tokens[i - 2].is_punct(src, "."))
         && tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "("))
         && tokens.get(i + 2).is_some_and(|t| t.is_punct(src, ")"));
     if !is_unit_call {
@@ -515,7 +517,9 @@ pub fn parse_helper(name: &str) -> Option<(&'static str, Usage, f32)> {
     }
     for prefix in BORDER {
         if let Some(width) = suffix_after(prefix)
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|s| {
+                !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+            })
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|w| *w >= 2)
         {
@@ -741,5 +745,15 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn ignores_range_calls_and_leading_zero_border_helpers() {
+        let tbl = table();
+        let src = "fn f() {\n    let _ = 0..p_2();\n    let _ = ..gap(px(8.0));\n    div().border_02();\n}\n";
+        let scan = scan_source(src, &tbl);
+        assert!(scan.helpers.is_empty());
+        assert_eq!(scan.px_literals.len(), 1);
+        assert_eq!(scan.px_literals[0].usage, Usage::Other);
     }
 }

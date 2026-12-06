@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::imports::{ImportEdit, file_scope_uses, import_edit, imported_modules, is_px_imported};
+use super::imports::{
+    ImportEdit, file_scope_uses, import_edit, imported_modules, is_px_imported, is_px_shadowed,
+};
 use super::lexer::{Kind, Token, tokenize};
 use super::scan::{Resolution, matching_brace, scan_source};
 use super::table::TokenTable;
@@ -91,7 +93,7 @@ pub fn plan_source(src: &str, table: &TokenTable) -> Result<Plan, String> {
     let uses = file_scope_uses(src, &tokens);
     let imported = imported_modules(&uses, false);
     let conditional = imported_modules(&uses, true);
-    let px_in_scope = is_px_imported(&uses);
+    let px_in_scope = is_px_imported(&uses) && !is_px_shadowed(src, &tokens, &uses);
     let nested = inline_module_ranges(src, &tokens);
     let scan = scan_source(src, table);
     let mut candidates = Vec::new();
@@ -329,5 +331,38 @@ mod tests {
             apply_plan(without_px, &plan_source(without_px, &table).expect("plan")),
             expected_without_px
         );
+
+        let super_glob = "use super::*;\n\nfn f() {\n    div().p_2();\n}\n";
+        let expected_super_glob = "use super::*;\n\nuse crate::theme::space;\n\nfn f() {\n    div().p(gpui::px(space::S2U));\n}\n";
+        assert_eq!(
+            apply_plan(super_glob, &plan_source(super_glob, &table).expect("plan")),
+            expected_super_glob
+        );
+
+        let nested_gpui_brace =
+            "use gpui::{Styled, div, sub::{a, px, b}};\n\nfn f() {\n    div().p_2();\n}\n";
+        let expected_nested = "use gpui::{Styled, div, sub::{a, px, b}};\n\nuse crate::theme::space;\n\nfn f() {\n    div().p(gpui::px(space::S2U));\n}\n";
+        assert_eq!(
+            apply_plan(
+                nested_gpui_brace,
+                &plan_source(nested_gpui_brace, &table).expect("plan")
+            ),
+            expected_nested
+        );
+
+        for shadowed_src in [
+            "use gpui::{Styled, div, px};\nuse other::px;\n\nfn f() {\n    div().p_2();\n}\n",
+            "use gpui::{Styled, div, px};\n\nfn f(px: f32) {\n    let _ = px;\n    div().p_2();\n}\n",
+            "use gpui::{Styled, div, px};\n\nfn f() {\n    let px = 1.0;\n    let _ = px;\n    div().p_2();\n}\n",
+        ] {
+            let out = apply_plan(
+                shadowed_src,
+                &plan_source(shadowed_src, &table).expect("plan"),
+            );
+            assert!(
+                out.contains(".p(gpui::px(space::S2U))"),
+                "shadowed px must fall back to gpui::px:\n{out}"
+            );
+        }
     }
 }
