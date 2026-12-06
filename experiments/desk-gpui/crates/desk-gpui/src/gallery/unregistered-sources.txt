@@ -20,7 +20,6 @@ features/workflows/af_workflow_modal.rs
 features/workflows/workflow_modal.rs
 features/workflows/workflow_progress.rs
 global_search_modal.rs
-health_studio.rs
 icons.rs
 inbox_pane.rs
 limit_switch_modal.rs
