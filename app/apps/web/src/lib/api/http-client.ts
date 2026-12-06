@@ -58,6 +58,7 @@ import {
 } from "@codeden/contracts";
 import { ProviderBindingSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
+import { parseCommentPolicyReport } from "@/components/ui/decision-card";
 import {
   parseClaudeSdkStatus,
   parseLoginCommandResponse,
@@ -292,7 +293,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       return get(`/fs/list${qs}`, (v) => FsListResponse.parse(v));
     },
 
-    getDiff: (id, scope) => post(`/sessions/${enc(id)}/diff`, scope, (v) => DiffResult.parse(v)),
+    getDiff: (id, scope) =>
+      post(`/sessions/${enc(id)}/diff`, scope, (v) => {
+        const parsed = DiffResult.parse(v);
+        const commentPolicy =
+          typeof v === "object" && v !== null && !Array.isArray(v)
+            ? parseCommentPolicyReport((v as Record<string, unknown>).commentPolicy)
+            : undefined;
+        return commentPolicy ? { ...parsed, commentPolicy } : parsed;
+      }),
     restoreFiles: (id, req) =>
       post(`/sessions/${enc(id)}/restore`, req, (v) => RestoreFilesResponse.parse(v)),
     gitStatus: (id) => get(`/sessions/${enc(id)}/git/status`, (v) => GitStatusResponse.parse(v)),

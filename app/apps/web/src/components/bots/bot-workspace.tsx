@@ -32,11 +32,13 @@ import {
   BotCallCardList,
   type BotMentionCandidate,
   BotMentionPopup,
+  DecisionRoomCardEvidence,
   extractAtMentionQuery,
   filterMentionCandidates,
   isBotCallToolEvent,
   MentionHighlightedText,
   parseBotCallToolEvents,
+  parseRoomOwnerCardDecision,
 } from "@/components/ui/design-system";
 import {
   ANTI_LOOP_CONDITIONS,
@@ -264,6 +266,7 @@ export interface RoomOwnerCard {
   readonly prompt?: string | null;
   readonly status?: RoomOwnerCardStatus | string | null;
   readonly optionsJson?: string | null;
+  readonly evidenceJson?: string | Record<string, unknown> | null;
   readonly expiresAt?: number | null;
   readonly committedAction?: string | null;
   readonly committedRef?: string | null;
@@ -3692,6 +3695,10 @@ export function BotWorkspace({
                           const settledSummary = formatOwnerCardSettledSummaryKo(card);
                           const isActionProposalPending =
                             card.kind === "action_proposal" && !statusMeta.settled;
+                          const roomDecision =
+                            card.kind === "action_proposal"
+                              ? parseRoomOwnerCardDecision(card, parseRoomOwnerCardOptions(card))
+                              : null;
                           const parsedOptions = isActionProposalPending
                             ? parseRoomOwnerCardOptions(card)
                             : [];
@@ -3733,6 +3740,12 @@ export function BotWorkspace({
                                 <p className="mt-1 text-[11px] font-medium text-muted-foreground">
                                   {settledSummary}
                                 </p>
+                              ) : null}
+                              {roomDecision ? (
+                                <DecisionRoomCardEvidence
+                                  cardId={card.cardId}
+                                  decision={roomDecision}
+                                />
                               ) : null}
                               {isActionProposalPending ? (
                                 <div
