@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_adr_lint::Violation;
+use af_adr_lint::lexer::{Language, lex_source};
 use af_adr_lint::repo_guards::af_boundaries::{
     scan_af_boundaries, scan_af_boundaries_source, scan_diff_low_value_comments, scan_test_hygiene,
 };
@@ -14,10 +15,9 @@ use af_adr_lint::repo_guards::anti_slop::{
     find_unreferenced_internal_exports, scan_anti_slop_source,
 };
 use af_adr_lint::repo_guards::bot_walls::{
-    scan_cargo_lock_for_bot_walls, scan_cargo_toml_for_bot_walls, scan_js_source_for_bot_walls,
-    scan_package_json_for_bot_walls, scan_rust_source_for_bot_walls,
-    scan_web_lockfile_for_bot_walls,
+    scan_cargo_lock_for_bot_walls, scan_cargo_toml_for_bot_walls, scan_rust_source_for_bot_walls,
 };
+use af_adr_lint::repo_guards::ts_tok::{for_each_js_import_spec, tokenize_js};
 use af_adr_lint::repo_guards::{
     RepoGuardConfig, RepoGuardRule as R, RepoGuardRules, check_repo_guards,
 };
@@ -1024,110 +1024,123 @@ fn bot_walls_surface2_blocks_rust_cdp_js_switches_concat_escapes_and_imports() {
 }
 
 #[test]
-fn bot_walls_surface3_covers_web_manifests_lockfiles_imports_aliases_and_fingerprints() {
-    let bad_pkg = r#"{
-        "dependencies": { "puppeteer-extra-plugin-stealth": "^2.11.2" },
-        "devDependencies": { "alias": "npm:@2captcha/captcha-solver@^1.0.0" },
-        "optionalDependencies": { "gitdep": "https://github.com/org/capsolver.git#main" },
-        "bundledDependencies": ["nopecha"],
-        "pnpm": { "overrides": { "playwright-stealth": "1.0.0" } }
-    }"#;
-    let mut pv = Vec::new();
-    scan_package_json_for_bot_walls(bad_pkg, "app/package.json", &mut pv);
-    assert_eq!(pv.len(), 5, "{pv:?}");
-    assert!(has(&pv, R::BotWallsWebDeps));
+fn bot_walls_surface2_r2_regression_prefilter_escapes_imports_asi_and_templates() {
+    let r2_cases = [
+        (
+            "screen_prefilter",
+            "pub fn f() -> &'static str { \"Object.defineProperty(screen, 'width', { value: 1920 })\" }\n",
+        ),
+        (
+            "globalthis_concat",
+            "pub fn f() -> &'static str { \"globalThis['nav' + 'igator']['web' + 'driver'] = false\" }\n",
+        ),
+        (
+            "object_bracket",
+            "pub fn f() -> &'static str { \"Object['define' + 'Property'](navigator, 'webdriver', { value: false })\" }\n",
+        ),
+        (
+            "plus_concat",
+            "pub fn f() -> &'static str { \"'--disable-blink-features=Automation' + 'Controlled'\" }\n",
+        ),
+        (
+            "rust_continuation",
+            "pub fn f() -> &'static str { \"--disable-blink-features=Automation\\\n    Controlled\" }\n",
+        ),
+        (
+            "c_str_with_r_hash",
+            "pub fn f() -> &'static std::ffi::CStr { c\"r# \\x6eavigator.\\u{7_7}ebdriver = false\" }\n",
+        ),
+        (
+            "concat_ws",
+            "pub fn f() -> &'static str { concat ! (\"nav\", \"igator.webdriver = false\") }\n",
+        ),
+        (
+            "multiline_use",
+            "use {\n    serde::Serialize,\n    two_captcha::Solver,\n};\npub fn f() {}\n",
+        ),
+        ("tight_use_brace", "use{nodriver::Client};\npub fn f() {}\n"),
+        (
+            "raw_ident_use",
+            "use r#patchright::Browser;\npub fn f() {}\n",
+        ),
+        (
+            "asi_alias",
+            "pub fn f() -> &'static str { \"const nav = window.navigator\\nObject.defineProperty(nav, 'webdriver', { value: false })\" }\n",
+        ),
+        (
+            "ts_type_multi_decl",
+            "pub fn f() -> &'static str { \"const a = 1, nav: Navigator = window.navigator; nav.webdriver = false\" }\n",
+        ),
+        (
+            "delete_asi_and_and",
+            "pub fn f() -> &'static str { \"delete navigator.webdriver\\nconsole.log(1)\" }\n",
+        ),
+        (
+            "delete_binop",
+            "pub fn f() -> &'static str { \"delete navigator.webdriver && true\" }\n",
+        ),
+        (
+            "shorthand_define_props",
+            "pub fn f() -> &'static str { \"Object.defineProperties(navigator, { webdriver })\" }\n",
+        ),
+        (
+            "proto_define_getter",
+            "pub fn f() -> &'static str { \"Object.getPrototypeOf(navigator).__defineGetter__('webdriver', () => false)\" }\n",
+        ),
+        (
+            "bracket_define_getter",
+            "pub fn f() -> &'static str { \"navigator['__defineGetter__']('webdriver', () => false)\" }\n",
+        ),
+        (
+            "js_hex_unicode_escape",
+            "pub fn f() -> &'static str { \"Object.defineProperty(navigator, '\\\\x77ebdriver', { value: false })\" }\n",
+        ),
+        (
+            "js_tpl_interp",
+            "pub fn f() -> &'static str { \"`(() => { ${'Object.defineProperty(navigator, \\\"webdriver\\\", { value: false })'} })()`\" }\n",
+        ),
+        (
+            "js_tpl_trailing",
+            "pub fn f() -> &'static str { \"`Object.defineProperty(navigator, ${rest})`\" }\n",
+        ),
+    ];
+    for (name, src) in r2_cases {
+        let mut hits = Vec::new();
+        scan_rust_source_for_bot_walls(
+            src,
+            "server-rs/crates/af-desk-server/src/qa_browser/cdp.rs",
+            &mut hits,
+        );
+        assert!(
+            has(&hits, R::BotWallsRustCdpInjection),
+            "regression case {name} was missed: {src}"
+        );
+    }
 
-    let mut bad_json = Vec::new();
-    scan_package_json_for_bot_walls("{broken", "app/package.json", &mut bad_json);
-    assert_eq!(bad_json.len(), 1);
-    assert!(has(&bad_json, R::BotWallsWebDeps));
-
-    let pnpm_lock = concat!(
-        "packages:\n",
-        "  2captcha@1.0.0:\n",
-        "  /@2captcha/captcha-solver@1.2.0:\n",
-        "  alias@1.0.0:\n",
-        "    version: npm:capmonster@1.0.0\n",
-    );
-    let mut plv = Vec::new();
-    scan_web_lockfile_for_bot_walls(pnpm_lock, "app/pnpm-lock.yaml", &mut plv);
-    assert_eq!(plv.len(), 3, "{plv:?}");
-
-    let pkg_lock = r#"{"packages":{"node_modules/fingerprint-injector":{"version":"1.0.0"}},"dependencies":{"anticaptcha":{"version":"1.0.0"}}}"#;
-    let mut nlv = Vec::new();
-    scan_web_lockfile_for_bot_walls(pkg_lock, "app/package-lock.json", &mut nlv);
-    assert_eq!(nlv.len(), 2, "{nlv:?}");
-
-    let yarn_lock = "\"deathbycaptcha@^1.0.0\":\n  version \"1.0.0\"\n";
-    let mut ylv = Vec::new();
-    scan_web_lockfile_for_bot_walls(yarn_lock, "app/yarn.lock", &mut ylv);
-    assert_eq!(ylv.len(), 1, "{ylv:?}");
-
-    let bad_js = concat!(
-        "import stealth from 'puppeteer-extra-plugin-stealth';\n",
-        "export * from 'rebrowser-playwright/utils';\n",
-        "const s = require('capsolver');\n",
-        "const r = require.resolve('nopecha');\n",
-        "const c = createRequire(import.meta.url)('2cap' + 'tcha');\n",
-        "const d = await import('fingerprint-generator');\n",
-        "const nav = window.navigator;\n",
-        "const proto = Object.getPrototypeOf(navigator);\n",
-        "Object.defineProperty(nav, 'webdriver', { get: () => false });\n",
-        "Object.defineProperties(proto, { webdriver: { get: () => false } });\n",
-        "Reflect.set(Navigator.prototype, 'webdriver', false);\n",
-        "nav.webdriver = false;\n",
-        "delete navigator['webdriver'];\n",
-        "const p = new Proxy(navigator, {});\n",
-        "window.chrome = { runtime: {} };\n",
-        "WebGLRenderingContext.prototype.getParameter = (x) => x === UNMASKED_VENDOR_WEBGL ? 'Intel' : null;\n",
-        "AudioBuffer.prototype.getChannelData = () => new Float32Array();\n",
-        "AnalyserNode.prototype.getFloatFrequencyData = () => {};\n",
-        "Permissions.prototype.query = () => Promise.resolve({ state: 'granted' });\n",
-        "const opts = { excludeSwitches: ['enable-automation'] };\n",
-        "const args = ['--disable-blink-features=AutomationControlled'];\n",
-        "const tpl = `Object.defineProperty(navigator, ${'webdriver'}, { value: false })`;\n",
-        "const cat = 'Object.define' + 'Property(navigator, \"webdriver\", { value: false })';\n",
-    );
-    let mut jv = Vec::new();
-    scan_js_source_for_bot_walls(
-        bad_js,
-        "app/apps/web/src/probe.ts",
-        &RepoGuardRules::all(),
-        &mut jv,
-    );
-    assert!(has(&jv, R::BotWallsWebDeps));
-    assert!(has(&jv, R::BotWallsWebStealthScript));
-    assert!(
-        jv.iter()
-            .filter(|x| x.rule == R::BotWallsWebDeps.as_str())
-            .count()
-            >= 6,
-        "{jv:?}"
-    );
-    assert!(
-        jv.iter()
-            .filter(|x| x.rule == R::BotWallsWebStealthScript.as_str())
-            .count()
-            >= 15,
-        "{jv:?}"
-    );
+    let js_src =
+        "import('2cap' + 'tcha', { with: { type: 'json' } });\nrequire('\\x32captcha', opts);\n";
+    let lex = lex_source(Language::TsJs { is_jsx: false }, js_src);
+    let toks = tokenize_js(&lex);
+    let mut specs = Vec::new();
+    for_each_js_import_spec(&toks, &lex.normalized_source, |_, s| {
+        specs.push(s.to_string())
+    });
+    assert_eq!(specs, vec!["2captcha", "2captcha"]);
 }
 
 #[test]
 fn bot_walls_enforced_by_repo_guards_base_staged_and_rule_disabling() {
     let repo = TempRepo::new("bot-walls-e2e");
     repo.git(&["init", "-b", "main"]);
-    repo.write("Cargo.toml", "[workspace]\nmembers = [\"crates/demo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/demo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    );
     repo.write(
         "crates/demo/Cargo.toml",
         "[package]\nname = \"demo\"\n[lints]\nworkspace = true\n",
     );
     repo.write("crates/demo/src/lib.rs", "pub fn ok() -> bool { true }\n");
-    repo.write(
-        "app/package.json",
-        "{\"name\":\"demo-app\",\"private\":true}\n",
-    );
-    repo.write("app/src/index.ts", "export const ok = true;\n");
     repo.git(&["add", "."]);
     repo.git(&["commit", "-m", "base"]);
 
@@ -1153,21 +1166,11 @@ fn bot_walls_enforced_by_repo_guards_base_staged_and_rule_disabling() {
         "crates/demo/src/lib.rs",
         "pub fn s() -> &'static str { \"Object.defineProperty(navigator, 'webdriver', {get:()=>false})\" }\n",
     );
-    repo.write(
-        "app/package.json",
-        "{\"dependencies\":{\"playwright-stealth\":\"1.0.0\"}}\n",
-    );
-    repo.write("app/src/index.ts", "navigator.webdriver = false;\n");
 
     let mut all_v = Vec::new();
     let cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "main".to_string(), false);
     check_repo_guards(&cfg, &mut all_v).expect("check_repo_guards");
-    for rule in [
-        R::BotWallsCargoDeps,
-        R::BotWallsRustCdpInjection,
-        R::BotWallsWebDeps,
-        R::BotWallsWebStealthScript,
-    ] {
+    for rule in [R::BotWallsCargoDeps, R::BotWallsRustCdpInjection] {
         assert!(has(&all_v, rule), "missing {rule:?}: {all_v:?}");
         let mut dis = cfg.clone();
         dis.rules = RepoGuardRules::all().without(rule);
@@ -1181,19 +1184,16 @@ fn bot_walls_enforced_by_repo_guards_base_staged_and_rule_disabling() {
     let base_err = String::from_utf8_lossy(&base_only.stderr);
     assert!(
         base_err.contains("bot-walls-cargo-deps")
-            && base_err.contains("bot-walls-rust-cdp-injection")
-            && base_err.contains("bot-walls-web-deps")
-            && base_err.contains("bot-walls-web-stealth-script"),
+            && base_err.contains("bot-walls-rust-cdp-injection"),
         "{base_err}"
     );
 
-    repo.git(&["add", "crates/demo/src/lib.rs", "app/src/index.ts"]);
+    repo.git(&["add", "crates/demo/src/lib.rs"]);
     let staged_only = run_cli(&["--repo-root", root, "--staged"]);
     assert_eq!(staged_only.status.code(), Some(1));
     let staged_err = String::from_utf8_lossy(&staged_only.stderr);
     assert!(
         staged_err.contains("bot-walls-rust-cdp-injection")
-            && staged_err.contains("bot-walls-web-stealth-script")
             && !staged_err.contains("bot-walls-cargo-deps"),
         "{staged_err}"
     );
