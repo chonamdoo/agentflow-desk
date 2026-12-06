@@ -327,6 +327,7 @@ async fn health_studio_client_roundtrips_all_five_endpoints_and_clamps_window_da
         .expect("health summary");
     assert_eq!(health.summary.total_bots, 1);
     assert_eq!(health.bots[0].health_status, BotHealthStatusDto::Healthy);
+    assert_eq!(health.skills[0].sample_count, None);
 
     let runs = client.get_oncall_repro_runs(500).await.expect("repro runs");
     assert_eq!(runs.awaiting_approval, 1);
@@ -438,4 +439,54 @@ async fn health_studio_client_rejects_unsafe_plan_id_and_maps_owner_only_403() {
         forbidden,
         DeskError::HttpStatus { status: 403, .. }
     ));
+}
+
+#[test]
+fn skill_health_entry_deserializes_absent_zero_and_measured_sample_counts() {
+    let legacy: desk_protocol::SkillHealthEntryDto = serde_json::from_value(json!({
+        "skillId": "tdd",
+        "pinnedBotCount": 1,
+        "bundledPresent": true,
+        "activeBots": ["bot-coord"],
+        "healthyBots": 1,
+        "failingBots": 0
+    }))
+    .expect("legacy payload");
+    assert_eq!(legacy.sample_count, None);
+
+    let zero_samples: desk_protocol::SkillHealthEntryDto = serde_json::from_value(json!({
+        "skillId": "tdd",
+        "pinnedBotCount": 1,
+        "bundledPresent": true,
+        "activeBots": ["bot-coord"],
+        "healthyBots": 1,
+        "failingBots": 0,
+        "sampleCount": 0
+    }))
+    .expect("zero sampleCount");
+    assert_eq!(zero_samples.sample_count, Some(0));
+
+    let zero_activations: desk_protocol::SkillHealthEntryDto = serde_json::from_value(json!({
+        "skillId": "tdd",
+        "pinnedBotCount": 1,
+        "bundledPresent": true,
+        "activeBots": ["bot-coord"],
+        "healthyBots": 1,
+        "failingBots": 0,
+        "activationCount": 0
+    }))
+    .expect("zero activationCount");
+    assert_eq!(zero_activations.sample_count, Some(0));
+
+    let measured: desk_protocol::SkillHealthEntryDto = serde_json::from_value(json!({
+        "skillId": "tdd",
+        "pinnedBotCount": 1,
+        "bundledPresent": true,
+        "activeBots": ["bot-coord"],
+        "healthyBots": 1,
+        "failingBots": 0,
+        "activationCount": 7
+    }))
+    .expect("measured activationCount");
+    assert_eq!(measured.sample_count, Some(7));
 }

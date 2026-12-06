@@ -15,8 +15,8 @@ use gpui::{
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, card_surface_flat,
-    danger_pill_colors, neutral_chip, primary_action_style, radius, status_pill, type_scale,
-    well_surface,
+    danger_pill_colors, genui, neutral_chip, primary_action_style, radius, space, status_pill,
+    type_scale, well_surface,
 };
 use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
 
@@ -162,6 +162,44 @@ pub fn bot_health_badge(status: BotHealthStatusDto) -> (&'static str, &'static s
         BotHealthStatusDto::Degraded => ("▲", "주의", StatusTone::Needs),
         BotHealthStatusDto::Failing => ("✕", "실패", StatusTone::Failed),
         BotHealthStatusDto::Idle => ("○", "쉬는 중", StatusTone::Idle),
+    }
+}
+
+pub fn skill_sample_count(skill: &SkillHealthEntryDto) -> u64 {
+    skill.sample_count.unwrap_or(0)
+}
+
+pub fn skill_health_badge(skill: &SkillHealthEntryDto) -> (&'static str, &'static str, StatusTone) {
+    if skill.failing_bots > 0 {
+        ("✕", "실패 감지", StatusTone::Failed)
+    } else if !skill.bundled_present {
+        ("▲", "확인 필요", StatusTone::Needs)
+    } else if skill_sample_count(skill) == 0 {
+        ("○", "미계측", StatusTone::Idle)
+    } else if skill.healthy_bots == 0 {
+        ("▲", "확인 필요", StatusTone::Needs)
+    } else {
+        ("●", "안정", StatusTone::Done)
+    }
+}
+
+pub fn format_skill_metrics(skill: &SkillHealthEntryDto) -> String {
+    match skill.sample_count {
+        Some(count) if count > 0 => format!(
+            "연결 봇 {}개 · 활성 {}개 · 정상 {}개 · 실패 {}개 · 실행 표본 {}회",
+            skill.pinned_bot_count,
+            skill.active_bots.len(),
+            skill.healthy_bots,
+            skill.failing_bots,
+            count
+        ),
+        _ => format!(
+            "연결 봇 {}개 · 활성 {}개 · 정상 {}개 · 실패 {}개 · 실행 표본 미계측",
+            skill.pinned_bot_count,
+            skill.active_bots.len(),
+            skill.healthy_bots,
+            skill.failing_bots
+        ),
     }
 }
 
@@ -624,13 +662,7 @@ impl HealthStudioPane {
     }
 
     fn render_skill_row(palette: &ThemePalette, skill: &SkillHealthEntryDto) -> Div {
-        let (glyph, badge_label, tone) = if skill.failing_bots > 0 {
-            ("✕", "실패 감지", StatusTone::Failed)
-        } else if !skill.bundled_present {
-            ("▲", "확인 필요", StatusTone::Needs)
-        } else {
-            ("●", "안정", StatusTone::Done)
-        };
+        let (glyph, badge_label, tone) = skill_health_badge(skill);
         card_surface_flat(palette)
             .p(px(12.0))
             .flex()
@@ -674,13 +706,7 @@ impl HealthStudioPane {
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child(format!(
-                                "연결 봇 {}개 · 활성 {}개 · 정상 {}개 · 실패 {}개",
-                                skill.pinned_bot_count,
-                                skill.active_bots.len(),
-                                skill.healthy_bots,
-                                skill.failing_bots
-                            )),
+                            .child(format_skill_metrics(skill)),
                     ),
             )
             .child(status_pill(palette, glyph, badge_label, tone))
@@ -1475,58 +1501,62 @@ impl HealthStudioPane {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(self.probe_children(
-                "health-hill-card-hdr",
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .min_w(px(160.0))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
+            .child(
+                self.probe_children(
+                    "health-hill-card-hdr",
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{} v{}", run.skill_id, run.skill_version)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(format!(
+                                            "실행 라운드 {} / {} (누적 {} / {}) · 블라인드 A/B: {}",
+                                            run.rounds_executed,
+                                            run.max_rounds,
+                                            run.cumulative_rounds_used,
+                                            run.hard_max_rounds_cap,
+                                            winner_label
+                                        )),
+                                ),
+                        )
+                        .child(
+                            self.probe_children(
+                                "health-hill-card-pills",
                                 div()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(format!("{} v{}", run.skill_id, run.skill_version)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(format!(
-                                        "실행 라운드 {} / {} (누적 {} / {}) · 블라인드 A/B: {}",
-                                        run.rounds_executed,
-                                        run.max_rounds,
-                                        run.cumulative_rounds_used,
-                                        run.hard_max_rounds_cap,
-                                        winner_label
-                                    )),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(neutral_chip(
+                                        palette,
+                                        format!("향상폭 {}", format_lift_points(run.skill_lift)),
+                                    ))
+                                    .child(status_pill(palette, glyph, verdict_label, tone)),
                             ),
-                    )
-                    .child(self.probe_children(
-                        "health-hill-card-pills",
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(neutral_chip(
-                                palette,
-                                format!("향상폭 {}", format_lift_points(run.skill_lift)),
-                            ))
-                            .child(status_pill(palette, glyph, verdict_label, tone)),
-                    )),
-            ))
+                        ),
+                ),
+            )
             .child(
                 div()
                     .flex()
@@ -1682,42 +1712,44 @@ impl HealthStudioPane {
             );
         };
 
-        col = col.child(self.probe_children(
-            "health-hill-stats",
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(Self::render_stat_card(
-                    palette,
-                    "hill-climb-stat-total",
-                    "전체 시험",
-                    data.total_runs.to_string(),
-                    "오프라인 기록",
-                ))
-                .child(Self::render_stat_card(
-                    palette,
-                    "hill-climb-stat-passing",
-                    "개선 성공",
-                    data.passing_runs.to_string(),
-                    "점수 향상 확인",
-                ))
-                .child(Self::render_stat_card(
-                    palette,
-                    "hill-climb-stat-escalated",
-                    "직접 검토 필요",
-                    data.escalated_runs.to_string(),
-                    format!("{cap}회 제한 도달"),
-                ))
-                .child(Self::render_stat_card(
-                    palette,
-                    "hill-climb-stat-cap",
-                    "최대 반복 횟수",
-                    format!("{cap}회"),
-                    "자동 중단 기준",
-                )),
-        ));
+        col = col.child(
+            self.probe_children(
+                "health-hill-stats",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2_5U))
+                    .child(Self::render_stat_card(
+                        palette,
+                        "hill-climb-stat-total",
+                        "전체 시험",
+                        data.total_runs.to_string(),
+                        "오프라인 기록",
+                    ))
+                    .child(Self::render_stat_card(
+                        palette,
+                        "hill-climb-stat-passing",
+                        "개선 성공",
+                        data.passing_runs.to_string(),
+                        "점수 향상 확인",
+                    ))
+                    .child(Self::render_stat_card(
+                        palette,
+                        "hill-climb-stat-escalated",
+                        "직접 검토 필요",
+                        data.escalated_runs.to_string(),
+                        format!("{cap}회 제한 도달"),
+                    ))
+                    .child(Self::render_stat_card(
+                        palette,
+                        "hill-climb-stat-cap",
+                        "최대 반복 횟수",
+                        format!("{cap}회"),
+                        "자동 중단 기준",
+                    )),
+            ),
+        );
 
         if data.runs.is_empty() {
             return col.child(
@@ -2098,6 +2130,48 @@ mod tests {
                 assert!(!label.is_empty());
                 let _ = palette.badge_colors(tone);
             }
+            for skill in [
+                SkillHealthEntryDto {
+                    skill_id: "tdd".to_string(),
+                    pinned_bot_count: 1,
+                    bundled_present: true,
+                    active_bots: vec!["bot-coord".to_string()],
+                    healthy_bots: 1,
+                    failing_bots: 0,
+                    sample_count: None,
+                },
+                SkillHealthEntryDto {
+                    skill_id: "measured-ok".to_string(),
+                    pinned_bot_count: 1,
+                    bundled_present: true,
+                    active_bots: vec!["bot-coord".to_string()],
+                    healthy_bots: 1,
+                    failing_bots: 0,
+                    sample_count: Some(3),
+                },
+                SkillHealthEntryDto {
+                    skill_id: "local-only".to_string(),
+                    pinned_bot_count: 1,
+                    bundled_present: false,
+                    active_bots: vec!["bot-coord".to_string()],
+                    healthy_bots: 0,
+                    failing_bots: 0,
+                    sample_count: None,
+                },
+                SkillHealthEntryDto {
+                    skill_id: "failing".to_string(),
+                    pinned_bot_count: 1,
+                    bundled_present: true,
+                    active_bots: vec!["bot-fail".to_string()],
+                    healthy_bots: 0,
+                    failing_bots: 1,
+                    sample_count: None,
+                },
+            ] {
+                let (_, label, tone) = skill_health_badge(&skill);
+                assert!(!label.is_empty());
+                let _ = palette.badge_colors(tone);
+            }
             for approval in [
                 ReproApprovalStatusDto::AwaitingOwnerApproval,
                 ReproApprovalStatusDto::ApprovedForSandbox,
@@ -2108,6 +2182,93 @@ mod tests {
                 let _ = palette.badge_colors(tone);
             }
         }
+    }
+
+    #[test]
+    fn unmeasured_skill_health_never_reports_stable_even_when_pinned_bot_is_healthy() {
+        let repro_uninstrumented = SkillHealthEntryDto {
+            skill_id: "tdd".to_string(),
+            pinned_bot_count: 1,
+            bundled_present: true,
+            active_bots: vec!["bot-coord".to_string()],
+            healthy_bots: 1,
+            failing_bots: 0,
+            sample_count: None,
+        };
+        let (glyph, label, tone) = skill_health_badge(&repro_uninstrumented);
+        assert_eq!(glyph, "○");
+        assert_eq!(label, "미계측");
+        assert_eq!(tone, StatusTone::Idle);
+        assert_ne!(label, "안정");
+        assert_ne!(tone, StatusTone::Done);
+        let subtitle = format_skill_metrics(&repro_uninstrumented);
+        assert!(subtitle.contains("실행 표본 미계측"));
+        assert!(!subtitle.contains("안정"));
+
+        let zero_samples = SkillHealthEntryDto {
+            sample_count: Some(0),
+            ..repro_uninstrumented.clone()
+        };
+        assert_eq!(
+            skill_health_badge(&zero_samples),
+            ("○", "미계측", StatusTone::Idle)
+        );
+        assert!(format_skill_metrics(&zero_samples).contains("실행 표본 미계측"));
+
+        let idle_bot_only = SkillHealthEntryDto {
+            skill_id: "idle-skill".to_string(),
+            pinned_bot_count: 1,
+            bundled_present: true,
+            active_bots: Vec::new(),
+            healthy_bots: 0,
+            failing_bots: 0,
+            sample_count: None,
+        };
+        assert_eq!(
+            skill_health_badge(&idle_bot_only),
+            ("○", "미계측", StatusTone::Idle)
+        );
+
+        let measured_healthy = SkillHealthEntryDto {
+            sample_count: Some(5),
+            ..repro_uninstrumented.clone()
+        };
+        assert_eq!(
+            skill_health_badge(&measured_healthy),
+            ("●", "안정", StatusTone::Done)
+        );
+        assert!(format_skill_metrics(&measured_healthy).contains("실행 표본 5회"));
+
+        let measured_degraded = SkillHealthEntryDto {
+            healthy_bots: 0,
+            sample_count: Some(5),
+            ..repro_uninstrumented.clone()
+        };
+        assert_eq!(
+            skill_health_badge(&measured_degraded),
+            ("▲", "확인 필요", StatusTone::Needs)
+        );
+
+        let failing = SkillHealthEntryDto {
+            failing_bots: 1,
+            ..repro_uninstrumented.clone()
+        };
+        assert_eq!(
+            skill_health_badge(&failing),
+            ("✕", "실패 감지", StatusTone::Failed)
+        );
+
+        let unbundled = SkillHealthEntryDto {
+            bundled_present: false,
+            ..repro_uninstrumented
+        };
+        assert_eq!(
+            skill_health_badge(&unbundled),
+            ("▲", "확인 필요", StatusTone::Needs)
+        );
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let _row = HealthStudioPane::render_skill_row(palette, &zero_samples);
     }
 
     #[test]

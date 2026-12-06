@@ -5538,8 +5538,9 @@ fn measure_all_secondary_screens(
         NetworkStatus, OncallReproPlanDto, OncallReproRunsResponseDto, ParsedIncidentSignalsDto,
         ProjectAutomationSettings, ProviderRegistry, ReproApprovalStatusDto,
         ReproEvidenceReceiptDto, ReproSurfaceDto, ScorecardParticipantRow, SetupCheck,
-        SetupCheckState, SetupStatusResponse, StudioDeliverableRecord, StudioRecipeRecord,
-        StudioRecord, TailscaleStatus, TokenCountsSummary, UsageBucket, UsageReportResponse,
+        SetupCheckState, SetupStatusResponse, SkillHealthEntryDto, StudioDeliverableRecord,
+        StudioRecipeRecord, StudioRecord, TailscaleStatus, TokenCountsSummary, UsageBucket,
+        UsageReportResponse,
     };
     use serde_json::json;
 
@@ -5703,7 +5704,26 @@ fn measure_all_secondary_screens(
                         estimated_cost_usd: 0.42,
                         health_status: BotHealthStatusDto::Healthy,
                     }],
-                    skills: Vec::new(),
+                    skills: vec![
+                        SkillHealthEntryDto {
+                            skill_id: "tdd".to_string(),
+                            pinned_bot_count: 1,
+                            bundled_present: true,
+                            active_bots: vec!["bot-1".to_string()],
+                            healthy_bots: 1,
+                            failing_bots: 0,
+                            sample_count: None,
+                        },
+                        SkillHealthEntryDto {
+                            skill_id: "measured-skill".to_string(),
+                            pinned_bot_count: 1,
+                            bundled_present: true,
+                            active_bots: vec!["bot-1".to_string()],
+                            healthy_bots: 1,
+                            failing_bots: 0,
+                            sample_count: Some(4),
+                        },
+                    ],
                 }),
                 repro_runs: Some(OncallReproRunsResponseDto {
                     schema_version: "oncall-repro/1".to_string(),
