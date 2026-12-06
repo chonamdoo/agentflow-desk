@@ -1329,7 +1329,10 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
         .replace("$CANON_ROOT", "${CANON_ROOT}")
         .replace("$AF_BENCH_LOCK_ROOT", "${AF_BENCH_LOCK_ROOT}");
 
-    let make_fake_js = |timing_ms: &str, drop_step_output: bool, corrupt_env: bool| {
+    let make_fake_js = |timing_ms: &str,
+                        step_timing_ms: &str,
+                        drop_step_output: bool,
+                        corrupt_env: bool| {
         let env_out = if corrupt_env {
             "\"{}\"".to_string()
         } else {
@@ -1344,7 +1347,7 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
             )
         };
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\n  exit 0\nfi\nCANON_ROOT=\"$(cd \"$AF_BENCH_LOCK_ROOT\" && pwd -P)\"\ncat <<EOF\n{{\"timings\":{{\"sha256\":{timing_ms},\"sanitize_env\":{timing_ms},\"frame_rpc\":{timing_ms},\"verify_lock\":{timing_ms},\"verify_skill_manifest\":{timing_ms},\"redact_mcp_target\":{timing_ms},\"subscription_step\":{timing_ms}}},\"outputs\":{{\"sha256\":{},\"sanitize_env\":{env_out},\"frame_rpc\":{},\"verify_lock\":{escaped_lock_escaped_vars},\"verify_skill_manifest\":{},\"redact_mcp_target\":{}{step_entry}}}}}\nEOF\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\n  exit 0\nfi\nCANON_ROOT=\"$(cd \"$AF_BENCH_LOCK_ROOT\" && pwd -P)\"\ncat <<EOF\n{{\"timings\":{{\"sha256\":{timing_ms},\"sanitize_env\":{timing_ms},\"frame_rpc\":{timing_ms},\"verify_lock\":{timing_ms},\"verify_skill_manifest\":{timing_ms},\"redact_mcp_target\":{timing_ms},\"subscription_step\":{step_timing_ms}}},\"outputs\":{{\"sha256\":{},\"sanitize_env\":{env_out},\"frame_rpc\":{},\"verify_lock\":{escaped_lock_escaped_vars},\"verify_skill_manifest\":{},\"redact_mcp_target\":{}{step_entry}}}}}\nEOF\n",
             JsonValue::string(&expected_digest).to_json_string(),
             JsonValue::string(&expected_rpc).to_json_string(),
             JsonValue::string(&expected_skill).to_json_string(),
@@ -1356,7 +1359,7 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
     fs::create_dir_all(&fake_bin).expect("mkdir bin");
     let path_env = format!("{}:/bin:/usr/bin", fake_bin.display());
 
-    let fast_js = make_fake_js("0.0001", false, false);
+    let fast_js = make_fake_js("0.0001", "0.0001", false, false);
     for prog in ["bun", "node"] {
         write_executable(&fake_bin.join(prog), fast_js.as_bytes());
     }
@@ -1376,7 +1379,37 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
         Some("bench_regression")
     );
 
-    let missing_entry_js = make_fake_js("99999.0", true, false);
+    let fast_step_only_js = make_fake_js("99999.0", "0.0001", false, false);
+    for prog in ["bun", "node"] {
+        write_executable(&fake_bin.join(prog), fast_step_only_js.as_bytes());
+    }
+    let fail_step_out = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
+        .arg(&repo_root)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run strict-vs-js against faster non-sha subscription_step");
+    assert!(!fail_step_out.status.success());
+    let fail_step_json =
+        json::parse(String::from_utf8_lossy(&fail_step_out.stderr).trim()).expect("step err json");
+    assert_eq!(
+        fail_step_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("bench_regression")
+    );
+    assert!(
+        fail_step_json
+            .as_object()
+            .and_then(|m| m.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("subscription_step")),
+        "unexpected message: {:?}",
+        fail_step_json
+    );
+
+    let missing_entry_js = make_fake_js("99999.0", "99999.0", true, false);
     for prog in ["bun", "node"] {
         write_executable(&fake_bin.join(prog), missing_entry_js.as_bytes());
     }
@@ -1393,7 +1426,7 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
         "stderr={missing_entry_stderr}"
     );
 
-    let bad_parity_js = make_fake_js("99999.0", false, true);
+    let bad_parity_js = make_fake_js("99999.0", "99999.0", false, true);
     for prog in ["bun", "node"] {
         write_executable(&fake_bin.join(prog), bad_parity_js.as_bytes());
     }
@@ -1410,7 +1443,7 @@ fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
         "stderr={bad_parity_stderr}"
     );
 
-    let slow_js = make_fake_js("99999.0", false, false);
+    let slow_js = make_fake_js("99999.0", "99999.0", false, false);
     for prog in ["bun", "node"] {
         write_executable(&fake_bin.join(prog), slow_js.as_bytes());
     }

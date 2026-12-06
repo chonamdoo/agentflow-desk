@@ -301,6 +301,12 @@ pub fn validate_leader_mcp_measurements(
     ] {
         check_le_f64("mcp-gate", label, actual, limit)?;
     }
+    if m.init_p50_ms <= 0.0 {
+        return Err(format!(
+            "mcp-gate FAIL: invalid initialize p50 ({} ms)",
+            m.init_p50_ms
+        ));
+    }
     check_le_u64("mcp-gate", "RSS", m.rss_kib, b.rss_kib)?;
     if b.require_faster_than_bun_startup
         && let Some(bun_ms) = bun_startup_p50_ms
@@ -310,7 +316,7 @@ pub fn validate_leader_mcp_measurements(
                 "mcp-gate FAIL: invalid bun --version p50 ({bun_ms} ms)"
             ));
         }
-        if !m.init_p50_ms.is_finite() || m.init_p50_ms >= bun_ms {
+        if m.init_p50_ms >= bun_ms {
             return Err(format!(
                 "mcp-gate FAIL: initialize p50 {:.4} ms >= bun --version p50 {:.4} ms",
                 m.init_p50_ms, bun_ms
@@ -1331,32 +1337,57 @@ mod tests {
         assert!(validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(3.1)).is_err());
 
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
-            assert!(
-                check_le_f64("server-gate", "cold start p50", bad, 200.0).is_err(),
-                "actual={bad} must fail closed"
-            );
-            assert!(
-                check_le_f64("server-gate", "cold start p50", 10.0, bad).is_err(),
-                "budget={bad} must fail closed"
-            );
+            let err_actual = check_le_f64("server-gate", "cold start p50", bad, 200.0)
+                .expect_err("actual invalid timing must fail");
+            assert!(err_actual.contains("invalid timing"), "err={err_actual}");
+            let err_budget = check_le_f64("server-gate", "cold start p50", 10.0, bad)
+                .expect_err("budget invalid timing must fail");
+            assert!(err_budget.contains("invalid timing"), "err={err_budget}");
+
             let mut bad_mcp = mcp_ok.clone();
             bad_mcp.init_p50_ms = bad;
+            let err_mcp =
+                validate_leader_mcp_measurements(&bad_mcp, &budgets.leader_mcp, Some(4.0))
+                    .expect_err("init_p50_ms invalid timing must fail");
+            assert!(err_mcp.contains("invalid timing"), "err={err_mcp}");
+
+            let err_bun = validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(bad))
+                .expect_err("bun_startup_p50_ms invalid timing must fail");
             assert!(
-                validate_leader_mcp_measurements(&bad_mcp, &budgets.leader_mcp, Some(4.0)).is_err(),
-                "init_p50_ms={bad} must fail closed"
-            );
-            assert!(
-                validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(bad)).is_err(),
-                "bun_startup_p50_ms={bad} must fail closed"
+                err_bun.contains("invalid bun --version p50"),
+                "err={err_bun}"
             );
         }
+        let err_bun_zero =
+            validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(0.0))
+                .expect_err("bun_startup_p50_ms=0.0 must fail closed");
         assert!(
-            validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(0.0)).is_err(),
-            "bun_startup_p50_ms=0.0 must fail closed"
+            err_bun_zero.contains("invalid bun --version p50"),
+            "err={err_bun_zero}"
         );
+
+        let mut zero_mcp = mcp_ok;
+        zero_mcp.init_p50_ms = 0.0;
+        let err_init_zero_some =
+            validate_leader_mcp_measurements(&zero_mcp, &budgets.leader_mcp, Some(4.0))
+                .expect_err("init_p50_ms=0.0 with Some(bun) must fail closed");
+        assert!(
+            err_init_zero_some.contains("invalid initialize p50"),
+            "err={err_init_zero_some}"
+        );
+        let err_init_zero_none =
+            validate_leader_mcp_measurements(&zero_mcp, &budgets.leader_mcp, None)
+                .expect_err("init_p50_ms=0.0 with None must fail closed");
+        assert!(
+            err_init_zero_none.contains("invalid initialize p50"),
+            "err={err_init_zero_none}"
+        );
+
         let mut nan_srv = srv_ok;
         nan_srv.cold_p50_ms = f64::NAN;
-        assert!(validate_server_measurements(&nan_srv, &budgets.server).is_err());
+        let err_srv = validate_server_measurements(&nan_srv, &budgets.server)
+            .expect_err("NaN server cold_p50_ms must fail");
+        assert!(err_srv.contains("invalid timing"), "err={err_srv}");
     }
 
     #[test]

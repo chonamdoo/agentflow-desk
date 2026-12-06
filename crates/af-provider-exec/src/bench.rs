@@ -430,7 +430,7 @@ const JS_HOTPATH_HARNESS_MJS: &str = concat!(
     "\n",
     r#"  if (typeof obj.url === "string" && obj.url.length > 0) {"#,
     "\n",
-    r#"    out.target_ref = sha256HexUtf8(obj.url).slice(0, 16);"#,
+    r#"    out.target_ref = createHash("sha256").update(obj.url, "utf8").digest("hex").slice(0, 16);"#,
     "\n",
     r#"  } else if (typeof obj.target_ref === "string" && /^[0-9a-f]{16}$/.test(obj.target_ref)) {"#,
     "\n",
@@ -528,13 +528,13 @@ const JS_HOTPATH_HARNESS_MJS: &str = concat!(
     "\n",
     r#"const rRpc = bench(() => frameRpc(rpcSample));"#,
     "\n",
-    r#"const rLock = await benchAsync(() => verifyLock(lockRoot, "claude"));"#,
-    "\n",
-    r#"const rSkill = bench(() => verifySkillManifest(skillRoot, skillManifestRaw));"#,
-    "\n",
     r#"const rRedact = bench(() => redactMcpTarget(redactSample));"#,
     "\n",
     r#"const rStep = bench(() => subscriptionStep(stepSample));"#,
+    "\n",
+    r#"const rLock = await benchAsync(() => verifyLock(lockRoot, "claude"));"#,
+    "\n",
+    r#"const rSkill = bench(() => verifySkillManifest(skillRoot, skillManifestRaw));"#,
     "\n",
     r#"console.log(JSON.stringify({"#,
     "\n",
@@ -1685,6 +1685,58 @@ mod tests {
         assert!(check_rust_strictly_faster("node", &rust_timings, Some(4.0), &js).is_err());
         assert!(check_rust_strictly_faster("node", &rust_timings, Some(5.0), &js).is_err());
         assert!(check_rust_strictly_faster("node", &rust_timings, None, &js).is_err());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let err_rust_start = check_rust_strictly_faster("bun", &rust_timings, Some(bad), &js)
+                .expect_err("bad rust startup must fail");
+            assert!(
+                err_rust_start.contains("invalid startup timing"),
+                "err={err_rust_start}"
+            );
+            let bad_js_start = JsRuntimeBench {
+                startup_ms: bad,
+                hotpaths_ms: js_hotpaths.clone(),
+            };
+            let err_js_start =
+                check_rust_strictly_faster("bun", &rust_timings, Some(2.0), &bad_js_start)
+                    .expect_err("bad js startup must fail");
+            assert!(
+                err_js_start.contains("invalid startup timing"),
+                "err={err_js_start}"
+            );
+
+            for key in STRICT_JS_HOTPATH_KEYS {
+                let mut bad_rust_map = rust_timings.clone();
+                bad_rust_map.insert(
+                    key,
+                    Timing {
+                        total_ms: bad,
+                        ops_per_sec: 100.0,
+                        ns_per_op: 10_000.0,
+                    },
+                );
+                let err_rust_hp = check_rust_strictly_faster("bun", &bad_rust_map, Some(2.0), &js)
+                    .expect_err("bad rust hotpath timing must fail");
+                assert!(
+                    err_rust_hp.contains("invalid ") && err_rust_hp.contains(key),
+                    "err={err_rust_hp}"
+                );
+
+                let mut bad_js_map = js_hotpaths.clone();
+                bad_js_map.insert(key.to_string(), bad);
+                let bad_js = JsRuntimeBench {
+                    startup_ms: 4.0,
+                    hotpaths_ms: bad_js_map,
+                };
+                let err_js_hp =
+                    check_rust_strictly_faster("bun", &rust_timings, Some(2.0), &bad_js)
+                        .expect_err("bad js hotpath timing must fail");
+                assert!(
+                    err_js_hp.contains("invalid ") && err_js_hp.contains(key),
+                    "err={err_js_hp}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1760,6 +1812,28 @@ mod tests {
                 "msg={}",
                 err3.message
             );
+        }
+
+        let outputs_json = JsonValue::Object(outputs_map).to_json_string();
+        for key in STRICT_JS_HOTPATH_KEYS {
+            for bad_raw in ["0.0", "-0.0", "-1.5", "1e309", "\"NaN\"", "\"Infinity\""] {
+                let mut timing_entries = Vec::with_capacity(STRICT_JS_HOTPATH_KEYS.len());
+                for k in STRICT_JS_HOTPATH_KEYS {
+                    let v = if k == key { bad_raw } else { "42.5" };
+                    timing_entries.push(format!(r#""{k}":{v}"#));
+                }
+                let raw = format!(
+                    r#"{{"timings":{{{}}},"outputs":{outputs_json}}}"#,
+                    timing_entries.join(",")
+                );
+                let err = parse_js_bench_output(raw.as_bytes(), &expected, "node")
+                    .expect_err("non-finite or non-positive timing must fail");
+                assert!(
+                    err.message.contains("missing valid timing") && err.message.contains(key),
+                    "msg={}",
+                    err.message
+                );
+            }
         }
     }
 }
