@@ -52,6 +52,8 @@ pub struct Batch3State {
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub workspace_write_lease_timeout: Mutex<Option<Duration>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
@@ -114,6 +116,26 @@ impl Batch3State {
 
     pub fn subscribe_shutdown(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.shutdown_rx.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn workspace_write_lease_timeout(&self) -> Duration {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(override_timeout) = self
+            .workspace_write_lease_timeout
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+        {
+            return override_timeout;
+        }
+        crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_workspace_write_lease_timeout(&self, timeout: Option<Duration>) {
+        if let Ok(mut guard) = self.workspace_write_lease_timeout.lock() {
+            *guard = timeout;
+        }
     }
 
     /// Returns the active progress heartbeat interval, falling back to the 5-second default.

@@ -2890,3 +2890,255 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn worktree_subdir_cwd_preserved_and_root_subdir_writes_serialized_e2e() {
+    let root = unique_temp_dir("f5-subdir-lock-e2e");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo = root.join("repo");
+    let repo_sub = repo.join("packages/sub");
+    let wt1 = root.join("wt1");
+    let wt1_sub = wt1.join("packages/sub");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_sub).expect("repo sub");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "root\n").expect("write root");
+    fs::write(repo_sub.join("mod.txt"), "sub\n").expect("write sub");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", "wt1", wt1.to_str().expect("wt1")],
+    );
+
+    let canon_repo = fs::canonicalize(&repo).expect("canon repo");
+    let canon_repo_sub = fs::canonicalize(&repo_sub).expect("canon repo sub");
+    let canon_wt1_sub = fs::canonicalize(&wt1_sub).expect("canon wt1 sub");
+
+    let turns_log = root.join("turns.log");
+    let root_started = root.join("root.started");
+    let root_release = root.join("root.release");
+    let fake_cli = root.join("fake-claude-f5");
+    write_executable(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             cwd_real=$(pwd -P)\n\
+             printf 'START cwd=%s\\n' \"$cwd_real\" >> \"{}\"\n\
+             if [ \"$cwd_real\" = \"{}\" ]; then\n\
+               touch \"{}\"\n\
+               i=0\n\
+               while [ ! -f \"{}\" ] && [ \"$i\" -lt 250 ]; do\n\
+                 /bin/sleep 0.02\n\
+                 i=$((i + 1))\n\
+               done\n\
+             fi\n\
+             printf 'END cwd=%s\\n' \"$cwd_real\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"result\":\"ok\"}}'\n",
+            turns_log.display(),
+            canon_repo.display(),
+            root_started.display(),
+            root_release.display(),
+            turns_log.display(),
+        ),
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "f5-subdir-lock-e2e".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st_proj, proj_body) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "f5-e2e", "path": repo.display().to_string() })),
+    )
+    .await
+    .expect("create project");
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = proj_body["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let wt1_sub_str = wt1_sub.display().to_string();
+    let wt1_str = wt1.display().to_string();
+    let (st_f5a, sess_f5a) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": wt1_sub_str,
+            "worktreePath": wt1_str,
+            "text": "check f5a cwd"
+        })),
+    )
+    .await
+    .expect("create f5a session");
+    assert_eq!(st_f5a, StatusCode::CREATED);
+    let f5a_id = sess_f5a["sessionId"].as_str().expect("f5a id").to_string();
+    let snap_f5a = wait_for_session_idle(port, &f5a_id, 1).await;
+    assert_eq!(snap_f5a["session"]["cwd"], wt1_sub_str);
+    assert_eq!(snap_f5a["session"]["worktreePath"], wt1_str);
+    let log_after_f5a = fs::read_to_string(&turns_log).expect("log after f5a");
+    assert!(
+        log_after_f5a.contains(&format!("START cwd={}", canon_wt1_sub.display())),
+        "expected fake CLI cwd in wt1 subdir, got:\n{log_after_f5a}"
+    );
+
+    let (st_r, sess_r) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": repo.display().to_string()
+        })),
+    )
+    .await
+    .expect("create root session");
+    let (st_s, sess_s) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": repo_sub.display().to_string()
+        })),
+    )
+    .await
+    .expect("create sub session");
+    let (st_w, sess_w) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": wt1.display().to_string(),
+            "worktreePath": wt1_str
+        })),
+    )
+    .await
+    .expect("create wt session");
+    assert_eq!(st_r, StatusCode::CREATED);
+    assert_eq!(st_s, StatusCode::CREATED);
+    assert_eq!(st_w, StatusCode::CREATED);
+
+    let rid = sess_r["sessionId"].as_str().expect("rid").to_string();
+    let sid = sess_s["sessionId"].as_str().expect("sid").to_string();
+    let wid = sess_w["sessionId"].as_str().expect("wid").to_string();
+
+    let (st_m1, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{rid}/messages"),
+        Some(json!({ "text": "hold root lock" })),
+    )
+    .await
+    .expect("post root turn");
+    assert_eq!(st_m1, StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !root_started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("root turn must start");
+
+    let (st_m2, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "subdir serialized turn" })),
+    )
+    .await
+    .expect("post sub turn");
+    let (st_m3, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{wid}/messages"),
+        Some(json!({ "text": "independent worktree turn" })),
+    )
+    .await
+    .expect("post wt turn");
+    assert_eq!(st_m2, StatusCode::OK);
+    assert_eq!(st_m3, StatusCode::OK);
+
+    let snap_w = wait_for_session_idle(port, &wid, 1).await;
+    assert_eq!(snap_w["turns"][0]["status"], "completed");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let log_while_held = fs::read_to_string(&turns_log).expect("log while held");
+    assert!(
+        !log_while_held.contains(&format!("START cwd={}", canon_repo_sub.display())),
+        "subdir turn must block while root holds repo lock:\n{log_while_held}"
+    );
+
+    fs::write(&root_release, "go").expect("release root");
+    let snap_r = wait_for_session_idle(port, &rid, 1).await;
+    let snap_s = wait_for_session_idle(port, &sid, 1).await;
+    assert_eq!(snap_r["turns"][0]["status"], "completed");
+    assert_eq!(snap_s["turns"][0]["status"], "completed");
+
+    let full_log = fs::read_to_string(&turns_log).expect("full turns log");
+    let end_root_idx = full_log
+        .find(&format!("END cwd={}", canon_repo.display()))
+        .expect("root END line");
+    let start_sub_idx = full_log
+        .find(&format!("START cwd={}", canon_repo_sub.display()))
+        .expect("sub START line");
+    assert!(
+        end_root_idx < start_sub_idx,
+        "subdir turn started before root turn ended:\n{full_log}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
