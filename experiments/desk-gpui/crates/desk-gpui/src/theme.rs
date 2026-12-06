@@ -268,6 +268,11 @@ pub mod channels_ops {
     pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
 }
 
+pub mod thread_layout {
+    pub const READING_MAX_WIDTH_PX: f32 = 780.0;
+    pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
@@ -1306,6 +1311,8 @@ mod tests {
         assert!(!RADIUS_SCALE.contains(&radius::legacy::R6));
         assert_eq!(genui::FORM_FIELD_MIN_HEIGHT_PX, 34.0);
         assert_eq!(genui::PROPOSAL_TITLE_MIN_WIDTH_PX, 160.0);
+        assert_eq!(thread_layout::READING_MAX_WIDTH_PX, 780.0);
+        assert_eq!(thread_layout::OTHER_BODY_LINE_HEIGHT_PX, 19.0);
 
         let type_legacy = [
             type_scale::legacy::T9_5,

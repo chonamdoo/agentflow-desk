@@ -13,8 +13,7 @@ use desk_protocol::{
     BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
     BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
     ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
-    ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState,
-    QaVerdict, QuietRunAction,
+    ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict, QuietRunAction,
     QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, RoomDetail,
     RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomProgressEvent, RoomReplyTarget,
     RoomSendMode, RoomSummary, SendRoomMessageRequest, SessionLiveness, ToolOutputBlobResponse,
@@ -75,8 +74,8 @@ use crate::selectable_text::{
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
-    dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
-    type_scale,
+    dashed_unfilled_pill, motion, primary_action_style, radius, space, spacing, status_badge,
+    status_pill, type_scale,
 };
 use crate::thread_pane::{
     MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
@@ -2304,17 +2303,15 @@ pub struct BotsPane {
     computer_action_in_flight: bool,
     pub on_run_prompt_with_deep_drill:
         Option<Arc<dyn Fn(String, String, Option<bool>) + Send + Sync>>,
-    pub on_run_prompt_with_attachments: Option<
-        Arc<dyn Fn(String, String, Option<bool>, Vec<ComposerAttachment>) + Send + Sync>,
-    >,
+    pub on_run_prompt_with_attachments:
+        Option<Arc<dyn Fn(String, String, Option<bool>, Vec<ComposerAttachment>) + Send + Sync>>,
     pub on_set_write_mode: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_stop_bot_conversation: Option<Arc<dyn Fn(String, Option<String>) + Send + Sync>>,
     bot_deep_drill_overrides: HashMap<String, bool>,
     room_deep_drill_by_room: HashMap<String, bool>,
     pub on_send_room_message_options: Option<RoomSendOptionsHandler>,
-    pub on_send_room_message_with_attachments: Option<
-        Arc<dyn Fn(String, SendRoomMessageRequest, Vec<ComposerAttachment>) + Send + Sync>,
-    >,
+    pub on_send_room_message_with_attachments:
+        Option<Arc<dyn Fn(String, SendRoomMessageRequest, Vec<ComposerAttachment>) + Send + Sync>>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
@@ -3771,15 +3768,14 @@ impl BotsPane {
         self.search_focused = false;
         self.composer_drag.end_drag();
         let existing = self.composer.text().trim().to_string();
-        let next_text = if existing.is_empty()
-            || self.auto_fill.is_untouched_auto_fill(self.composer.text())
-        {
-            trimmed.to_string()
-        } else if existing.contains(trimmed) {
-            existing
-        } else {
-            format!("{existing}\n\n{trimmed}")
-        };
+        let next_text =
+            if existing.is_empty() || self.auto_fill.is_untouched_auto_fill(self.composer.text()) {
+                trimmed.to_string()
+            } else if existing.contains(trimmed) {
+                existing
+            } else {
+                format!("{existing}\n\n{trimmed}")
+            };
         set_composer_text(&mut self.composer, &next_text);
         self.auto_fill.mark_manual_edit(Some(bot_id));
         self.composer_scroll_y = px(0.0);
@@ -3938,9 +3934,7 @@ impl BotsPane {
                         if let Some(b) = children.get(1).copied() {
                             map.insert("room-reply-opt-all", b);
                         }
-                        if has_members
-                            && let Some(b) = children.last().copied()
-                        {
+                        if has_members && let Some(b) = children.last().copied() {
                             map.insert("room-reply-picker-members", b);
                         }
                     }
@@ -4019,7 +4013,11 @@ impl BotsPane {
                         ),
                 )
                 .when(auto_selected, |d| {
-                    d.child(icon_svg(IconName::Check, 12.0, Hsla::from(rgb(palette.ember))))
+                    d.child(icon_svg(
+                        IconName::Check,
+                        12.0,
+                        Hsla::from(rgb(palette.ember)),
+                    ))
                 }),
         );
 
@@ -4068,7 +4066,11 @@ impl BotsPane {
                         ),
                 )
                 .when(all_selected, |d| {
-                    d.child(icon_svg(IconName::Check, 12.0, Hsla::from(rgb(palette.ember))))
+                    d.child(icon_svg(
+                        IconName::Check,
+                        12.0,
+                        Hsla::from(rgb(palette.ember)),
+                    ))
                 }),
         );
 
@@ -4152,7 +4154,11 @@ impl BotsPane {
                                 ),
                         )
                         .when(selected, |d| {
-                            d.child(icon_svg(IconName::Check, 12.0, Hsla::from(rgb(palette.ember))))
+                            d.child(icon_svg(
+                                IconName::Check,
+                                12.0,
+                                Hsla::from(rgb(palette.ember)),
+                            ))
                         }),
                 );
             }
@@ -5434,12 +5440,9 @@ impl BotsPane {
         if let Some(handler) = self.on_send_room_message_with_attachments.as_ref() {
             handler(room_id, req, attachments);
         } else {
-            let content = compose_prompt_with_attachments(&req.content, &attachments)
-                .unwrap_or(req.content);
-            self.dispatch_room_message(
-                room_id,
-                SendRoomMessageRequest { content, ..req },
-            );
+            let content =
+                compose_prompt_with_attachments(&req.content, &attachments).unwrap_or(req.content);
+            self.dispatch_room_message(room_id, SendRoomMessageRequest { content, ..req });
         }
     }
 
@@ -6484,7 +6487,8 @@ impl BotsPane {
             let send_attachments = attachments.clone();
             let (send_mode, turn_seq) =
                 take_room_send_request_params(&mut self.room_send_mode_by_room, &room, is_running);
-            if let Some((_, prev_attachments)) = self.last_submitted_draft.replace((raw, attachments))
+            if let Some((_, prev_attachments)) =
+                self.last_submitted_draft.replace((raw, attachments))
             {
                 cleanup_unreferenced_clipboard_attachments(
                     &prev_attachments,
@@ -6837,7 +6841,8 @@ impl BotsPane {
             {
                 match ks.key.as_str() {
                     "left" => {
-                        self.composer.move_line_start_with_select(ks.modifiers.shift);
+                        self.composer
+                            .move_line_start_with_select(ks.modifiers.shift);
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -10387,9 +10392,7 @@ impl BotsPane {
                 StatusTone::Idle,
             ));
         }
-        if !is_user
-            && let Some(duration_ms) = msg.duration_ms
-        {
+        if !is_user && let Some(duration_ms) = msg.duration_ms {
             let duration_label = format_room_duration_label(duration_ms);
             meta_left = meta_left.child(
                 div()
@@ -11862,11 +11865,7 @@ impl BotsPane {
                     .child(icon_svg(
                         IconName::ChevronDown,
                         11.0,
-                        Hsla::from(rgb(if disabled {
-                            palette.fg4
-                        } else {
-                            palette.fg3
-                        })),
+                        Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
                     )),
             )
             .when(
@@ -11921,11 +11920,8 @@ impl BotsPane {
             && let Some(target_bot_id) = room_model_bot_id
         {
             let current_sel = self.effective_bot_model_selection(&target_bot_id);
-            let label = format_picker_trigger_label(
-                &self.picker_providers,
-                current_sel.as_ref(),
-                false,
-            );
+            let label =
+                format_picker_trigger_label(&self.picker_providers, current_sel.as_ref(), false);
             let pane_for_toggle = cx.entity().clone();
             let bid_toggle = target_bot_id.clone();
             let trigger_bounds = self.model_picker_trigger_bounds.clone();
@@ -12785,47 +12781,49 @@ impl BotsPane {
                                         ),
                                 )
                             })
-                            .child(if should_render_bot_composer_stop(
-                                self.is_active_bot_working_turn(bot),
-                                self.composer.text(),
-                                !self.pending_attachments.is_empty(),
-                            ) {
-                                let stop_bot_id = bot.bot_id.clone();
-                                render_composer_stop_button(
-                                    "bots-run-submit-btn",
-                                    palette,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.stop_bot_working_turn(&stop_bot_id, cx);
-                                    }),
-                                )
-                                .flex_shrink_0()
-                            } else {
-                                div()
-                                    .id("bots-run-submit-btn")
-                                    .size(px(32.0))
-                                    .rounded(px(radius::MD))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(submit_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .shadow(palette.lift_1())
+                            .child(
+                                if should_render_bot_composer_stop(
+                                    self.is_active_bot_working_turn(bot),
+                                    self.composer.text(),
+                                    !self.pending_attachments.is_empty(),
+                                ) {
+                                    let stop_bot_id = bot.bot_id.clone();
+                                    render_composer_stop_button(
+                                        "bots-run-submit-btn",
+                                        palette,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.stop_bot_working_turn(&stop_bot_id, cx);
+                                        }),
+                                    )
                                     .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_submit(cx);
-                                    }))
-                                    .child(icon_svg(
-                                        if self.busy {
-                                            IconName::ArrowUp
-                                        } else {
-                                            IconName::ChevronRight
-                                        },
-                                        15.0,
-                                        Hsla::from(submit_fg),
-                                    ))
-                            }),
+                                } else {
+                                    div()
+                                        .id("bots-run-submit-btn")
+                                        .size(px(space::S7U))
+                                        .rounded(px(radius::MD))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(submit_bg)
+                                        .hover(|s| s.shadow(palette.lift_2()))
+                                        .active(|s| s.shadow(palette.lift_1()))
+                                        .shadow(palette.lift_1())
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_submit(cx);
+                                        }))
+                                        .child(icon_svg(
+                                            if self.busy {
+                                                IconName::ArrowUp
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            15.0,
+                                            Hsla::from(submit_fg),
+                                        ))
+                                },
+                            ),
                     ),
             );
 
@@ -13301,7 +13299,8 @@ impl BotsPane {
                 );
             }
 
-            let selected_provider = find_subagent_provider(&self.registry, &providers, &spec.harness);
+            let selected_provider =
+                find_subagent_provider(&self.registry, &providers, &spec.harness);
             let models = selected_provider
                 .map(|p| p.models.as_slice())
                 .unwrap_or(&[]);
@@ -13344,7 +13343,8 @@ impl BotsPane {
                         this.mutate_bot_subagent_config(&bid_def, cx, |cfg, catalog| {
                             if let Some(slot) = cfg.sub_agents.get_mut(slot_ix) {
                                 slot.model = None;
-                                let prov = find_subagent_provider(&registry, catalog, &slot.harness);
+                                let prov =
+                                    find_subagent_provider(&registry, catalog, &slot.harness);
                                 let allowed = subagent_effort_choices_for_slot(
                                     &registry,
                                     prov,
@@ -13352,9 +13352,7 @@ impl BotsPane {
                                     None,
                                 );
                                 if slot.effort.as_deref().is_some_and(|eff| {
-                                    !allowed
-                                        .iter()
-                                        .any(|(wire, _)| wire.as_deref() == Some(eff))
+                                    !allowed.iter().any(|(wire, _)| wire.as_deref() == Some(eff))
                                 }) {
                                     slot.effort = None;
                                 }
@@ -13500,11 +13498,7 @@ impl BotsPane {
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.trigger_subagent_model_refresh(
-                                            &pid_refresh,
-                                            true,
-                                            cx,
-                                        );
+                                        this.trigger_subagent_model_refresh(&pid_refresh, true, cx);
                                     }))
                                     .child(if models_refreshing {
                                         "불러오는 중..."
@@ -13575,9 +13569,7 @@ impl BotsPane {
                     )
                     .child(slot_prov)
                     .child(slot_models_block)
-                    .when(show_effort_row, |slot_card| {
-                        slot_card.child(slot_efforts)
-                    }),
+                    .when(show_effort_row, |slot_card| slot_card.child(slot_efforts)),
             );
         }
 
@@ -13967,9 +13959,7 @@ impl BotsPane {
                     .gap(px(2.0))
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
-                        if !busy
-                            && let Some(cb) = on_set.as_ref()
-                        {
+                        if !busy && let Some(cb) = on_set.as_ref() {
                             cb(bot_id.clone(), mode.wire_value().to_string());
                         }
                     })
@@ -16599,8 +16589,7 @@ fn retain_pending_subagent_refresh_providers(
     let before = refreshing.len();
     refreshing.retain(|pid| {
         find_subagent_provider(registry, providers, pid).is_some_and(|p| {
-            p.models.is_empty()
-                && !matches!(p.discovery_status.as_deref(), Some("live" | "failed"))
+            p.models.is_empty() && !matches!(p.discovery_status.as_deref(), Some("live" | "failed"))
         })
     });
     refreshing.len() != before
@@ -16664,7 +16653,11 @@ fn subagent_effort_choices_for_slot(
 ) -> Vec<(Option<String>, String)> {
     let supports_effort = provider
         .map(|p| p.supports_effort)
-        .or_else(|| registry.resolve(harness).map(|d| d.capabilities.reasoning_effort))
+        .or_else(|| {
+            registry
+                .resolve(harness)
+                .map(|d| d.capabilities.reasoning_effort)
+        })
         .unwrap_or(true);
     if !supports_effort {
         return Vec::new();
@@ -19692,10 +19685,7 @@ fn prune_room_send_modes(modes: &mut HashMap<String, RoomSendModeArm>, rooms: &[
     });
 }
 
-fn prune_room_reply_targets(
-    targets: &mut HashMap<String, RoomReplyTarget>,
-    rooms: &[RoomSummary],
-) {
+fn prune_room_reply_targets(targets: &mut HashMap<String, RoomReplyTarget>, rooms: &[RoomSummary]) {
     targets.retain(|rid, target| {
         let Some(room) = rooms.iter().find(|r| &r.room_id == rid) else {
             return false;
@@ -21943,8 +21933,12 @@ mod tests {
             models: Vec::new(),
         }];
         assert_eq!(
-            pending_subagent_model_refresh_provider_id(&registry, &pending_providers, "antigravity")
-                .as_deref(),
+            pending_subagent_model_refresh_provider_id(
+                &registry,
+                &pending_providers,
+                "antigravity"
+            )
+            .as_deref(),
             Some("agy")
         );
         assert_eq!(
@@ -22922,8 +22916,15 @@ mod tests {
     #[test]
     fn room_composer_stop_renders_only_when_running_connected_and_draft_empty() {
         assert!(should_render_room_composer_stop(true, "", false, true));
-        assert!(should_render_room_composer_stop(true, "   \n\t ", false, true));
-        assert!(!should_render_room_composer_stop(true, "방향 수정", false, true));
+        assert!(should_render_room_composer_stop(
+            true, "   \n\t ", false, true
+        ));
+        assert!(!should_render_room_composer_stop(
+            true,
+            "방향 수정",
+            false,
+            true
+        ));
         assert!(!should_render_room_composer_stop(true, "", true, true));
         assert!(!should_render_room_composer_stop(false, "", false, true));
         assert!(!should_render_room_composer_stop(true, "", false, false));
@@ -23669,12 +23670,23 @@ mod tests {
                 .to_string(),
         );
 
-        let mut outdated_custom =
-            sample_bot("b-custom-watch", "경쟁 레포 일일 감시", "감시", None, "active");
+        let mut outdated_custom = sample_bot(
+            "b-custom-watch",
+            "경쟁 레포 일일 감시",
+            "감시",
+            None,
+            "active",
+        );
         outdated_custom.slug = "daily-watch-competitors".to_string();
         outdated_custom.instructions_md = Some("사용자 지정 감시 지침".to_string());
 
-        let mut already_latest = sample_bot("b-latest", "시장조사", "조사", Some("market-research"), "active");
+        let mut already_latest = sample_bot(
+            "b-latest",
+            "시장조사",
+            "조사",
+            Some("market-research"),
+            "active",
+        );
         already_latest.slug = "market-research".to_string();
         already_latest.instructions_md =
             Some(crate::add_bot_modal::MARKET_RESEARCH_DEFAULT_INSTRUCTIONS.to_string());
@@ -23683,7 +23695,8 @@ mod tests {
         archived_outdated.slug = "coding-lead".to_string();
         archived_outdated.instructions_md = None;
 
-        let mut unmatched_custom = sample_bot("b-unmatched", "개인 메모 도우미", "메모", None, "active");
+        let mut unmatched_custom =
+            sample_bot("b-unmatched", "개인 메모 도우미", "메모", None, "active");
         unmatched_custom.slug = "personal-memo-bot".to_string();
         unmatched_custom.instructions_md = None;
 
@@ -23734,7 +23747,10 @@ mod tests {
     #[test]
     fn bot_write_mode_heartbeat_silence_and_room_progress_guards_hold() {
         assert_eq!(BotWriteMode::from_wire(None), BotWriteMode::ReadOnly);
-        assert_eq!(BotWriteMode::from_wire(Some("read_only")).label(), "읽기 전용");
+        assert_eq!(
+            BotWriteMode::from_wire(Some("read_only")).label(),
+            "읽기 전용"
+        );
         assert_eq!(
             BotWriteMode::from_wire(Some("workspace_write")).label(),
             "작업 폴더 수정"
@@ -23909,7 +23925,10 @@ mod tests {
         assert_eq!(format_room_duration_label(3_400), "3s 작업 완료");
         assert_eq!(format_room_duration_label(60_000), "1m 작업 완료");
         assert_eq!(format_room_duration_label(92_000), "1m 32s 작업 완료");
-        assert_eq!(truncate_room_pill_label("답장: 모든 봇", 18), "답장: 모든 봇");
+        assert_eq!(
+            truncate_room_pill_label("답장: 모든 봇", 18),
+            "답장: 모든 봇"
+        );
         assert_eq!(
             truncate_room_pill_label("답장: 프로덕트 전략 및 시장조사 리드 봇", 12),
             "답장: 프로덕트 전략 …"

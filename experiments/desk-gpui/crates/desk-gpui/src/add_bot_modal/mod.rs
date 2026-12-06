@@ -769,7 +769,10 @@ fn agent_outcome_hint(desc: &ProviderDescriptorDto) -> String {
     if desc.capabilities.auto_fallback {
         "한도에 걸리면 준비된 다른 프로바이더로 옮깁니다.".to_string()
     } else if !desc.setup_subtitle.trim().is_empty() {
-        format!("{} · 기본 워크스페이스 에이전트 런타임으로 실행합니다.", desc.setup_subtitle.trim())
+        format!(
+            "{} · 기본 워크스페이스 에이전트 런타임으로 실행합니다.",
+            desc.setup_subtitle.trim()
+        )
     } else {
         "기본 워크스페이스 에이전트 런타임으로 실행합니다.".to_string()
     }
@@ -1255,26 +1258,26 @@ impl AddBotModalState {
         self.ensure_valid_picker_selection();
     }
 
-fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
-    let state = bot.state.trim().to_ascii_lowercase();
-    if matches!(state.as_str(), "archived" | "estopped") {
-        return false;
+    fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
+        let state = bot.state.trim().to_ascii_lowercase();
+        if matches!(state.as_str(), "archived" | "estopped") {
+            return false;
+        }
+        let s = bot.slug.trim().to_ascii_lowercase();
+        let r = bot.role.trim().to_ascii_lowercase();
+        !(matches!(s.as_str(), "scheduler" | "schedule" | "cron")
+            || s.starts_with("schedule-")
+            || s.starts_with("scheduler-")
+            || s.starts_with("routine-")
+            || s.starts_with("cron-")
+            || s.starts_with("daily-watch")
+            || s.starts_with("repo-watch")
+            || s.starts_with("competitor-watch")
+            || matches!(r.as_str(), "schedule_only" | "routine_only")
+            || r.contains("스케줄 전용")
+            || r.contains("예약 실행 전용")
+            || r.contains("자동 감시 전용"))
     }
-    let s = bot.slug.trim().to_ascii_lowercase();
-    let r = bot.role.trim().to_ascii_lowercase();
-    !(matches!(s.as_str(), "scheduler" | "schedule" | "cron")
-        || s.starts_with("schedule-")
-        || s.starts_with("scheduler-")
-        || s.starts_with("routine-")
-        || s.starts_with("cron-")
-        || s.starts_with("daily-watch")
-        || s.starts_with("repo-watch")
-        || s.starts_with("competitor-watch")
-        || matches!(r.as_str(), "schedule_only" | "routine_only")
-        || r.contains("스케줄 전용")
-        || r.contains("예약 실행 전용")
-        || r.contains("자동 감시 전용"))
-}
 
     pub fn open_create_room(&mut self) {
         self.mode = AddBotModalMode::CreateRoom;
@@ -1421,10 +1424,9 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
         if let Some(aid) = &self.selected_account_id
-            && !self
-                .accounts
-                .iter()
-                .any(|a| a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid)
+            && !self.accounts.iter().any(|a| {
+                a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid
+            })
         {
             self.selected_account_id = None;
         }
@@ -1434,12 +1436,12 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
                     a.account.enabled
                         && a.account.archived_at.is_none()
                         && &a.account.id == aid
-                    && provider_kind_matches_harness(
-                        &self.registry,
-                        &a.account.provider_kind,
-                        &slot.harness,
-                    )
-            })
+                        && provider_kind_matches_harness(
+                            &self.registry,
+                            &a.account.provider_kind,
+                            &slot.harness,
+                        )
+                })
             {
                 slot.account_id = None;
             }
@@ -1476,7 +1478,10 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
             self.providers = Self::synthesize_providers_from_registry(&self.registry);
         }
         if self.selected_agent_harness.trim().is_empty()
-            || self.registry.resolve(&self.selected_agent_harness).is_none()
+            || self
+                .registry
+                .resolve(&self.selected_agent_harness)
+                .is_none()
         {
             self.selected_agent_harness = self
                 .registry
@@ -1704,7 +1709,11 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
             .filter(|a| {
                 a.account.enabled
                     && a.account.archived_at.is_none()
-                    && provider_kind_matches_harness(&self.registry, &a.account.provider_kind, harness)
+                    && provider_kind_matches_harness(
+                        &self.registry,
+                        &a.account.provider_kind,
+                        harness,
+                    )
             })
             .collect()
     }
@@ -1723,9 +1732,8 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         }
         let providers = self.effective_subagent_providers();
         if providers.is_empty() {
-            self.error_message = Some(
-                "등록된 프로바이더가 없어 서브 에이전트를 추가할 수 없습니다.".to_string(),
-            );
+            self.error_message =
+                Some("등록된 프로바이더가 없어 서브 에이전트를 추가할 수 없습니다.".to_string());
             return;
         }
         let next_ix = self.subagent_slots.len();
@@ -1775,12 +1783,8 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         let Some(harness) = self.subagent_slots.get(idx).map(|s| s.harness.clone()) else {
             return;
         };
-        let current_effort = self
-            .subagent_slots
-            .get(idx)
-            .and_then(|s| s.effort.clone());
-        let next_effort =
-            self.sanitize_subagent_effort(&harness, model.as_deref(), current_effort);
+        let current_effort = self.subagent_slots.get(idx).and_then(|s| s.effort.clone());
+        let next_effort = self.sanitize_subagent_effort(&harness, model.as_deref(), current_effort);
         if let Some(slot) = self.subagent_slots.get_mut(idx) {
             slot.model = model;
             slot.effort = next_effort;
@@ -1859,7 +1863,12 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
             .take(MAX_SUBAGENT_SLOTS)
             .map(|spec| {
                 let mut role_composer = ComposerBuffer::default();
-                if let Some(role) = spec.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(role) = spec
+                    .role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     role_composer.replace_text_in_range(None, role);
                 }
                 let effort = if self.subagent_provider_supports_effort(&spec.harness) {
@@ -1894,7 +1903,10 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         self.editing_bot_origin_template_id = origin_template_id
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        if let Some(name) = display_name.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(name) = display_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             self.name_composer.clear();
             self.name_composer.replace_text_in_range(None, name);
         }
@@ -2468,10 +2480,7 @@ impl AddBotModal {
     }
 
     fn trigger_subagent_model_refresh_no_cx(&mut self, provider_id: &str, force: bool) -> bool {
-        let Some(canonical) = self
-            .state
-            .begin_subagent_model_refresh(provider_id, force)
-        else {
+        let Some(canonical) = self.state.begin_subagent_model_refresh(provider_id, force) else {
             return false;
         };
         if let Some(refresh) = &self.on_refresh_models {
@@ -2755,7 +2764,13 @@ impl AddBotModal {
         self.state.import_state.error_message = None;
         match self.state.import_state.import_mode {
             ImportInputMode::Link => {
-                let url = self.state.import_state.url_composer.text().trim().to_string();
+                let url = self
+                    .state
+                    .import_state
+                    .url_composer
+                    .text()
+                    .trim()
+                    .to_string();
                 if url.is_empty() {
                     self.state.import_state.preview_loading = false;
                     self.state.import_state.error_message =
@@ -3904,10 +3919,8 @@ impl AddBotModal {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let submitting = self.state.submitting;
-        let has_latest_template_prompt = self
-            .state
-            .pending_latest_template_instructions()
-            .is_some();
+        let has_latest_template_prompt =
+            self.state.pending_latest_template_instructions().is_some();
         let (action_bg, action_fg) = primary_action_style(palette, !submitting);
         let on_close = self.on_close.clone();
         div()
@@ -5577,10 +5590,11 @@ impl AddBotModal {
                     .flex_col()
                     .gap(px(2.0))
                     .when(!locked, |row| {
-                        row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.write_mode = mode;
-                            cx.notify();
-                        }))
+                        row.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.write_mode = mode;
+                                cx.notify();
+                            }))
                     })
                     .child(
                         div()
@@ -6365,7 +6379,11 @@ impl AddBotModal {
                                     this.submit(cx);
                                 }))
                                 .child(if submitting {
-                                    if is_editing { "저장 중…" } else { "만드는 중…" }
+                                    if is_editing {
+                                        "저장 중…"
+                                    } else {
+                                        "만드는 중…"
+                                    }
                                 } else if is_editing {
                                     "저장"
                                 } else {
@@ -6385,11 +6403,12 @@ impl AddBotModal {
         let mode = self.state.subagent_mode;
         let summary_badge = match mode {
             SubagentModeChoice::Off => "끄기".to_string(),
-            SubagentModeChoice::Auto => format!("자동 · 최대 {}개", self.state.subagent_max_concurrency),
-            SubagentModeChoice::Manual => format!(
-                "직접 지정 · {}개",
-                self.state.subagent_slots.len()
-            ),
+            SubagentModeChoice::Auto => {
+                format!("자동 · 최대 {}개", self.state.subagent_max_concurrency)
+            }
+            SubagentModeChoice::Manual => {
+                format!("직접 지정 · {}개", self.state.subagent_slots.len())
+            }
         };
 
         let mut mode_row = div()
@@ -6435,7 +6454,9 @@ impl AddBotModal {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_subagent_mode(choice);
-                        if let Some(last) = this.state.subagent_slots.last().map(|s| s.harness.clone()) {
+                        if let Some(last) =
+                            this.state.subagent_slots.last().map(|s| s.harness.clone())
+                        {
                             this.maybe_auto_refresh_subagent_provider(&last, cx);
                         }
                         cx.notify();
@@ -6661,7 +6682,9 @@ impl AddBotModal {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.add_subagent_slot();
-                        if let Some(last) = this.state.subagent_slots.last().map(|s| s.harness.clone()) {
+                        if let Some(last) =
+                            this.state.subagent_slots.last().map(|s| s.harness.clone())
+                        {
                             this.maybe_auto_refresh_subagent_provider(&last, cx);
                         }
                         cx.notify();
@@ -7198,7 +7221,11 @@ impl AddBotModal {
                             .whitespace_nowrap()
                             .when(!submitting, |button| button.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| this.save_subagents(cx)))
-                            .child(if submitting { "저장 중…" } else { "저장" }),
+                            .child(if submitting {
+                                "저장 중…"
+                            } else {
+                                "저장"
+                            }),
                     ),
             )
     }
@@ -7360,10 +7387,10 @@ impl AddBotModal {
 
         let mut import_scroll_body = div()
             .w_full()
-            .py(px(8.0))
+            .py(px(space::S2U))
             .flex()
             .flex_col()
-            .gap_3();
+            .gap(px(space::S3U));
 
         match active_tab {
             AddBotTab::Gallery => {
@@ -7443,7 +7470,11 @@ impl AddBotModal {
                                 this.trigger_import_commit(cx);
                             }))
                         })
-                        .child(if submitting { "설치 중…" } else { "승인" }),
+                        .child(if submitting {
+                            "설치 중…"
+                        } else {
+                            "승인"
+                        }),
                 ),
         )
     }
@@ -7685,9 +7716,8 @@ impl AddBotModal {
                             .child("보조 봇 (자동 준비 · 대화 중 @멘션으로 호출)"),
                     );
                 for bot in preset.helper_bots {
-                    helper_card = helper_card.child(
-                        self.render_preset_bot_preview_row(None, bot, palette),
-                    );
+                    helper_card =
+                        helper_card.child(self.render_preset_bot_preview_row(None, bot, palette));
                 }
                 team_col = team_col.child(helper_card);
             }
@@ -7709,9 +7739,11 @@ impl AddBotModal {
                         .child(summary_line),
                 );
             for (ix, bot) in preset.member_bots.iter().enumerate() {
-                members_card = members_card.child(
-                    self.render_preset_bot_preview_row(Some(ix + 1), bot, palette),
-                );
+                members_card = members_card.child(self.render_preset_bot_preview_row(
+                    Some(ix + 1),
+                    bot,
+                    palette,
+                ));
             }
             team_col = team_col.child(members_card);
             members_box = members_box.child(team_col);
@@ -8430,7 +8462,9 @@ mod tests {
     #[test]
     fn browser_capability_toggles_emit_read_and_interact_only_when_enabled() {
         let mut state = AddBotModalState::default();
-        state.name_composer.replace_text_in_range(None, "브라우저 봇");
+        state
+            .name_composer
+            .replace_text_in_range(None, "브라우저 봇");
         let disabled_req = state.build_request().expect("valid");
         assert!(disabled_req.capabilities.is_none());
 
@@ -8573,35 +8607,72 @@ mod tests {
         assert_eq!(ROOM_PRESET_STARTERS.len(), 9);
 
         let expected_titles = [
-            ("신사업·기능 검증 파이프라인", RoomMode::Pipeline, Some(6), 1usize, 3usize),
-            ("아이디어 → PRD → 구현 리뷰 파이프라인", RoomMode::Pipeline, Some(6), 0, 3),
-            ("UI/UX 시안 교차 고도화 루프", RoomMode::Pipeline, Some(6), 0, 2),
-            ("고객 피드백 → 우선순위 → 릴리스 기획 회의", RoomMode::Standup, None, 0, 3),
-            ("런칭 전 최종 점검실 (Go / No-Go)", RoomMode::Standup, None, 0, 3),
-            ("아이템 발굴 → PRD → 심플 앱/웹 빌드", RoomMode::Pipeline, Some(6), 1, 4),
+            (
+                "신사업·기능 검증 파이프라인",
+                RoomMode::Pipeline,
+                Some(6),
+                1usize,
+                3usize,
+            ),
+            (
+                "아이디어 → PRD → 구현 리뷰 파이프라인",
+                RoomMode::Pipeline,
+                Some(6),
+                0,
+                3,
+            ),
+            (
+                "UI/UX 시안 교차 고도화 루프",
+                RoomMode::Pipeline,
+                Some(6),
+                0,
+                2,
+            ),
+            (
+                "고객 피드백 → 우선순위 → 릴리스 기획 회의",
+                RoomMode::Standup,
+                None,
+                0,
+                3,
+            ),
+            (
+                "런칭 전 최종 점검실 (Go / No-Go)",
+                RoomMode::Standup,
+                None,
+                0,
+                3,
+            ),
+            (
+                "아이템 발굴 → PRD → 심플 앱/웹 빌드",
+                RoomMode::Pipeline,
+                Some(6),
+                1,
+                4,
+            ),
         ];
 
-        let make_preset_desc = |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
-            id: id.to_string(),
-            display_name: display_name.to_string(),
-            aliases: Vec::new(),
-            enabled: true,
-            setup_label: display_name.to_string(),
-            setup_subtitle: String::new(),
-            login_command: None,
-            login_deferred_to_session: false,
-            manual_refresh_only: false,
-            model_refresh: desk_protocol::ModelRefreshDto::Background,
-            capabilities: desk_protocol::ProviderCapabilitiesDto {
-                reasoning_effort: true,
-                routing_tools: false,
-                auto_fallback: true,
-                af_coding_delegation: true,
-            },
-            cli_sync_supported: false,
-            cli_sync_path: None,
-            config_root: None,
-        };
+        let make_preset_desc =
+            |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: Vec::new(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback: true,
+                    af_coding_delegation: true,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            };
         let preset_registry = ProviderRegistry::new(vec![
             make_preset_desc("claude", "Claude"),
             make_preset_desc("codex", "Codex"),
@@ -8769,7 +8840,12 @@ mod tests {
         state.set_existing_bots(vec![
             picker_bot("b-dd", "deep-drill", "딥 드릴", "active"),
             picker_bot("b-ui-old", "ui-design", "UI 디자인", "active"),
-            picker_bot("b-ui-arch", "ui-design-bot-arch", "UI 디자인 봇", "archived"),
+            picker_bot(
+                "b-ui-arch",
+                "ui-design-bot-arch",
+                "UI 디자인 봇",
+                "archived",
+            ),
             picker_bot("b-ui-bot", "ui-design-bot", "UI 디자인 봇", "active"),
             picker_bot("b-qa", "qa-verifier", "QA 검증 봇", "idle"),
         ]);
@@ -8791,10 +8867,8 @@ mod tests {
         );
         assert_eq!(matched_ui.as_deref(), Some("b-ui-bot"));
 
-        let matched_only_ui_design = match_existing_bot_id(
-            [("b-ui-old", "UI 디자인", "active")],
-            "UI 디자인 봇",
-        );
+        let matched_only_ui_design =
+            match_existing_bot_id([("b-ui-old", "UI 디자인", "active")], "UI 디자인 봇");
         assert_eq!(matched_only_ui_design, None);
 
         let slug = next_available_slug_from_strs(
@@ -8860,12 +8934,19 @@ mod tests {
         state.apply_preset(0);
         state.name_composer.clear();
         state.name_composer.replace_text_in_range(None, "딥 드릴");
-        let manual_dup = state.build_request().expect("manual duplicate auto-numbered");
+        let manual_dup = state
+            .build_request()
+            .expect("manual duplicate auto-numbered");
         assert_eq!(manual_dup.display_name, "딥 드릴 3");
         assert_eq!(manual_dup.slug, "deep-drill-3");
         assert!(is_valid_server_slug(&manual_dup.slug));
 
-        state.set_existing_bots(vec![picker_bot("b-arch", "coding-lead", "코딩", "archived")]);
+        state.set_existing_bots(vec![picker_bot(
+            "b-arch",
+            "coding-lead",
+            "코딩",
+            "archived",
+        )]);
         state.apply_preset(1);
         assert_eq!(state.name_composer.text(), "코딩");
         let after_archived = state.build_request().expect("after archived");
@@ -8876,7 +8957,12 @@ mod tests {
             .iter()
             .find(|t| t.id == "pr_review")
             .expect("pr_review template");
-        state.set_existing_bots(vec![picker_bot("b-pr", "pr-review", pr_tpl.title, "active")]);
+        state.set_existing_bots(vec![picker_bot(
+            "b-pr",
+            "pr-review",
+            pr_tpl.title,
+            "active",
+        )]);
         state.apply_template(pr_tpl);
         assert_eq!(state.name_composer.text(), format!("{} 2", pr_tpl.title));
         let tpl_second = state.build_request().expect("second template bot");
@@ -8919,12 +9005,24 @@ mod tests {
             ("데일리 스탠드업 노트", PickerCategory::Personal, None),
             ("이메일 요약", PickerCategory::Personal, None),
             ("미팅 준비", PickerCategory::Personal, None),
-            ("고객 세그먼트 분석", PickerCategory::PlanningDocs, Some(false)),
+            (
+                "고객 세그먼트 분석",
+                PickerCategory::PlanningDocs,
+                Some(false),
+            ),
             ("비용·토큰 최적화", PickerCategory::Ops, Some(false)),
             ("회귀 테스트 수호", PickerCategory::ReleasesCi, Some(false)),
-            ("지식·메모리 큐레이터", PickerCategory::Personal, Some(false)),
+            (
+                "지식·메모리 큐레이터",
+                PickerCategory::Personal,
+                Some(false),
+            ),
             ("코드 단순화 감사", PickerCategory::Coding, Some(false)),
-            ("기획·의사결정 검증", PickerCategory::PlanningDocs, Some(false)),
+            (
+                "기획·의사결정 검증",
+                PickerCategory::PlanningDocs,
+                Some(false),
+            ),
             ("경쟁 레포 감시", PickerCategory::PlanningDocs, Some(false)),
         ];
 
@@ -8933,11 +9031,7 @@ mod tests {
         let mut seen_slugs = HashSet::new();
 
         for tpl in BOT_TEMPLATES {
-            assert!(
-                seen_ids.insert(tpl.id),
-                "duplicate template id: {}",
-                tpl.id
-            );
+            assert!(seen_ids.insert(tpl.id), "duplicate template id: {}", tpl.id);
             assert!(
                 seen_titles.insert(tpl.title),
                 "duplicate template title: {}",
@@ -9084,7 +9178,10 @@ mod tests {
         let preset_req = state.build_request().expect("ui design preset request");
         assert_eq!(preset_req.display_name, "UI 디자인");
         assert_eq!(preset_req.slug, UI_DESIGN_SLUG);
-        assert_eq!(preset_req.origin_template_id.as_deref(), Some(UI_DESIGN_SLUG));
+        assert_eq!(
+            preset_req.origin_template_id.as_deref(),
+            Some(UI_DESIGN_SLUG)
+        );
         assert_eq!(preset_req.execution_mode.as_deref(), Some("single_pass"));
         assert!(is_valid_server_slug(&preset_req.slug));
 
@@ -9123,7 +9220,12 @@ mod tests {
             item.detail == "multi-platform-ui-design" && item.status == BundleItemStatus::Included
         }));
 
-        state.set_existing_bots(vec![picker_bot("b-ui-1", "ui-design", "UI 디자인", "active")]);
+        state.set_existing_bots(vec![picker_bot(
+            "b-ui-1",
+            "ui-design",
+            "UI 디자인",
+            "active",
+        )]);
         state.apply_preset(UI_DESIGN_PRESET_INDEX);
         assert_eq!(state.name_composer.text(), "UI 디자인 2");
         let second_preset_req = state.build_request().expect("second ui design preset");
@@ -9136,7 +9238,9 @@ mod tests {
             .find(|t| t.id == UI_DESIGN_SLUG)
             .expect("ui-design template");
         assert_eq!(
-            state.matching_existing_bot(ui_tpl).map(|b| b.bot_id.as_str()),
+            state
+                .matching_existing_bot(ui_tpl)
+                .map(|b| b.bot_id.as_str()),
             Some("b-ui-1")
         );
 
@@ -9175,9 +9279,16 @@ mod tests {
                 .find(|t| t.id == new_tpl_id)
                 .unwrap_or_else(|| panic!("missing new template {new_tpl_id}"));
             let base_slug = next_available_slug(tpl.id, &[]);
-            state.set_existing_bots(vec![picker_bot("b-existing", &base_slug, tpl.title, "active")]);
+            state.set_existing_bots(vec![picker_bot(
+                "b-existing",
+                &base_slug,
+                tpl.title,
+                "active",
+            )]);
             state.apply_template(tpl);
-            let req = state.build_request().expect("duplicate new template request");
+            let req = state
+                .build_request()
+                .expect("duplicate new template request");
             assert_eq!(req.display_name, format!("{} 2", tpl.title));
             assert_eq!(req.slug, format!("{base_slug}-2"));
             assert!(is_valid_server_slug(&req.slug));
@@ -9334,7 +9445,10 @@ mod tests {
         assert_eq!(edit_state.editing_bot_id.as_deref(), Some("bot-1"));
         assert_eq!(edit_state.subagent_mode, SubagentModeChoice::Manual);
         assert_eq!(edit_state.subagent_slots.len(), 3);
-        assert_eq!(edit_state.subagent_slots[0].role_composer.text(), "코드 리뷰");
+        assert_eq!(
+            edit_state.subagent_slots[0].role_composer.text(),
+            "코드 리뷰"
+        );
 
         edit_state.remove_subagent_slot(2);
         edit_state.set_subagent_mode(SubagentModeChoice::Off);
@@ -9449,9 +9563,7 @@ mod tests {
             Some("agy")
         );
         assert_eq!(
-            state
-                .subagent_models_status_notice("agy", true)
-                .as_deref(),
+            state.subagent_models_status_notice("agy", true).as_deref(),
             Some("모델 목록을 불러오는 중...")
         );
         assert!(
@@ -9520,10 +9632,7 @@ mod tests {
         let agy_models = state.models_for_subagent_provider("agy");
         assert_eq!(agy_models.len(), 2);
         assert_eq!(agy_models[0].id, "gemini-4-neon-high");
-        assert_eq!(
-            state.models_for_subagent_provider("antigravity").len(),
-            2
-        );
+        assert_eq!(state.models_for_subagent_provider("antigravity").len(), 2);
         assert!(
             state
                 .effort_choices_for_subagent_slot("antigravity", Some("gemini-4-neon-high"))
@@ -9543,9 +9652,7 @@ mod tests {
         }]);
         assert_eq!(state.pending_model_refresh_provider_id("agy"), None);
         assert_eq!(
-            state
-                .subagent_models_status_notice("agy", false)
-                .as_deref(),
+            state.subagent_models_status_notice("agy", false).as_deref(),
             Some("agy cli error")
         );
 
@@ -9672,7 +9779,10 @@ mod tests {
             .find(|t| t.id == MARKET_RESEARCH_SLUG)
             .expect("market-research template");
         assert_eq!(mkt_tpl.category, PickerCategory::PlanningDocs);
-        assert_eq!(mkt_tpl.default_instructions, MARKET_RESEARCH_DEFAULT_INSTRUCTIONS);
+        assert_eq!(
+            mkt_tpl.default_instructions,
+            MARKET_RESEARCH_DEFAULT_INSTRUCTIONS
+        );
         assert!(mkt_tpl.bundle_items.iter().any(|item| {
             item.detail == "deep-research" && item.status == BundleItemStatus::Included
         }));
@@ -9695,7 +9805,9 @@ mod tests {
             "active",
         )]);
         assert_eq!(
-            state.matching_existing_bot(mkt_tpl).map(|b| b.bot_id.as_str()),
+            state
+                .matching_existing_bot(mkt_tpl)
+                .map(|b| b.bot_id.as_str()),
             Some("b-mkt-1")
         );
         state.apply_template(mkt_tpl);
@@ -9706,10 +9818,7 @@ mod tests {
             second_req.instructions_md.as_deref(),
             Some(MARKET_RESEARCH_DEFAULT_INSTRUCTIONS)
         );
-        assert_eq!(
-            PRESET_NEW_BIZ_MEMBERS[0].slug_base,
-            MARKET_RESEARCH_SLUG
-        );
+        assert_eq!(PRESET_NEW_BIZ_MEMBERS[0].slug_base, MARKET_RESEARCH_SLUG);
         assert_eq!(
             PRESET_NEW_BIZ_MEMBERS[0].instructions,
             MARKET_RESEARCH_DEFAULT_INSTRUCTIONS
@@ -9723,7 +9832,11 @@ mod tests {
             Some(PR_REVIEW_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
-            resolve_latest_template_instructions("custom-slug", Some("coding_coordinator"), "커스텀"),
+            resolve_latest_template_instructions(
+                "custom-slug",
+                Some("coding_coordinator"),
+                "커스텀"
+            ),
             Some(PR_REVIEW_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
@@ -9857,7 +9970,10 @@ mod tests {
             .find(|t| t.id == UI_DESIGN_SLUG)
             .expect("ui-design template");
         for label in [ui_tpl.role, ui_tpl.summary, ui_tpl.sample_message] {
-            assert!(!label.contains('`'), "plain-text UI label must not contain backticks: {label}");
+            assert!(
+                !label.contains('`'),
+                "plain-text UI label must not contain backticks: {label}"
+            );
             assert!(
                 !label.contains("desk/multi-platform-ui-design"),
                 "plain-text UI label must not expose internal skill path: {label}"
