@@ -43,6 +43,14 @@ class NotificationAndEvidenceModelsTest {
     }
 
     @Test
+    fun attachStalledNotificationKindHasNonEmptyLabelAndUnknownFallsBackSafely() {
+        val label = PrimaryUiLabels.notificationKindLabelKo("attach_stalled")
+        assertTrue(label.isNotBlank())
+        assertEquals("워커 연결 멈춤", label)
+        assertEquals("알림", PrimaryUiLabels.notificationKindLabelKo("unknown_future_kind"))
+    }
+
+    @Test
     fun briefingSummaryIsAnAppTallyOfTheSnapshot() {
         val cards = listOf(
             BoardCard("1", "t", "", CardState.NEEDS_YOU, WaitingKind.HUMAN),

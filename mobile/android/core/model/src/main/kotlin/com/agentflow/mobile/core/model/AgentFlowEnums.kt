@@ -122,6 +122,7 @@ object PrimaryUiLabels {
         "pr_review" -> "PR 검토"
         "run_failed" -> "작업 실패"
         "attach_failed" -> "연결 실패"
+        "attach_stalled" -> "워커 연결 멈춤"
         "cleanup_failed" -> "정리 실패"
         else -> "알림"
     }
