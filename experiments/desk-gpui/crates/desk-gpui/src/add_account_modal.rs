@@ -8,8 +8,7 @@ use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
-    UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -76,7 +75,10 @@ impl AddAccountModalState {
             .map(ToString::to_string)
             .collect();
         for kind in ACCOUNT_ENDPOINT_PROVIDER_KINDS {
-            if !kinds.iter().any(|existing| existing.eq_ignore_ascii_case(kind)) {
+            if !kinds
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(kind))
+            {
                 kinds.push(kind.to_string());
             }
         }
@@ -98,7 +100,9 @@ impl AddAccountModalState {
     fn sync_auth_mode_for_selected_provider(&mut self) {
         if self.is_local_http() {
             self.auth_mode = ProviderAccountAuthMode::LocalNone;
-        } else if self.provider_kind() == "openai_compat" || self.host_kind == HostDeploymentKind::CloudVm {
+        } else if self.provider_kind() == "openai_compat"
+            || self.host_kind == HostDeploymentKind::CloudVm
+        {
             self.auth_mode = ProviderAccountAuthMode::ApiKey;
         } else {
             self.auth_mode = ProviderAccountAuthMode::SubscriptionCli;
@@ -280,7 +284,12 @@ impl AddAccountModal {
         }
     }
 
-    fn switch_field(&mut self, field: AddAccountField, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_field(
+        &mut self,
+        field: AddAccountField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.active_field != field {
             self.state.active_composer_mut().unmark_text();
             self.state.active_field = field;
@@ -857,11 +866,15 @@ impl Render for AddAccountModal {
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
-                                .bg(if self.state.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
-                                    palette.tint_bg(palette.done)
-                                } else {
-                                    rgb(palette.s2)
-                                })
+                                .bg(
+                                    if self.state.auth_mode
+                                        == ProviderAccountAuthMode::SubscriptionCli
+                                    {
+                                        palette.tint_bg(palette.done)
+                                    } else {
+                                        rgb(palette.s2)
+                                    },
+                                )
                                 .border_1()
                                 .border_color(rgba(palette.line2))
                                 .text_color(if is_cloud {
@@ -871,7 +884,8 @@ impl Render for AddAccountModal {
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
+                                    this.state
+                                        .set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
                                     cx.notify();
                                 }))
                                 .child(if is_cloud {
@@ -919,7 +933,7 @@ impl Render for AddAccountModal {
                     .border_color(rgba(palette.line))
                     .text_xs()
                     .text_color(rgb(palette.fg3))
-                    .child("클라우드 서버에서는 API 키 방식을 권장합니다. 격리된 시크릿 저장소에 암호화되어 저장됩니다."),
+                    .child("클라우드 서버에서는 API 키 방식을 권장합니다. 소유자 전용(0600) 시크릿 저장소에 별도로 보관됩니다."),
             );
         }
 
@@ -1143,7 +1157,11 @@ impl Render for AddAccountModal {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.submit(cx);
                         }))
-                        .child(if submitting { "추가 중…" } else { "추가" }),
+                        .child(if submitting {
+                            "추가 중…"
+                        } else {
+                            "추가"
+                        }),
                 ),
         )
     }
@@ -1169,7 +1187,9 @@ mod tests {
         assert_eq!(state.auth_mode, ProviderAccountAuthMode::ApiKey);
         assert!(state.error_message.is_some());
 
-        state.label_composer.replace_text_in_range(None, "Cloud Claude");
+        state
+            .label_composer
+            .replace_text_in_range(None, "Cloud Claude");
         assert!(state.build_request().is_err());
 
         state

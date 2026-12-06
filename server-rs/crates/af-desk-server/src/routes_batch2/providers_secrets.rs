@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{
     DbError, KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, is_setup_completed,
     normalize_provider_id, read_disabled_providers, read_settings_json,
@@ -41,14 +41,80 @@ pub async fn handle(
                 })
             }
             Method::POST => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let mut body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let api_key = extract_non_empty_api_key(&mut body);
+                let requested_auth_mode = body
+                    .get("authMode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("subscription_cli");
+                if requested_auth_mode == "api_key"
+                    && api_key.is_some()
+                    && let Some(raw_ref) = body
+                        .get("vaultSecretRef")
+                        .and_then(Value::as_str)
+                        .filter(|s| s.starts_with("vault:"))
+                {
+                    let stripped = raw_ref.strip_prefix("vault:").unwrap_or(raw_ref);
+                    if !is_valid_secret_key(stripped) {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_secret_key",
+                            "Invalid secret key",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                }
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
                     Ok(acc) => {
-                        let secrets = read_secrets_map(ctx.data_dir);
+                        let secrets = if acc.get("authMode").and_then(Value::as_str)
+                            == Some("api_key")
+                            && let Some(ref key_value) = api_key
+                        {
+                            let Some(secret_key) =
+                                account_vault_secret_key(&acc).filter(|k| is_valid_secret_key(k))
+                            else {
+                                if let Some(acc_id) = acc.get("id").and_then(Value::as_str) {
+                                    let rollback_id = acc_id.to_string();
+                                    let _ = run_db(ctx.db, move |db| {
+                                        db.delete_provider_account(&rollback_id)
+                                    })
+                                    .await;
+                                }
+                                return Some(json_error_opts(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_secret_key",
+                                    "Invalid secret key",
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            };
+                            match persist_secret_entry(ctx, secret_key, key_value) {
+                                Ok(updated) => updated,
+                                Err(()) => {
+                                    if let Some(acc_id) = acc.get("id").and_then(Value::as_str) {
+                                        let rollback_id = acc_id.to_string();
+                                        let _ = run_db(ctx.db, move |db| {
+                                            db.delete_provider_account(&rollback_id)
+                                        })
+                                        .await;
+                                    }
+                                    return Some(json_error_opts(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "write_failed",
+                                        "Failed to store secret",
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
+                                }
+                            }
+                        } else {
+                            read_secrets_map(ctx.data_dir)
+                        };
                         let wrapped = wrap_provider_account_with_status(acc, &secrets);
                         json_response_opts(
                             StatusCode::CREATED,
@@ -214,10 +280,71 @@ pub async fn handle(
         if !id.is_empty() {
             match (method, parts.next()) {
                 (&Method::PATCH, None) => {
-                    let body = match parse_json_body(ctx.body, ctx) {
+                    let mut body = match parse_json_body(ctx.body, ctx) {
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    let api_key = extract_non_empty_api_key(&mut body);
+                    if let Some(ref key_value) = api_key {
+                        let lookup_id = id.clone();
+                        let existing =
+                            match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id))
+                                .await
+                            {
+                                Ok(acc) => acc,
+                                Err(err) => return Some(db_error_response(err, &b1)),
+                            };
+                        if existing.get("authMode").and_then(Value::as_str) == Some("api_key") {
+                            let Some(secret_key) = account_vault_secret_key(&existing)
+                                .filter(|k| is_valid_secret_key(k))
+                                .map(ToString::to_string)
+                            else {
+                                return Some(json_error_opts(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_secret_key",
+                                    "Invalid secret key",
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            };
+                            let (updated_secrets, previous_secret) =
+                                match persist_secret_entry_with_previous(
+                                    ctx,
+                                    &secret_key,
+                                    key_value,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(()) => {
+                                        return Some(json_error_opts(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "write_failed",
+                                            "Failed to store secret",
+                                            ctx.csp_host,
+                                            ctx.skip_csp,
+                                        ));
+                                    }
+                                };
+                            let res =
+                                run_db(ctx.db, move |db| db.update_provider_account(&id, &body))
+                                    .await;
+                            return Some(match res {
+                                Ok(acc) => {
+                                    let wrapped =
+                                        wrap_provider_account_with_status(acc, &updated_secrets);
+                                    json_response_opts(
+                                        StatusCode::OK,
+                                        &wrapped,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    )
+                                }
+                                Err(err) => {
+                                    restore_secret_entry(ctx, &secret_key, previous_secret);
+                                    db_error_response(err, &b1)
+                                }
+                            });
+                        }
+                    }
                     let res =
                         run_db(ctx.db, move |db| db.update_provider_account(&id, &body)).await;
                     return Some(match res {
@@ -549,12 +676,7 @@ pub async fn handle(
     }
 
     if let Some(key) = path.strip_prefix("/secrets/") {
-        if key.is_empty()
-            || key.contains('/')
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        {
+        if !is_valid_secret_key(key) {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_secret_key",
@@ -582,9 +704,7 @@ pub async fn handle(
                         ctx.skip_csp,
                     ));
                 };
-                let mut map = read_secrets_map(ctx.data_dir);
-                map.insert(key.to_string(), val.to_string());
-                if write_secrets_map(ctx.data_dir, &map).is_err() {
+                if persist_secret_entry(ctx, key, val).is_err() {
                     return Some(json_error_opts(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "write_failed",
@@ -601,9 +721,7 @@ pub async fn handle(
                 ))
             }
             Method::DELETE => {
-                let mut map = read_secrets_map(ctx.data_dir);
-                map.remove(key);
-                let _ = write_secrets_map(ctx.data_dir, &map);
+                let _ = remove_secret_entry(ctx, key);
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({ "ok": true, "key": key }),
@@ -664,11 +782,9 @@ fn infer_account_auth_state(
         .and_then(Value::as_str)
         .unwrap_or("subscription_cli");
     if auth_mode == "api_key" {
-        let secret_key = account
-            .get("vaultSecretRef")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("vault:").unwrap_or(s));
-        let has_key = secret_key.is_some_and(|k| secrets_map.contains_key(k));
+        let has_key = account_vault_secret_key(account)
+            .and_then(|k| secrets_map.get(k))
+            .is_some_and(|v| !v.trim().is_empty());
         return if has_key { "ready" } else { "missing_key" };
     }
     if !enabled {
@@ -985,6 +1101,84 @@ fn build_login_command_payload(
     }
 }
 
+fn is_valid_secret_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.contains('/')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn extract_non_empty_api_key(body: &mut Value) -> Option<String> {
+    body.as_object_mut()
+        .and_then(|obj| obj.remove("apiKey"))
+        .and_then(|v| v.as_str().map(str::trim).map(ToString::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+fn account_vault_secret_key(account: &Value) -> Option<&str> {
+    account
+        .get("vaultSecretRef")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|s| s.strip_prefix("vault:").unwrap_or(s))
+        .filter(|s| !s.is_empty())
+}
+
+fn persist_secret_entry(
+    ctx: &Batch2Context<'_>,
+    key: &str,
+    value: &str,
+) -> Result<BTreeMap<String, String>, ()> {
+    let (map, _) = persist_secret_entry_with_previous(ctx, key, value)?;
+    Ok(map)
+}
+
+fn persist_secret_entry_with_previous(
+    ctx: &Batch2Context<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(BTreeMap<String, String>, Option<String>), ()> {
+    let _guard = ctx
+        .state
+        .secrets_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_secrets_map(ctx.data_dir);
+    let previous = map.insert(key.to_string(), value.to_string());
+    write_secrets_map(ctx.data_dir, &map)?;
+    Ok((map, previous))
+}
+
+fn restore_secret_entry(ctx: &Batch2Context<'_>, key: &str, previous: Option<String>) {
+    let _guard = ctx
+        .state
+        .secrets_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_secrets_map(ctx.data_dir);
+    match previous {
+        Some(prev) => {
+            map.insert(key.to_string(), prev);
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+    let _ = write_secrets_map(ctx.data_dir, &map);
+}
+
+fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
+    let _guard = ctx
+        .state
+        .secrets_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_secrets_map(ctx.data_dir);
+    map.remove(key);
+    write_secrets_map(ctx.data_dir, &map)
+}
+
 fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
     let file = data_dir.join("secrets.json");
     let Ok(raw) = fs::read_to_string(file) else {
@@ -994,19 +1188,34 @@ fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
+    fs::create_dir_all(data_dir).map_err(|_| ())?;
     let file = data_dir.join("secrets.json");
     let tmp = file.with_extension(format!("{}.tmp", new_uuid()));
     let encoded = serde_json::to_vec_pretty(map).map_err(|_| ())?;
-    fs::write(&tmp, encoded).map_err(|_| ())?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    if fs::rename(&tmp, &file).is_err() {
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&encoded)?;
+        f.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        drop(f);
+        fs::rename(&tmp, &file)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
-        let val = serde_json::to_value(map).map_err(|_| ())?;
-        return write_json_atomic(&file, &val).map_err(|_| ());
+        return Err(());
     }
     Ok(())
 }

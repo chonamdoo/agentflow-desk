@@ -150,6 +150,7 @@ pub struct Batch2State {
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     remote_access_lock: Mutex<()>,
+    pub(crate) secrets_lock: Mutex<()>,
 }
 
 impl Batch2State {

@@ -1,0 +1,442 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use http::StatusCode;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-g16-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct TestServer {
+    port: u16,
+    data_dir: PathBuf,
+    root_dir: PathBuf,
+    state: Arc<ServerState>,
+    srv_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(label: &str, prepare_data_dir: impl FnOnce(&Path)) -> Self {
+        let root_dir = temp_dir(label);
+        let data_dir = root_dir.join("data");
+        let lock_dir = root_dir.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        prepare_data_dir(&data_dir);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port,
+            token: TEST_TOKEN.to_string(),
+            version: "0.7.14-g16".to_string(),
+            host_mode: HostMode::Normal,
+            attach_port: None,
+            headless_host: true,
+            instance_id: format!("inst-g16-{label}"),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: lock_dir,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        };
+        let state = Arc::new(
+            ServerState::from_config(cfg, port, None)
+                .await
+                .expect("from_config"),
+        );
+        let signals = ShutdownSignals::register().expect("signals");
+        let srv_state = Arc::clone(&state);
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_with_signals(listener, srv_state, signals).await;
+        });
+
+        Self {
+            port,
+            data_dir,
+            root_dir,
+            state,
+            srv_task,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .expect("connect");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let bytes = match json_body {
+            Some(v) => bytes::Bytes::from(serde_json::to_vec(v).expect("encode")),
+            None => bytes::Bytes::new(),
+        };
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port))
+            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        if json_body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder.body(Full::new(bytes)).expect("req");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes()
+            .to_vec();
+        let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    fn shutdown(self) {
+        self.srv_task.abort();
+        self.state.release_lock();
+        let _ = fs::remove_dir_all(&self.root_dir);
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn assert_secret_absent_outside_secrets_json(dir: &Path, secret: &[u8]) {
+    let entries = fs::read_dir(dir).expect("read_dir");
+    for entry in entries {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            assert_secret_absent_outside_secrets_json(&path, secret);
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("secrets.json") {
+            continue;
+        }
+        let raw = fs::read(&path).expect("read file for leak check");
+        assert!(
+            !contains_subslice(&raw, secret),
+            "secret leaked into {}",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_provider_account_api_key_persists_secret_0600_and_returns_ready() {
+    let srv = TestServer::start("ready", |_| {}).await;
+    let synthetic_key = "sk-test-g16-synthetic-secret-001";
+
+    let (status, created) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "API Key Test",
+                "authMode": "api_key",
+                "apiKey": synthetic_key,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["status"]["authState"], "ready");
+    assert!(!created.to_string().contains(synthetic_key));
+
+    let vault_ref = created["account"]["vaultSecretRef"]
+        .as_str()
+        .expect("vaultSecretRef");
+    assert!(vault_ref.starts_with("vault:provider_account_"));
+    let secret_key = vault_ref.strip_prefix("vault:").expect("vault prefix");
+
+    let (list_status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert!(!listed.to_string().contains(synthetic_key));
+    let accounts = listed["accounts"].as_array().expect("accounts array");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["status"]["authState"], "ready");
+
+    let (secrets_status, secrets_resp) = srv.send("GET", "/api/secrets", None).await;
+    assert_eq!(secrets_status, StatusCode::OK);
+    assert!(!secrets_resp.to_string().contains(synthetic_key));
+    let secret_entries = secrets_resp["secrets"].as_array().expect("secrets array");
+    assert!(secret_entries.iter().any(|item| {
+        item["key"].as_str() == Some(secret_key) && item["configured"].as_bool() == Some(true)
+    }));
+
+    let secrets_path = srv.data_dir.join("secrets.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&secrets_path)
+            .expect("secrets.json metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let raw_secrets = fs::read_to_string(&secrets_path).expect("read secrets.json");
+    let map: BTreeMap<String, String> =
+        serde_json::from_str(&raw_secrets).expect("parse secrets.json");
+    assert_eq!(map.get(secret_key).map(String::as_str), Some(synthetic_key));
+
+    assert_secret_absent_outside_secrets_json(&srv.data_dir, synthetic_key.as_bytes());
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn post_provider_account_api_key_rolls_back_db_when_secret_write_fails() {
+    let srv = TestServer::start("rollback", |data_dir| {
+        fs::create_dir_all(data_dir.join("secrets.json")).expect("create blocking secrets dir");
+    })
+    .await;
+    let synthetic_key = "sk-test-g16-rollback-secret-002";
+
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "Rollback Test",
+                "authMode": "api_key",
+                "apiKey": synthetic_key,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp["error"]["code"], "write_failed");
+    assert!(!resp.to_string().contains(synthetic_key));
+
+    let (list_status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_status, StatusCode::OK);
+    let accounts = listed["accounts"].as_array().expect("accounts array");
+    assert!(accounts.is_empty());
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn post_provider_account_api_key_writes_no_orphan_secret_when_db_creation_fails() {
+    let srv = TestServer::start("no-orphan", |_| {}).await;
+    let orphan_key = "sk-test-g16-orphan-secret-003";
+
+    let (bad_status, bad_resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "",
+                "label": "Invalid Provider",
+                "authMode": "api_key",
+                "apiKey": orphan_key,
+            })),
+        )
+        .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert!(!bad_resp.to_string().contains(orphan_key));
+    assert!(!srv.data_dir.join("secrets.json").exists());
+
+    let original_key = "sk-test-g16-original-003";
+    let (ok_status, _) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "dup-acc",
+                "providerKind": "claude",
+                "label": "Original Account",
+                "authMode": "api_key",
+                "apiKey": original_key,
+            })),
+        )
+        .await;
+    assert_eq!(ok_status, StatusCode::CREATED);
+
+    let overwrite_key = "sk-test-g16-overwrite-003";
+    let (dup_status, dup_resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": "dup-acc",
+                "providerKind": "claude",
+                "label": "Duplicate Account",
+                "authMode": "api_key",
+                "apiKey": overwrite_key,
+            })),
+        )
+        .await;
+    assert!(!dup_status.is_success());
+    assert!(!dup_resp.to_string().contains(overwrite_key));
+
+    let raw_secrets =
+        fs::read_to_string(srv.data_dir.join("secrets.json")).expect("read secrets.json");
+    let map: BTreeMap<String, String> =
+        serde_json::from_str(&raw_secrets).expect("parse secrets.json");
+    assert_eq!(
+        map.get("provider_account_dup-acc").map(String::as_str),
+        Some(original_key)
+    );
+    assert!(!raw_secrets.contains(overwrite_key));
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn post_provider_account_api_key_whitespace_keeps_missing_key_without_storing_secret() {
+    let srv = TestServer::start("whitespace", |_| {}).await;
+
+    let (status, created) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "Whitespace Key",
+                "authMode": "api_key",
+                "apiKey": "   ",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["status"]["authState"], "missing_key");
+    assert!(!srv.data_dir.join("secrets.json").exists());
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn patch_provider_account_api_key_rotates_secret_and_transitions_to_ready() {
+    let srv = TestServer::start("patch-rotate", |_| {}).await;
+
+    let (create_status, created) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "Missing Initially",
+                "authMode": "api_key",
+            })),
+        )
+        .await;
+    assert_eq!(create_status, StatusCode::CREATED);
+    assert_eq!(created["status"]["authState"], "missing_key");
+    let acc_id = created["account"]["id"].as_str().expect("account id");
+    let vault_ref = created["account"]["vaultSecretRef"]
+        .as_str()
+        .expect("vaultSecretRef");
+    let secret_key = vault_ref.strip_prefix("vault:").expect("vault prefix");
+
+    let rotated_key = "sk-test-g16-rotated-secret-005";
+    let (patch_status, patched) = srv
+        .send(
+            "PATCH",
+            &format!("/api/provider-accounts/{acc_id}"),
+            Some(&json!({
+                "apiKey": rotated_key,
+            })),
+        )
+        .await;
+    assert_eq!(patch_status, StatusCode::OK);
+    assert_eq!(patched["status"]["authState"], "ready");
+    assert!(!patched.to_string().contains(rotated_key));
+
+    let secrets_path = srv.data_dir.join("secrets.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&secrets_path)
+            .expect("secrets.json metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let raw_secrets = fs::read_to_string(&secrets_path).expect("read secrets.json");
+    let map: BTreeMap<String, String> =
+        serde_json::from_str(&raw_secrets).expect("parse secrets.json");
+    assert_eq!(map.get(secret_key).map(String::as_str), Some(rotated_key));
+    assert_secret_absent_outside_secrets_json(&srv.data_dir, rotated_key.as_bytes());
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn post_provider_account_api_key_rejects_invalid_vault_secret_ref() {
+    let srv = TestServer::start("invalid-ref", |_| {}).await;
+    let synthetic_key = "sk-test-g16-invalid-ref-006";
+
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "Invalid Vault Ref",
+                "authMode": "api_key",
+                "vaultSecretRef": "vault:../escape",
+                "apiKey": synthetic_key,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(resp["error"]["code"], "invalid_secret_key");
+    assert!(!resp.to_string().contains(synthetic_key));
+    assert!(!srv.data_dir.join("secrets.json").exists());
+
+    let (list_status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(list_status, StatusCode::OK);
+    let accounts = listed["accounts"].as_array().expect("accounts array");
+    assert!(accounts.is_empty());
+
+    srv.shutdown();
+}
