@@ -666,7 +666,8 @@ pub fn authorize_request_with_verifiers_and_mode(
             encode_uri_component(&config.token)
         );
         if is_ui_navigation {
-            let location = strip_query_param(&resolved_path, parts.uri.query(), "token");
+            let normalized_path = normalize_redirect_path(&resolved_path);
+            let location = strip_query_param(&normalized_path, parts.uri.query(), "token");
             let builder = Response::builder()
                 .status(StatusCode::FOUND)
                 .header(LOCATION, location)
@@ -1283,12 +1284,16 @@ fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> 
     None
 }
 
-fn build_ui_redirect_location(authority: &str, resolved_path: &str, query: Option<&str>) -> String {
-    let normalized_path = if resolved_path.starts_with("//") {
-        format!("/{}", resolved_path.trim_start_matches('/'))
+fn normalize_redirect_path(path: &str) -> String {
+    if path.starts_with("//") {
+        format!("/{}", path.trim_start_matches('/'))
     } else {
-        resolved_path.to_string()
-    };
+        path.to_string()
+    }
+}
+
+fn build_ui_redirect_location(authority: &str, resolved_path: &str, query: Option<&str>) -> String {
+    let normalized_path = normalize_redirect_path(resolved_path);
     match query {
         Some(q) if !q.is_empty() => format!("http://{authority}{normalized_path}?{q}"),
         _ => format!("http://{authority}{normalized_path}"),

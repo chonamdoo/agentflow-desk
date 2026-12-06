@@ -8014,6 +8014,42 @@ async fn per_launch_secret_localhost_isolates_cookie_and_sets_referrer_policy() 
     );
     let cookie_pair = format!("codeden_token_{port}={TEST_TOKEN}");
 
+    let evil_loopback = send_http(
+        port,
+        Method::GET,
+        &format!("//evil.com/?token={TEST_TOKEN}"),
+        &[(HOST.as_str(), &format!("127.0.0.1:{port}"))],
+        None,
+    )
+    .await;
+    assert_eq!(evil_loopback.status, 302);
+    assert!(evil_loopback.headers.get(SET_COOKIE).is_none());
+    assert_eq!(
+        evil_loopback
+            .headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("http://{ui_host_port}/evil.com/?token={TEST_TOKEN}").as_str())
+    );
+
+    let evil_ui = send_http(
+        port,
+        Method::GET,
+        &format!("//evil.com/?token={TEST_TOKEN}"),
+        &[(HOST.as_str(), &ui_host_port)],
+        None,
+    )
+    .await;
+    assert_eq!(evil_ui.status, 302);
+    assert_eq!(
+        evil_ui.headers.get(LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/evil.com/")
+    );
+    assert_ne!(
+        evil_ui.headers.get(LOCATION).and_then(|v| v.to_str().ok()),
+        Some("//evil.com/")
+    );
+
     let ui_page = send_http(
         port,
         Method::GET,
