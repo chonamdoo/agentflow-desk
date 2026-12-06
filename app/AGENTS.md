@@ -11,7 +11,7 @@ apps/
   web/        React 19 + Vite 웹 클라이언트
 packages/
   contracts/  경계를 넘는 모든 것의 zod 스키마
-scripts/      경계 린트(lint-*.mjs), 서드파티 고지 생성(generate-third-party-notices.mjs)
+scripts/      경계 린트(lint-*.mjs) (서드파티 고지 생성은 af-desk-tools gen-third-party-notices)
 changes/      변경 기록 조각
 ```
 
