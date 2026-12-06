@@ -48,6 +48,14 @@ pub struct GitRepoFixture {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct StageSkillFixture {
+    pub id: String,
+    pub source: String,
+    pub bot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct FixturesSpec {
     pub git_repos: Vec<GitRepoFixture>,
     pub local_sites: Vec<LocalSiteKind>,
@@ -58,6 +66,7 @@ pub struct FixturesSpec {
     pub fake_gh_issues: Vec<Value>,
     pub fake_gh_prs: Vec<Value>,
     pub seed_profile_dirs: Vec<String>,
+    pub stage_skills: Vec<StageSkillFixture>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,7 +113,11 @@ pub struct RecordingAssert {
     pub prompt_not_contains: Vec<String>,
     pub resume_token_present: Option<bool>,
     pub sandbox_flags_contains: Vec<String>,
+    pub sandbox_flags_not_contains: Vec<String>,
     pub readable_dirs_contains: Vec<String>,
+    pub cwd_contains: Vec<String>,
+    pub cwd_not_contains: Vec<String>,
+    pub mcp_calls_contains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -187,6 +200,7 @@ pub struct FakeControl {
     pub gh_issues: Option<Vec<Value>>,
     pub gh_prs: Option<Vec<Value>>,
     pub touch_git_commit: Option<TouchGitCommit>,
+    pub touch_repo_file: Option<TouchGitCommit>,
 }
 
 impl FakeControl {
@@ -196,6 +210,7 @@ impl FakeControl {
             && self.gh_issues.is_none()
             && self.gh_prs.is_none()
             && self.touch_git_commit.is_none()
+            && self.touch_repo_file.is_none()
     }
 }
 
@@ -232,6 +247,15 @@ pub struct SiteAssert {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct FileAssert {
+    pub path: String,
+    pub exists: bool,
+    pub contains: Vec<String>,
+    pub not_contains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct StepSpec {
     pub id: String,
     pub tier: StepTier,
@@ -247,7 +271,9 @@ pub struct StepSpec {
     pub fake_assert: Option<FakeAssert>,
     pub live_assert: Option<Value>,
     pub db_assert: Vec<DbAssert>,
+    #[serde(alias = "localSiteAssert")]
     pub site_assert: Option<SiteAssert>,
+    pub file_assert: Vec<FileAssert>,
     pub save: BTreeMap<String, String>,
     pub save_ws: BTreeMap<String, String>,
 }
@@ -314,14 +340,25 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     let bad_repo = |r: &GitRepoFixture| {
         !is_valid_label(&r.name) || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
     };
+    let mut skill_ids = BTreeSet::new();
+    let bad_skill = |sk: &StageSkillFixture| {
+        !is_valid_label(&sk.id)
+            || !is_normal_rel_path(&sk.source)
+            || sk.bot_id.as_deref().is_some_and(|b| !is_valid_label(b))
+    };
     if s.fixtures.git_repos.iter().any(bad_repo)
+        || s.fixtures.stage_skills.iter().any(bad_skill)
+        || s.fixtures
+            .stage_skills
+            .iter()
+            .any(|sk| !skill_ids.insert(sk.id.as_str()))
         || !s
             .fixtures
             .seed_profile_dirs
             .iter()
             .all(|d| is_valid_label(d))
     {
-        return Err("invalid gitRepo or seedProfileDirs fixture".into());
+        return Err("invalid gitRepo, stageSkills, or seedProfileDirs fixture".into());
     }
     let provs = &s.fixtures.fake_providers;
     if provs
@@ -350,7 +387,7 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 && a.wait_poll_ms.is_none_or(|ms| ms > 0 && ms <= 30_000)
                 && a.wait_terminal
                     .as_deref()
-                    .is_none_or(|w| matches!(w, "session" | "bot" | "room" | "factory"))
+                    .is_none_or(|w| matches!(w, "session" | "bot" | "room" | "factory" | "botRun"))
                 && a.expect_terminal_status.as_deref().is_none_or(|e| {
                     a.wait_terminal.is_some()
                         && a.wait_terminal.as_deref() != Some("factory")
@@ -401,6 +438,18 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 && (!is_valid_label(&tgc.repo) || !is_normal_rel_path(&tgc.rel_path))
             {
                 return Err(format!("step '{}' invalid touchGitCommit", st.id));
+            }
+            if let Some(trf) = &fc.touch_repo_file
+                && (!is_valid_label(&trf.repo) || !is_normal_rel_path(&trf.rel_path))
+            {
+                return Err(format!("step '{}' invalid touchRepoFile", st.id));
+            }
+        }
+        for fa in &st.file_assert {
+            if fa.path.trim().is_empty()
+                || (!fa.exists && (!fa.contains.is_empty() || !fa.not_contains.is_empty()))
+            {
+                return Err(format!("step '{}' invalid fileAssert", st.id));
             }
         }
         for w in &st.ws_assert {
@@ -520,5 +569,21 @@ mod tests {
         let mut bad_mode = base_doc();
         bad_mode["steps"][0]["fakeControl"] = json!({"afBoardMode": "bogus"});
         assert!(chk(bad_mode).is_err());
+        let mut ok_bot_run = base_doc();
+        ok_bot_run["steps"][0]["api"] = json!({"method": "POST", "path": "/api/bots/b/routines/r/run", "expectStatus": 201, "waitTerminal": "botRun"});
+        assert!(chk(ok_bot_run).is_ok());
+        let mut bad_skill = base_doc();
+        bad_skill["fixtures"]["stageSkills"] = json!([{"id": "s1", "source": "../escape"}]);
+        assert!(chk(bad_skill).is_err());
+        let mut dup_skill = base_doc();
+        dup_skill["fixtures"]["stageSkills"] = json!([
+            {"id": "s1", "source": "synthetic-draft-writer-skill"},
+            {"id": "s1", "source": "synthetic-draft-writer-skill"}
+        ]);
+        assert!(chk(dup_skill).is_err());
+        let mut bad_file = base_doc();
+        bad_file["steps"][0]["fileAssert"] =
+            json!([{"path": "/tmp/x", "exists": false, "contains": ["nope"]}]);
+        assert!(chk(bad_file).is_err());
     }
 }

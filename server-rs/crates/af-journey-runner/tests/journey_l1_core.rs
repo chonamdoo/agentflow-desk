@@ -51,10 +51,12 @@ fn ensure_paths() -> RunnerPaths {
         .clone();
     assert!(server_bin.is_file());
     let migrations_dir = r.join("server-rs/crates/af-desk-db/migrations");
+    let fixtures_dir = Some(r.join("tests/journeys/fixtures"));
     RunnerPaths {
         server_bin,
         runner_bin,
         migrations_dir,
+        fixtures_dir,
     }
 }
 
@@ -103,9 +105,12 @@ fn schema_rejects_skip_xfail_excessive_live_turns_and_bad_sql() {
 #[tokio::test]
 async fn local_fake_sites_enforce_blog_idempotency_editor_draft_only_and_research_pages() {
     use LocalSiteKind::*;
-    let sites = LocalSitesHarness::start(&[LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures])
-        .await
-        .expect("sites");
+    let sites = LocalSitesHarness::start(
+        &[LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures],
+        Some(root().join("tests/journeys/fixtures")),
+    )
+    .await
+    .expect("sites");
     let (blog, ed, res) = (
         &sites.urls["blog"],
         &sites.urls["editor"],
@@ -259,4 +264,57 @@ async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
 async fn serve_for_l2_tears_down_cleanly_on_stdin_eof_and_sigterm() {
     verify_serve_for_l2_teardown(false).await;
     verify_serve_for_l2_teardown(true).await;
+}
+
+#[tokio::test]
+async fn runner_cli_anchors_fixtures_and_schema_from_unrelated_cwd() {
+    let p = ensure_paths();
+    let repo = root();
+    let journeys = repo.join("tests/journeys");
+    let unrelated = std::env::temp_dir().join(format!("af-unrelated-cwd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&unrelated);
+    fs::create_dir_all(&unrelated).expect("unrelated");
+
+    let val_out = Command::new(&p.runner_bin)
+        .current_dir(&unrelated)
+        .args(["validate", &journeys.display().to_string()])
+        .output()
+        .expect("validate");
+    assert!(
+        val_out.status.success(),
+        "validate stderr: {}",
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+
+    let mut c = tokio::process::Command::new(&p.runner_bin)
+        .current_dir(&unrelated)
+        .args(["run", "--serve-for-l2", "--exit-with-stdin"])
+        .args(["--dir", &journeys.display().to_string()])
+        .args(["--server-bin", &p.server_bin.display().to_string()])
+        .args(["--migrations-dir", &p.migrations_dir.display().to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve-for-l2");
+    let (mut stdin, mut stdout) = (
+        c.stdin.take().expect("in"),
+        BufReader::new(c.stdout.take().expect("out")),
+    );
+    let mut line = String::new();
+    timeout(Duration::from_secs(30), stdout.read_line(&mut line))
+        .await
+        .expect("to")
+        .expect("rd");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready");
+    let res = ready["sites"]["research"].as_str().expect("research");
+    chk_st(M::GET, &format!("{res}/page-1"), None, None, S::OK).await;
+    stdin.shutdown().await.expect("eof");
+    drop(stdin);
+    let st = timeout(Duration::from_secs(10), c.wait())
+        .await
+        .expect("wt")
+        .expect("w");
+    assert!(st.success());
+    let _ = fs::remove_dir_all(&unrelated);
 }

@@ -7,7 +7,10 @@ use std::process::ExitCode;
 use af_journey_runner::bench_server::{ServerBenchConfig, run_server_bench};
 use af_journey_runner::fake_cli::{run_fake_af_main, run_fake_cli_main, run_fake_gh_main};
 use af_journey_runner::runner::{run_journey_t0, serve_for_l2};
-use af_journey_runner::sandbox::{find_repo_root, resolve_default_paths};
+use af_journey_runner::sandbox::{
+    find_repo_root, resolve_default_paths, resolve_fixtures_dir_for_journey_path,
+    resolve_schema_path_for_journey_path,
+};
 use af_journey_runner::schema::{
     JourneySpec, parse_and_validate_journey, validate_schema_document,
 };
@@ -141,9 +144,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
     match cmd {
         "validate" => {
             let root = default_dir(o.dir)?;
-            let sp =
-                find_repo_root().map(|r| r.join("tests/journeys/schema/journey.v1.schema.json"));
-            if let Some(p) = sp.filter(|p| p.is_file()) {
+            if let Some(p) = resolve_schema_path_for_journey_path(&root) {
                 validate_schema_document(&fs::read_to_string(&p).map_err(|e| e.to_string())?)?;
             }
             for f in collect_journeys(&root)? {
@@ -162,19 +163,35 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
             if o.tier != "fake" {
                 return Err(format!("unsupported tier '{}'", o.tier));
             }
-            let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
+            let mut paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
             run_class_a_self_tests(&paths).await?;
             if o.serve_l2 {
+                let only_file = o.only.as_deref().map(Path::new).filter(|p| p.is_file());
+                let dir = if only_file.is_some() {
+                    None
+                } else {
+                    Some(default_dir(o.dir.clone())?)
+                };
+                let anchor = only_file.or(dir.as_deref()).ok_or("specify --dir")?;
+                paths.fixtures_dir = Some(resolve_fixtures_dir_for_journey_path(anchor));
                 let spec = o
                     .only
                     .as_deref()
-                    .map(|s| find_spec(s, o.dir.as_deref()))
+                    .map(|s| find_spec(s, dir.as_deref()))
                     .transpose()?;
                 return serve_for_l2(spec.as_ref(), &paths, o.exit_stdin).await;
             }
             let files = match &o.only {
-                Some(sel) if Path::new(sel).is_file() => vec![PathBuf::from(sel)],
-                _ => collect_journeys(&default_dir(o.dir)?)?,
+                Some(sel) if Path::new(sel).is_file() => {
+                    let p = PathBuf::from(sel);
+                    paths.fixtures_dir = Some(resolve_fixtures_dir_for_journey_path(&p));
+                    vec![p]
+                }
+                _ => {
+                    let dir = default_dir(o.dir)?;
+                    paths.fixtures_dir = Some(resolve_fixtures_dir_for_journey_path(&dir));
+                    collect_journeys(&dir)?
+                }
             };
             let mut reports = Vec::new();
             for f in files {
