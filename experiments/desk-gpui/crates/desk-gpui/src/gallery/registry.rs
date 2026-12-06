@@ -170,6 +170,60 @@ screens! {
         frame: Center,
         required: [Typical, Dense],
     },
+    McpMarketplace => {
+        key: "mcp.marketplace",
+        entries: fixtures::mcp_marketplace::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    McpInstallModal => {
+        key: "modal.mcp-install",
+        entries: fixtures::mcp_install_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    AddProjectModal => {
+        key: "modal.add-project",
+        entries: fixtures::add_project_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
+    ConnectWizardModal => {
+        key: "modal.connect-wizard",
+        entries: fixtures::connect_wizard_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Busy, Blocked, LongText],
+    },
+    GlobalSearchModal => {
+        key: "modal.global-search",
+        entries: fixtures::global_search_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Busy, Blocked, LongText],
+    },
+    RoutineModal => {
+        key: "modal.routine",
+        entries: fixtures::routine_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    SetupView => {
+        key: "setup.onboarding",
+        entries: fixtures::setup_view::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
+    MobilePairingView => {
+        key: "modal.mobile-pairing",
+        entries: fixtures::mobile_pairing_view::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
+    ProviderAccountsView => {
+        key: "settings.provider-accounts",
+        entries: fixtures::provider_accounts_view::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,7 +394,7 @@ macro_rules! navigation_table {
 
 navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Home => [],
-    Setup => [],
+    Setup => [SetupView],
     WorkspaceEmpty => [],
     Project => [ProjectHeader],
     Confirm => [],
