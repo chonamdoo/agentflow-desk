@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "J01-bots",
+  "title": "봇 직접 생성·1:1 지침 전달·지침 수정 반영·백업 생성·삭제",
+  "category": "feature",
+  "ciBucket": "ci1",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {"gitRepos":[{"name":"main","initialFiles":{"README.md":"# j1\n"}}],"localSites":[],"fakeProviders":{"claude":{"mode":"ok"},"codex":{"mode":"ok"},"agy":{"mode":"ok"}}},
+  "clients": ["clientA"],
+  "steps": [
+    {"id":"j1-create-bot","tier":"T0","actor":"clientA","intent":"직접 봇을 생성한다","api":{"method":"POST","path":"/api/bots","expectStatus":201,"body":{"botId":"j1-bot","slug":"j1-bot","displayName":"J1 Helper","role":"assistant","agentHarness":"claude","model":"claude-sonnet-4-6","instructionsMd":"J1_INSTRUCTIONS_V1_SENTINEL"},"expectJson":{"/bot/botId":"j1-bot","/bot/instructionsMd":"J1_INSTRUCTIONS_V1_SENTINEL"}},"save":{"bot_id":"/bot/botId"},"dbAssert":[{"table":"bots","where":{"bot_id":"j1-bot","state":"active"},"minRows":1,"maxRows":1}]},
+    {"id":"j1-turn-1","tier":"T0","actor":"clientA","intent":"1:1 첫 턴에서 초기 지침이 가짜 CLI에 전달됨을 확인한다","api":{"method":"POST","path":"/api/bots/$VAR_BOT_ID/messages","expectStatus":201,"waitTerminal":"bot","body":{"content":"J1 turn one prompt"}},"save":{"conv_id":"/conversationId"},"fakeAssert":{"recording":{"invocationOrder":1,"provider":"claude","model":"claude-sonnet-4-6","instructionsContains":["J1_INSTRUCTIONS_V1_SENTINEL"],"promptContains":["J1 turn one prompt"]}}},
+    {"id":"j1-edit-instructions","tier":"T0","actor":"clientA","intent":"봇 지침을 수정한다","api":{"method":"PATCH","path":"/api/bots/$VAR_BOT_ID","expectStatus":200,"body":{"instructionsMd":"J1_INSTRUCTIONS_V2_UPDATED"},"expectJson":{"/bot/instructionsMd":"J1_INSTRUCTIONS_V2_UPDATED"}}},
+    {"id":"j1-turn-2","tier":"T0","actor":"clientA","intent":"다음 턴에서 수정된 지침이 전달되고 이전 지침은 사라졌음을 확인한다","api":{"method":"POST","path":"/api/bots/$VAR_BOT_ID/messages","expectStatus":201,"waitTerminal":"bot","body":{"conversationId":"$VAR_CONV_ID","content":"J1 turn two prompt"}},"fakeAssert":{"recording":{"invocationOrder":2,"provider":"claude","model":"claude-sonnet-4-6","instructionsContains":["J1_INSTRUCTIONS_V2_UPDATED"],"instructionsNotContains":["J1_INSTRUCTIONS_V1_SENTINEL"],"promptContains":["J1 turn two prompt"]}}},
+    {"id":"j1-create-backup","tier":"T0","actor":"clientA","intent":"봇 데이터베이스 백업을 생성한다","api":{"method":"POST","path":"/api/bots/backups","expectStatus":201,"body":{},"expectJson":{"/ok":true,"/integrityOk":true,"/foreignKeysOk":true}}},
+    {"id":"j1-delete-bot","tier":"T0","actor":"clientA","intent":"봇을 삭제(아카이브)한다","api":{"method":"DELETE","path":"/api/bots/$VAR_BOT_ID","expectStatus":200,"expectJson":{"/ok":true}},"dbAssert":[{"table":"bots","where":{"bot_id":"j1-bot","state":"archived"},"minRows":1,"maxRows":1}]}
+  ]
+}

@@ -76,6 +76,7 @@ impl WsClientPool {
         client: &str,
         event: &str,
         ms: u64,
+        payload_eq: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
         let rx = self
             .clients
@@ -88,7 +89,19 @@ impl WsClientPool {
                 return Err(format!("ws '{client}' timeout '{event}' ({ms}ms)"));
             }
             match timeout(rem, rx.recv()).await {
-                Ok(Some(ev)) if ev["type"].as_str() == Some(event) => return Ok(ev),
+                Ok(Some(ev)) if ev["type"].as_str() == Some(event) => {
+                    let ok = payload_eq.iter().all(|(k, want)| {
+                        let got = if k.starts_with('/') {
+                            ev["payload"].pointer(k)
+                        } else {
+                            ev["payload"].get(k)
+                        };
+                        got == Some(want)
+                    });
+                    if ok {
+                        return Ok(ev);
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(format!("ws '{client}' closed")),
                 Err(_) => return Err(format!("ws '{client}' timeout '{event}'")),

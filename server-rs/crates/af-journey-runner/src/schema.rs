@@ -50,6 +50,7 @@ pub struct FixturesSpec {
     pub local_sites: Vec<LocalSiteKind>,
     pub fake_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
+    pub fake_af: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,6 +61,8 @@ pub struct ApiStep {
     pub body: Option<Value>,
     pub expect_status: u16,
     pub wait_terminal: Option<String>,
+    pub expect_terminal_status: Option<String>,
+    pub wait_invocations: Option<usize>,
     pub expect_json: BTreeMap<String, Value>,
 }
 
@@ -69,6 +72,8 @@ pub struct WsAssert {
     pub client: String,
     pub event_type: String,
     pub within_ms: u64,
+    #[serde(default)]
+    pub payload_eq: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,15 +87,29 @@ pub struct RecordingAssert {
     pub instructions_contains: Vec<String>,
     pub instructions_not_contains: Vec<String>,
     pub prompt_contains: Vec<String>,
+    pub prompt_not_contains: Vec<String>,
     pub resume_token_present: Option<bool>,
     pub sandbox_flags_contains: Vec<String>,
     pub readable_dirs_contains: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct AfRecordingAssert {
+    pub invocation_order: Option<u64>,
+    pub command: Option<String>,
+    pub composition: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub argv_contains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct FakeAssert {
-    pub recording: RecordingAssert,
+    pub recording: Option<RecordingAssert>,
+    pub af_recording: Option<AfRecordingAssert>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -216,10 +235,23 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 m.as_str(),
                 "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
             ) && (a.path.starts_with('/') || a.path.starts_with('$'))
-                && a.wait_terminal.as_deref().is_none_or(|w| w == "session");
+                && a.wait_invocations.is_none_or(|n| n > 0)
+                && a.wait_terminal
+                    .as_deref()
+                    .is_none_or(|w| matches!(w, "session" | "bot" | "room"))
+                && a.expect_terminal_status
+                    .as_deref()
+                    .is_none_or(|e| a.wait_terminal.is_some() && !e.trim().is_empty());
             if !ok {
                 return Err(format!("step '{}' invalid api spec", st.id));
             }
+        }
+        if st
+            .fake_assert
+            .as_ref()
+            .is_some_and(|fa| fa.recording.is_none() && fa.af_recording.is_none())
+        {
+            return Err(format!("step '{}' empty fakeAssert", st.id));
         }
         for w in &st.ws_assert {
             if !clients.contains(w.client.as_str()) || w.event_type.trim().is_empty() {
@@ -300,5 +332,25 @@ mod tests {
         let mut z = base_doc();
         z["steps"][0]["dbAssert"][0] = json!({"table": "turns", "minRows": 0, "maxRows": 0});
         assert!(chk(z).is_ok());
+        for wt in ["session", "bot", "room"] {
+            let mut d = base_doc();
+            d["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": wt});
+            assert!(chk(d).is_ok(), "{wt}");
+        }
+        let mut bad_wt = base_doc();
+        bad_wt["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "invalid"});
+        assert!(chk(bad_wt).is_err());
+        let mut empty_fa = base_doc();
+        empty_fa["steps"][0]["fakeAssert"] = json!({});
+        assert!(chk(empty_fa).is_err());
+        let mut zero_wi = base_doc();
+        zero_wi["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitInvocations": 0});
+        assert!(chk(zero_wi).is_err());
+        let mut orphan_ets = base_doc();
+        orphan_ets["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "expectTerminalStatus": "failed"});
+        assert!(chk(orphan_ets).is_err());
+        let mut ok_ets = base_doc();
+        ok_ets["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "session", "expectTerminalStatus": "failed"});
+        assert!(chk(ok_ets).is_ok());
     }
 }

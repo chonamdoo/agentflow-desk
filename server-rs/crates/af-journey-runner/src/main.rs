@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use af_journey_runner::bench_server::{ServerBenchConfig, run_server_bench};
-use af_journey_runner::fake_cli::run_fake_cli_main;
+use af_journey_runner::fake_cli::{run_fake_af_main, run_fake_cli_main};
 use af_journey_runner::runner::{run_journey_t0, serve_for_l2};
 use af_journey_runner::sandbox::{find_repo_root, resolve_default_paths};
 use af_journey_runner::schema::{
@@ -221,6 +221,9 @@ fn main() -> ExitCode {
     };
     if cmd == "fake-cli" {
         return ExitCode::from(u8::try_from(run_fake_cli_main(rest)).unwrap_or(1));
+    }
+    if cmd == "fake-af" {
+        return ExitCode::from(u8::try_from(run_fake_af_main(rest)).unwrap_or(1));
     }
     if matches!(cmd.as_str(), "-h" | "--help") {
         println!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");

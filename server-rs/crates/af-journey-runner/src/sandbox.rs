@@ -20,8 +20,9 @@ use tokio::time::{Instant, sleep, timeout};
 use url::{Host, Url};
 
 use crate::fake_cli::{
-    FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord, SUPPORTED_PROVIDERS,
-    read_invocations_jsonl, write_workspace_file_confined,
+    AfInvocationRecord, FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord,
+    SUPPORTED_PROVIDERS, read_af_invocations_jsonl, read_invocations_jsonl,
+    write_workspace_file_confined,
 };
 use crate::schema::GitRepoFixture;
 
@@ -30,7 +31,7 @@ pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
 pub const FORBIDDEN_ENV_PREFIXES: &str = "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_";
 pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 pub const POSIX_UTILITY_ALLOWLIST: &str =
-    "sh cat sed sleep env mkdir rmdir rm dirname basename kill";
+    "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
 pub const PROFILE_ENV_KEYS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME"];
 const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
 const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1";
@@ -57,6 +58,7 @@ pub struct SandboxLaunchConfig {
     pub paths: RunnerPaths,
     pub stubbed_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
+    pub fake_af: bool,
     pub git_repos: Vec<GitRepoFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
@@ -286,6 +288,10 @@ impl OutOfProcessSandbox {
         self.path("fake/invocations.jsonl")
     }
 
+    pub fn af_invocations_path(&self) -> PathBuf {
+        self.path("fake/af-invocations.jsonl")
+    }
+
     pub async fn start(cfg: SandboxLaunchConfig) -> Result<Self, String> {
         validate_label(&cfg.label)?;
         validate_stubbed_providers(&cfg.stubbed_providers)?;
@@ -354,6 +360,20 @@ impl OutOfProcessSandbox {
                 sh_quote(p)
             );
             write_mode(&bin.join(p), sh.as_bytes(), Some(0o755))?;
+        }
+        if cfg.fake_af {
+            for sub in ["af-state", "af-wt"] {
+                fs::create_dir_all(root.join(sub)).map_err(s)?;
+            }
+            let af_bin = bin.join("af");
+            let af_sh = format!("#!/bin/sh\nexec {rq} fake-af --state-dir {sq} -- \"$@\"\n");
+            write_mode(&af_bin, af_sh.as_bytes(), Some(0o755))?;
+            let lock = json!({"schema": 1, "af": {"path": af_bin.display().to_string()}});
+            write_mode(
+                &root.join("data/tools.lock.json"),
+                &serde_json::to_vec(&lock).map_err(s)?,
+                None,
+            )?;
         }
         let tok_file = root.join("install-token");
         write_mode(
@@ -433,6 +453,10 @@ impl OutOfProcessSandbox {
         read_invocations_jsonl(&self.invocations_path())
     }
 
+    pub fn read_af_invocations(&self) -> Result<Vec<AfInvocationRecord>, String> {
+        read_af_invocations_jsonl(&self.af_invocations_path())
+    }
+
     pub async fn request_url(
         &self,
         method: Method,
@@ -477,6 +501,63 @@ impl OutOfProcessSandbox {
             }
             if Instant::now() >= deadline {
                 return Err(format!("timeout session {sid}"));
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn wait_for_bot_terminal(
+        &self,
+        bot_id: &str,
+        conv_id: &str,
+        msg_id: &str,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let path = format!("/api/bots/{bot_id}/messages?conversationId={conv_id}");
+        loop {
+            let (st, payload) = self.request(Method::GET, &path, None).await?;
+            if st != StatusCode::OK {
+                return Err(format!("bot messages {bot_id}: {st} {payload}"));
+            }
+            let done = payload["messages"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|m| m["messageId"].as_str() == Some(msg_id)))
+                .is_some_and(|m| {
+                    m["isFinal"].as_bool() == Some(true)
+                        || matches!(m["phase"].as_str(), Some("done" | "failed"))
+                });
+            if done {
+                return Ok(payload);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout bot {bot_id} message {msg_id}"));
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn wait_for_room_terminal(&self, room_id: &str) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let path = format!("/api/bots/rooms/{room_id}");
+        loop {
+            let (st, room) = self.request(Method::GET, &path, None).await?;
+            if st != StatusCode::OK {
+                return Err(format!("room {room_id}: {st} {room}"));
+            }
+            let st_s = room["state"].as_str().unwrap_or("");
+            if matches!(
+                st_s,
+                "COMPLETED"
+                    | "HALTED_LOOP"
+                    | "HALTED_BUDGET"
+                    | "ESTOPPED"
+                    | "ARCHIVED"
+                    | "AWAITING_OWNER"
+            ) {
+                return Ok(room);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout room {room_id} state={st_s}"));
             }
             sleep(Duration::from_millis(25)).await;
         }
