@@ -17,9 +17,9 @@ use af_desk_server::factory::loop_task::{
     FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
 };
 use af_desk_server::factory::ports::{
-    AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
-    FakeGithub, FakeInbox, GithubCall, IssueSnapshot, IssueState, PortError, PublishOutcome,
-    RepoRef, RunId,
+    AfCallRecord, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry, BoardSnapshot,
+    DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, IssueSnapshot, IssueState,
+    PortError, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_factory_ports};
@@ -1138,12 +1138,78 @@ impl BuildEnv {
     }
 
     fn set_runs(&self, runs: Vec<BoardRunEntry>) {
+        self.set_board(runs, vec![]);
+    }
+
+    fn set_board(&self, runs: Vec<BoardRunEntry>, prs: Vec<BoardPrEntry>) {
         self.af.set_board(
             &self.pid,
             Ok(BoardSnapshot {
                 runs,
+                prs,
                 ..BoardSnapshot::default()
             }),
+        );
+    }
+
+    fn set_cap(&self, max_live_runs: u64, counted: u64) {
+        self.af.set_board(
+            &self.pid,
+            Ok(BoardSnapshot {
+                capacity: Some(BoardCapacity {
+                    max_live_runs,
+                    counted,
+                }),
+                ..BoardSnapshot::default()
+            }),
+        );
+    }
+
+    fn starts(&self) -> Vec<StartRequest> {
+        self.af
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                AfCallRecord::Start { request, .. } => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn publishes(&self) -> Vec<RunId> {
+        self.af
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                AfCallRecord::Publish { run, .. } => Some(run),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn seed_build(&self, num: u64, req: &str, run: Option<&str>) {
+        self.seed(
+            num,
+            StageData::Building {
+                request_id: req.to_string(),
+                run: run.map(ToString::to_string),
+            },
+            req,
+        );
+    }
+
+    fn seed_pub(&self, num: u64, run: &str, sha: &str) {
+        self.seed(
+            num,
+            StageData::Verifying {
+                substage: VerifySubstage::Publish,
+                run: run.to_string(),
+                done_sha: sha.to_string(),
+                pr: None,
+                gates: None,
+                ci_wait_since: None,
+            },
+            &format!("req-{num}"),
         );
     }
 
@@ -1177,6 +1243,15 @@ impl BuildEnv {
             .expect("exists")
     }
 
+    fn event_types(&self, item_id: &str) -> Vec<String> {
+        self.db()
+            .list_factory_item_events(&self.pid, item_id)
+            .expect("events")
+            .into_iter()
+            .filter_map(|(_, ev, _)| ev["type"].as_str().map(ToString::to_string))
+            .collect()
+    }
+
     async fn finish(self) {
         self.srv.shutdown().await;
         let _ = fs::remove_dir_all(&self.root);
@@ -1196,6 +1271,48 @@ fn board_run(run: &str, num: u64, desired: BoardRunDesired) -> BoardRunEntry {
         waiting: WaitingKind::None,
         card_state: card.to_string(),
         done_sha: DoneSha::Unknown,
+    }
+}
+
+fn live_run(run: &str, num: u64, req: Option<&str>, waiting: WaitingKind) -> BoardRunEntry {
+    BoardRunEntry {
+        run: RunId::new(run),
+        origin: Some(format!("issue:{num}")),
+        request_id: req.map(ToString::to_string),
+        desired: BoardRunDesired::Live,
+        waiting,
+        card_state: "IDLE".to_string(),
+        done_sha: DoneSha::Unknown,
+    }
+}
+
+fn done_run(run: &str, num: u64, done_sha: DoneSha) -> BoardRunEntry {
+    BoardRunEntry {
+        run: RunId::new(run),
+        origin: Some(format!("issue:{num}")),
+        request_id: None,
+        desired: BoardRunDesired::Done,
+        waiting: WaitingKind::None,
+        card_state: "DONE".to_string(),
+        done_sha,
+    }
+}
+
+fn b_pr(run: &str, number: u64, sha: &str) -> BoardPrEntry {
+    BoardPrEntry {
+        run: RunId::new(run),
+        sha: sha.to_string(),
+        url: format!("https://github.com/acme/demo/pull/{number}"),
+        number,
+        merged: false,
+    }
+}
+
+fn pr_ref(number: u64, sha: &str) -> PrRef {
+    PrRef {
+        number,
+        url: format!("https://github.com/acme/demo/pull/{number}"),
+        head_sha: sha.to_string(),
     }
 }
 
@@ -1487,5 +1604,290 @@ async fn build_i6_m07_gate_precedence_and_kill_switch_abort_resume() {
         .collect();
     assert_eq!(starts.len(), 1);
     assert_ne!(starts[0], "req-730");
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn build_t6_crash_recovery_all_four_points_single_run_single_pr() {
+    let lim = json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 4, "maxOpenPrs": 4 });
+    let env = BuildEnv::new("build-t6", lim).await;
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(703, "maintainer", "Crash point a", 1_764_892_810),
+    );
+    env.af.enqueue_start(Err(PortError::TimedOut(
+        "crash before start accepted".to_string(),
+    )));
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.builds_started, 0);
+    let row_a = env.item(703);
+    let StageData::Building {
+        request_id: req_a,
+        run: None,
+    } = row_a.state.data
+    else {
+        panic!("expected Building(run: None), got {:?}", row_a.state.data);
+    };
+    assert_eq!(
+        env.event_types(&row_a.id),
+        vec!["issue_seen", "start_initiated"]
+    );
+    assert_eq!(
+        (env.starts().len(), env.starts()[0].request_id.as_str()),
+        (1, req_a.as_str())
+    );
+    env.af.clear_calls();
+
+    let (sha_c, sha_d) = ("c".repeat(40), "d".repeat(40));
+    env.seed_build(704, "req-t6b", None);
+    env.seed_pub(705, "run-t6c", &sha_c);
+    env.seed_pub(706, "run-t6d", &sha_d);
+
+    let mut run_b = live_run("run-t6b", 704, Some("req-t6b"), WaitingKind::None);
+    run_b.origin = None;
+    env.set_board(
+        vec![
+            run_b,
+            done_run("run-t6c", 705, DoneSha::known(&sha_c)),
+            done_run("run-t6d", 706, DoneSha::known(&sha_d)),
+        ],
+        vec![b_pr("run-t6d", 88, &sha_d)],
+    );
+    env.af.set_publish(
+        &RunId::new("run-t6c"),
+        Ok(PublishOutcome::Opened {
+            pr: pr_ref(87, &sha_c),
+        }),
+    );
+
+    let rep = env.pass().await;
+    assert_eq!(
+        (rep.builds_started, rep.published_prs, rep.runs_adopted),
+        (1, 1, 2)
+    );
+    assert_eq!(
+        (env.starts().len(), env.starts()[0].request_id.as_str()),
+        (1, req_a.as_str())
+    );
+    assert_eq!(
+        env.event_types(&row_a.id),
+        vec!["issue_seen", "start_initiated", "start_accepted"]
+    );
+    assert_eq!(env.publishes(), vec![RunId::new("run-t6c")]);
+    assert!(env.item(703).state.live_build_run().is_some());
+    assert_eq!(env.item(704).state.live_build_run(), Some("run-t6b"));
+    assert_eq!(
+        env.item(705).state.attached_pr().map(|p| p.number),
+        Some(87)
+    );
+    assert_eq!(
+        env.item(706).state.attached_pr().map(|p| p.number),
+        Some(88)
+    );
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn build_t6b_wiped_factory_tables_adopt_board_run_by_origin_with_zero_af_start() {
+    let lim = json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 2, "maxOpenPrs": 2 });
+    let env = BuildEnv::new("build-t6b", lim).await;
+    for (n, title) in [(710, "Wipe live"), (711, "Wipe done")] {
+        let mut s = issue(
+            n,
+            "maintainer",
+            title,
+            1_764_892_800 + i64::try_from(n).expect("n"),
+        );
+        s.labels.push("af-factory".to_string());
+        env.gh.upsert_issue(&env.repo, s);
+    }
+    let p1 = env.pass().await;
+    assert_eq!(p1.builds_started, 2);
+    let sql = "DELETE FROM factory_review_gate_reports; DELETE FROM factory_item_events; DELETE FROM factory_items; DELETE FROM factory_loops;";
+    env.db()
+        .with_conn(|c| c.execute_batch(sql).map_err(Into::into))
+        .expect("wipe");
+    env.af.clear_calls();
+    let sha = "e".repeat(40);
+    env.set_board(
+        vec![
+            live_run("run-live-710", 710, None, WaitingKind::None),
+            done_run("run-done-711", 711, DoneSha::known(&sha)),
+        ],
+        vec![b_pr("run-done-711", 91, &sha)],
+    );
+
+    let rep = env.pass().await;
+    assert_eq!(
+        (
+            rep.builds_started,
+            rep.published_prs,
+            rep.runs_adopted,
+            rep.runs_completed
+        ),
+        (0, 0, 3, 1)
+    );
+    assert!(env.starts().is_empty() && env.publishes().is_empty());
+    assert_eq!(env.item(710).state.live_build_run(), Some("run-live-710"));
+    assert_eq!(
+        env.item(711).state.attached_pr().map(|p| p.number),
+        Some(91)
+    );
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn build_t12_transient_refusal_and_board_capacity_keep_queued_reusing_request_id() {
+    let env = BuildEnv::new(
+        "build-t12",
+        json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 2 }),
+    )
+    .await;
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(712, "maintainer", "Transient", 1_764_892_810),
+    );
+    env.af.enqueue_start(Ok(StartOutcome::Transient {
+        code: "at_capacity".to_string(),
+    }));
+
+    assert_eq!(env.pass().await.builds_started, 0);
+    let q = env.item(712);
+    assert_eq!(q.state.stage(), ItemStage::Queued);
+    assert_eq!(
+        env.event_types(&q.id),
+        vec!["issue_seen", "start_initiated", "start_deferred"]
+    );
+    let req1 = q.state.last_request_id.clone().expect("req1");
+    let (_, st) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 0);
+
+    assert_eq!(env.pass().await.builds_started, 1);
+    let starts = env.starts();
+    assert_eq!(
+        (
+            starts.len(),
+            starts[0].request_id.as_str(),
+            starts[1].request_id.as_str()
+        ),
+        (2, req1.as_str(), req1.as_str())
+    );
+
+    env.gh
+        .upsert_issue(&env.repo, issue(713, "maintainer", "Cap", 1_764_892_820));
+    env.set_cap(1, 1);
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert_eq!(env.item(713).state.stage(), ItemStage::Queued);
+    assert_eq!(env.starts().len(), 2);
+
+    env.set_cap(0, 5);
+    assert_eq!(env.pass().await.builds_started, 1);
+    assert_eq!(env.item(713).state.stage(), ItemStage::Building);
+    assert_eq!(env.starts().len(), 3);
+    assert_eq!(env.starts()[2].origin, "issue:713");
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn build_t13_human_aborted_run_never_auto_retries_until_explicit_retry() {
+    let env = BuildEnv::new("build-t13", json!({ "dailyBudgetUsd": 20.0 })).await;
+    env.gh
+        .upsert_issue(&env.repo, issue(720, "maintainer", "Abort", 1_764_892_810));
+    assert_eq!(env.pass().await.builds_started, 1);
+    let row1 = env.item(720);
+    let req1 = row1.state.last_request_id.clone().expect("req1");
+    let run1 = row1.state.live_build_run().expect("run1").to_string();
+
+    let mut aborted = live_run(&run1, 720, Some(&req1), WaitingKind::None);
+    aborted.desired = BoardRunDesired::Aborted;
+    aborted.card_state = "ABORTED".to_string();
+    env.set_board(vec![aborted], vec![]);
+    assert_eq!(env.pass().await.cleanup_events, 1);
+    assert!(matches!(
+        env.item(720).state.data,
+        StageData::Failed {
+            aborted_by_human: true,
+            ..
+        }
+    ));
+    env.af.clear_calls();
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert!(env.starts().is_empty());
+
+    env.post_ok(
+        &format!("/api/projects/{}/factory/items/{}/retry", env.pid, row1.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(env.pass().await.builds_started, 1);
+    assert_eq!(env.starts().len(), 1);
+    assert_ne!(env.starts()[0].request_id, req1);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn build_publish_three_failures_held_and_needs_human_transitions() {
+    let env = BuildEnv::new("build-pub-nh", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let sha = "9".repeat(40);
+    env.seed_build(740, "req-740", Some("run-nh"));
+    env.seed_pub(741, "run-pf", &sha);
+    env.af.set_publish(
+        &RunId::new("run-pf"),
+        Err(PortError::CommandFailed {
+            code: Some(1),
+            message: "transient".to_string(),
+        }),
+    );
+
+    env.set_board(
+        vec![
+            live_run("run-nh", 740, Some("req-740"), WaitingKind::Human),
+            done_run("run-pf", 741, DoneSha::known(&sha)),
+        ],
+        vec![],
+    );
+    let _ = env.pass().await;
+    assert!(matches!(
+        env.item(740).state.data,
+        StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            ..
+        }
+    ));
+    assert_eq!(env.item(741).state.stage(), ItemStage::Verifying);
+
+    env.set_board(
+        vec![
+            live_run("run-nh", 740, Some("req-740"), WaitingKind::None),
+            done_run("run-pf", 741, DoneSha::known(&sha)),
+        ],
+        vec![],
+    );
+    let _ = env.pass().await;
+    assert_eq!(
+        (env.item(740).state.stage(), env.item(741).state.stage()),
+        (ItemStage::Building, ItemStage::Verifying)
+    );
+
+    let _ = env.pass().await;
+    assert!(matches!(
+        env.item(741).state.data,
+        StageData::Held {
+            reason: HeldReason::PublishFailed,
+            ..
+        }
+    ));
+    assert_eq!(env.publishes().len(), 3);
+
+    let _ = env.pass().await;
+    assert_eq!(env.publishes().len(), 3);
     env.finish().await;
 }
