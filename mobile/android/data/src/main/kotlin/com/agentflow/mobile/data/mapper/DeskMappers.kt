@@ -675,13 +675,14 @@ object DeskMappers {
             ?: obj.jsonString("options_json")
             ?: (obj["options"] as? JsonArray)?.toString()
         val rawOptions = parseRoomOwnerCardOptions(optionsJsonRaw, obj["options"] as? JsonArray)
-        val evidenceElem = obj["evidenceJson"] ?: obj["evidence_json"]
+        val evidenceElem = obj["evidenceJson"].takeUnless { it == null || it is JsonNull }
+            ?: obj["evidence_json"].takeUnless { it == null || it is JsonNull }
         val evidenceJsonRaw = when (evidenceElem) {
             is JsonPrimitive -> if (evidenceElem.isString) evidenceElem.contentOrNull else null
             is JsonObject -> evidenceElem.toString()
             else -> null
         }
-        val (rawCardEvidence, hasEvidenceEnvelope) = DecisionEvidenceJsonParser.parseEvidenceJsonElement(evidenceElem)
+        val (rawCardEvidence, isEmptyEnvelope) = DecisionEvidenceJsonParser.parseEvidenceJsonElement(evidenceElem)
         val normalized = DecisionEvidenceSanitizer.normalizeStoredDecision(
             optionEntries = rawOptions.map { it.optionId to it.claims },
             blockClaims = DecisionOptionClaims(),
@@ -710,7 +711,7 @@ object DeskMappers {
             seqOrder = (obj.jsonInt("seqOrder") ?: obj.jsonInt("seq_order") ?: 0),
             evidenceJson = evidenceJsonRaw,
             evidence = normalized.evidence,
-            hasEvidenceEnvelope = hasEvidenceEnvelope,
+            hasEmptyEvidenceEnvelope = isEmptyEnvelope,
         )
     }
 
@@ -735,12 +736,11 @@ object DeskMappers {
                 ?: item.jsonString("action_kind")
                 ?: item.jsonString("action")
             val actionKind = RoomCardActionKind.fromWire(actionRaw) ?: return@mapIndexedNotNull null
-            val optionId = item.jsonString("optionId")
-                ?: item.jsonString("option_id")
-                ?: item.jsonString("id")
+            val optionId = listOf("optionId", "option_id", "id")
+                .firstNotNullOfOrNull { k -> DecisionEvidenceSanitizer.cleanText(item.jsonString(k)).takeIf(String::isNotEmpty) }
                 ?: "${actionKind.wire}-$idx"
-            val label = (item.jsonString("label") ?: item.jsonString("title"))
-                ?.takeIf { it.isNotBlank() }
+            val label = listOf("label", "title")
+                .firstNotNullOfOrNull { k -> DecisionEvidenceSanitizer.cleanText(item.jsonString(k)).takeIf(String::isNotEmpty) }
                 ?: actionKind.labelKo
             val paramsObj = item["params"] as? JsonObject
             val paramsMap = paramsObj?.entries
@@ -755,7 +755,7 @@ object DeskMappers {
                 optionId = optionId,
                 actionKind = actionKind,
                 label = label,
-                description = item.jsonString("description")?.takeIf { it.isNotBlank() },
+                description = DecisionEvidenceSanitizer.cleanText(item.jsonString("description")).ifEmpty { null },
                 botId = (item.jsonString("botId") ?: item.jsonString("bot_id"))?.takeIf { it.isNotBlank() },
                 params = paramsMap,
                 claims = DecisionEvidenceJsonParser.parseOptionClaims(item),

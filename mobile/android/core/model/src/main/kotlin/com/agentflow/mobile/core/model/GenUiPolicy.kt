@@ -231,7 +231,10 @@ object GenUiPolicyGate {
             botDisplayName = request.botDisplayName,
             kind = allowed,
             title = request.title,
-            payload = DecisionEvidenceSanitizer.normalizeStoredPayload(request.payload),
+            payload = DecisionEvidenceSanitizer.normalizeStoredPayload(
+                payload = request.payload,
+                allowOptions = allowed == GenUiAllowedKind.SELECT_LIST,
+            ),
             blockId = request.blockId,
             status = request.status,
             submitLabel = request.submitLabel,

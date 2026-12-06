@@ -35,10 +35,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotIdentity
+import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiFormField
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -171,7 +171,7 @@ private fun AllowedBody(
             val values = formValues ?: rememberGenUiFormValues(result.id, fields)
             if (result.payload.hasDecisionEvidence) {
                 DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
-                DecisionTriangulationSection(result.payload.triangulation, modifier = Modifier.fillMaxWidth())
+                DecisionTriangulationSection(result.payload.triangulation, Modifier.fillMaxWidth())
                 DecisionOptionClaimsBlock(result.payload.blockClaims, Modifier.fillMaxWidth(), onOpenUrl)
             }
             if (onOpenFormSheet != null && GenUiLayout.formPlacement(fields.size) == com.agentflow.mobile.core.model.GenUiFormPlacement.BOTTOM_SHEET) {
@@ -195,35 +195,41 @@ private fun AllowedBody(
                 GenUiFormFields(fields, values)
             }
             if (result.payload.unverified.isNotEmpty() || result.payload.unverifiedOverflow > 0) {
-                DecisionUnverifiedSection(result.payload.unverified, result.payload.unverifiedOverflow, modifier = Modifier.fillMaxWidth())
+                DecisionUnverifiedSection(result.payload.unverified, Modifier.fillMaxWidth(), result.payload.unverifiedOverflow)
             }
         }
 
         GenUiAllowedKind.SELECT_LIST -> {
             val payload = result.payload
             if (payload.hasDecisionEvidence) {
-                val optionLabels = remember(payload.options) { payload.options.associate { it.id to it.title } }
+                val optionLabels = remember(payload.options) {
+                    payload.options.associate { DecisionEvidenceSanitizer.cleanText(it.id) to DecisionEvidenceSanitizer.cleanText(it.title) }
+                }
                 val rec = payload.recommendation
+                val recOptId = rec?.optionId?.let(DecisionEvidenceSanitizer::cleanText)
                 val splitOptionIds = remember(payload.triangulation) { payload.triangulation?.splitOptionIds.orEmpty() }
                 DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
-                if (rec != null) DecisionRecommendationBanner(rec, optionLabels[rec.optionId], Modifier.fillMaxWidth(), onOpenUrl)
-                DecisionTriangulationSection(payload.triangulation, optionLabels, Modifier.fillMaxWidth())
+                if (rec != null) DecisionRecommendationBanner(rec, optionLabels[recOptId], Modifier.fillMaxWidth(), onOpenUrl)
+                DecisionTriangulationSection(payload.triangulation, Modifier.fillMaxWidth(), optionLabels)
                 payload.options.forEach { option ->
-                    val isRec = rec?.optionId == option.id
-                    val isSplit = option.id in splitOptionIds
+                    val cleanOptId = DecisionEvidenceSanitizer.cleanText(option.id)
+                    val cleanTitle = DecisionEvidenceSanitizer.cleanText(option.title)
+                    val cleanSub = DecisionEvidenceSanitizer.cleanText(option.subtitle)
+                    val isRec = recOptId == cleanOptId
+                    val isSplit = cleanOptId in splitOptionIds
                     DecisionOptionCard(
-                        titleContent = { Text(option.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
+                        titleContent = { Text(cleanTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
                         claims = option.claims,
                         modifier = Modifier.fillMaxWidth(),
                         emphasized = isRec || isSplit,
                         onClick = { onOptionSelected(result.id, option.id) },
-                        supportingContent = option.subtitle.takeIf(String::isNotBlank)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
+                        supportingContent = cleanSub.takeIf(String::isNotEmpty)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
                         trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
                         onOpenUrl = onOpenUrl,
                     )
                 }
                 DecisionOptionClaimsBlock(payload.blockClaims, Modifier.fillMaxWidth(), onOpenUrl)
-                DecisionUnverifiedSection(payload.unverified, payload.unverifiedOverflow, optionLabels, Modifier.fillMaxWidth())
+                DecisionUnverifiedSection(payload.unverified, Modifier.fillMaxWidth(), payload.unverifiedOverflow, optionLabels)
                 return
             }
             result.payload.options.forEach { option ->

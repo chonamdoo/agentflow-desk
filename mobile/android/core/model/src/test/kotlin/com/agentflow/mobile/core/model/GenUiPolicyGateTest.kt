@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.model
 
 import java.io.File
+import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -219,5 +220,72 @@ class GenUiPolicyGateTest {
                 assertFalse("Forbidden word '$forbidden' in '$label'", label.contains(forbidden))
             }
         }
+    }
+
+    @Test
+    fun decisionCardHardeningCoversTurkishLocaleStrictWireModeOffFormQ2ABidiAndMalformedLineEnd() {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale("tr", "TR"))
+            assertNull(DecisionEvidenceSanitizer.safeExternalUrl("https://svc.INTERNAL/admin"))
+            assertTrue(DecisionEvidenceSanitizer.containsForbiddenTitlePhrase("ActionDescriptor"))
+            assertTrue(DecisionEvidenceSanitizer.containsForbiddenTitlePhrase("ACTIONDESCRIPTOR"))
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+
+        assertNull(TriangulationOutcome.fromWire("AGREE"))
+        assertNull(TriangulationOutcome.fromWire(" Split "))
+        assertNull(TriangulationOutcome.fromWire("agree\n"))
+        assertNull(TriangulationIndependence.fromWire("SAME_PROVIDER"))
+        assertNull(TriangulationIndependence.fromWire(" cross_provider "))
+        assertNull(DecisionEvidenceKind.fromWire("LINK"))
+        assertNull(DecisionEvidenceKind.fromWire(" file_line "))
+
+        val modeOffReq = GenUiRequest(
+            id = "dc-off", botDisplayName = "봇", componentType = "choice_list", title = "비활성",
+            payload = GenUiPayload(
+                options = listOf(GenUiSelectOption("opt-1", "안 A")),
+                triangulation = DecisionTriangulation(mode = "off", independence = "same_provider", outcome = "agree"),
+            ),
+        )
+        assertNull((GenUiPolicyGate.evaluate(modeOffReq) as GenUiGateResult.Allowed).payload.triangulation)
+        assertFalse(DecisionTriangulation(mode = "off", outcome = "agree").isRenderable)
+        assertFalse(DecisionTriangulation(mode = "future_mode", outcome = "agree").isRenderable)
+
+        val formSmuggle = GenUiRequest(
+            id = "dc-form", botDisplayName = "봇", componentType = "form", title = "입력",
+            payload = GenUiPayload(
+                fields = listOf(GenUiFormField("env", "환경")),
+                options = listOf(GenUiSelectOption("opt-1", "밀수 옵션")),
+                recommendation = DecisionRecommendation("opt-1", "옵션 없는 폼 추천", listOf(DecisionEvidenceItem(kind = "file_line", path = "a.kt", line = 1))),
+            ),
+        )
+        val formAllowed = GenUiPolicyGate.evaluate(formSmuggle) as GenUiGateResult.Allowed
+        assertTrue(formAllowed.payload.options.isEmpty())
+        assertNull(formAllowed.payload.recommendation)
+        assertEquals("option_mismatch", formAllowed.payload.unverified.single().code)
+        assertNull(formAllowed.payload.unverified.single().optionId)
+        assertEquals("recommendation", formAllowed.payload.unverified.single().field)
+
+        val bidiTag = "\u202E\u001B\uDB40\uDC01"
+        assertEquals("custom", DecisionEvidenceItem(kind = "custom$bidiTag").chipLabel)
+        assertEquals("other", TriangulationVote(source = "provider:other$bidiTag").sourceLabelKo)
+        assertEquals("PROPOSER", TriangulationVote(source = "PROPOSER$bidiTag").sourceLabelKo)
+        assertEquals("src/a.kt:4", DecisionEvidenceSanitizer.formatEvidencePrimaryLine(DecisionEvidenceItem(kind = "file_line", path = "src/a.kt$bidiTag", line = 4)))
+        assertEquals("javascript:alert(1)", DecisionEvidenceSanitizer.formatEvidencePrimaryLine(DecisionEvidenceItem(kind = "link", url = "javascript:alert(1)$bidiTag")))
+
+        val parsedBadLineEnd = DecisionEvidenceJsonParser.parseClaims(
+            Json.parseToJsonElement("""[{"text":"범위 오류","evidence":[{"kind":"file_line","path":"a.kt","line":10,"lineEnd":"bad"}]},{"text":"소수 오류","evidence":[{"kind":"file_line","path":"a.kt","line":10,"lineEnd":12.5}]}]"""),
+        )
+        val normLineEnd = DecisionEvidenceSanitizer.normalizeStoredDecision(
+            listOf("opt-1$bidiTag" to DecisionOptionClaims(impact = parsedBadLineEnd)),
+            DecisionOptionClaims(),
+            DecisionCardEvidence(),
+        )
+        assertEquals("opt-1", normLineEnd.optionClaims.single().first)
+        assertTrue(normLineEnd.optionClaims.single().second.impact.isEmpty())
+        assertEquals(listOf("invalid_evidence", "invalid_evidence"), normLineEnd.evidence.unverified.map { it.code })
+        assertEquals(listOf("opt-1", "opt-1"), normLineEnd.evidence.unverified.map { it.optionId })
     }
 }

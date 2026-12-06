@@ -101,7 +101,7 @@ class DecisionCardRenderTest {
         val baseOption = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
         val altOption = RoomOwnerCardOption("opt-2", RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "문서 저장")
         var currentCard by mutableStateOf(
-            RoomOwnerCard("c-missing", RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING, options = listOf(baseOption), evidenceJson = "{}", hasEvidenceEnvelope = true),
+            RoomOwnerCard("c-missing", RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING, options = listOf(baseOption), evidenceJson = "{}", hasEmptyEvidenceEnvelope = true),
         )
         var committedId: String? = null
         val participants = listOf(RoomParticipantInfo("bot-1", "설계 봇", "design", "bot-1", BotCharacterState.IDLE, null))
@@ -162,16 +162,18 @@ class DecisionCardRenderTest {
             id = "gen-unk", botDisplayName = "봇", kind = GenUiAllowedKind.SELECT_LIST, title = "기본 선택",
             payload = GenUiPayload(
                 options = listOf(GenUiSelectOption("a", "기본 안", "일반 카드")),
-                triangulation = DecisionTriangulation(outcome = "future_unknown", independence = "same_provider"),
+                triangulation = DecisionTriangulation(mode = "off", outcome = "agree", independence = "same_provider"),
             ),
         )
+        val bidi = "\u202E\u001B\uDB40\uDC01"
 
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 Column(Modifier.width(360.dp)) {
-                    DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = "javascript:alert(1)"), Modifier.fillMaxWidth()) { openedUrls += it }
+                    DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = "javascript:alert(1)$bidi"), Modifier.fillMaxWidth()) { openedUrls += it }
                     DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = "data:text/html,<h1>x</h1>"), Modifier.fillMaxWidth()) { openedUrls += it }
                     DecisionEvidenceChip(DecisionEvidenceItem(kind = "link", url = "file:///etc/passwd"), Modifier.fillMaxWidth()) { openedUrls += it }
+                    DecisionEvidenceChip(DecisionEvidenceItem(kind = "file_line", path = "src/clean.kt$bidi", line = 7), Modifier.fillMaxWidth())
                     GenUiFrame(unknownResult)
                 }
             }
@@ -181,6 +183,7 @@ class DecisionCardRenderTest {
             composeRule.onNodeWithText(it).assertHasNoClickAction().performClick()
         }
         assertTrue(openedUrls.isEmpty())
+        composeRule.onNodeWithText("src/clean.kt:7").assertIsDisplayed()
         composeRule.onNodeWithText("기본 안").assertIsDisplayed()
         composeRule.onAllNodesWithText("합의", substring = true).assertCountEquals(0)
         composeRule.onAllNodesWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).assertCountEquals(0)

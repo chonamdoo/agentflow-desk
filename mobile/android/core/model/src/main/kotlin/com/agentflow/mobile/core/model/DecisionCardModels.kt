@@ -5,6 +5,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
+import java.util.Locale
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -42,7 +43,7 @@ enum class DecisionEvidenceKind(val wire: String, val chipLabelKo: String) {
     MEASURED_VALUE("measured_value", "실측"), LINK("link", "링크");
 
     companion object {
-        fun fromWire(raw: String?): DecisionEvidenceKind? = entries.firstOrNull { it.wire == raw?.trim()?.lowercase().orEmpty() }
+        fun fromWire(raw: String?): DecisionEvidenceKind? = entries.firstOrNull { it.wire == raw }
     }
 }
 
@@ -54,7 +55,7 @@ data class DecisionEvidenceItem(
     val url: String? = null, val title: String? = null, val note: String? = null,
 ) {
     val parsedKind: DecisionEvidenceKind? get() = DecisionEvidenceKind.fromWire(kind)
-    val chipLabel: String get() = parsedKind?.chipLabelKo ?: kind.trim().ifBlank { "근거" }
+    val chipLabel: String get() = parsedKind?.chipLabelKo ?: DecisionEvidenceSanitizer.cleanText(kind).ifBlank { "근거" }
     val safeLinkUrl: String? get() = if (parsedKind == DecisionEvidenceKind.LINK) url?.let(DecisionEvidenceSanitizer::safeExternalUrl) else null
 }
 
@@ -83,7 +84,7 @@ data class DecisionUnverifiedItem(
     val origin: String = "agent", val code: String? = null,
 ) {
     val fieldLabelKo: String?
-        get() = when (this.field?.trim()?.lowercase()) {
+        get() = when (this.field?.trim()?.lowercase(Locale.ROOT)) {
             "impact" -> DecisionCardCopy.IMPACT_LABEL
             "pros" -> DecisionCardCopy.PROS_LABEL
             "cons" -> DecisionCardCopy.CONS_LABEL
@@ -91,7 +92,7 @@ data class DecisionUnverifiedItem(
             else -> null
         }
     val codeNoteKo: String?
-        get() = when (code?.trim()?.lowercase()) {
+        get() = when (code?.trim()?.lowercase(Locale.ROOT)) {
             "invalid_evidence" -> DecisionCardCopy.CODE_INVALID_EVIDENCE
             "option_mismatch" -> DecisionCardCopy.CODE_OPTION_MISMATCH
             "evidence_rejected" -> DecisionCardCopy.CODE_EVIDENCE_REJECTED
@@ -105,7 +106,7 @@ enum class TriangulationOutcome(val wire: String, val labelKo: String) {
 
     val isAgreement: Boolean get() = this == AGREE
     companion object {
-        fun fromWire(raw: String?): TriangulationOutcome? = entries.firstOrNull { it.wire == raw?.trim()?.lowercase().orEmpty() }
+        fun fromWire(raw: String?): TriangulationOutcome? = entries.firstOrNull { it.wire == raw }
     }
 }
 
@@ -114,7 +115,7 @@ enum class TriangulationIndependence(val wire: String, val labelKo: String) {
     CROSS_PROVIDER("cross_provider", "다른 프로바이더 확인"), SAME_PROVIDER("same_provider", "같은 프로바이더 확인");
 
     companion object {
-        fun fromWire(raw: String?): TriangulationIndependence? = entries.firstOrNull { it.wire == raw?.trim()?.lowercase().orEmpty() }
+        fun fromWire(raw: String?): TriangulationIndependence? = entries.firstOrNull { it.wire == raw }
     }
 }
 
@@ -125,10 +126,10 @@ data class TriangulationVote(
 ) {
     val sourceLabelKo: String
         get() = when {
-            source.trim().equals("proposer", true) -> "제안자"
-            source.trim().equals("paraphrase", true) -> "재질의 확인"
-            source.trim().startsWith("provider:", true) -> source.trim().substringAfter(':').trim().ifBlank { "확인자" }
-            else -> source.trim().ifBlank { "확인자" }
+            source == "proposer" -> "제안자"
+            source == "paraphrase" -> "재질의 확인"
+            source.startsWith("provider:") -> DecisionEvidenceSanitizer.cleanText(source.removePrefix("provider:")).ifBlank { "확인자" }
+            else -> DecisionEvidenceSanitizer.cleanText(source).ifBlank { "확인자" }
         }
 }
 
@@ -146,13 +147,18 @@ data class DecisionTriangulation(
 ) {
     val parsedOutcome: TriangulationOutcome? get() = TriangulationOutcome.fromWire(outcome)
     val parsedIndependence: TriangulationIndependence? get() = TriangulationIndependence.fromWire(independence)
-    val isRenderable: Boolean get() = parsedOutcome != null
+    val isActiveMode: Boolean get() = mode.isEmpty() || mode == "auto" || mode == "manual"
+    val isRenderable: Boolean get() = isActiveMode && parsedOutcome != null
     val splitOptionIds: Set<String>
-        get() = if (parsedOutcome == TriangulationOutcome.SPLIT) votes.mapNotNull { it.optionId.trim().takeIf(String::isNotEmpty) }.toSet() else emptySet()
+        get() = if (isRenderable && parsedOutcome == TriangulationOutcome.SPLIT) {
+            votes.mapNotNull { DecisionEvidenceSanitizer.cleanText(it.optionId).takeIf(String::isNotEmpty) }.toSet()
+        } else {
+            emptySet()
+        }
     val splitDifferingEvidenceRefs: Set<String>
         get() {
-            if (parsedOutcome != TriangulationOutcome.SPLIT || votes.size < 2) return emptySet()
-            val refSets = votes.map { v -> v.evidenceRefs.map(String::trim).filter(String::isNotEmpty).toSet() }
+            if (!isRenderable || parsedOutcome != TriangulationOutcome.SPLIT || votes.size < 2) return emptySet()
+            val refSets = votes.map { v -> v.evidenceRefs.map(DecisionEvidenceSanitizer::cleanText).filter(String::isNotEmpty).toSet() }
             return refSets.flatten().filterTo(mutableSetOf()) { ref -> refSets.any { ref !in it } }
         }
 }
@@ -195,8 +201,11 @@ object DecisionEvidenceSanitizer {
         }
     }
 
-    private fun clean(raw: String?, keepNl: Boolean = false): String = raw?.let { stripUntrustedControlAndBidiChars(it, keepNl).trim() }.orEmpty()
-    fun containsForbiddenTitlePhrase(text: String): Boolean = DecisionCardCopy.FORBIDDEN_TITLE_PHRASES.any { text.trim().lowercase().contains(it) }
+    fun cleanText(raw: String?, preserveNewlines: Boolean = false): String =
+        raw?.let { stripUntrustedControlAndBidiChars(it, preserveNewlines).trim() }.orEmpty()
+
+    fun containsForbiddenTitlePhrase(text: String): Boolean =
+        DecisionCardCopy.FORBIDDEN_TITLE_PHRASES.any { cleanText(text).lowercase(Locale.ROOT).contains(it) }
 
     fun validateFileLinePath(raw: String): String? {
         if (hasDisallowedControlOrHiddenChar(raw)) return null
@@ -212,7 +221,7 @@ object DecisionEvidenceSanitizer {
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || trimmed.length > MAX_EVIDENCE_URL_CHARS) return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-        val scheme = uri.scheme?.lowercase() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
         if (scheme != "http" && scheme != "https") return null
         if (!uri.rawUserInfo.isNullOrEmpty() || uri.rawAuthority.orEmpty().contains('@')) return null
         val host = uri.host?.takeIf(String::isNotBlank) ?: return null
@@ -220,35 +229,38 @@ object DecisionEvidenceSanitizer {
     }
 
     fun isValidStoredEvidenceItem(item: DecisionEvidenceItem): Boolean {
-        val rawKind = clean(item.kind)
-        if (rawKind.isEmpty()) return false
+        val rawKind = item.kind
+        if (cleanText(rawKind).isEmpty()) return false
         return when (DecisionEvidenceKind.fromWire(rawKind)) {
             DecisionEvidenceKind.FILE_LINE -> {
                 val line = item.line ?: return false
                 item.path?.let(::validateFileLinePath) != null && line in 1..MAX_EVIDENCE_LINE &&
                     (item.lineEnd == null || item.lineEnd in line..MAX_EVIDENCE_LINE)
             }
-            DecisionEvidenceKind.COMMAND_OUTPUT -> clean(item.command).isNotEmpty() && clean(item.output, true).isNotEmpty()
-            DecisionEvidenceKind.MEASURED_VALUE -> clean(item.metric).isNotEmpty() && clean(item.value).isNotEmpty()
+            DecisionEvidenceKind.COMMAND_OUTPUT -> cleanText(item.command).isNotEmpty() && cleanText(item.output, true).isNotEmpty()
+            DecisionEvidenceKind.MEASURED_VALUE -> cleanText(item.metric).isNotEmpty() && cleanText(item.value).isNotEmpty()
             DecisionEvidenceKind.LINK -> item.url?.let(::safeExternalUrl) != null
             null -> true
         }
     }
 
     fun formatEvidencePrimaryLine(item: DecisionEvidenceItem): String = when (item.parsedKind) {
-        DecisionEvidenceKind.FILE_LINE -> when {
-            item.line != null && item.lineEnd != null && item.lineEnd > item.line -> "${item.path.orEmpty().trim()}:${item.line}-${item.lineEnd}"
-            item.line != null -> "${item.path.orEmpty().trim()}:${item.line}"
-            else -> item.path.orEmpty().trim()
+        DecisionEvidenceKind.FILE_LINE -> {
+            val safePath = cleanText(item.path)
+            when {
+                item.line != null && item.lineEnd != null && item.lineEnd > item.line -> "$safePath:${item.line}-${item.lineEnd}"
+                item.line != null -> "$safePath:${item.line}"
+                else -> safePath
+            }
         }
-        DecisionEvidenceKind.COMMAND_OUTPUT -> "$ ${clean(item.command)}"
-        DecisionEvidenceKind.MEASURED_VALUE -> "${clean(item.metric)} = ${clean(item.value)}"
-        DecisionEvidenceKind.LINK -> clean(item.title).ifEmpty { item.safeLinkUrl ?: item.url.orEmpty().trim() }
-        null -> clean(item.note).ifEmpty { clean(item.kind) }
+        DecisionEvidenceKind.COMMAND_OUTPUT -> "$ ${cleanText(item.command)}"
+        DecisionEvidenceKind.MEASURED_VALUE -> "${cleanText(item.metric)} = ${cleanText(item.value)}"
+        DecisionEvidenceKind.LINK -> cleanText(item.title).ifEmpty { item.safeLinkUrl ?: cleanText(item.url) }
+        null -> cleanText(item.note).ifEmpty { cleanText(item.kind) }
     }
 
     fun formatCommandOutputLines(rawOutput: String): String {
-        val cleaned = clean(rawOutput, true).replace("\r\n", "\n").replace('\r', '\n')
+        val cleaned = cleanText(rawOutput, true).replace("\r\n", "\n").replace('\r', '\n')
         if (cleaned.isEmpty()) return ""
         val lines = cleaned.split('\n')
         return if (lines.size <= EVIDENCE_OUTPUT_DISPLAY_LINES) cleaned else (lines.take(EVIDENCE_OUTPUT_DISPLAY_LINES) + "…").joinToString("\n")
@@ -257,15 +269,16 @@ object DecisionEvidenceSanitizer {
     fun normalizeStoredDecision(
         optionEntries: List<Pair<String, DecisionOptionClaims>>, blockClaims: DecisionOptionClaims, rawEvidence: DecisionCardEvidence,
     ): NormalizedStoredDecision {
-        val validIds = optionEntries.mapNotNull { (id, _) -> id.trim().takeIf(String::isNotEmpty) }.toSet()
+        val validIds = optionEntries.mapNotNull { (id, _) -> cleanText(id).takeIf(String::isNotEmpty) }.toSet()
         val moved = mutableListOf<DecisionUnverifiedItem>()
         val outOptions = optionEntries.map { (optId, c) ->
-            val id = optId.takeIf(String::isNotBlank)
-            optId to DecisionOptionClaims(filterStoredClaims(c.impact, id, "impact", moved), filterStoredClaims(c.pros, id, "pros", moved), filterStoredClaims(c.cons, id, "cons", moved))
+            val cleanId = cleanText(optId)
+            val id = cleanId.takeIf(String::isNotEmpty)
+            cleanId to DecisionOptionClaims(filterStoredClaims(c.impact, id, "impact", moved), filterStoredClaims(c.pros, id, "pros", moved), filterStoredClaims(c.cons, id, "cons", moved))
         }
         val outBlock = DecisionOptionClaims(filterStoredClaims(blockClaims.impact, null, "impact", moved), filterStoredClaims(blockClaims.pros, null, "pros", moved), filterStoredClaims(blockClaims.cons, null, "cons", moved))
         val cleanedRec = rawEvidence.recommendation?.let { rec ->
-            val reason = clean(rec.reason); val optId = rec.optionId.trim()
+            val reason = cleanText(rec.reason); val optId = cleanText(rec.optionId)
             val validEv = rec.evidence.filter(::isValidStoredEvidenceItem).map(::sanitizeEvidenceItem)
             when {
                 reason.isEmpty() || containsForbiddenTitlePhrase(reason) -> null
@@ -275,8 +288,15 @@ object DecisionEvidenceSanitizer {
             }
         }
         val allUnverified = rawEvidence.unverified.mapNotNull { item ->
-            val text = clean(item.text)
-            if (text.isEmpty() || containsForbiddenTitlePhrase(text)) null else item.copy(text = text, origin = item.origin.trim().ifEmpty { "agent" })
+            val text = cleanText(item.text)
+            if (text.isEmpty() || containsForbiddenTitlePhrase(text)) null
+            else item.copy(
+                text = text,
+                optionId = item.optionId?.let(::cleanText)?.ifEmpty { null },
+                field = item.field?.let(::cleanText)?.ifEmpty { null },
+                origin = cleanText(item.origin).ifEmpty { "agent" },
+                code = item.code?.let(::cleanText)?.ifEmpty { null },
+            )
         } + moved
         val extra = (allUnverified.size - MAX_UNVERIFIED_ITEMS).coerceAtLeast(0)
         return NormalizedStoredDecision(
@@ -285,11 +305,19 @@ object DecisionEvidenceSanitizer {
         )
     }
 
-    fun normalizeStoredPayload(payload: GenUiPayload): GenUiPayload {
-        if (!payload.hasDecisionEvidence && payload.triangulation == null) return payload
-        val n = normalizeStoredDecision(payload.options.map { it.id to it.claims }, payload.blockClaims, payload.decisionEvidence)
+    fun normalizeStoredPayload(payload: GenUiPayload, allowOptions: Boolean = true): GenUiPayload {
+        if (!payload.hasDecisionEvidence && payload.triangulation == null && payload.recommendation == null) return payload
+        val entries = if (allowOptions) payload.options.map { it.id to it.claims } else emptyList()
+        val n = normalizeStoredDecision(entries, payload.blockClaims, payload.decisionEvidence)
+        val normalizedOptions = if (allowOptions) {
+            payload.options.zip(n.optionClaims) { o, (cleanId, c) ->
+                o.copy(id = cleanId.ifEmpty { cleanText(o.id) }, title = cleanText(o.title), subtitle = cleanText(o.subtitle), impact = c.impact, pros = c.pros, cons = c.cons)
+            }
+        } else {
+            emptyList()
+        }
         return payload.copy(
-            options = payload.options.zip(n.optionClaims) { o, (_, c) -> o.copy(impact = c.impact, pros = c.pros, cons = c.cons) },
+            options = normalizedOptions,
             impact = n.blockClaims.impact, pros = n.blockClaims.pros, cons = n.blockClaims.cons,
             recommendation = n.evidence.recommendation, unverified = n.evidence.unverified,
             unverifiedOverflow = n.evidence.unverifiedOverflow, triangulation = n.evidence.triangulation,
@@ -298,7 +326,7 @@ object DecisionEvidenceSanitizer {
 
     private fun filterStoredClaims(claims: List<DecisionEvidenceClaim>, optionId: String?, fieldName: String, moved: MutableList<DecisionUnverifiedItem>): List<DecisionEvidenceClaim> =
         claims.mapNotNull { claim ->
-            val text = clean(claim.text)
+            val text = cleanText(claim.text)
             if (text.isEmpty() || containsForbiddenTitlePhrase(text)) return@mapNotNull null
             val validEv = claim.evidence.filter(::isValidStoredEvidenceItem).map(::sanitizeEvidenceItem)
             if (validEv.isEmpty()) {
@@ -308,23 +336,27 @@ object DecisionEvidenceSanitizer {
         }
 
     private fun sanitizeEvidenceItem(item: DecisionEvidenceItem): DecisionEvidenceItem = item.copy(
-        kind = clean(item.kind), path = item.path?.trim(),
-        command = item.command?.let { clean(it) }, output = item.output?.let { clean(it, true) },
-        metric = item.metric?.let { clean(it) }, value = item.value?.let { clean(it) },
-        url = if (item.parsedKind == DecisionEvidenceKind.LINK) item.url?.let(::safeExternalUrl) else item.url?.trim(),
-        title = clean(item.title).ifEmpty { null }, note = clean(item.note).ifEmpty { null },
+        kind = cleanText(item.kind), path = item.path?.let { cleanText(it) },
+        command = item.command?.let { cleanText(it) }, output = item.output?.let { cleanText(it, true) },
+        metric = item.metric?.let { cleanText(it) }, value = item.value?.let { cleanText(it) },
+        url = if (item.parsedKind == DecisionEvidenceKind.LINK) item.url?.let(::safeExternalUrl) else item.url?.let { cleanText(it) },
+        title = cleanText(item.title).ifEmpty { null }, note = cleanText(item.note).ifEmpty { null },
     )
 
     private fun sanitizeTriangulation(raw: DecisionTriangulation): DecisionTriangulation? {
+        if (!raw.isActiveMode) return null
         val outcome = TriangulationOutcome.fromWire(raw.outcome) ?: return null
         val votes = raw.votes.mapNotNull { v ->
-            val src = clean(v.source); val opt = clean(v.optionId); val rsn = clean(v.reason)
-            val refs = v.evidenceRefs.mapNotNull { clean(it).ifEmpty { null } }
+            val src = if (v.source == "proposer" || v.source == "paraphrase") v.source
+            else if (v.source.startsWith("provider:")) "provider:${cleanText(v.source.removePrefix("provider:"))}"
+            else cleanText(v.source)
+            val opt = cleanText(v.optionId); val rsn = cleanText(v.reason)
+            val refs = v.evidenceRefs.mapNotNull { cleanText(it).ifEmpty { null } }
             if (src.isEmpty() && opt.isEmpty() && rsn.isEmpty() && refs.isEmpty()) null else TriangulationVote(src, opt, rsn, refs)
         }
         return DecisionTriangulation(
-            clean(raw.mode).lowercase(), TriangulationIndependence.fromWire(raw.independence)?.wire.orEmpty(), votes, outcome.wire,
-            TriangulationEvidenceCheck(raw.evidenceCheck.verified.mapNotNull { clean(it).ifEmpty { null } }, raw.evidenceCheck.failed.mapNotNull { clean(it).ifEmpty { null } }),
+            raw.mode, TriangulationIndependence.fromWire(raw.independence)?.wire.orEmpty(), votes, outcome.wire,
+            TriangulationEvidenceCheck(raw.evidenceCheck.verified.mapNotNull { cleanText(it).ifEmpty { null } }, raw.evidenceCheck.failed.mapNotNull { cleanText(it).ifEmpty { null } }),
         )
     }
 
@@ -336,7 +368,7 @@ object DecisionEvidenceSanitizer {
             if (inner.isEmpty() || !inner.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return true
             return runCatching { InetAddress.getByName("[$inner]") }.getOrNull()?.let(::isForbiddenInetAddress) ?: true
         }
-        val lower = trimmed.trimEnd('.').lowercase()
+        val lower = trimmed.trimEnd('.').lowercase(Locale.ROOT)
         if (lower.isEmpty() || lower == "localhost" || localSuffixes.any { lower.endsWith(it) }) return true
         val parts = lower.split('.')
         val allNumeric = parts.all { p -> p.isNotEmpty() && (p.all(Char::isDigit) || (p.startsWith("0x") && p.length > 2 && p.drop(2).all { it.isDigit() || it in 'a'..'f' })) }
@@ -374,7 +406,7 @@ object DecisionEvidenceSanitizer {
 }
 
 object DecisionEvidenceJsonParser {
-    private val lenientJson = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val strictJson = Json { ignoreUnknownKeys = true }
     private val evidenceTopKeys = listOf("impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation")
 
     fun parseOptionClaims(obj: JsonObject?): DecisionOptionClaims =
@@ -387,8 +419,20 @@ object DecisionEvidenceJsonParser {
 
     fun parseEvidenceItems(element: JsonElement?): List<DecisionEvidenceItem> = (element as? JsonArray).orEmpty().mapNotNull { item ->
         val obj = item as? JsonObject ?: return@mapNotNull null
+        val kind = obj.str("kind") ?: return@mapNotNull null
+        val isFileLine = DecisionEvidenceKind.fromWire(kind) == DecisionEvidenceKind.FILE_LINE
+        val lineElem = obj["line"]
+        val parsedLine = when {
+            lineElem == null || lineElem is JsonNull -> null
+            else -> obj.int("line") ?: if (isFileLine) -1 else null
+        }
+        val lineEndElem = obj["lineEnd"]
+        val parsedLineEnd = when {
+            lineEndElem == null || lineEndElem is JsonNull -> null
+            else -> obj.int("lineEnd") ?: if (isFileLine) -1 else null
+        }
         DecisionEvidenceItem(
-            obj.str("kind") ?: return@mapNotNull null, obj.str("path"), obj.int("line"), obj.int("lineEnd"),
+            kind, obj.str("path"), parsedLine, parsedLineEnd,
             obj.str("command"), obj.str("output"), obj.str("metric"), obj.str("value"), obj.str("url"), obj.str("title"), obj.str("note"),
         )
     }
@@ -398,19 +442,17 @@ object DecisionEvidenceJsonParser {
         container.int("unverifiedOverflow")?.coerceAtLeast(0) ?: 0, parseTriangulation(container["triangulation"]),
     )
 
+    fun isEmptyObjectJson(raw: String): Boolean =
+        raw.trim().takeIf(String::isNotEmpty)?.let { (runCatching { strictJson.parseToJsonElement(it) }.getOrNull() as? JsonObject)?.isEmpty() } == true
+
     fun parseEvidenceJsonElement(element: JsonElement?): Pair<DecisionCardEvidence, Boolean> {
-        val hasEnvelope = when (element) {
-            null, is JsonNull -> false
-            is JsonPrimitive -> !element.content.isBlank()
-            else -> true
-        }
         val obj = when (element) {
             is JsonObject -> element
             is JsonPrimitive -> element.takeIf { it.isString }?.content?.trim()?.takeIf(String::isNotEmpty)
-                ?.let { runCatching { lenientJson.parseToJsonElement(it) }.getOrNull() as? JsonObject }
+                ?.let { runCatching { strictJson.parseToJsonElement(it) }.getOrNull() as? JsonObject }
             else -> null
-        }
-        return parseCardEvidence(obj) to hasEnvelope
+        } ?: return DecisionCardEvidence() to false
+        return parseCardEvidence(obj) to obj.isEmpty()
     }
 
     fun hasAnyEvidenceKey(obj: JsonObject?): Boolean = obj != null && evidenceTopKeys.any { obj.containsKey(it) }
@@ -427,6 +469,9 @@ object DecisionEvidenceJsonParser {
 
     private fun parseTriangulation(element: JsonElement?): DecisionTriangulation? {
         val obj = element as? JsonObject ?: return null
+        val modeElem = obj["mode"]
+        val mode = if (modeElem == null || modeElem is JsonNull) "" else obj.str("mode") ?: return null
+        if (mode.isNotEmpty() && mode != "auto" && mode != "manual") return null
         val outcome = TriangulationOutcome.fromWire(obj.str("outcome")) ?: return null
         val votes = (obj["votes"] as? JsonArray).orEmpty().mapNotNull { elem ->
             val v = elem as? JsonObject ?: return@mapNotNull null
@@ -434,13 +479,15 @@ object DecisionEvidenceJsonParser {
         }
         val checkObj = obj["evidenceCheck"] as? JsonObject
         return DecisionTriangulation(
-            obj.str("mode").orEmpty(), TriangulationIndependence.fromWire(obj.str("independence"))?.wire.orEmpty(), votes, outcome.wire,
+            mode, TriangulationIndependence.fromWire(obj.str("independence"))?.wire.orEmpty(), votes, outcome.wire,
             TriangulationEvidenceCheck(parseStringList(checkObj?.get("verified")), parseStringList(checkObj?.get("failed"))),
         )
     }
 
     private fun parseStringList(element: JsonElement?): List<String> =
-        (element as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.trim()?.takeIf(String::isNotEmpty) }
+        (element as? JsonArray).orEmpty().mapNotNull {
+            (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.let { s -> DecisionEvidenceSanitizer.cleanText(s).takeIf(String::isNotEmpty) }
+        }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull
 

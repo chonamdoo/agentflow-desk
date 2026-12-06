@@ -105,6 +105,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -868,8 +869,11 @@ internal fun RoomOwnerCardView(
         else -> tokens.needs.copy(alpha = 0.45f)
     }
     val evidenceState = card.evidenceState
-    val optionLabels = remember(card.options) { card.options.associate { it.optionId to it.actionKind.labelKo } }
+    val optionLabels = remember(card.options) {
+        card.options.associate { DecisionEvidenceSanitizer.cleanText(it.optionId) to it.actionKind.labelKo }
+    }
     val recommendation = card.evidence.recommendation
+    val recOptionId = recommendation?.optionId?.let(DecisionEvidenceSanitizer::cleanText)
     val triangulation = card.evidence.triangulation
     val splitOptionIds = remember(triangulation) { triangulation?.splitOptionIds.orEmpty() }
     val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS } }
@@ -911,17 +915,17 @@ internal fun RoomOwnerCardView(
                 RoomCardEvidenceState.MISSING_EVIDENCE -> DecisionMissingEvidenceRow(Modifier.fillMaxWidth())
                 RoomCardEvidenceState.PRESENT -> {
                     DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
-                    if (recommendation != null) DecisionRecommendationBanner(recommendation, optionLabels[recommendation.optionId], Modifier.fillMaxWidth(), onOpenUrl)
-                    DecisionTriangulationSection(triangulation, optionLabels, Modifier.fillMaxWidth())
+                    if (recommendation != null) DecisionRecommendationBanner(recommendation, optionLabels[recOptionId], Modifier.fillMaxWidth(), onOpenUrl)
+                    DecisionTriangulationSection(triangulation, Modifier.fillMaxWidth(), optionLabels)
                     if (card.kind != RoomOwnerCardKind.ACTION_PROPOSAL) {
-                        DecisionUnverifiedSection(card.evidence.unverified, card.evidence.unverifiedOverflow, optionLabels, Modifier.fillMaxWidth())
+                        DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
                     }
                 }
                 RoomCardEvidenceState.LEGACY -> Unit
             }
             if ((isSettled || !canMutate) && card.kind == RoomOwnerCardKind.ACTION_PROPOSAL && evidenceState == RoomCardEvidenceState.PRESENT) {
-                RoomActionProposalOptionsBlock(actionOptions, true, false, false, recommendation?.optionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
-                DecisionUnverifiedSection(card.evidence.unverified, card.evidence.unverifiedOverflow, optionLabels, Modifier.fillMaxWidth())
+                RoomActionProposalOptionsBlock(actionOptions, true, false, false, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
+                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
             }
             if (isSettled) {
                 val settledActionLabel = RoomCardActionKind.fromWire(card.committedAction)?.settledLabelKo
@@ -962,9 +966,9 @@ internal fun RoomOwnerCardView(
 
                     RoomOwnerCardKind.ACTION_PROPOSAL -> {
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                            RoomActionProposalOptionsBlock(actionOptions, evidenceState == RoomCardEvidenceState.PRESENT, true, isCommitting, recommendation?.optionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
+                            RoomActionProposalOptionsBlock(actionOptions, evidenceState == RoomCardEvidenceState.PRESENT, true, isCommitting, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
                             if (evidenceState == RoomCardEvidenceState.PRESENT) {
-                                DecisionUnverifiedSection(card.evidence.unverified, card.evidence.unverifiedOverflow, optionLabels, Modifier.fillMaxWidth())
+                                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
                             }
                             SecondaryActionButton(
                                 label = if (isCommitting) "처리 중…" else "닫기",
@@ -1007,10 +1011,13 @@ private fun RoomActionProposalOptionsBlock(
         actionOptions.forEachIndexed { idx, option ->
             val canonical = option.actionKind.labelKo
             val btnLabel = if (isCommitting) "처리 중…" else canonical
-            val secondary = listOfNotNull(option.label.takeIf { it.isNotBlank() && it != canonical }, option.description?.takeIf(String::isNotBlank)).joinToString(" · ")
+            val cleanLabel = DecisionEvidenceSanitizer.cleanText(option.label)
+            val cleanDesc = DecisionEvidenceSanitizer.cleanText(option.description)
+            val secondary = listOfNotNull(cleanLabel.takeIf { it.isNotEmpty() && it != canonical }, cleanDesc.takeIf(String::isNotEmpty)).joinToString(" · ")
             if (evidencePresent) {
-                val isRec = recommendedOptionId == option.optionId
-                val isSplit = option.optionId in splitOptionIds
+                val cleanOptId = DecisionEvidenceSanitizer.cleanText(option.optionId)
+                val isRec = recommendedOptionId == cleanOptId
+                val isSplit = cleanOptId in splitOptionIds
                 DecisionOptionCard(
                     titleContent = {
                         when {

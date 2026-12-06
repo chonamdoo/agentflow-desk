@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.A2UiSurfaceValidator
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
 import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
+import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiPayload
 import com.agentflow.mobile.core.model.GenUiPolicyGate
@@ -71,6 +72,7 @@ object GenUiActivityMapper {
                             basePayload = validated.payload,
                             content = content,
                             payloadObj = content["payload"] as? JsonObject,
+                            allowOptions = validated.kind == GenUiAllowedKind.SELECT_LIST,
                         )
                         return GenUiRequest(
                             id = activity.messageId,
@@ -91,12 +93,16 @@ object GenUiActivityMapper {
 
         val componentType = rawComponentType ?: return null
         val title = content["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val nestedContent = content["content"] as? JsonObject
         val payloadObj = content["payload"] as? JsonObject
-        val basePayload = decodeBasePayload(payloadObj)
+        val basePayloadObj = (nestedContent?.get("payload") as? JsonObject) ?: payloadObj ?: nestedContent
+        val basePayload = decodeBasePayload(basePayloadObj)
+        val allowOptions = GenUiAllowedKind.fromWire(componentType) == GenUiAllowedKind.SELECT_LIST
         val payload = attachDecisionEvidence(
             basePayload = basePayload,
             content = content,
             payloadObj = payloadObj,
+            allowOptions = allowOptions,
         )
         return GenUiRequest(
             id = activity.messageId,
@@ -117,41 +123,93 @@ object GenUiActivityMapper {
             .getOrDefault(GenUiPayload())
     }
 
-    private fun resolveDecisionContainer(content: JsonObject, payloadObj: JsonObject?): JsonObject? = when {
-        content["options"] is JsonArray -> content
-        payloadObj != null && (payloadObj["options"] is JsonArray || payloadObj["items"] is JsonArray) -> payloadObj
-        DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) -> content
-        DecisionEvidenceJsonParser.hasAnyEvidenceKey(payloadObj) -> payloadObj
-        else -> payloadObj ?: content
+    private fun hasNonEmptyOptions(obj: JsonObject?): Boolean =
+        ((obj?.get("options") as? JsonArray)?.isNotEmpty() == true) ||
+            ((obj?.get("items") as? JsonArray)?.isNotEmpty() == true)
+
+    private fun resolveDecisionContainer(content: JsonObject, payloadObj: JsonObject?): JsonObject? {
+        val nestedContent = content["content"] as? JsonObject
+        if (nestedContent != null) {
+            val nestedPayload = nestedContent["payload"] as? JsonObject
+            return when {
+                hasNonEmptyOptions(nestedPayload) -> nestedPayload
+                hasNonEmptyOptions(nestedContent) -> nestedContent
+                nestedPayload != null && DecisionEvidenceJsonParser.hasAnyEvidenceKey(nestedPayload) -> nestedPayload
+                DecisionEvidenceJsonParser.hasAnyEvidenceKey(nestedContent) -> nestedContent
+                else -> nestedPayload ?: nestedContent
+            }
+        }
+        return when {
+            hasNonEmptyOptions(payloadObj) -> payloadObj
+            hasNonEmptyOptions(content) -> content
+            DecisionEvidenceJsonParser.hasAnyEvidenceKey(payloadObj) -> payloadObj
+            DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) -> content
+            else -> payloadObj ?: content
+        }
+    }
+
+    private fun JsonObject.firstCleanString(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+        val prim = this[key] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
+        if (prim is JsonNull || !prim.isString) return@firstNotNullOfOrNull null
+        DecisionEvidenceSanitizer.cleanText(prim.contentOrNull).takeIf(String::isNotEmpty)
     }
 
     private fun parseSelectOptionsLossy(container: JsonObject?): List<GenUiSelectOption> {
-        val array = (container?.get("options") as? JsonArray) ?: (container?.get("items") as? JsonArray) ?: return emptyList()
+        val optionsArr = (container?.get("options") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
+        val itemsArr = (container?.get("items") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
+        val array = optionsArr ?: itemsArr ?: return emptyList()
         return array.mapIndexedNotNull { idx, elem ->
             val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
-            val id = ((obj["id"] ?: obj["optionId"]) as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) ?: "opt-${idx + 1}"
-            val title = ((obj["title"] ?: obj["label"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            val subtitle = ((obj["subtitle"] ?: obj["detail"] ?: obj["description"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val id = obj.firstCleanString("id", "optionId") ?: "opt-${idx + 1}"
+            val title = obj.firstCleanString("title", "label").orEmpty()
+            val subtitle = obj.firstCleanString("subtitle", "detail", "description").orEmpty()
             val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
             GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons)
         }
     }
 
-    private fun attachDecisionEvidence(basePayload: GenUiPayload, content: JsonObject, payloadObj: JsonObject?): GenUiPayload {
+    private fun attachDecisionEvidence(
+        basePayload: GenUiPayload,
+        content: JsonObject,
+        payloadObj: JsonObject?,
+        allowOptions: Boolean,
+    ): GenUiPayload {
         val container = resolveDecisionContainer(content, payloadObj)
-        val parsedOptions = parseSelectOptionsLossy(container)
-        val mergedOptions = when {
-            basePayload.options.isNotEmpty() && parsedOptions.isNotEmpty() -> {
-                val byId = parsedOptions.associateBy { it.id }
-                basePayload.options.map { o -> byId[o.id]?.let { o.copy(impact = it.impact, pros = it.pros, cons = it.cons) } ?: o }
+        val mergedOptions = if (!allowOptions) {
+            emptyList()
+        } else {
+            val parsedOptions = parseSelectOptionsLossy(container)
+            when {
+                basePayload.options.isNotEmpty() && parsedOptions.isNotEmpty() -> {
+                    val baseIdCounts = basePayload.options.groupingBy { DecisionEvidenceSanitizer.cleanText(it.id) }.eachCount()
+                    val queues = mutableMapOf<String, ArrayDeque<GenUiSelectOption>>()
+                    parsedOptions.forEach { queues.getOrPut(it.id, ::ArrayDeque).addLast(it) }
+                    basePayload.options.map { o ->
+                        val cleanId = DecisionEvidenceSanitizer.cleanText(o.id)
+                        val q = queues[cleanId]
+                        if (q.isNullOrEmpty()) {
+                            o
+                        } else if ((baseIdCounts[cleanId] ?: 0) == 1 && q.size > 1) {
+                            val all = q.toList().also { q.clear() }
+                            o.copy(
+                                impact = all.flatMap { it.impact },
+                                pros = all.flatMap { it.pros },
+                                cons = all.flatMap { it.cons },
+                            )
+                        } else {
+                            val matched = q.removeFirst()
+                            o.copy(impact = matched.impact, pros = matched.pros, cons = matched.cons)
+                        }
+                    }
+                }
+                parsedOptions.isNotEmpty() -> parsedOptions
+                else -> basePayload.options
             }
-            parsedOptions.isNotEmpty() -> parsedOptions
-            else -> basePayload.options
         }
         val blockClaims = DecisionEvidenceJsonParser.parseOptionClaims(container)
         val cardEvidence = DecisionEvidenceJsonParser.parseCardEvidence(container)
         return DecisionEvidenceSanitizer.normalizeStoredPayload(
-            basePayload.copy(
+            payload = basePayload.copy(
                 options = mergedOptions,
                 impact = blockClaims.impact,
                 pros = blockClaims.pros,
@@ -161,6 +219,7 @@ object GenUiActivityMapper {
                 unverifiedOverflow = cardEvidence.unverifiedOverflow,
                 triangulation = cardEvidence.triangulation,
             ),
+            allowOptions = allowOptions,
         )
     }
 

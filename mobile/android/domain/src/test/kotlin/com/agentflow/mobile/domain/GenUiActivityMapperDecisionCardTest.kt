@@ -74,4 +74,40 @@ class GenUiActivityMapperDecisionCardTest {
         assertFalse(legacyAllowed.payload.hasDecisionEvidence)
         assertEquals("A", legacyAllowed.payload.options.single().title)
     }
+
+    @Test
+    fun enforcesNestedContainerPrecedenceEmptyOptionsFallbackFormQ2AJsonNullAndDuplicateIds() {
+        val outerSmuggle = """{"kind":"choice_list","triangulation":{"mode":"auto","outcome":"agree"},"recommendation":{"optionId":"a","reason":"outer","evidence":[{"kind":"file_line","path":"x.rs","line":1}]},"options":[{"id":"a","title":"Outer"}],""" +
+            """"content":{"payload":{"options":[{"id":"a","title":"Nested A","cons":[{"text":"근거 없음"}]}]}}}"""
+        val nestedAllowed = evalJson(outerSmuggle, "genui:nested") as GenUiGateResult.Allowed
+        assertEquals("Nested A", nestedAllowed.payload.options.single().title)
+        assertNull(nestedAllowed.payload.triangulation)
+        assertNull(nestedAllowed.payload.recommendation)
+        assertEquals("no_evidence", nestedAllowed.payload.unverified.single().code)
+
+        val directNested = """{"kind":"choice_list","triangulation":{"mode":"auto","outcome":"agree"},"options":[{"id":"a","title":"Outer"}],"content":{"options":[{"id":"a","title":"Direct Nested"}]}}"""
+        val directNestedAllowed = evalJson(directNested, "genui:direct-nested") as GenUiGateResult.Allowed
+        assertEquals("Direct Nested", directNestedAllowed.payload.options.single().title)
+        assertNull(directNestedAllowed.payload.triangulation)
+
+        val emptyOuterOpts = """{"componentType":"choice_list","options":[],"payload":{"options":[{"id":null,"optionId":" opt-1\u202E ","title":null,"label":"안\u001B A","subtitle":null,"detail":"세부\u202E"}]}}"""
+        val fallbackAllowed = evalJson(emptyOuterOpts, "genui:empty-outer") as GenUiGateResult.Allowed
+        val cleanOpt = fallbackAllowed.payload.options.single()
+        assertEquals("opt-1", cleanOpt.id)
+        assertEquals("안 A", cleanOpt.title)
+        assertEquals("세부", cleanOpt.subtitle)
+
+        val formWithOptions = """{"componentType":"form","title":"폼","payload":{"fields":[{"id":"f1","label":"항목"}],"options":[{"id":"opt-1","title":"밀수"}],"recommendation":{"optionId":"opt-1","reason":"폼 추천","evidence":[{"kind":"file_line","path":"a.rs","line":1}]}}}"""
+        val formAllowed = evalJson(formWithOptions, "genui:form-q2a") as GenUiGateResult.Allowed
+        assertEquals(GenUiAllowedKind.FORM, formAllowed.kind)
+        assertTrue(formAllowed.payload.options.isEmpty())
+        assertNull(formAllowed.payload.recommendation)
+        assertEquals("option_mismatch", formAllowed.payload.unverified.single().code)
+
+        val a2uiDup = """{"a2ui":{"surfaceId":"s1","root":"root","components":[{"id":"root","component":"Card","child":"list"},{"id":"list","component":"List","children":["dup"]},{"id":"dup","component":"Row","children":["t1","p1"]},{"id":"t1","component":"Text","text":"A"},{"id":"p1","component":"ChoicePicker"}]},""" +
+            """"payload":{"options":[{"id":"dup","impact":[{"text":"영향1","evidence":[{"kind":"file_line","path":"a.rs","line":1}]}]},{"id":"dup","pros":[{"text":"장점2","evidence":[{"kind":"file_line","path":"b.rs","line":2}]}]}]}}"""
+        val dupAllowed = evalJson(a2uiDup, "genui:a2ui-dup") as GenUiGateResult.Allowed
+        assertEquals(1, dupAllowed.payload.options.single().impact.size)
+        assertEquals(1, dupAllowed.payload.options.single().pros.size)
+    }
 }

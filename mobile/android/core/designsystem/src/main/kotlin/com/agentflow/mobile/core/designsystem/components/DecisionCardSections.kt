@@ -68,7 +68,7 @@ object DecisionCardDefaults {
     fun DashedPill(text: String, toneColor: Color, modifier: Modifier = Modifier) {
         val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
         Text(
-            text,
+            DecisionEvidenceSanitizer.cleanText(text),
             style = MaterialTheme.typography.labelMedium,
             color = toneColor,
             modifier = modifier
@@ -139,16 +139,19 @@ fun DecisionRecommendationBanner(
     modifier: Modifier = Modifier, onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val resolved = remember(optionLabel, recommendation.optionId) {
+        DecisionEvidenceSanitizer.cleanText(optionLabel).ifEmpty { DecisionEvidenceSanitizer.cleanText(recommendation.optionId) }.ifEmpty { null }
+    }
+    val reasonText = remember(recommendation.reason) { DecisionEvidenceSanitizer.cleanText(recommendation.reason) }
     BorderedSurfaceColumn(
         tokens.ember.copy(alpha = DecisionCardDefaults.TINT_BG_ALPHA), tokens.ember.copy(alpha = DecisionCardDefaults.TINT_BORDER_ALPHA),
         AgentFlowRadius.md, AgentFlowSpacing.s3u, AgentFlowSpacing.s3u, AgentFlowSpacing.s2u, modifier,
     ) {
         TagFlowRow {
             DecisionCardDefaults.RecommendationBadge()
-            val resolved = optionLabel?.trim()?.takeIf(String::isNotEmpty) ?: recommendation.optionId.trim().takeIf(String::isNotEmpty)
             if (resolved != null) Text(resolved, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
         }
-        if (recommendation.reason.isNotBlank()) Text(recommendation.reason, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+        if (reasonText.isNotEmpty()) Text(reasonText, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
         if (recommendation.evidence.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 recommendation.evidence.forEach { DecisionEvidenceChip(it, Modifier.fillMaxWidth(), onOpenUrl) }
@@ -159,9 +162,11 @@ fun DecisionRecommendationBanner(
 
 @Composable
 fun DecisionTriangulationSection(
-    triangulation: DecisionTriangulation?, optionLabels: Map<String, String> = emptyMap(), modifier: Modifier = Modifier,
+    triangulation: DecisionTriangulation?,
+    modifier: Modifier = Modifier,
+    optionLabels: Map<String, String> = emptyMap(),
 ) {
-    val active = triangulation ?: return
+    val active = triangulation?.takeIf { it.isRenderable } ?: return
     val outcome = active.parsedOutcome ?: return
     val tokens = AgentFlowTokens.colors
     val borderColor = when (outcome) {
@@ -183,7 +188,10 @@ fun DecisionTriangulationSection(
         if (active.votes.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 active.votes.forEach { vote ->
-                    val chosen = optionLabels[vote.optionId]?.takeIf(String::isNotBlank) ?: vote.optionId.takeIf(String::isNotBlank)
+                    val cleanOptId = DecisionEvidenceSanitizer.cleanText(vote.optionId)
+                    val chosen = DecisionEvidenceSanitizer.cleanText(optionLabels[cleanOptId]).ifEmpty { cleanOptId }.ifEmpty { null }
+                    val voteReason = DecisionEvidenceSanitizer.cleanText(vote.reason)
+                    val cleanRefs = vote.evidenceRefs.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }
                     BorderedSurfaceColumn(tokens.sunk, tokens.line, AgentFlowRadius.sm, AgentFlowSpacing.s2u, AgentFlowSpacing.s1u, AgentFlowSpacing.s1u, Modifier.fillMaxWidth()) {
                         TagFlowRow {
                             MonoTag(vote.sourceLabelKo)
@@ -191,10 +199,10 @@ fun DecisionTriangulationSection(
                                 Text(chosen, style = MaterialTheme.typography.labelLarge, color = if (outcome == TriangulationOutcome.SPLIT) tokens.accessibleToneTextColor(StatusTone.NEEDS) else tokens.fg)
                             }
                         }
-                        if (vote.reason.isNotBlank()) Text(vote.reason, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
-                        if (vote.evidenceRefs.isNotEmpty()) {
+                        if (voteReason.isNotEmpty()) Text(voteReason, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                        if (cleanRefs.isNotEmpty()) {
                             TagFlowRow(horizontalSpacing = AgentFlowSpacing.s1u) {
-                                vote.evidenceRefs.forEach { ref ->
+                                cleanRefs.forEach { ref ->
                                     if (outcome == TriangulationOutcome.SPLIT && ref in differingRefs) StatusPill(ref, StatusTone.NEEDS) else MonoTag(ref)
                                 }
                             }
@@ -203,13 +211,15 @@ fun DecisionTriangulationSection(
                 }
             }
         }
-        if (!active.evidenceCheck.isEmpty) {
-            val summary = DecisionCardCopy.evidenceCheckSummary(active.evidenceCheck.verified.size, active.evidenceCheck.failed.size)
+        val verifiedRefs = active.evidenceCheck.verified.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }
+        val failedRefs = active.evidenceCheck.failed.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }
+        if (verifiedRefs.isNotEmpty() || failedRefs.isNotEmpty()) {
+            val summary = DecisionCardCopy.evidenceCheckSummary(verifiedRefs.size, failedRefs.size)
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
                 TagFlowRow(horizontalSpacing = AgentFlowSpacing.s1u) {
-                    active.evidenceCheck.verified.forEach { MonoTag(it) }
-                    active.evidenceCheck.failed.forEach { StatusPill(it, StatusTone.FAILED) }
+                    verifiedRefs.forEach { MonoTag(it) }
+                    failedRefs.forEach { StatusPill(it, StatusTone.FAILED) }
                 }
             }
         }
@@ -256,10 +266,11 @@ private fun ClaimGroupSection(
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
         claims.forEach { claim ->
+            val claimText = DecisionEvidenceSanitizer.cleanText(claim.text)
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u), verticalAlignment = Alignment.Top) {
                     Text(glyph, style = MaterialTheme.typography.bodyMedium, color = glyphColor)
-                    Text(claim.text, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2, modifier = Modifier.weight(1f))
+                    Text(claimText, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2, modifier = Modifier.weight(1f))
                 }
                 if (claim.evidence.isNotEmpty()) {
                     Column(Modifier.fillMaxWidth().padding(start = AgentFlowSpacing.s3u), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
@@ -281,7 +292,7 @@ fun DecisionEvidenceChip(item: DecisionEvidenceItem, modifier: Modifier = Modifi
         if (item.parsedKind == DecisionEvidenceKind.COMMAND_OUTPUT) item.output?.let(DecisionEvidenceSanitizer::formatCommandOutputLines).orEmpty() else ""
     }
     val secondaryLinkUrl = remember(item.kind, item.title, safeUrl) {
-        if (item.parsedKind == DecisionEvidenceKind.LINK && !item.title.isNullOrBlank()) safeUrl else null
+        if (item.parsedKind == DecisionEvidenceKind.LINK && DecisionEvidenceSanitizer.cleanText(item.title).isNotEmpty()) safeUrl else null
     }
     val clickAction: (() -> Unit)? = safeUrl?.let { target ->
         { DecisionEvidenceSanitizer.safeExternalUrl(target)?.let { v -> if (onOpenUrl != null) onOpenUrl(v) else runCatching { uriHandler.openUri(v) } } }
@@ -294,7 +305,7 @@ fun DecisionEvidenceChip(item: DecisionEvidenceItem, modifier: Modifier = Modifi
                 Text(
                     primaryLine,
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = if (item.parsedKind == DecisionEvidenceKind.LINK && !item.title.isNullOrBlank()) MaterialTheme.typography.labelMedium.fontFamily else FontFamily.Monospace,
+                        fontFamily = if (item.parsedKind == DecisionEvidenceKind.LINK && DecisionEvidenceSanitizer.cleanText(item.title).isNotEmpty()) MaterialTheme.typography.labelMedium.fontFamily else FontFamily.Monospace,
                         textDecoration = if (isLink) TextDecoration.Underline else TextDecoration.None,
                     ),
                     color = if (isLink) tokens.running else tokens.fg2,
@@ -303,15 +314,17 @@ fun DecisionEvidenceChip(item: DecisionEvidenceItem, modifier: Modifier = Modifi
         }
         if (secondaryLinkUrl != null) Text(secondaryLinkUrl, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = tokens.running)
         if (commandOutput.isNotEmpty()) Text(commandOutput, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
-        val note = item.note?.trim().orEmpty()
+        val note = DecisionEvidenceSanitizer.cleanText(item.note)
         if (note.isNotEmpty() && item.parsedKind != null) Text(note, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
     }
 }
 
 @Composable
 fun DecisionUnverifiedSection(
-    unverified: List<DecisionUnverifiedItem>, unverifiedOverflow: Int = 0,
-    optionLabels: Map<String, String> = emptyMap(), modifier: Modifier = Modifier,
+    unverified: List<DecisionUnverifiedItem>,
+    modifier: Modifier = Modifier,
+    unverifiedOverflow: Int = 0,
+    optionLabels: Map<String, String> = emptyMap(),
 ) {
     if (unverified.isEmpty() && unverifiedOverflow <= 0) return
     val tokens = AgentFlowTokens.colors
@@ -320,10 +333,13 @@ fun DecisionUnverifiedSection(
         DecisionCardDefaults.DashedPill(DecisionCardCopy.UNVERIFIED_HEADER, tokens.fg3)
         unverified.forEach { item ->
             val sourceTag = listOfNotNull(
-                item.optionId?.let { id -> optionLabels[id]?.takeIf(String::isNotBlank) ?: id.takeIf(String::isNotBlank) },
+                item.optionId?.let { id ->
+                    val cleanId = DecisionEvidenceSanitizer.cleanText(id)
+                    DecisionEvidenceSanitizer.cleanText(optionLabels[cleanId]).ifEmpty { cleanId }.ifEmpty { null }
+                },
                 item.fieldLabelKo,
             ).joinToString(" · ")
-            val lineText = listOfNotNull(item.text.takeIf(String::isNotBlank), item.codeNoteKo).joinToString(" ")
+            val lineText = listOfNotNull(DecisionEvidenceSanitizer.cleanText(item.text).takeIf(String::isNotEmpty), item.codeNoteKo).joinToString(" ")
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 if (sourceTag.isNotEmpty()) TagFlowRow(horizontalSpacing = AgentFlowSpacing.s1u) { MonoTag(sourceTag) }
                 if (lineText.isNotBlank()) Text(lineText, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)

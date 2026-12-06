@@ -545,11 +545,26 @@ class RoomOwnerCardsAndParityTest {
         assertEquals(RoomCardEvidenceState.LEGACY, legacyCard.evidenceState)
 
         val malformedCard = DeskMappers.mapRoomOwnerCard(
-            json.parseToJsonElement("""{"cardId":"card-bad","kind":"action_proposal","status":"pending","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\",\"pros\":\"oops\"}]","evidenceJson":"{\"triangulation\":{\"outcome\":\"future_unknown\"}}"}"""),
+            json.parseToJsonElement("""{"cardId":"card-bad","kind":"action_proposal","status":"pending","optionsJson":"[{\"optionId\":\" opt-1\\u202E \",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\\u001B\",\"pros\":\"oops\"}]","evidenceJson":"{\"triangulation\":{\"outcome\":\"future_unknown\"}}"}"""),
             "room-1",
         )!!
-        assertEquals(RoomCardEvidenceState.MISSING_EVIDENCE, malformedCard.evidenceState)
+        assertEquals(RoomCardEvidenceState.LEGACY, malformedCard.evidenceState)
         assertEquals(1, malformedCard.options.size)
+        assertEquals("opt-1", malformedCard.options.single().optionId)
+        assertEquals("저장", malformedCard.options.single().label)
         assertNull(malformedCard.evidence.triangulation)
+
+        listOf("\"{broken\"", "\"null\"", "\"[]\"", "\"123\"", "\"{\\\"futureField\\\":1}\"", "123", "[]").forEach { rawEv ->
+            val card = DeskMappers.mapRoomOwnerCard(
+                json.parseToJsonElement("""{"cardId":"card-deg","kind":"action_proposal","status":"pending","optionsJson":"[]","evidenceJson":$rawEv}"""),
+                "room-1",
+            )!!
+            assertEquals("Expected LEGACY for evidenceJson=$rawEv", RoomCardEvidenceState.LEGACY, card.evidenceState)
+        }
+        val snakeFallbackCard = DeskMappers.mapRoomOwnerCard(
+            json.parseToJsonElement("""{"cardId":"card-snake","kind":"action_proposal","status":"pending","optionsJson":"[]","evidenceJson":null,"evidence_json":"{}"}"""),
+            "room-1",
+        )!!
+        assertEquals(RoomCardEvidenceState.MISSING_EVIDENCE, snakeFallbackCard.evidenceState)
     }
 }
