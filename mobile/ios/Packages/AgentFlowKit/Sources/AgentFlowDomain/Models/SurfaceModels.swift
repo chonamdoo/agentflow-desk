@@ -896,6 +896,7 @@ public struct RoomOwnerCardOption: Identifiable, Sendable, Equatable, Hashable, 
     public let description: String?
     public let botId: String?
     public let params: [String: String]
+    public let claims: DecisionOptionClaims
 
     public var id: String { optionId }
 
@@ -905,7 +906,8 @@ public struct RoomOwnerCardOption: Identifiable, Sendable, Equatable, Hashable, 
         label: String,
         description: String? = nil,
         botId: String? = nil,
-        params: [String: String] = [:]
+        params: [String: String] = [:],
+        claims: DecisionOptionClaims = DecisionOptionClaims()
     ) {
         self.optionId = optionId
         self.actionKind = actionKind
@@ -913,6 +915,7 @@ public struct RoomOwnerCardOption: Identifiable, Sendable, Equatable, Hashable, 
         self.description = description
         self.botId = botId
         self.params = params
+        self.claims = claims
     }
 }
 
@@ -927,6 +930,9 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
     public let status: RoomOwnerCardStatus
     public let optionsJson: String?
     public let options: [RoomOwnerCardOption]
+    public let evidenceJson: String?
+    public let decisionEvidence: DecisionCardEvidence
+    public let evidenceState: RoomCardEvidenceState
     public let expiresAt: Date?
     public let committedAction: String?
     public let committedRef: String?
@@ -946,6 +952,9 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
         status: RoomOwnerCardStatus = .pending,
         optionsJson: String? = nil,
         options: [RoomOwnerCardOption] = [],
+        evidenceJson: String? = nil,
+        decisionEvidence: DecisionCardEvidence = DecisionCardEvidence(),
+        evidenceState: RoomCardEvidenceState = .legacy,
         expiresAt: Date? = nil,
         committedAction: String? = nil,
         committedRef: String? = nil,
@@ -962,6 +971,9 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
         self.status = status
         self.optionsJson = optionsJson
         self.options = options
+        self.evidenceJson = evidenceJson
+        self.decisionEvidence = decisionEvidence
+        self.evidenceState = evidenceState
         self.expiresAt = expiresAt
         self.committedAction = committedAction
         self.committedRef = committedRef

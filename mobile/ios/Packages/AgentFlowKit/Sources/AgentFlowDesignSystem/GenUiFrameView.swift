@@ -70,7 +70,7 @@ public struct GenUiFrameView: View {
                 }
 
                 if kind == .form && isLongForm {
-                    longFormRow(palette: palette)
+                    formDecisionBody(palette: palette, isCollapsed: true)
                 } else {
                     content(for: kind, palette: palette)
                 }
@@ -148,7 +148,7 @@ public struct GenUiFrameView: View {
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
-                    fieldList(palette: palette)
+                    formDecisionBody(palette: palette)
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u4)
@@ -231,32 +231,88 @@ public struct GenUiFrameView: View {
     }
 
     @ViewBuilder
+    private func formDecisionBody(palette: AgentFlowPalette, isCollapsed: Bool = false) -> some View {
+        let decisionPresentation = DecisionCardPresentation(block: block)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if !decisionPresentation.isEmpty {
+                DecisionCardHeaderSectionsView(presentation: decisionPresentation)
+                if let blockClaims = decisionPresentation.blockClaims {
+                    DecisionOptionClaimsView(claims: blockClaims)
+                }
+            }
+            if isCollapsed {
+                longFormRow(palette: palette)
+            } else {
+                fieldList(palette: palette)
+            }
+            if !decisionPresentation.isEmpty {
+                DecisionUnverifiedSectionView(
+                    items: decisionPresentation.unverifiedItems,
+                    overflowText: decisionPresentation.unverifiedOverflowText
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
     private func content(for kind: GenUiAllowedKind, palette: AgentFlowPalette) -> some View {
+        let decisionPresentation = DecisionCardPresentation(block: block)
         switch kind {
         case .form:
-            fieldList(palette: palette)
+            formDecisionBody(palette: palette)
 
         case .choiceList:
-            VStack(spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if !decisionPresentation.isEmpty {
+                    DecisionCardHeaderSectionsView(presentation: decisionPresentation)
+                }
                 ForEach(block.options) { option in
                     let isSelected = selectedOptionIds.contains(option.id)
-                    Button {
-                        selectedOptionIds = [option.id]
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
-                                Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    let isRecommended = decisionPresentation.recommendation?.optionId == option.id
+                    let isSplitChoice = decisionPresentation.triangulation?.splitHighlightedOptionIds.contains(option.id) == true
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Button {
+                            selectedOptionIds = [option.id]
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1) {
+                                        Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                                        if isRecommended {
+                                            DecisionRecommendationBadge()
+                                        }
+                                        if isSplitChoice {
+                                            DecisionSplitBadge()
+                                        }
+                                    }
+                                    if !option.subtitle.isEmpty {
+                                        Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? palette.fg : palette.fg4)
                             }
-                            Spacer(minLength: 0)
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(isSelected ? palette.fg : palette.fg4)
+                            .padding(AgentFlowSpace.u2)
+                            .frame(minHeight: AgentFlowSpace.u7 + AgentFlowSpace.u3)
+                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(isSelected ? palette.s3 : palette.s2))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                    .strokeBorder(isSplitChoice ? palette.needs.opacity(0.45) : Color.clear)
+                            )
                         }
-                        .padding(AgentFlowSpace.u2)
-                        .frame(minHeight: 44)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(isSelected ? palette.s3 : palette.s2))
+                        .buttonStyle(.plain)
+
+                        if let optionClaims = decisionPresentation.optionClaimsById[option.id] {
+                            DecisionOptionClaimsView(claims: optionClaims)
+                        }
                     }
-                    .buttonStyle(.plain)
+                }
+                if !decisionPresentation.isEmpty {
+                    DecisionUnverifiedSectionView(
+                        items: decisionPresentation.unverifiedItems,
+                        overflowText: decisionPresentation.unverifiedOverflowText
+                    )
                 }
             }
 

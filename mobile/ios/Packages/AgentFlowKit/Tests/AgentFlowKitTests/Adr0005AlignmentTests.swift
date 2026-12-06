@@ -56,6 +56,10 @@ final class Adr0005AlignmentTests: XCTestCase {
         let inventory = UserFacingCopy.primaryLabelInventory
         XCTAssertFalse(inventory.isEmpty)
         assertNoForbiddenCopy(inventory, context: "UserFacingCopy.primaryLabelInventory")
+        for text in inventory {
+            XCTAssertFalse(text.contains("확신"), "Forbidden overconfidence word leaked: \(text)")
+            XCTAssertFalse(text.contains("정답"), "Forbidden overconfidence word leaked: \(text)")
+        }
     }
 
     @MainActor
@@ -231,5 +235,25 @@ final class Adr0005AlignmentTests: XCTestCase {
             XCTAssertNotEqual(palette.action, palette.needs)
             XCTAssertNotEqual(palette.action, palette.ember)
         }
+    }
+
+    func testDecisionCardPresentationHasZeroForbiddenInternalJargonOrExternalBrands() {
+        let card = RoomOwnerCard(
+            cardId: "c-hygiene", kind: .actionProposal,
+            options: [RoomOwnerCardOption(optionId: "a", actionKind: .startCodingNewBranch, label: "A", claims: DecisionOptionClaims(
+                impact: [DecisionEvidenceClaim(text: "영향", evidence: [DecisionEvidenceItem(kind: "file_line", path: "src/a.swift", line: 1)])]
+            ))],
+            evidenceJson: "{}",
+            decisionEvidence: DecisionCardEvidence(
+                recommendation: DecisionRecommendation(optionId: "a", reason: "근거 기준", evidence: [DecisionEvidenceItem(kind: "file_line", path: "src/a.swift", line: 1)]),
+                unverified: [DecisionUnverifiedItem(text: "미확인", optionId: "a", field: "impact", origin: "host", code: "invalid_evidence")],
+                unverifiedOverflow: 1,
+                triangulation: DecisionCardTriangulation(mode: .auto, independence: .sameProvider, outcome: .split)
+            ),
+            evidenceState: .present
+        )
+        let texts = DecisionCardPresentation(roomCard: card).allVisibleTexts
+        XCTAssertFalse(texts.isEmpty)
+        assertNoForbiddenCopy(texts, context: "DecisionCardPresentation.allVisibleTexts")
     }
 }

@@ -41,28 +41,38 @@ public enum GenUiActivityMapper {
                 )
             case .valid(let validatedBlock):
                 if kind.isEmpty {
-                    return validatedBlock
+                    return attachDecisionEvidence(to: validatedBlock, content: c)
                 }
             }
         }
 
         guard !kind.isEmpty else { return nil }
         let title = string(c["title"]) ?? ""
-        return GenUiBlock(
+        let payloadObj = c["payload"]?.objectValue
+        let rawOptions = resolveOptionObjects(content: c, payload: payloadObj).compactMap { o -> GenUiOption? in
+            guard let rawId = string(o["id"]), let t = string(o["title"]) ?? string(o["label"]) else { return nil }
+            let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
+            return GenUiOption(
+                id: id, title: t,
+                subtitle: string(o["subtitle"]) ?? string(o["detail"]) ?? "",
+                selected: bool(o["selected"]),
+                claims: DecisionEvidenceJsonParser.parseOptionClaims(from: o)
+            )
+        }
+        let fieldsSource = objects(c["fields"]).isEmpty ? objects(payloadObj?["fields"]) : objects(c["fields"])
+        let baseBlock = GenUiBlock(
             id: blockId,
             rawKind: kind,
             agentName: agentName,
             title: title,
             subtitle: string(c["subtitle"]),
             submitLabel: string(c["submitLabel"]),
-            fields: objects(c["fields"]).compactMap { o in
+            fields: fieldsSource.compactMap { o in
                 guard let id = string(o["id"]), let label = string(o["label"]) else { return nil }
                 return GenUiField(id: id, label: label, value: string(o["value"]) ?? "", placeholder: string(o["placeholder"]) ?? "", isRequired: bool(o["required"]))
             },
-            options: objects(c["options"]).compactMap { o in
-                guard let id = string(o["id"]), let t = string(o["title"]) else { return nil }
-                return GenUiOption(id: id, title: t, subtitle: string(o["subtitle"]) ?? "", selected: bool(o["selected"]))
-            },
+            options: rawOptions,
             progressItems: objects(c["progress"]).compactMap { o in
                 guard let id = string(o["id"]), let label = string(o["label"]), let f = number(o["fraction"]) else { return nil }
                 return GenUiProgressItem(id: id, label: label, fraction: f)
@@ -71,6 +81,51 @@ public enum GenUiActivityMapper {
             rows: array(c["rows"]).map { strings($0) },
             plainTextFallback: string(c["fallback"]) ?? title,
             isSubmitted: isSubmitted
+        )
+        return attachDecisionEvidence(to: baseBlock, content: c)
+    }
+
+    private static func resolveDecisionContainer(content: [String: JsonValue], payload: [String: JsonValue]?) -> [String: JsonValue]? {
+        if !objects(content["options"]).isEmpty { return content }
+        if let payload, (!objects(payload["options"]).isEmpty || !objects(payload["items"]).isEmpty) { return payload }
+        if DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) { return content }
+        if let payload, DecisionEvidenceJsonParser.hasAnyEvidenceKey(payload) { return payload }
+        return nil
+    }
+
+    private static func resolveOptionObjects(content: [String: JsonValue], payload: [String: JsonValue]?) -> [[String: JsonValue]] {
+        let contentOpts = objects(content["options"])
+        if !contentOpts.isEmpty { return contentOpts }
+        let payloadOpts = objects(payload?["options"])
+        return payloadOpts.isEmpty ? objects(payload?["items"]) : payloadOpts
+    }
+
+    private static func attachDecisionEvidence(to block: GenUiBlock, content: [String: JsonValue]) -> GenUiBlock {
+        let payloadObj = content["payload"]?.objectValue
+        guard let container = resolveDecisionContainer(content: content, payload: payloadObj) else { return block }
+        var claimsByOptionId: [String: DecisionOptionClaims] = [:]
+        for o in resolveOptionObjects(content: content, payload: payloadObj) {
+            if let rawId = string(o["id"]) {
+                let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty, claimsByOptionId[id] == nil {
+                    claimsByOptionId[id] = DecisionEvidenceJsonParser.parseOptionClaims(from: o)
+                }
+            }
+        }
+        let normalized = DecisionEvidenceValidator.normalizeStoredDecision(
+            optionEntries: block.options.map { ($0.id, claimsByOptionId[$0.id] ?? $0.claims) },
+            blockClaims: DecisionEvidenceJsonParser.parseOptionClaims(from: container),
+            rawEvidence: DecisionEvidenceJsonParser.parseCardEvidence(from: container)
+        )
+        let mergedOptions = zip(block.options, normalized.options).map {
+            GenUiOption(id: $0.id, title: $0.title, subtitle: $0.subtitle, selected: $0.selected, claims: $1.claims)
+        }
+        return GenUiBlock(
+            id: block.id, rawKind: block.rawKind, agentName: block.agentName, title: block.title,
+            subtitle: block.subtitle, submitLabel: block.submitLabel, fields: block.fields,
+            options: mergedOptions, progressItems: block.progressItems, columns: block.columns,
+            rows: block.rows, plainTextFallback: block.plainTextFallback, isSubmitted: block.isSubmitted,
+            blockClaims: normalized.blockClaims, decisionEvidence: normalized.evidence
         )
     }
 

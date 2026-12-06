@@ -241,6 +241,7 @@ public enum UserFacingCopy {
         labels.append(contentsOf: BotBrowserWallKind.allCases.map(\.labelKo))
         labels.append(contentsOf: WorkflowRunStatus.allCases.map(\.labelKo))
         labels.append(contentsOf: QaBlockedReason.allCases.flatMap { [$0.titleKo, $0.descriptionKo] })
+        labels.append(contentsOf: DecisionCardCopy.allStaticLabels)
         return labels
     }
 }
