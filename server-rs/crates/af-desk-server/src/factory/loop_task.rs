@@ -2326,6 +2326,7 @@ mod tests {
                 requests: vec![],
                 prs: vec![],
                 on_hold: false,
+                capacity: None,
             }),
         );
 

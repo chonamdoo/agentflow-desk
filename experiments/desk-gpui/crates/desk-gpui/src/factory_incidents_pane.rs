@@ -1221,7 +1221,6 @@ pub struct FactoryIncidentsPane {
 }
 
 impl FactoryIncidentsPane {
-    /// Creates a new [`FactoryIncidentsPane`] bound to the shared Tokio runtime.
     pub(crate) fn new(
         cx: &mut Context<Self>,
         runtime: Arc<Runtime>,

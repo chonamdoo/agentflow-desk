@@ -1224,3 +1224,112 @@ async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_s
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn factory_resume_route_clears_kill_switch_and_resume_required_items() {
+    use af_factory_core::{IssueRef, ItemEvent, StageData, WorkType, admit_issue, next};
+
+    let root = unique_temp_dir("resume-items");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-resume-items-token-0123456789";
+
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Resume Route Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/kill-switch"),
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let server_state = srv.state();
+    let db = server_state.db.as_ref().expect("db");
+    let queued = admit_issue(
+        "item-resume-1",
+        IssueRef {
+            repo: "acme/demo".to_string(),
+            number: 99,
+            title: "Stopped build".to_string(),
+            author: "maintainer".to_string(),
+            labels: vec![],
+            created_at: 1_764_892_800,
+        },
+        true,
+        WorkType::Bug,
+        Some("req-old".to_string()),
+    )
+    .expect("admit");
+    let initiated = next(&queued, ItemEvent::StartInitiated).expect("initiated");
+    let aborted = next(
+        &initiated,
+        ItemEvent::KillSwitchAborted {
+            next_request_id: "req-next".to_string(),
+        },
+    )
+    .expect("kill aborted");
+    db.insert_factory_item_from_issue(
+        &pid,
+        &aborted,
+        &ItemEvent::KillSwitchAborted {
+            next_request_id: "req-next".to_string(),
+        },
+        "2025-12-05T00:00:00Z",
+    )
+    .expect("seed item");
+
+    let (st, resumed) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/resume"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["killSwitch"], false);
+    assert_eq!(resumed["project"]["killSwitch"], false);
+    assert!(!db.get_project(&pid).expect("reload project").kill_switch);
+    assert_eq!(resumed["resumedItems"], 1);
+
+    let row = db
+        .get_factory_item_state(&pid, "item-resume-1")
+        .expect("get item")
+        .expect("row");
+    assert_eq!(
+        row.state.data,
+        StageData::Queued {
+            request_id: "req-next".to_string(),
+            resume_required: false,
+        }
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

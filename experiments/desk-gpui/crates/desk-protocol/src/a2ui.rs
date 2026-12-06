@@ -37,22 +37,11 @@ pub const A2UI_ALLOWED_COMPONENTS: [&str; 20] = [
 ];
 
 /// Third-party network-leaking or unshipped catalog components rejected for privacy and scope safety.
-pub const A2UI_PRIVACY_REJECTED_COMPONENTS: [&str; 4] = [
-    "Map",
-    "Favicon",
-    "LinkCard",
-    "Citation",
-];
+pub const A2UI_PRIVACY_REJECTED_COMPONENTS: [&str; 4] = ["Map", "Favicon", "LinkCard", "Citation"];
 
 /// Basic catalog components explicitly rejected by AgentFlow policy.
-pub const A2UI_REJECTED_CATALOG_COMPONENTS: [&str; 6] = [
-    "Tabs",
-    "Modal",
-    "Map",
-    "Favicon",
-    "LinkCard",
-    "Citation",
-];
+pub const A2UI_REJECTED_CATALOG_COMPONENTS: [&str; 6] =
+    ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"];
 
 /// Returns true when `component` is an explicitly rejected catalog component.
 pub fn is_rejected_catalog_component(component: &str) -> bool {
@@ -154,7 +143,12 @@ impl A2UiActionPayload {
             .as_ref()
             .map(|e| e.name.trim())
             .filter(|s| !s.is_empty())
-            .or_else(|| self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 }
 
@@ -283,7 +277,10 @@ impl A2UiValidatedBlock {
             serde_json::to_value(&self.toggles).unwrap_or(Value::Array(Vec::new())),
         );
         if let Some(preview) = &self.preview {
-            payload.insert("previewTitle".to_string(), Value::String(preview.title.clone()));
+            payload.insert(
+                "previewTitle".to_string(),
+                Value::String(preview.title.clone()),
+            );
             if let Some(sub) = &preview.subtitle {
                 payload.insert("previewSubtitle".to_string(), Value::String(sub.clone()));
             }
@@ -298,7 +295,10 @@ impl A2UiValidatedBlock {
                 payload.insert("previewLanguage".to_string(), Value::String(lang.clone()));
             }
             if let Some(markdown) = &preview.markdown {
-                payload.insert("previewMarkdown".to_string(), Value::String(markdown.clone()));
+                payload.insert(
+                    "previewMarkdown".to_string(),
+                    Value::String(markdown.clone()),
+                );
             }
         }
         if let Some(breakdown) = &self.breakdown {
@@ -319,7 +319,10 @@ impl A2UiValidatedBlock {
                 payload.insert("max".to_string(), json!(max));
             }
         }
-        payload.insert("fallbackText".to_string(), Value::String(self.fallback.clone()));
+        payload.insert(
+            "fallbackText".to_string(),
+            Value::String(self.fallback.clone()),
+        );
         Value::Object(payload)
     }
 }
@@ -493,31 +496,31 @@ fn normalize_component_node(raw: &Value) -> Option<A2UiComponentNode> {
         return None;
     }
 
-    let (component, mut props) = if let Some(comp_name) = obj.get("component").and_then(Value::as_str)
-    {
-        let mut p = obj.clone();
-        p.remove("id");
-        p.remove("component");
-        p.remove("child");
-        p.remove("children");
-        (comp_name.trim().to_string(), p)
-    } else if let Some(comp_map) = obj.get("component").and_then(Value::as_object) {
-        if comp_map.len() != 1 {
+    let (component, mut props) =
+        if let Some(comp_name) = obj.get("component").and_then(Value::as_str) {
+            let mut p = obj.clone();
+            p.remove("id");
+            p.remove("component");
+            p.remove("child");
+            p.remove("children");
+            (comp_name.trim().to_string(), p)
+        } else if let Some(comp_map) = obj.get("component").and_then(Value::as_object) {
+            if comp_map.len() != 1 {
+                return None;
+            }
+            let (name, nested) = comp_map.iter().next()?;
+            let nested_map = nested.as_object()?.clone();
+            (name.trim().to_string(), nested_map)
+        } else if let Some(comp_name) = obj.get("type").and_then(Value::as_str) {
+            let mut p = obj.clone();
+            p.remove("id");
+            p.remove("type");
+            p.remove("child");
+            p.remove("children");
+            (comp_name.trim().to_string(), p)
+        } else {
             return None;
-        }
-        let (name, nested) = comp_map.iter().next()?;
-        let nested_map = nested.as_object()?.clone();
-        (name.trim().to_string(), nested_map)
-    } else if let Some(comp_name) = obj.get("type").and_then(Value::as_str) {
-        let mut p = obj.clone();
-        p.remove("id");
-        p.remove("type");
-        p.remove("child");
-        p.remove("children");
-        (comp_name.trim().to_string(), p)
-    } else {
-        return None;
-    };
+        };
 
     if component.is_empty() {
         return None;
@@ -532,7 +535,10 @@ fn normalize_component_node(raw: &Value) -> Option<A2UiComponentNode> {
         .map(str::to_string);
     props.remove("child");
 
-    let raw_children = obj.get("children").or_else(|| props.get("children")).cloned();
+    let raw_children = obj
+        .get("children")
+        .or_else(|| props.get("children"))
+        .cloned();
     props.remove("children");
     let children = match raw_children {
         Some(Value::Array(items)) => items
@@ -595,15 +601,17 @@ pub fn reduce_a2ui_messages(messages: &[Value]) -> HashMap<String, A2UiSurface> 
             continue;
         }
 
-        let entry = surfaces.entry(surface_id.clone()).or_insert_with(|| A2UiSurface {
-            version: A2UI_SPEC_VERSION.to_string(),
-            surface_id: surface_id.clone(),
-            root: "root".to_string(),
-            catalog_id: None,
-            kind_hint: None,
-            components: Vec::new(),
-            data_model: Value::Object(Map::new()),
-        });
+        let entry = surfaces
+            .entry(surface_id.clone())
+            .or_insert_with(|| A2UiSurface {
+                version: A2UI_SPEC_VERSION.to_string(),
+                surface_id: surface_id.clone(),
+                root: "root".to_string(),
+                catalog_id: None,
+                kind_hint: None,
+                components: Vec::new(),
+                data_model: Value::Object(Map::new()),
+            });
         let idx_map = order_index.entry(surface_id).or_default();
 
         match kind {
@@ -707,7 +715,10 @@ pub fn extract_a2ui_surface(raw: &Value) -> Option<A2UiSurface> {
         version: A2UI_SPEC_VERSION.to_string(),
         surface_id,
         root,
-        catalog_id: obj.get("catalogId").and_then(Value::as_str).map(str::to_string),
+        catalog_id: obj
+            .get("catalogId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         kind_hint: obj.get("kind").and_then(Value::as_str).map(str::to_string),
         components,
         data_model,
@@ -955,6 +966,7 @@ fn try_classify_choice_list(
             title: item_title,
             subtitle: item_subtitle,
             selected,
+            ..Default::default()
         });
     }
 
@@ -993,9 +1005,12 @@ fn try_classify_form(
 ) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
     let children = resolve_children(column, by_id);
     if children.is_empty()
-        || children
-            .iter()
-            .any(|c| !matches!(c.component.as_str(), "Text" | "TextField" | "CheckBox" | "Button"))
+        || children.iter().any(|c| {
+            !matches!(
+                c.component.as_str(),
+                "Text" | "TextField" | "CheckBox" | "Button"
+            )
+        })
     {
         return None;
     }
@@ -1054,7 +1069,8 @@ fn try_classify_form(
                 if is_forbidden_submit_label(&label) {
                     return Some(Err(A2UiValidationError {
                         code: A2UiRejectionCode::AuthorityMimicry,
-                        message: "A2UI form field label must not mimic an approval word".to_string(),
+                        message: "A2UI form field label must not mimic an approval word"
+                            .to_string(),
                         fallback_text: fallback_text.to_string(),
                     }));
                 }
@@ -1086,7 +1102,10 @@ fn try_classify_form(
                 };
                 pending_label = None;
                 let checked = resolve_bound_bool(
-                    child.props.get("value").or_else(|| child.props.get("checked")),
+                    child
+                        .props
+                        .get("value")
+                        .or_else(|| child.props.get("checked")),
                     data_model,
                 );
                 fields.push(GenUiField {
@@ -1189,7 +1208,12 @@ fn try_classify_table(
         if cells.is_empty() || cells.iter().any(|c| c.component != "Text") {
             return None;
         }
-        Some(cells.into_iter().map(|c| node_text(c, data_model)).collect())
+        Some(
+            cells
+                .into_iter()
+                .map(|c| node_text(c, data_model))
+                .collect(),
+        )
     };
 
     let columns = extract_cells(header_rows[0])?;
@@ -1203,7 +1227,11 @@ fn try_classify_table(
 
     Some(A2UiValidatedBlock {
         kind: GenUiKind::Table,
-        title: if title.is_empty() { "표".to_string() } else { title },
+        title: if title.is_empty() {
+            "표".to_string()
+        } else {
+            title
+        },
         subtitle: None,
         submit_label: None,
         action_name: None,
@@ -1602,18 +1630,12 @@ fn parse_breakdown_items_from_prop(
         } else {
             id
         };
-        let label = resolve_bound_string(
-            obj.get("label").or_else(|| obj.get("title")),
-            data_model,
-        );
-        let amount = resolve_bound_f64(
-            obj.get("amount").or_else(|| obj.get("value")),
-            data_model,
-        )
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.0);
-        let step = resolve_bound_f64(obj.get("step"), data_model)
-            .filter(|v| v.is_finite() && *v > 0.0);
+        let label = resolve_bound_string(obj.get("label").or_else(|| obj.get("title")), data_model);
+        let amount = resolve_bound_f64(obj.get("amount").or_else(|| obj.get("value")), data_model)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let step =
+            resolve_bound_f64(obj.get("step"), data_model).filter(|v| v.is_finite() && *v > 0.0);
         if label.is_empty() && amount == 0.0 {
             continue;
         }
@@ -2186,7 +2208,9 @@ mod tests {
             "dataModel": {}
         });
         assert_eq!(
-            validate_and_classify_a2ui_surface(&bad_tabs).unwrap_err().code,
+            validate_and_classify_a2ui_surface(&bad_tabs)
+                .unwrap_err()
+                .code,
             A2UiRejectionCode::RejectedCatalogComponent
         );
 
@@ -2199,7 +2223,9 @@ mod tests {
             "dataModel": {}
         });
         assert_eq!(
-            validate_and_classify_a2ui_surface(&bad_modal).unwrap_err().code,
+            validate_and_classify_a2ui_surface(&bad_modal)
+                .unwrap_err()
+                .code,
             A2UiRejectionCode::RejectedCatalogComponent
         );
     }
@@ -2314,12 +2340,30 @@ mod tests {
         });
         let (_, validated_num_form) = validate_and_classify_a2ui_surface(&numeric_form).unwrap();
         assert_eq!(validated_num_form.fields.len(), 3);
-        assert_eq!(validated_num_form.fields[0].field_type.as_deref(), Some("integer"));
-        assert_eq!(validated_num_form.fields[1].field_type.as_deref(), Some("decimal"));
-        assert_eq!(validated_num_form.fields[2].field_type.as_deref(), Some("number"));
-        assert_eq!(validated_num_form.fields[0].to_submitted_json_value("4"), json!(4));
-        assert_eq!(validated_num_form.fields[1].to_submitted_json_value("0.5"), json!(0.5));
-        assert_eq!(validated_num_form.fields[2].to_submitted_json_value("15000"), json!(15000));
+        assert_eq!(
+            validated_num_form.fields[0].field_type.as_deref(),
+            Some("integer")
+        );
+        assert_eq!(
+            validated_num_form.fields[1].field_type.as_deref(),
+            Some("decimal")
+        );
+        assert_eq!(
+            validated_num_form.fields[2].field_type.as_deref(),
+            Some("number")
+        );
+        assert_eq!(
+            validated_num_form.fields[0].to_submitted_json_value("4"),
+            json!(4)
+        );
+        assert_eq!(
+            validated_num_form.fields[1].to_submitted_json_value("0.5"),
+            json!(0.5)
+        );
+        assert_eq!(
+            validated_num_form.fields[2].to_submitted_json_value("15000"),
+            json!(15000)
+        );
 
         let code_preview = json!({
             "surfaceId": "s_code_prev",

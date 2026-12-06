@@ -4622,6 +4622,10 @@ async fn handle_bot_subroute(
                 obj.entry("status".to_string())
                     .or_insert_with(|| Value::String("open".to_string()));
             }
+            crate::decision_evidence::normalize_genui_block_agent_input(
+                &mut body,
+                &crate::agy_routing::redact_clean_text,
+            );
             if let Ok(mut m) = ctx.state.bot_genui.lock() {
                 m.insert(format!("{bot_id}:{block_id}"), body.clone());
             }

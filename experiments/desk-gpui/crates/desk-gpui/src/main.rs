@@ -1360,8 +1360,6 @@ struct ProjectDeleteBlockerBannerState {
     timer: HoverPausableTimer,
 }
 
-/// Resolves the account ID to send when starting a draft session for `provider`, preferring an
-/// explicit `preferred_account_id` and otherwise selecting the highest-priority ready enabled account.
 fn resolve_account_id_for_provider(
     registry: &desk_protocol::ProviderRegistry,
     accounts: &[ProviderAccountWithStatus],

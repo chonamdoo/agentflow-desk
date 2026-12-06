@@ -333,7 +333,11 @@ fn validate_generated_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_cli<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stderr: &mut W2) -> i32 {
+pub fn run_cli<W1: Write + ?Sized, W2: Write + ?Sized>(
+    args: &[String],
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> i32 {
     let mut out_dir: Option<PathBuf> = None;
     let mut check_only = false;
     let mut idx = 0usize;

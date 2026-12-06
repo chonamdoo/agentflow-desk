@@ -1527,7 +1527,6 @@ async fn resolve_git_path(dir: &Path, flag: &str) -> Option<PathBuf> {
     fs::canonicalize(resolved).ok()
 }
 
-/// Safely removes a linked git worktree belonging to `approved_repo_root` after verifying it has no uncommitted or untracked files.
 pub(crate) async fn remove_session_worktree_safely(
     approved_repo_root: Option<&Path>,
     worktree_path: &Path,

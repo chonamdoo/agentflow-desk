@@ -1660,7 +1660,6 @@ pub struct DueRoutineSlot {
     pub prompt: String,
 }
 
-/// Resolves the prompt for a routine run, falling back to title/description when `promptMd` is empty.
 pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
     if let Some(prompt) = meta
         .get("promptMd")
@@ -1816,7 +1815,6 @@ pub fn run_scheduler_tick_sync(
     Ok(started)
 }
 
-/// Dispatches a bot routine run with estop/overlap guards, creates the `bot_run` record, notifies realtime listeners, and runs the bot turn asynchronously.
 pub(crate) async fn dispatch_bot_routine_run(
     runtime: BotChatRuntime,
     bot_id: String,

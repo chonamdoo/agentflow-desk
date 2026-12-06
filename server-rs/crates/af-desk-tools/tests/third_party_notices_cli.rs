@@ -1,0 +1,420 @@
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "af-notices-cli-test-{}-{label}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        let path = fs::canonicalize(&path).expect("canonicalize temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root")
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    fs::write(path, script).expect("write executable");
+    let mut perms = fs::metadata(path).expect("stat executable").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod executable");
+}
+
+#[cfg(unix)]
+fn path_with_stub_bin(stub_bin: &Path) -> std::ffi::OsString {
+    let mut entries = vec![stub_bin.to_path_buf()];
+    if let Some(existing) = env::var_os("PATH") {
+        entries.extend(env::split_paths(&existing));
+    }
+    env::join_paths(entries).expect("join PATH")
+}
+
+#[cfg(unix)]
+fn run_notices_bin(
+    args: &[&str],
+    cwd: &Path,
+    stub_bin: &Path,
+    agentflow_core_dir_env: Option<&Path>,
+) -> Output {
+    let bin = env!("CARGO_BIN_EXE_af-desk-tools");
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("PATH", path_with_stub_bin(stub_bin));
+    match agentflow_core_dir_env {
+        Some(dir) => {
+            cmd.env("AGENTFLOW_CORE_DIR", dir);
+        }
+        None => {
+            cmd.env_remove("AGENTFLOW_CORE_DIR");
+        }
+    }
+    cmd.output().expect("execute af-desk-tools")
+}
+
+#[cfg(unix)]
+fn setup_fixture_workspace(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let app_dir = root.join("desk").join("app");
+    let core_dir = root.join("agentFlow");
+    let stub_bin = root.join("stub-bin");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&core_dir).expect("mkdir core");
+    fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+
+    fs::write(app_dir.join("package.json"), "{}\n").expect("write package.json");
+    fs::write(
+        app_dir.join("LICENSE"),
+        "MIT License\n\nCopyright (c) 2026 Leon van Zyl\n",
+    )
+    .expect("write app LICENSE");
+    fs::write(
+        core_dir.join("LICENSE"),
+        "MIT License\n\nCopyright (c) 2026 조남두\n",
+    )
+    .expect("write core LICENSE");
+    fs::write(core_dir.join("Cargo.toml"), "[workspace]\n").expect("write core Cargo.toml");
+
+    let npm_json_path = root.join("pnpm-licenses.json");
+    let cargo_json_path = root.join("cargo-metadata.json");
+    fs::write(
+        &npm_json_path,
+        concat!(
+            r#"{"MIT":["#,
+            r#"{"name":"zod","versions":["4.6.7"],"paths":["/Users/local-dev/project/node_modules/zod"],"license":"MIT","homepage":"https://zod.dev"},"#,
+            r#"{"name":"@scope/ui","versions":["2.0.0","1.0.0"],"paths":["/private/tmp/leak/node_modules/@scope/ui"],"license":"MIT","author":"UI Team"}"#,
+            r#"],"Apache-2.0":[{"name":"bare-pkg","versions":["0.3.1"]}]}"#,
+        ),
+    )
+    .expect("write pnpm fixture");
+    fs::write(
+        &cargo_json_path,
+        concat!(
+            r#"{"packages":["#,
+            r#"{"name":"af-core","version":"2.0.0","license":"MIT","source":null,"manifest_path":"/Users/local-dev/agentFlow/crates/af-core/Cargo.toml"},"#,
+            r#"{"name":"serde","version":"1.0.229","license":"MIT OR Apache-2.0","source":"registry+https://github.com/rust-lang/crates.io-index","repository":"https://github.com/serde-rs/serde","manifest_path":"/Users/local-dev/.cargo/registry/serde/Cargo.toml"},"#,
+            r#"{"name":"custom-crate","version":"0.4.0","license":null,"license_file":"LICENSE","source":"registry+https://github.com/rust-lang/crates.io-index","homepage":"https://custom-crate.example"},"#,
+            r#"{"name":"no-meta-crate","version":"0.1.0","license":null,"license_file":null,"source":"registry+https://github.com/rust-lang/crates.io-index","authors":["Rust Author <author@example.com>"]}"#,
+            r#"]}"#,
+        ),
+    )
+    .expect("write cargo fixture");
+
+    let expected_app = app_dir.display().to_string();
+    let expected_manifest = core_dir.join("Cargo.toml").display().to_string();
+    write_executable(
+        &stub_bin.join("pnpm"),
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 5 ] || [ \"$1\" != \"--dir\" ] || [ \"$2\" != \"{expected_app}\" ] || [ \"$3\" != \"licenses\" ] || [ \"$4\" != \"list\" ] || [ \"$5\" != \"--json\" ]; then\n  echo \"unexpected pnpm args: $*\" >&2\n  exit 17\nfi\ncat \"{}\"\n",
+            npm_json_path.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 7 ] || [ \"$1\" != \"metadata\" ] || [ \"$2\" != \"--format-version\" ] || [ \"$3\" != \"1\" ] || [ \"$4\" != \"--locked\" ] || [ \"$5\" != \"--offline\" ] || [ \"$6\" != \"--manifest-path\" ] || [ \"$7\" != \"{expected_manifest}\" ]; then\n  echo \"unexpected cargo args: $*\" >&2\n  exit 19\nfi\ncat \"{}\"\n",
+            cargo_json_path.display()
+        ),
+    );
+
+    (app_dir, core_dir, stub_bin)
+}
+
+#[test]
+fn tracked_app_notices_file_meets_m5_and_web_settings_contract() {
+    let root = repo_root();
+    let notices_path = root.join("app").join("THIRD_PARTY_NOTICES.txt");
+    assert!(
+        notices_path.is_file(),
+        "expected {}",
+        notices_path.display()
+    );
+    let notices = fs::read_to_string(&notices_path).expect("read THIRD_PARTY_NOTICES.txt");
+    assert!(
+        notices.starts_with("AgentFlow Third-Party Notices\n==================================\n")
+    );
+    assert!(notices.contains("CodeDen Upstream Notice\n-----------------------\n"));
+    assert!(notices.contains("Copyright (c) 2026 Leon van Zyl"));
+    assert!(notices.contains("agentFlow Core Notice\n---------------------\n"));
+    assert!(notices.contains("Copyright (c) 2026 조남두"));
+    assert!(notices.contains("JavaScript / Node Packages ("));
+    assert!(notices.contains("Rust Crates (agentFlow / af) ("));
+    assert!(notices.contains("- serde@"));
+    assert!(!notices.contains("/Users/"));
+    assert!(!notices.contains("/private/tmp/"));
+
+    let settings_tsx = fs::read_to_string(root.join("app/apps/web/src/routes/settings.tsx"))
+        .expect("read settings.tsx");
+    assert!(settings_tsx.contains("THIRD_PARTY_NOTICES.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_generates_exact_legacy_format_checks_drift_and_supports_auto_discovery() {
+    let tmp = TempDir::new("e2e-parity");
+    let (app_dir, core_dir, stub_bin) = setup_fixture_workspace(tmp.path());
+    let desk_dir = tmp.path().join("desk");
+
+    let expected = concat!(
+        "AgentFlow Third-Party Notices\n",
+        "==================================\n",
+        "\n",
+        "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source\n",
+        "JavaScript/Node and Rust packages listed below.\n",
+        "\n",
+        "CodeDen Upstream Notice\n",
+        "-----------------------\n",
+        "MIT License\n",
+        "\n",
+        "Copyright (c) 2026 Leon van Zyl\n",
+        "\n",
+        "agentFlow Core Notice\n",
+        "---------------------\n",
+        "MIT License\n",
+        "\n",
+        "Copyright (c) 2026 조남두\n",
+        "\n",
+        "JavaScript / Node Packages (4)\n",
+        "-----------------------------------------\n",
+        "- @scope/ui@1.0.0 (MIT) - UI Team\n",
+        "- @scope/ui@2.0.0 (MIT) - UI Team\n",
+        "- bare-pkg@0.3.1 (Apache-2.0)\n",
+        "- zod@4.6.7 (MIT) - https://zod.dev\n",
+        "\n",
+        "Rust Crates (agentFlow / af) (3)\n",
+        "-----------------------------------------------\n",
+        "- custom-crate@0.4.0 (see crate license file) - https://custom-crate.example\n",
+        "- no-meta-crate@0.1.0 (Unknown) - Rust Author <author@example.com>\n",
+        "- serde@1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde\n",
+    );
+
+    let default_out = app_dir.join("THIRD_PARTY_NOTICES.txt");
+    let gen_run = run_notices_bin(&["gen-third-party-notices"], &desk_dir, &stub_bin, None);
+    assert!(
+        gen_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gen_run.stderr)
+    );
+    let actual = fs::read_to_string(&default_out).expect("read generated notices");
+    assert_eq!(actual, expected);
+    assert!(!actual.contains("/Users/"));
+    assert!(!actual.contains("/private/tmp/"));
+    assert!(!actual.contains("af-core@"));
+
+    let check_ok = run_notices_bin(
+        &[
+            "gen-third-party-notices",
+            "--check",
+            &format!("--app-root={}", app_dir.display()),
+            &format!("--agentflow-dir={}", core_dir.display()),
+            &format!("--out={}", default_out.display()),
+        ],
+        tmp.path(),
+        &stub_bin,
+        None,
+    );
+    assert!(
+        check_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+
+    fs::write(&default_out, format!("{actual}extra\n")).expect("mutate notices");
+    let check_drift = run_notices_bin(
+        &["gen-third-party-notices", "--check"],
+        &app_dir,
+        &stub_bin,
+        Some(&core_dir),
+    );
+    assert_eq!(check_drift.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&check_drift.stderr)
+            .contains("THIRD_PARTY_NOTICES.txt is out of date")
+    );
+
+    fs::remove_file(&default_out).expect("delete notices");
+    let check_missing = run_notices_bin(
+        &["gen-third-party-notices", "--check"],
+        &desk_dir,
+        &stub_bin,
+        None,
+    );
+    assert_eq!(check_missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&check_missing.stderr).contains("Missing notices file"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_discovers_agentflow_via_git_common_dir_in_worktree() {
+    let tmp = TempDir::new("worktree-discovery");
+    let worktree_app = tmp.path().join("isolated-wt").join("app");
+    let main_git_dir = tmp.path().join("workspace").join("desk").join(".git");
+    let core_dir = tmp.path().join("workspace").join("agentFlow");
+    let stub_bin = tmp.path().join("stub-bin");
+    fs::create_dir_all(&worktree_app).expect("mkdir worktree_app");
+    fs::create_dir_all(&main_git_dir).expect("mkdir main_git_dir");
+    fs::create_dir_all(&core_dir).expect("mkdir core_dir");
+    fs::create_dir_all(&stub_bin).expect("mkdir stub_bin");
+
+    fs::write(
+        worktree_app.join("LICENSE"),
+        "MIT\nCopyright (c) 2026 Leon van Zyl\n",
+    )
+    .expect("write app LICENSE");
+    fs::write(core_dir.join("LICENSE"), "MIT\nCopyright (c) 2026 조남두\n")
+        .expect("write core LICENSE");
+    fs::write(core_dir.join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
+
+    write_executable(
+        &stub_bin.join("git"),
+        &format!("#!/bin/sh\necho \"{}\"\n", main_git_dir.display()),
+    );
+    write_executable(&stub_bin.join("pnpm"), "#!/bin/sh\necho '{}'\n");
+    write_executable(
+        &stub_bin.join("cargo"),
+        "#!/bin/sh\necho '{\"packages\":[{\"name\":\"itoa\",\"version\":\"1.0.18\",\"license\":\"MIT OR Apache-2.0\",\"source\":\"registry+x\"}]}'\n",
+    );
+
+    let out_file = tmp.path().join("wt-notices.txt");
+    let run = run_notices_bin(
+        &[
+            "gen-third-party-notices",
+            "--app-root",
+            &worktree_app.display().to_string(),
+            "--out",
+            &out_file.display().to_string(),
+        ],
+        tmp.path(),
+        &stub_bin,
+        None,
+    );
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let content = fs::read_to_string(&out_file).expect("read output");
+    assert!(content.contains("- itoa@1.0.18 (MIT OR Apache-2.0)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_reports_errors_and_usage_with_expected_exit_codes() {
+    let tmp = TempDir::new("cli-errors");
+    let stub_bin = tmp.path().join("stub-bin");
+    fs::create_dir_all(&stub_bin).expect("mkdir stub_bin");
+
+    let help_root = run_notices_bin(&["--help"], tmp.path(), &stub_bin, None);
+    assert_eq!(help_root.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help_root.stdout).contains("gen-third-party-notices"));
+
+    let help_sub = run_notices_bin(
+        &["gen-third-party-notices", "--help"],
+        tmp.path(),
+        &stub_bin,
+        None,
+    );
+    assert_eq!(help_sub.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help_sub.stdout).contains("--agentflow-dir"));
+
+    let no_sub = run_notices_bin(&[], tmp.path(), &stub_bin, None);
+    assert_eq!(no_sub.status.code(), Some(2));
+
+    let bad_sub = run_notices_bin(&["unknown-cmd"], tmp.path(), &stub_bin, None);
+    assert_eq!(bad_sub.status.code(), Some(2));
+
+    let bad_flag = run_notices_bin(
+        &["gen-third-party-notices", "--bogus"],
+        tmp.path(),
+        &stub_bin,
+        None,
+    );
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let empty_app = tmp.path().join("app");
+    fs::create_dir_all(&empty_app).expect("mkdir empty_app");
+    write_executable(&stub_bin.join("git"), "#!/bin/sh\nexit 1\n");
+    let missing_core = run_notices_bin(
+        &[
+            "gen-third-party-notices",
+            "--app-root",
+            &empty_app.display().to_string(),
+        ],
+        tmp.path(),
+        &stub_bin,
+        None,
+    );
+    assert_eq!(missing_core.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_core.stderr)
+            .contains("Could not locate agentFlow checkout")
+    );
+
+    let core_dir = tmp.path().join("agentFlow");
+    fs::create_dir_all(&core_dir).expect("mkdir core");
+    fs::write(empty_app.join("LICENSE"), "MIT\n").expect("write app LICENSE");
+    fs::write(core_dir.join("LICENSE"), "MIT\n").expect("write core LICENSE");
+    fs::write(core_dir.join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
+    write_executable(
+        &stub_bin.join("pnpm"),
+        "#!/bin/sh\necho 'boom' >&2\nexit 1\n",
+    );
+    let pnpm_fail = run_notices_bin(
+        &[
+            "gen-third-party-notices",
+            "--app-root",
+            &empty_app.display().to_string(),
+            "--agentflow-dir",
+            &core_dir.display().to_string(),
+        ],
+        tmp.path(),
+        &stub_bin,
+        None,
+    );
+    assert_eq!(pnpm_fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&pnpm_fail.stderr).contains("boom"));
+
+    let non_utf8 = Command::new(env!("CARGO_BIN_EXE_af-desk-tools"))
+        .arg(OsStr::from_bytes(&[0xff]))
+        .output()
+        .expect("execute with non-utf8 arg");
+    assert_eq!(non_utf8.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&non_utf8.stderr).contains("UTF-8"));
+}

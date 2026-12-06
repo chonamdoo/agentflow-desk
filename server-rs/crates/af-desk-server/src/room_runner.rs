@@ -18,10 +18,9 @@ use af_redact::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{
     ActionProposalSpec, RoomRoute, RoomRouteAction, RoomRouteSpec, RoutingCall, RoutingToolset,
-    validate_action_proposal,
+    validate_action_proposal_with_mode,
 };
 use crate::bot_chat_runner::{
     bot_progress_label, build_bot_identity_prompt, build_deep_drill_pass1_role_prompt,
@@ -30,6 +29,10 @@ use crate::bot_chat_runner::{
     strip_prefix_case_insensitive, strip_rewritten_prompt_tags, tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
+use crate::decision_evidence::{
+    EvidenceStrictness, ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE,
+    ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE, ROOM_TAG_PROPOSAL_EVIDENCE_GUIDANCE,
+};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
@@ -165,7 +168,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoomModeKind {
+pub enum RoomModeKind {
     Standup,
     Coordinator,
     Pipeline,
@@ -414,7 +417,9 @@ fn parse_room_response(raw: &str) -> ParsedRoomResponse {
     let action_proposal = proposal_raw
         .as_deref()
         .and_then(|json_str| serde_json::from_str::<Value>(json_str).ok())
-        .and_then(|val| validate_action_proposal(&val).ok());
+        .and_then(|val| {
+            validate_action_proposal_with_mode(&val, EvidenceStrictness::ShrinkEvidence).ok()
+        });
 
     let handoff_to = handoff_inner
         .as_deref()
@@ -949,20 +954,20 @@ fn room_tools_guidance(
     via_mcp: bool,
     allow_readonly_lookup: bool,
     allow_action_proposal: bool,
-) -> Option<&'static str> {
+) -> Option<String> {
     match (via_mcp, allow_readonly_lookup, allow_action_proposal) {
-        (true, true, true) => Some(
-            "Host MCP tools on `afdesk`: you may call `github_read_repo_activity` or `web_fetch_readonly` for read-only public lookups, and `propose_next_actions` to offer structured owner-confirmed next-action cards.",
-        ),
+        (true, true, true) => Some(format!(
+            "Host MCP tools on `afdesk`: you may call `github_read_repo_activity` or `web_fetch_readonly` for read-only public lookups, and `propose_next_actions` to offer structured owner-confirmed next-action cards. {ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE}"
+        )),
         (true, true, false) => Some(
-            "Host MCP tools on `afdesk`: you may call `github_read_repo_activity` or `web_fetch_readonly` for read-only public lookups.",
+            "Host MCP tools on `afdesk`: you may call `github_read_repo_activity` or `web_fetch_readonly` for read-only public lookups.".to_string(),
         ),
-        (true, false, true) => Some(
-            "Host MCP tools on `afdesk`: you may call `propose_next_actions` to offer structured owner-confirmed next-action cards.",
-        ),
-        (false, _, true) => Some(
-            "When concrete follow-up actions are ready for explicit owner confirmation, you may append <action_proposal>{\"reason\":\"...\",\"prompt\":\"...\",\"options\":[{\"actionKind\":\"save_research_artifact|generate_wireframe_preview|start_coding_new_branch|create_new_project|continue_with_bot|dismiss\",\"label\":\"...\"}]}</action_proposal>.",
-        ),
+        (true, false, true) => Some(format!(
+            "Host MCP tools on `afdesk`: you may call `propose_next_actions` to offer structured owner-confirmed next-action cards. {ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE}"
+        )),
+        (false, _, true) => Some(format!(
+            "When concrete follow-up actions are ready for explicit owner confirmation, you may append <action_proposal>{{\"reason\":\"...\",\"prompt\":\"...\",\"options\":[{{\"actionKind\":\"save_research_artifact|generate_wireframe_preview|start_coding_new_branch|create_new_project|continue_with_bot|dismiss\",\"label\":\"...\"}}]}}</action_proposal>. {ROOM_TAG_PROPOSAL_EVIDENCE_GUIDANCE}"
+        )),
         _ => None,
     }
 }
@@ -1010,7 +1015,7 @@ pub fn build_room_role_prompt(params: &RoomRolePromptParams<'_>) -> String {
         .collect();
 
     let mut out = format!(
-        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE}\n\n[Group Room Context]\nRoom: {} (mode: {})\nInvited Bots:\n{}\n\n{}",
+        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE} {ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE}\n\n[Group Room Context]\nRoom: {} (mode: {})\nInvited Bots:\n{}\n\n{}",
         params.snapshot.name,
         params.snapshot.mode,
         roster_lines.join("\n"),
@@ -1303,9 +1308,9 @@ async fn resolve_room_account_env(
     .await?;
     let mut env = resolved.env;
     if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
-        let home = resolve_user_home_dir(&runtime.data_dir);
         for (k, v) in
-            resolve_agy_env_for_session(&runtime.db, &runtime.data_dir, &home, account_id).await
+            resolve_agy_env_for_session(&runtime.state, &runtime.db, &runtime.data_dir, account_id)
+                .await
         {
             env.entry(k).or_insert(v);
         }
@@ -1942,7 +1947,7 @@ async fn execute_single_room_bot_cli(
                 active_members,
                 bots_by_id,
                 mode_contract,
-                tools_guidance,
+                tools_guidance: tools_guidance.as_deref(),
             });
             let single_perm = ResolvedPermission::for_bot_turn(
                 tool_profile,
@@ -2110,7 +2115,7 @@ async fn execute_single_room_bot_cli(
             active_members,
             bots_by_id,
             mode_contract,
-            tools_guidance,
+            tools_guidance: tools_guidance.as_deref(),
         });
         let pass2_turn_instructions =
             TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
@@ -3478,11 +3483,16 @@ fn latest_owner_steer_message<'a>(
 
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {
     let options_json = serde_json::to_string(&spec.options).ok()?;
+    let evidence_json = match &spec.evidence {
+        Some(ev) => Some(serde_json::to_string(ev).ok()?),
+        None => Some("{}".to_string()),
+    };
     let expires_at = now_millis().saturating_add(spec.ttl_seconds.saturating_mul(1_000));
     Some(RoomActionProposalInsert {
         reason: spec.reason.clone(),
         prompt: spec.prompt.clone(),
         options_json,
+        evidence_json,
         expires_at: Some(expires_at),
     })
 }
@@ -3994,6 +4004,7 @@ mod tests {
             binary: mock_cli,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
         let account_env = AccountRuntimeEnv::default();
@@ -4808,5 +4819,142 @@ mod tests {
             RoomReplyTarget::Bot("bot-beta".to_string())
         );
         assert_eq!(parse_persisted_reply_target(None), RoomReplyTarget::Auto);
+    }
+
+    #[test]
+    fn s19_legacy_input_preserves_golden_options_json_and_writes_q3_empty_object() {
+        let bare = crate::agy_routing::validate_action_proposal(&json!({
+            "reason": "Legacy bare proposal",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "save_research_artifact",
+                "label": "Save"
+            }]
+        }))
+        .expect("bare proposal");
+        assert_eq!(bare.evidence, None);
+        let insert = proposal_spec_to_db_insert(&bare).expect("db insert");
+        assert_eq!(
+            insert.options_json,
+            r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save"}]"#
+        );
+        assert_eq!(insert.evidence_json.as_deref(), Some("{}"));
+
+        let with_option_claim_only = crate::agy_routing::validate_action_proposal(&json!({
+            "reason": "Option claim without card-level evidence",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "save_research_artifact",
+                "label": "Save",
+                "pros": [{
+                    "text": "Backed claim",
+                    "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": 1 }]
+                }]
+            }]
+        }))
+        .expect("option claim only");
+        assert_eq!(with_option_claim_only.evidence, None);
+        let insert_with_claims =
+            proposal_spec_to_db_insert(&with_option_claim_only).expect("db insert");
+        assert_eq!(insert_with_claims.evidence_json.as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn s21_s21b_room_tag_path_normalizes_e_tier_shrinks_s_evidence_and_drops_s_core() {
+        let s01_raw = r#"Findings ready.
+<action_proposal>{"reason":"Pick next","options":[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save","pros":[{"text":"Unbacked pro"}]}]}</action_proposal>"#;
+        let parsed_s01 = parse_room_response(s01_raw);
+        let prop_s01 = parsed_s01.action_proposal.expect("S21 proposal kept");
+        assert!(prop_s01.options[0].pros.is_empty());
+        let ev_s01 = prop_s01.evidence.expect("unverified");
+        assert_eq!(ev_s01.unverified.len(), 1);
+        assert_eq!(ev_s01.unverified[0].origin, "host");
+        assert_eq!(ev_s01.unverified[0].code.as_deref(), Some("no_evidence"));
+
+        let s16_raw = r#"Findings ready.
+<action_proposal>{"reason":"Oversize pros","options":[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save","pros":[{"text":"1"},{"text":"2"},{"text":"3"},{"text":"4"}]}]}</action_proposal>"#;
+        let parsed_s16 = parse_room_response(s16_raw);
+        let prop_s16 = parsed_s16
+            .action_proposal
+            .expect("S21b ShrinkEvidence preserves card body");
+        assert_eq!(prop_s16.options.len(), 1);
+        assert!(prop_s16.options[0].pros.is_empty());
+        let ev_s16 = prop_s16.evidence.expect("evidence_rejected");
+        assert_eq!(ev_s16.unverified.len(), 1);
+        assert_eq!(ev_s16.unverified[0].origin, "host");
+        assert_eq!(
+            ev_s16.unverified[0].code.as_deref(),
+            Some("evidence_rejected")
+        );
+
+        let spoof_tri_raw = r#"Findings ready.
+<action_proposal>{"reason":"Spoof tri","options":[{"optionId":"opt-1","actionKind":"dismiss","label":"Dismiss"}],"triangulation":{"outcome":"agree"}}</action_proposal>"#;
+        let parsed_tri = parse_room_response(spoof_tri_raw);
+        let prop_tri = parsed_tri
+            .action_proposal
+            .expect("S21b host-only triangulation shrinks evidence");
+        assert_eq!(
+            prop_tri.evidence.expect("rejected").unverified[0]
+                .code
+                .as_deref(),
+            Some("evidence_rejected")
+        );
+
+        let s_core_raw = r#"Findings ready.
+<action_proposal>{"reason":"Unknown top key","bogusTopKey":1,"options":[{"optionId":"opt-1","actionKind":"dismiss","label":"Dismiss"}]}</action_proposal>"#;
+        let parsed_core = parse_room_response(s_core_raw);
+        assert!(
+            parsed_core.action_proposal.is_none(),
+            "S-core error must still drop tag proposal"
+        );
+    }
+
+    #[test]
+    fn s25_room_and_bot_prompts_include_decision_evidence_guidance() {
+        let g_mcp_both = room_tools_guidance(true, true, true).expect("mcp both");
+        assert!(g_mcp_both.contains(ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE));
+
+        let g_mcp_prop = room_tools_guidance(true, false, true).expect("mcp proposal");
+        assert!(g_mcp_prop.contains(ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE));
+
+        let g_tag = room_tools_guidance(false, false, true).expect("tag proposal");
+        assert!(g_tag.contains(ROOM_TAG_PROPOSAL_EVIDENCE_GUIDANCE));
+
+        let bot = json!({ "botId": "bot-1", "displayName": "Planner", "role": "planner" });
+        let mut bots_by_id = HashMap::new();
+        bots_by_id.insert("bot-1".to_string(), bot.clone());
+        let snapshot = RoomExecutionSnapshot {
+            room_id: "room-1".to_string(),
+            name: "Plan Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: Some("bot-1".to_string()),
+            state: "ACTIVE".to_string(),
+            turn_owner: None,
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 4,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-1".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let room_prompt = build_room_role_prompt(&RoomRolePromptParams {
+            bot: &bot,
+            instructions: None,
+            shared_instructions: None,
+            snapshot: &snapshot,
+            active_members: &["bot-1".to_string()],
+            bots_by_id: &bots_by_id,
+            mode_contract: "Coordinator contract",
+            tools_guidance: Some(g_mcp_both.as_str()),
+        });
+        assert!(room_prompt.contains(ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE));
+
+        let bot_prompt = build_bot_identity_prompt("Helper", "assistant");
+        assert!(bot_prompt.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
     }
 }

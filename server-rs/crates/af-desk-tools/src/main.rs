@@ -4,38 +4,52 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let Some((command, rest)) = args.split_first() else {
+        let _ = writeln!(stderr, "Usage: af-desk-tools <subcommand> [args...]");
+        let _ = writeln!(
+            stderr,
+            "Subcommands: gen-third-party-notices, gen-ts-contracts"
+        );
+        return 2;
+    };
+    match command.as_str() {
+        "gen-third-party-notices" => {
+            af_desk_tools::third_party_notices::run_cli(rest, stdout, stderr)
+        }
+        "gen-ts-contracts" => af_desk_tools::ts_contracts::run_cli(rest, stdout, stderr),
+        "-h" | "--help" => {
+            let _ = writeln!(stdout, "Usage: af-desk-tools <subcommand> [args...]");
+            let _ = writeln!(
+                stdout,
+                "Subcommands: gen-third-party-notices, gen-ts-contracts"
+            );
+            0
+        }
+        other => {
+            let _ = writeln!(stderr, "ERROR: unknown subcommand: {other}");
+            let _ = writeln!(
+                stderr,
+                "Subcommands: gen-third-party-notices, gen-ts-contracts"
+            );
+            2
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut args = Vec::new();
     for raw in env::args_os().skip(1) {
         match raw.into_string() {
-            Ok(s) => args.push(s),
+            Ok(arg) => args.push(arg),
             Err(_) => {
-                let _ = writeln!(stderr, "af-desk-tools: non-UTF-8 argument is not supported");
+                let _ = writeln!(stderr, "ERROR: command-line argument is not valid UTF-8");
                 return ExitCode::from(2);
             }
         }
     }
-    let code = match args.first().map(String::as_str) {
-        Some("gen-ts-contracts") => {
-            af_desk_tools::ts_contracts::run_cli(&args[1..], &mut stdout, &mut stderr)
-        }
-        Some("-h" | "--help") => {
-            let _ = writeln!(
-                stdout,
-                "Usage: af-desk-tools <subcommand> [options]\n\nSubcommands:\n  gen-ts-contracts  Generate TypeScript contracts from af-protocol"
-            );
-            0
-        }
-        Some(other) => {
-            let _ = writeln!(stderr, "af-desk-tools: unknown subcommand: {other}");
-            2
-        }
-        None => {
-            let _ = writeln!(stderr, "af-desk-tools: missing subcommand (try --help)");
-            2
-        }
-    };
+    let code = run_cli(&args, &mut stdout, &mut stderr);
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

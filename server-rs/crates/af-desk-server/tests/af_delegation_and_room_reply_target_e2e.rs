@@ -337,6 +337,7 @@ async fn room_card_commit_delegates_to_af_core_and_posts_run_done_summary() {
                 reason: "새 브랜치에서 구현 시작".to_string(),
                 prompt: Some("Add phase 2 endpoint".to_string()),
                 options_json: r#"[{"optionId":"opt-code","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -858,6 +859,7 @@ esac
                 reason: "중복 클릭 방지 테스트".to_string(),
                 prompt: Some("Implement feature once".to_string()),
                 options_json: r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -907,6 +909,7 @@ esac
                 reason: "아카이브 룸 카드 차단 테스트".to_string(),
                 prompt: Some("Should never invoke af start".to_string()),
                 options_json: r#"[{"optionId":"opt-arch","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1541,6 +1544,7 @@ esac
                 reason: "중간 아카이브 보상 테스트".to_string(),
                 prompt: Some("Abort if room archived mid-start".to_string()),
                 options_json: r#"[{"optionId":"opt-comp","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )

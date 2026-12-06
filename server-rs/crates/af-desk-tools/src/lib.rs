@@ -2,7 +2,9 @@
 
 pub mod eval_golden;
 pub mod feature_map;
+pub mod security_audit_validate;
 pub mod skill_eval;
 pub mod skills_ci;
+pub mod third_party_notices;
 pub mod token_codemod;
 pub mod ts_contracts;

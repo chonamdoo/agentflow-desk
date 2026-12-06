@@ -23,6 +23,7 @@ pub mod client;
 pub mod computer;
 pub mod config;
 pub mod connectors;
+pub mod decision_evidence;
 pub mod diff;
 mod digest;
 pub mod discovery;
@@ -146,6 +147,22 @@ pub use connectors::{
     OAuthStartResponse, OutboundSendPreview, OutboundSendPreviewInput, SendExecuteRequest,
     UnifiedConnectorsResponse, UpsertBotBindingRequest, UpsertConnectorRequest,
 };
+pub use decision_evidence::{
+    CardEvidence, CardTriangulation, EVIDENCE_OUTPUT_DISPLAY_LINES, EVIDENCE_REJECTED_TEXT,
+    EvidenceClaim, EvidenceItem, EvidenceNormalizationSummary, MAX_AGENT_UNVERIFIED_ITEMS,
+    MAX_BLOCK_CLAIMS, MAX_BLOCK_EVIDENCE_BYTES, MAX_CLAIM_TEXT_CHARS, MAX_CLAIMS_PER_LIST,
+    MAX_EVIDENCE_COMMAND_CHARS, MAX_EVIDENCE_JSON_BYTES, MAX_EVIDENCE_LINE,
+    MAX_EVIDENCE_METRIC_CHARS, MAX_EVIDENCE_NOTE_CHARS, MAX_EVIDENCE_OUTPUT_CHARS,
+    MAX_EVIDENCE_PATH_CHARS, MAX_EVIDENCE_PER_CLAIM, MAX_EVIDENCE_TITLE_CHARS,
+    MAX_EVIDENCE_URL_CHARS, MAX_EVIDENCE_VALUE_CHARS, MAX_OPTIONS_JSON_BYTES,
+    MAX_RECOMMENDATION_EVIDENCE, MAX_RECOMMENDATION_REASON_CHARS, MAX_UNVERIFIED_ITEMS,
+    NormalizedDecisionEvidence, OptionClaims, Recommendation, RecommendationOutcome,
+    TriangulationEvidenceCheck, TriangulationVote, UnverifiedItem, evidence_rejected_card,
+    is_valid_stored_evidence_item, normalize_genui_block_agent_input,
+    normalize_genui_container_in_place, normalize_room_evidence_agent_input,
+    normalize_stored_decision, parse_claims_lossy, validate_file_line_path,
+    validate_readonly_web_url,
+};
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,
     parse_diff_file, parse_diff_result, parse_unified_patch,
@@ -248,9 +265,10 @@ pub use resilience::{
 };
 pub use rooms::{
     AdvanceRoomRequest, CommitRoomCardRequest, CreateRoomRequest, RoomActionKind,
-    RoomActionProposalOption, RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage,
-    RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomReplyTarget, RoomSendMode,
-    RoomSummary, SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
+    RoomActionProposalOption, RoomActionProposalOptionWithClaims, RoomCardCommitResult,
+    RoomCardEvidenceState, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode,
+    RoomOwnerCard, RoomOwnerCardStatus, RoomReplyTarget, RoomSendMode, RoomSummary,
+    SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

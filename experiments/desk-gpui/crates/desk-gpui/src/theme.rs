@@ -258,6 +258,11 @@ pub mod sidebar_scroll {
     pub const SCROLLBAR_THUMB_MIN_PX: f32 = super::space::S6U;
 }
 
+pub mod genui {
+    pub const FORM_FIELD_MIN_HEIGHT_PX: f32 = 34.0;
+    pub const PROPOSAL_TITLE_MIN_WIDTH_PX: f32 = 160.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
@@ -266,6 +271,10 @@ pub mod radius {
     pub const XL: f32 = 16.0;
     pub const XXL: f32 = 22.0;
     pub const PILL: f32 = 999.0;
+
+    pub mod legacy {
+        pub const R6: f32 = 6.0;
+    }
 }
 
 pub const RADIUS_SCALE: [f32; 7] = [
@@ -1287,6 +1296,11 @@ mod tests {
         ];
         assert_eq!(space_legacy, [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0]);
         assert!(space_legacy.iter().all(|v| !SPACE_SCALE.contains(v)));
+
+        assert_eq!(radius::legacy::R6, 6.0);
+        assert!(!RADIUS_SCALE.contains(&radius::legacy::R6));
+        assert_eq!(genui::FORM_FIELD_MIN_HEIGHT_PX, 34.0);
+        assert_eq!(genui::PROPOSAL_TITLE_MIN_WIDTH_PX, 160.0);
 
         let type_legacy = [
             type_scale::legacy::T9_5,
