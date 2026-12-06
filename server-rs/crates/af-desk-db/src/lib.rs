@@ -5,6 +5,7 @@ pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_skill_health;
 pub mod bot_turn_context;
+pub mod channel_pairings;
 pub mod doctor_probe;
 pub mod factory;
 pub mod history_paging;
@@ -47,6 +48,13 @@ pub use bot_skill_health::{
     BotSkillHealthTotals, DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS,
     MIN_HEALTH_WINDOW_DAYS, SkillHealthEntry, clamp_health_window_days, classify_bot_health,
     compute_cache_hit_ratio, load_bundled_skill_ids,
+};
+pub use channel_pairings::{
+    CHANNEL_ALLOWED_SCOPES, CHANNEL_PROVIDERS, ChannelPairingsList, ConfirmChannelPairingInput,
+    CreateChannelPairingRequestInput, DEFAULT_PAIRING_TOKEN_TTL_MS, DEFAULT_PENDING_PAIRING_TTL_MS,
+    MAX_CONFIRM_ATTEMPTS, MAX_PAIRING_TOKEN_TTL_MS, MAX_PENDING_PAIRING_TTL_MS,
+    MIN_PAIRING_TOKEN_TTL_MS, MIN_PENDING_PAIRING_TTL_MS, PairedChannelRecord,
+    PendingChannelPairingRecord, ct_eq_hex_64,
 };
 pub use doctor_probe::{DbProbeReport, DoctorStorageStats, DoctorTableCounts, probe_readonly};
 pub use factory::{
