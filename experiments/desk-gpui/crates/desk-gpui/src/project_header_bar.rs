@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, StyledText, Window, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -17,11 +17,20 @@ pub enum ProjectHeaderTab {
     Qa,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BranchTextMetrics {
+    pub shown: String,
+    pub bounds: Bounds<Pixels>,
+    pub shaped_width: Pixels,
+    pub wrapped_lines: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectHeaderLayoutProbe {
     pub groups: Vec<Bounds<Pixels>>,
     pub left_tabs: Vec<Bounds<Pixels>>,
     pub right_items: Vec<Bounds<Pixels>>,
+    pub branch_text: Option<BranchTextMetrics>,
 }
 
 pub struct ProjectHeaderBarProps<'a> {
@@ -214,11 +223,15 @@ pub fn render_project_header_tab_bar(
         .gap_x(px(space::S2U))
         .gap_y(px(space::S1_5U))
         .when_some(props.branch, |d, branch| {
+            let branch_text = StyledText::new(branch.to_string());
+            let branch_layout = branch_text.layout().clone();
+            let branch_probe = probe.clone();
             d.child(
                 div()
                     .max_w(px(140.0))
                     .overflow_hidden()
-                    .whitespace_nowrap()
+                    .line_clamp(1)
+                    .text_ellipsis()
                     .px(px(space::legacy::PX7))
                     .py(px(2.5))
                     .rounded(px(radius::SM))
@@ -228,7 +241,21 @@ pub fn render_project_header_tab_bar(
                     .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.text_tertiary))
-                    .child(branch.to_string()),
+                    .when_some(branch_probe, move |badge, probe| {
+                        badge.on_children_prepainted(move |_, _, _| {
+                            let shaped_width = branch_layout
+                                .line_layout_for_index(0)
+                                .map_or(Pixels::ZERO, |line| line.unwrapped_layout.width);
+                            let wrapped_lines = branch_layout.wrapped_text().split('\n').count();
+                            probe.borrow_mut().branch_text = Some(BranchTextMetrics {
+                                shown: branch_layout.text(),
+                                bounds: branch_layout.bounds(),
+                                shaped_width,
+                                wrapped_lines,
+                            });
+                        })
+                    })
+                    .child(branch_text),
             )
         })
         .when(props.has_project, |d| {
