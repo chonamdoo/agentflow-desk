@@ -7,6 +7,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_adr_lint::Violation;
+use af_adr_lint::repo_guards::af_boundaries::{
+    scan_af_boundaries, scan_af_boundaries_source, scan_diff_low_value_comments, scan_test_hygiene,
+};
 use af_adr_lint::repo_guards::anti_slop::{
     find_unreferenced_internal_exports, scan_anti_slop_source,
 };
@@ -475,4 +478,187 @@ fn r3_regression_dynamic_import_callbacks_and_ts_import_equals_require() {
             "expected no-static-extension-import hit for {src:?}"
         );
     }
+}
+
+fn assert_af(hits: &[Violation], want: &str) {
+    let mut got: Vec<_> = hits
+        .iter()
+        .map(|v| {
+            let c = v.message.rsplit_once(" via ").map_or("", |(_, c)| c);
+            format!("{}@{}#{}:{c}", v.rule, v.path, v.line)
+        })
+        .collect();
+    let mut exp: Vec<_> = want
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    got.sort();
+    exp.sort();
+    assert_eq!(got, exp);
+}
+
+fn af_src(rel: &str, src: &str, rules: &RepoGuardRules) -> Vec<Violation> {
+    let mut out = Vec::new();
+    scan_af_boundaries_source(rel, src, rules, &mut out);
+    out
+}
+
+fn chk_s(rel: &str, src: &str, rule: &str, want: &str) {
+    let exp: Vec<_> = want
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{rule}@{rel}#{s}"))
+        .collect();
+    assert_af(&af_src(rel, src, &RepoGuardRules::all()), &exp.join("|"));
+}
+
+fn chk_t(tag: &str, files: &[(&str, &str)], want: &str) {
+    let tree = TempRepo::new(tag);
+    for (p, s) in files {
+        tree.write(p, s);
+    }
+    let mut out = Vec::new();
+    scan_af_boundaries(tree.path(), &RepoGuardRules::all(), &mut out).expect(tag);
+    assert_af(&out, want);
+}
+
+fn git_repo(tag: &str, rel: &str, src: &str) -> TempRepo {
+    let r = TempRepo::new(tag);
+    r.write(rel, src);
+    r.git(&["init", "-b", "main"]);
+    r.git(&["add", "."]);
+    r.git(&["commit", "-m", "i"]);
+    r
+}
+
+#[test]
+fn af_boundaries_flags_spawns_taint_shells_and_role_input_outside_allowlists() {
+    let sp = "import { spawn } from \"node:child_process\";\nexport function run() { return spawn(\"af\", [\"status\"]); }\n";
+    let wk = "export function nudge(svc: { sendRoleInput: (id: string) => void }) {\n  svc.sendRoleInput(\"s1\");\n}\n";
+    let fs = [
+        ("apps/server/src/bad-spawn.ts", sp),
+        ("apps/server/src/bad-wake.ts", wk),
+        ("apps/server/src/af/invoke.ts", sp),
+        ("apps/server/src/af/wake.ts", wk),
+    ];
+    let w = "no-af-outside-invoker@apps/server/src/bad-spawn.ts#2:spawn|no-role-input-outside-wake@apps/server/src/bad-wake.ts#2:sendRoleInput";
+    chk_t("af-spawn-wake", &fs, w);
+
+    let adv = "import * as cp from \"node:child_process\";\nimport util from \"node:util\";\nconst ef = util.promisify(cp.execFile);\nconst p1 = resolveLockedAfPath();\nconst { af: { path: p2 } } = lock;\nconst { path: p3 } = kit.af;\nexport async function bad() {\n  (0, cp.spawn)(\"af\", [\"s\"]);\n  require(\"node:child_process\").spawn(\"/opt/bin/af\");\n  (await import(\"node:child_process\")).execFile(\"afx\");\n  cp[\"spawn\"](p1);\n  await ef(p2);\n  cp.exec('sh -c \"env FOO=1 /usr/bin/af run\"');\n  cp.exec(\"echo ok && afx status\");\n  cp.spawn(p3);\n  cp.exec(\"echo af\");\n  /af/.exec(\"af\");\n  (0,)();\n}\n";
+    let aw = "8:cp.spawn|9:child_process.spawn|10:child_process.execFile|11:cp[\"spawn\"]|12:ef|13:cp.exec|14:cp.exec|15:cp.spawn";
+    chk_s("apps/server/src/adv.ts", adv, "no-af-outside-invoker", aw);
+
+    let orch = "export function f(ctx: any) {\n  ctx.steerRoleInput('x');\n  ctx.sessions.send('x');\n  ctx.sessions?.steer('x');\n}\n";
+    let op = "apps/server/src/services/orchestration/plan.ts";
+    let ow = "2:steerRoleInput|3:sessions.send|4:sessions.steer";
+    chk_s(op, orch, "no-role-input-outside-wake", ow);
+}
+
+#[test]
+fn af_boundaries_flags_direct_ledger_writes_and_scopes_compositions_writes() {
+    let (all, rl) = (RepoGuardRules::all(), "no-direct-af-ledger-write");
+    let bad = "import { appendFileSync, readFileSync, writeFileSync, openSync } from \"node:fs\";\nimport * as fs from \"node:fs/promises\";\nimport { join } from \"node:path\";\nconst ledgerPath = join(root, \".agent-flow\", \"runs\", \"r1\", \"ledger.jsonl\");\nexport async function mutate(root: string) {\n  const text = readFileSync(ledgerPath, \"utf8\");\n  const fd = openSync(ledgerPath, \"r\");\n  appendFileSync(ledgerPath, \"{}\\n\");\n  writeFileSync(join(root, \".agent-flow\", \"abort.intent\"), \"1\");\n  writeFileSync(join(root, \".git\", \"agent-flow\", \"kit\", \"kit.json\"), \"{}\");\n  await fs.rm(join(root, \".agent-flow\", \"tools.lock.json\"));\n  openSync(join(root, \"control.jsonl\"), \"a\");\n  return [text, fd];\n}";
+    let bw = "8:appendFileSync|9:writeFileSync|10:writeFileSync|11:fs.rm|12:openSync";
+    chk_s("apps/server/src/bad-ledger.ts", bad, rl, bw);
+
+    let clean = "import { writeFileSync } from \"node:fs\";\nimport { join } from \"node:path\";\nexport function saveNote(dir: string) { writeFileSync(join(dir, \"notes.txt\"), \"hello\"); }\n";
+    chk_s("apps/server/src/clean.ts", clean, rl, "");
+
+    let comp = "import { mkdir, rename, unlink, writeFile } from \"node:fs/promises\";\nimport { join } from \"node:path\";\nexport async function save(root: string, id: string, yaml: string) {\n  const dir = join(root, \".agent-flow\", \"compositions\");\n  await mkdir(dir, { recursive: true });\n  const tmp = join(dir, `.${id}.tmp`);\n  const dst = join(dir, `${id}.yaml`);\n  await writeFile(tmp, yaml, \"utf8\");\n  await rename(tmp, dst);\n  await unlink(dst);\n}";
+    let cp = "apps/server/src/af/compositions.ts";
+    chk_s(cp, comp, rl, "");
+    let other = af_src("apps/server/src/af/other.ts", comp, &all);
+    assert!(other.len() >= 3 && other.iter().all(|v| v.rule == rl));
+
+    let bad_c = "import { writeFile } from \"node:fs/promises\";\nimport { join } from \"node:path\";\nexport async function bad(root: string) {\n  await writeFile(join(root, \".agent-flow\", \"runs\", \"r1\", \"ledger.jsonl\"), \"x\");\n  await writeFile(join(root, \".agent-flow\", \"compositions\", \"ledger.jsonl\"), \"x\");\n  await writeFile(join(root, \".agent-flow\", \"abort.intent\"), \"x\");\n  await writeFile(join(root, \".agent-flow\", \"other.yaml\"), \"x\");\n}";
+    let hits = af_src(cp, bad_c, &all);
+    assert!(hits.len() == 4 && hits.iter().all(|v| v.rule == rl));
+}
+
+#[test]
+fn af_boundaries_enforces_test_hygiene_comments_and_diff_guard() {
+    let ts = "import { describe, it, test } from \"vitest\";\ndescribe.only(\"focused\", () => {\n  it.only(\"one\", () => {});\n  fit(\"two\", () => {});\n  it.skip(\"three\", () => {});\n  test.todo(\"four\");\n  it.skipIf(true)(\"five\", () => {});\n  it.skipIf(process.platform === \"win32\")(\"conditional platform guard\", () => {});\n  test.skip(process.platform === \"win32\");\n  test.skip(process.platform === \"win32\", \"\");\n  test.skip(process.platform === \"win32\", \"POSIX-only symlink behavior\");\n  it(\"ignores string literals\", (ctx) => {\n    const sample = \"it.only('x', () => {}) test.skip('y')\";\n    if (sample.length === 0) ctx.skip();\n  });\n  test.skip(process.platform === \"win32\", `${env} only`);\n  it.skipIf(!false)(\"six\", () => {});\n});";
+    let mut th = Vec::new();
+    scan_test_hygiene(ts, "apps/server/test/sample.test.ts", &mut th);
+    let tw = "no-focused-test@apps/server/test/sample.test.ts#2:describe.only|no-focused-test@apps/server/test/sample.test.ts#3:it.only|no-focused-test@apps/server/test/sample.test.ts#4:fit|no-unreasoned-test-skip@apps/server/test/sample.test.ts#5:it.skip|no-unreasoned-test-skip@apps/server/test/sample.test.ts#6:test.todo|no-unreasoned-test-skip@apps/server/test/sample.test.ts#7:it.skipIf|no-unreasoned-test-skip@apps/server/test/sample.test.ts#9:test.skip|no-unreasoned-test-skip@apps/server/test/sample.test.ts#10:test.skip|no-unreasoned-test-skip@apps/server/test/sample.test.ts#17:it.skipIf";
+    assert_af(&th, tw);
+
+    let cs = "/** Public API contract documented via JSDoc. */\nexport const url = \"https://example.com//not-a-comment\";\n// SPDX-License-Identifier: MIT\n// biome-ignore lint/suspicious/noControlCharactersInRegex: strips ANSI escape codes\n// ---- helpers ----\n// TODO clean this up later\n// TODO(#123): tracked by issue\n// do not remove this call\n// increment counter\n// const oldValue = compute();\n// @ts-ignore\n// biome-ignore lint/style/noNonNullAssertion\n// @ts-expect-error missing ref\n/**/\nexport const ok = 1;";
+    let cw = "5:section-banner|6:unlinked-todo|8:constraint-excuse|9:narrating-comment|10:commented-out-code|11:unsafe-ts-suppression|12:unjustified-lint-suppression|13:unlinked-ts-expect-error|14:empty-comment";
+    let (sp, cr) = ("apps/server/src/af/sample.ts", "no-low-value-comments");
+    chk_s(sp, cs, cr, cw);
+
+    let mp = "app/apps/server/src/af/mod.ts";
+    let repo = git_repo("diff-comments", mp, "export const initial = 1;\n");
+    let mod2 = "export const initial = 1;\n// TODO fix this later\nexport const next = 2;\n";
+    repo.write(mp, mod2);
+    let dh = scan_diff_low_value_comments(&repo.path().join("app"), "HEAD").expect("diff");
+    let dw = "no-low-value-comments@app/apps/server/src/af/mod.ts#2:unlinked-todo";
+    assert_af(&dh, dw);
+}
+
+#[test]
+fn af_boundaries_enforces_qa_imports_and_disable_to_fail_and_cli() {
+    let qx = "import { createAfInvoker } from \"../af/invoke\";\nimport { createAfControlBridge } from \"../af/control-bridge\";\nexport const refs = [createAfInvoker, createAfControlBridge];\n";
+    let qr = "import type { AfInvoker } from \"../../af/invoke.ts\";\nexport async function load() {\n  const routes = await import(\"../../af/routes-table\");\n  const pm = require(\"../../af/pm-af\");\n  return [routes, pm];\n}\nexport type Inv = AfInvoker;\n";
+    let qy = "import { af } from \"../af/invoke\";\nexport { createAfControlBridge } from \"../af/control-bridge.js\";\nexport const fn = af;\n";
+    let qbf = [
+        ("apps/server/src/qa/x.ts", qx),
+        ("apps/server/src/qa/nested/runner.ts", qr),
+        ("apps/server/src/qa-evidence/y.ts", qy),
+    ];
+    let qbw = "no-af-import-from-qa@apps/server/src/qa-evidence/y.ts#1:../af/invoke|no-af-import-from-qa@apps/server/src/qa-evidence/y.ts#2:../af/control-bridge.js|no-af-import-from-qa@apps/server/src/qa/nested/runner.ts#1:../../af/invoke.ts|no-af-import-from-qa@apps/server/src/qa/nested/runner.ts#3:../../af/routes-table|no-af-import-from-qa@apps/server/src/qa/nested/runner.ts#4:../../af/pm-af|no-af-import-from-qa@apps/server/src/qa/x.ts#1:../af/invoke|no-af-import-from-qa@apps/server/src/qa/x.ts#2:../af/control-bridge";
+    chk_t("qa-bad", &qbf, qbw);
+
+    let q1 = "import type { AfBoardPrRow, AfBoardRunRow } from \"../af/projection-types\";\nimport { ProjectionDb } from \"../af/projection-db\";\nimport { projectionSnapshot } from \"../af/projection-snapshot\";\nimport type { QaEvidenceSubmitRequest } from \"@codeden/contracts\";\nexport const docNote = \"../af/invoke\";\nexport type Row = AfBoardPrRow | AfBoardRunRow | QaEvidenceSubmitRequest;\nexport const readers = [ProjectionDb, projectionSnapshot];\n";
+    let q2 = "import type { AfBoardAllSnapshot } from \"../af/projection-types.ts\";\nimport { readRunFromDb } from \"../af/projection-store\";\nimport { QaEvidenceCollector } from \"./store\";\nexport type Snap = AfBoardAllSnapshot;\nexport const refs = [readRunFromDb, QaEvidenceCollector];\n";
+    let q3 = "import { createAfControlBridge } from \"./af/control-bridge\";\nimport { createAfInvoker } from \"./af/invoke\";\nexport const wired = [createAfInvoker, createAfControlBridge];\n";
+    let qof = [
+        ("apps/server/src/qa/read-only.ts", q1),
+        ("apps/server/src/qa-evidence/clean.ts", q2),
+        ("apps/server/src/server.ts", q3),
+    ];
+    chk_t("qa-ok", &qof, "");
+
+    let all = RepoGuardRules::all();
+    let off = |r: R, f: &str, s: &str| {
+        let p = format!("apps/server/src/{f}");
+        assert!(has(&af_src(&p, s, &all), r) && !has(&af_src(&p, s, &all.clone().without(r)), r));
+    };
+    let s1 = "import { spawn } from 'node:child_process';\nspawn('af');\n";
+    let s2 = "import { writeFileSync } from 'node:fs';\nwriteFileSync('.agent-flow/abort.intent', '1');\n";
+    let s3 = "svc.sendRoleInput('s');\n";
+    let s4 = "import { x } from '../af/invoke';\nexport { x };\n";
+    let s5 = "// TODO unlinked\nexport const x = 1;\n";
+    off(R::NoAfOutsideInvoker, "a.ts", s1);
+    off(R::NoRoleInputOutsideWake, "a.ts", s3);
+    off(R::NoDirectAfLedgerWrite, "a.ts", s2);
+    off(R::NoAfImportFromQa, "qa/a.ts", s4);
+    off(R::NoLowValueComments, "af/a.ts", s5);
+
+    let ts = "it.only('x', () => {});\nit.skip('y', () => {});\n";
+    let repo = git_repo("af-cli-disable", "app/apps/server/test/t.test.ts", ts);
+    let app = repo.path().join("app");
+    for r in [R::NoFocusedTest, R::NoUnreasonedTestSkip] {
+        let (mut on, mut off_v) = (Vec::new(), Vec::new());
+        scan_af_boundaries(&app, &all, &mut on).expect("on");
+        scan_af_boundaries(&app, &all.clone().without(r), &mut off_v).expect("off");
+        assert!(has(&on, r) && !has(&off_v, r));
+    }
+    let root = repo.path().to_str().expect("utf8");
+    let a = [
+        "--repo-root",
+        root,
+        "--check-repo-guards",
+        "--repo-guards-base",
+        "main",
+    ];
+    let out = run_cli(&a);
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1)
+            && e.contains("no-focused-test")
+            && e.contains("no-unreasoned-test-skip")
+    );
 }

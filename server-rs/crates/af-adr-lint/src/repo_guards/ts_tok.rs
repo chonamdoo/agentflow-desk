@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::lexer::LexedFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5,7 +7,7 @@ pub enum TokKind {
     Ident(String),
     Str(String),
     Num(String),
-    Template,
+    Template(String),
     OptChain,
     Arrow,
     Punct(u8),
@@ -44,7 +46,7 @@ pub fn tokenize_js(lex: &LexedFile) -> Vec<JsTok> {
                 let kind = if is_quoted {
                     TokKind::Str(decode_js_quoted(&lit.value))
                 } else {
-                    TokKind::Template
+                    TokKind::Template(decode_js_quoted(&lit.value))
                 };
                 i = lit.end_byte.max(i + 1);
                 str_idx += 1;
@@ -137,4 +139,299 @@ pub fn matching_close(toks: &[JsTok], open: usize) -> Option<usize> {
 
 pub fn is_ident_tok(tok: Option<&JsTok>, expected: &str) -> bool {
     matches!(tok.map(|t| &t.kind), Some(TokKind::Ident(s)) if s == expected)
+}
+
+pub fn tok_ident(toks: &[JsTok], i: usize) -> Option<&str> {
+    toks.get(i).and_then(|t| match &t.kind {
+        TokKind::Ident(s) => Some(s.as_str()),
+        _ => None,
+    })
+}
+
+pub fn tok_punct(toks: &[JsTok], i: usize, b: u8) -> bool {
+    toks.get(i).is_some_and(|t| t.kind == TokKind::Punct(b))
+}
+
+pub fn tok_dot(toks: &[JsTok], i: usize) -> bool {
+    toks.get(i)
+        .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'.') | TokKind::OptChain))
+}
+
+pub fn matching_open(toks: &[JsTok], close: usize) -> Option<usize> {
+    let (ob, cb) = match toks.get(close)?.kind {
+        TokKind::Punct(b')') => (b'(', b')'),
+        TokKind::Punct(b'}') => (b'{', b'}'),
+        TokKind::Punct(b']') => (b'[', b']'),
+        _ => return None,
+    };
+    let mut d = 1usize;
+    for i in (0..close).rev() {
+        d = match toks[i].kind {
+            TokKind::Punct(c) if c == cb => d + 1,
+            TokKind::Punct(c) if c == ob => d - 1,
+            _ => d,
+        };
+        if d == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn is_plain_template(tok: &JsTok, src: &str) -> bool {
+    let b = src.as_bytes();
+    matches!(tok.kind, TokKind::Template(_))
+        && tok.offset > 0
+        && b.get(tok.offset - 1) == Some(&b'`')
+        && b.get(tok.end.saturating_sub(1)) == Some(&b'`')
+}
+
+pub fn split_top_level(slice: &[JsTok], delim: u8) -> Vec<&[JsTok]> {
+    let (mut out, mut start, mut d) = (Vec::new(), 0usize, 0usize);
+    for (i, t) in slice.iter().enumerate() {
+        match t.kind {
+            TokKind::Punct(b'(' | b'{' | b'[') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']') => d = d.saturating_sub(1),
+            TokKind::Punct(c) if c == delim && d == 0 => {
+                out.push(&slice[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < slice.len() {
+        out.push(&slice[start..]);
+    }
+    out
+}
+
+pub fn strip_outer_parens(mut s: &[JsTok]) -> &[JsTok] {
+    while s.len() >= 2 && tok_punct(s, 0, b'(') && matching_close(s, 0) == Some(s.len() - 1) {
+        s = &s[1..s.len() - 1];
+    }
+    while s.last().is_some_and(|t| t.kind == TokKind::Punct(b'!')) {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+pub fn eval_static_str(slice: &[JsTok], src: &str) -> Option<String> {
+    let (s, mut d) = (strip_outer_parens(slice), 0usize);
+    for (i, t) in s.iter().enumerate() {
+        match &t.kind {
+            TokKind::Punct(b'(' | b'{' | b'[') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']') => d = d.saturating_sub(1),
+            TokKind::Punct(b'+') if d == 0 => {
+                return Some(eval_static_str(&s[..i], src)? + &eval_static_str(&s[i + 1..], src)?);
+            }
+            TokKind::Ident(k) if d == 0 && (k == "as" || k == "satisfies") => {
+                return eval_static_str(&s[..i], src);
+            }
+            _ => {}
+        }
+    }
+    match s {
+        [t] => match &t.kind {
+            TokKind::Str(v) => Some(v.clone()),
+            TokKind::Template(v) if is_plain_template(t, src) => Some(v.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn decl_rhs_range(toks: &[JsTok], after_pat: usize) -> Option<(usize, usize)> {
+    let mut d = 0usize;
+    for i in after_pat..toks.len() {
+        match toks[i].kind {
+            TokKind::Punct(b'(' | b'{' | b'[' | b'<') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']' | b'>') => d = d.saturating_sub(1),
+            TokKind::Punct(b';') if d == 0 => return None,
+            TokKind::Punct(b'=')
+                if d == 0
+                    && !tok_punct(toks, i + 1, b'=')
+                    && toks.get(i + 1).map(|t| &t.kind) != Some(&TokKind::Arrow) =>
+            {
+                return Some((i + 1, find_expr_end(toks, i + 1)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn find_expr_end(toks: &[JsTok], start: usize) -> usize {
+    let (mut d, kw) = (0usize, "const|let|var|export|import|function|class|return");
+    for i in start..toks.len() {
+        match &toks[i].kind {
+            TokKind::Punct(b'(' | b'{' | b'[') => d += 1,
+            TokKind::Punct(b')' | b'}' | b']') if d == 0 => return i,
+            TokKind::Punct(b')' | b'}' | b']') => d -= 1,
+            TokKind::Punct(b';') if d == 0 => return i,
+            TokKind::Ident(s) if d == 0 && i > start && kw.split('|').any(|k| k == s) => {
+                if !matches!(
+                    toks[i - 1].kind,
+                    TokKind::Punct(b'=' | b'+' | b',' | b'(' | b'[' | b':' | b'?' | b'.')
+                        | TokKind::OptChain
+                        | TokKind::Arrow
+                ) {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
+pub fn scan_import_from(toks: &[JsTok], idx: usize) -> Option<(usize, String)> {
+    let mut d = 0usize;
+    for j in idx + 1..toks.len() {
+        match &toks[j].kind {
+            TokKind::Punct(b'{') => d += 1,
+            TokKind::Punct(b'}') => d = d.saturating_sub(1),
+            TokKind::Punct(b';' | b'=' | b'(') if d == 0 => return None,
+            TokKind::Ident(s) if d == 0 && s == "from" => {
+                return match &toks.get(j + 1)?.kind {
+                    TokKind::Str(p) => Some((j, p.clone())),
+                    _ => None,
+                };
+            }
+            TokKind::Ident(s) if d == 0 && (s == "import" || s == "export") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn match_require_or_import(rhs: &[JsTok], src: &str) -> Option<String> {
+    let r = strip_outer_parens(rhs);
+    let r = strip_outer_parens(if tok_ident(r, 0) == Some("await") {
+        &r[1..]
+    } else {
+        r
+    });
+    let c = (matches!(tok_ident(r, 0), Some("require" | "import")) && tok_punct(r, 1, b'('))
+        .then(|| matching_close(r, 1))??;
+    let ok = r.get(c + 1).is_none_or(|t| {
+        matches!(&t.kind, TokKind::Ident(k) if k == "as" || k == "satisfies")
+            || t.kind == TokKind::Punct(b'!')
+    });
+    ok.then(|| eval_static_str(&r[2..c], src))?
+}
+
+pub fn for_each_js_import_spec(t: &[JsTok], src: &str, mut cb: impl FnMut(usize, &str)) {
+    let mut i = 0usize;
+    while i < t.len() {
+        let id = (i == 0 || !tok_dot(t, i - 1))
+            .then(|| tok_ident(t, i))
+            .flatten();
+        if matches!(id, Some("import" | "require")) && tok_punct(t, i + 1, b'(') {
+            if let Some(s) =
+                matching_close(t, i + 1).and_then(|c| eval_static_str(&t[i + 2..c], src))
+            {
+                cb(t[i].offset, &s);
+            }
+            i += 2;
+        } else if id == Some("import")
+            && let Some(TokKind::Str(s)) = t.get(i + 1).map(|x| &x.kind)
+        {
+            cb(t[i].offset, s);
+            i += 2;
+        } else if matches!(id, Some("import" | "export"))
+            && let Some((end, s)) = scan_import_from(t, i)
+        {
+            cb(t[i].offset, &s);
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn push_named(inner: &[JsTok], imp: bool, calls: &mut BTreeMap<String, String>) {
+    for it in split_top_level(inner, b',') {
+        if !(it.is_empty() || imp && tok_ident(it, 0) == Some("type"))
+            && let TokKind::Ident(orig) | TokKind::Str(orig) = &it[0].kind
+        {
+            let aliased =
+                (imp && tok_ident(it, 1) == Some("as")) || (!imp && tok_punct(it, 1, b':'));
+            let loc = if aliased {
+                tok_ident(it, 2)
+            } else {
+                Some(orig.as_str())
+            };
+            if let Some(loc) = loc {
+                calls.insert(loc.into(), orig.clone());
+            }
+        }
+    }
+}
+
+pub fn collect_js_module_bindings(
+    t: &[JsTok],
+    src: &str,
+    ok_spec: impl Fn(&str) -> bool,
+    def_ns: impl Fn(&str) -> bool,
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let (mut ns, mut calls, mut defs, mut i) = (BTreeSet::new(), BTreeMap::new(), Vec::new(), 0);
+    while i < t.len() {
+        let id = tok_ident(t, i);
+        if id == Some("import")
+            && !tok_punct(t, i + 1, b'(')
+            && let Some((end, spec)) = scan_import_from(t, i)
+        {
+            let cl = &t[i + 1..end];
+            let is_ty = tok_ident(cl, 0) == Some("type")
+                && (tok_ident(cl, 1).is_some() || tok_punct(cl, 1, b'{'));
+            if ok_spec(&spec) && !is_ty {
+                if let Some(d) = tok_ident(cl, 0).filter(|&d| d != "type")
+                    && (cl.len() == 1 || tok_punct(cl, 1, b','))
+                {
+                    defs.push((spec.clone(), d.to_string()));
+                }
+                for (k, x) in cl.iter().enumerate() {
+                    if x.kind == TokKind::Punct(b'*')
+                        && tok_ident(cl, k + 1) == Some("as")
+                        && let Some(n) = tok_ident(cl, k + 2)
+                    {
+                        ns.insert(n.into());
+                    } else if x.kind == TokKind::Punct(b'{')
+                        && let Some(c) = matching_close(cl, k)
+                    {
+                        push_named(&cl[k + 1..c], true, &mut calls);
+                    }
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        if matches!(id, Some("const" | "let" | "var" | "import")) {
+            let pat = tok_ident(t, i + 1).map(|_| (None, i + 2)).or_else(|| {
+                tok_punct(t, i + 1, b'{')
+                    .then(|| matching_close(t, i + 1))
+                    .flatten()
+                    .map(|c| (Some(c), c + 1))
+            });
+            if let Some((bc, after)) = pat
+                && let Some((rs, re)) = decl_rhs_range(t, after)
+                && let Some(spec) = match_require_or_import(&t[rs..re], src).filter(|s| ok_spec(s))
+            {
+                if let Some(c) = bc {
+                    push_named(&t[i + 2..c], false, &mut calls);
+                } else if let Some(n) = tok_ident(t, i + 1) {
+                    defs.push((spec, n.into()));
+                }
+            }
+        }
+        i += 1;
+    }
+    for (spec, n) in defs {
+        if def_ns(&spec) {
+            ns.insert(n);
+        } else {
+            calls.insert(n.clone(), n);
+        }
+    }
+    (ns, calls)
 }
