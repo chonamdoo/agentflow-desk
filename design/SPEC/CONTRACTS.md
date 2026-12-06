@@ -1424,6 +1424,47 @@ gates:
 - **실행 방식 (`agy`).** `agy` 실행 파일은 수정하지 않고 공식 인터페이스로만 부른다. `agy`의 로그인 파일, 키체인 항목, 토큰을 읽거나 옮기거나 복사하지 않는다. `agy`를 도구 없는 모델로 부려 응답 글을 다음 실행으로 해석하는 경로를 두지 않는다. `claude`, `codex`의 응답 태그 경로(`BotRouting::ResponseTags`, ADR-0011)는 이 항목의 대상이 아니다.
 - **범위.** 이 절은 Desk가 띄우는 프로바이더 턴(세션, 봇, 룸)에만 적용한다. `af` 코딩 워커와 리뷰어의 실행과 호출자 규칙(§3.4, §5.3)은 이 절로 바뀌지 않는다. 소유자 전용, 공유 기능의 범위, 계정 전환은 `agy`만이 아니라 `authMode: "host_cli_login"`으로 도는 프로바이더 전부에 적용하고, 실행 방식은 `agy`에만 적용한다(사람 결정 5, 설계 노트 §8의 T3). 이 절은 영구 코어(Class A)다.
 
+### 26.8 근거 기반 결정 카드 (Evidence-Based Decision Cards)
+
+에이전트(봇, 그룹 룸, 데스크 코어)가 사용자에게 선택지를 제시하는 결정 카드는 아래 구조를 싣는다.
+
+대상은 그룹 룸 `action_proposal` 카드와 GenUI 결정 도구(`ask_choice`, `ask_approval`, `ask_form`, `choice_list`)다.
+`af` 코어의 사람 대기 질문(§19 `waiting.kind == "human"`)과 Web·모바일 렌더링은 대상이 아니다.
+
+```json
+{
+  "options": [
+    {
+      "impact": [ { "text": "...", "evidence": [ { "kind": "file_line", "path": "...", "line": 1 } ] } ],
+      "pros":   [ { "text": "...", "evidence": [ { "kind": "command_output", "command": "...", "output": "..." } ] } ],
+      "cons":   [ { "text": "...", "evidence": [ { "kind": "measured_value", "metric": "...", "value": "..." } ] } ]
+    }
+  ],
+  "recommendation": { "optionId": "...", "reason": "...", "evidence": [ { "kind": "link", "url": "https://..." } ] },
+  "unverified": [ { "text": "...", "optionId": "...", "field": "pros", "origin": "host", "code": "no_evidence | invalid_evidence | option_mismatch | evidence_rejected" } ],
+  "unverifiedOverflow": 0,
+  "triangulation": {
+    "mode": "off | auto | manual",
+    "independence": "cross_provider | same_provider",
+    "votes": [ { "source": "proposer | provider:<id> | paraphrase", "optionId": "...", "reason": "...", "evidenceRefs": [] } ],
+    "outcome": "agree | split | abstain",
+    "evidenceCheck": { "verified": [], "failed": [] }
+  }
+}
+```
+
+1. 옵션은 영향 범위(`impact`), 장점(`pros`), 단점(`cons`)을 주장 목록으로 싣는다. 주장은 `{ text, evidence[] }`다.
+2. 근거(`evidence`)의 `kind`는 `file_line`, `command_output`, `measured_value`, `link` 넷 중 하나다.
+3. 확인되지 않은 주장은 카드 수준 `unverified` 목록에 분리한다. 표시 이름은 `[미확인]`이다.
+4. 카드 수준 추천은 `recommendation { optionId, reason, evidence[] }`다.
+5. 추론 금지. 유효한 근거가 없는 주장(`impact`·`pros`·`cons`)은 호스트가 `unverified`로 옮긴다(Q7=(a)). 옮긴 항목은 `origin: "host"`와 선택적 `code`(`no_evidence`·`invalid_evidence`·`option_mismatch`·`evidence_rejected`)를 싣고, `unverified`가 상한(24건)을 넘으면 초과 건수를 `unverifiedOverflow`(정수, 0이면 생략)에 기록한다. `origin`·`code`·`unverifiedOverflow`·`triangulation`은 호스트만 쓴다.
+6. `optionId`가 옵션과 맞지 않거나 근거가 없는 추천은 호스트가 제거하고 그 사유를 `unverified`로 옮긴다. 호스트는 추천을 만들어 내지 않는다.
+7. 룸 카드는 카드 수준 필드를 `evidenceJson`(DB 컬럼 `evidence_json`, JSON 문자열)에 싣고 `optionsJson`은 배열을 유지한다(Q1=S2). 카드 수준 근거가 없는 새 룸 카드에는 호스트가 `evidence_json`에 `"{}"`를 기록해 레거시 카드(`NULL`)와 구분한다(Q3=(b); 옵션 주장과 카드 수준 근거가 모두 비어 있는 `"{}"` 카드에는 렌더러가 `"근거 미제시"` 1행을 표시하고 `NULL`은 이전과 같이 렌더한다).
+8. 선택 필드 `triangulation`(Class B, `ADR-0002` §2.3)은 호스트 교차 확인 결과를 담는다. 2차 판정 턴은 §26.7(소유자 전용, 자동 계정 전환 금지, `agy`는 도구 없는 텍스트 해석 금지)을 따른다. 2차 판정에는 제안자의 `recommendation`과 `field: "recommendation"` 미확인 항목을 넘기지 않고, `split` 시 3차 투표 없이 사용자에게 넘기며, `abstain`은 `"교차 확인 실패"`로 표시하고 합의로 세지 않는다. `evidenceCheck`는 등록 저장소 루트 안 `file_line`의 읽기 전용 확인만 수행하며 명령 실행·외부 URL 조회를 금지한다. UI는 `"확신"`·`"정답"`을 쓰지 않고 `"합의"`·`"갈림"`·`"교차 확인 실패"`와 독립성 표기(`same_provider`는 `"같은 프로바이더 확인"`)만 표시한다.
+9. 에이전트 입력은 닫힌 스키마다(`additionalProperties: false`). 저장·전송 형태의 신규 필드는 모두 선택적이고 `#[serde(default)]`로 읽는다. 신규 필드가 없는 레거시 카드는 이전과 같이 저장되고 렌더된다.
+
+세부(정규화 순서, 승인된 §5 상한 표, 렌더링, 시험, 삼각검증 트리거·Unship 조건)는 `design/SPEC/notes/evidence-decision-cards.md`에 있다.
+
 ---
 
 ## 27. 모바일 QA (#135)
@@ -1500,6 +1541,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-06, 설계 결정 (근거 기반 결정 카드 D1 및 삼각검증 dc2)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§26.8`을 더했다: 결정 카드의 옵션별 `impact`·`pros`·`cons`(주장별 4종 `evidence[]`), 카드 수준 `unverified`·`recommendation`, 호스트 강제 이동·제거 규칙, 룸 카드 `evidenceJson`/`evidence_json`(Q1=S2)·근거 미제시 `"{}"` vs 레거시 `NULL`(Q3=(b))·`impact` 이동(Q7=(a))·§5 상한(Q5), 선택적 `#[serde(default)]` 하위 호환 | 에이전트 선택 카드에서 추론과 근거 없는 추천을 구조적으로 차단하기 위함(`SPEC/notes/evidence-decision-cards.md`, D1) | `af-desk-db`, `af-desk-server`, `desk-protocol`, `desk-gpui` |
+| 2 | `§26.8`에 선택 필드 `triangulation`(Class B, `mode`·`independence`·`votes[]`·`outcome`·`evidenceCheck`)과 문구·적응 중단 규칙을 더했다 | 고위험 결정 카드의 호스트 교차 확인 결과를 하위 호환 형태로 전달하고 과신 문구를 차단하기 위함(`SPEC/notes/evidence-decision-cards.md` §13, `dc2` 안 A) | `af-desk-server`, `desk-protocol`, `desk-gpui` |
 
 ### 2026-12-06, 설계 결정 (사용자 프로젝트 주석 금지 정책, `ncp`)
 

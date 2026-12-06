@@ -554,7 +554,9 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          Match tool use to the request: for short conversational check-ins, greetings, or acknowledgements that do not ask for file inspection or code changes, reply directly without running exploratory file-read loops; when project status is asked, prefer a single get_project_brief call if available rather than sweeping the filesystem. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
-         {AGENTFLOW_NAMING_INSTRUCTION}"
+         {AGENTFLOW_NAMING_INSTRUCTION} \
+         {}",
+        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
     )
 }
 
@@ -571,7 +573,9 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          Match tool use to the request: for short conversational check-ins, greetings, or acknowledgements that do not ask for file inspection, reply directly without running exploratory file-read loops; when project status is asked, prefer a single get_project_brief call if available rather than sweeping the filesystem. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
-         {AGENTFLOW_NAMING_INSTRUCTION}"
+         {AGENTFLOW_NAMING_INSTRUCTION} \
+         {}",
+        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
     )
 }
 
@@ -11290,5 +11294,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "{filename_only}"
         );
         assert!(!filename_only.contains("/Users/tester"), "{filename_only}");
+    }
+
+    #[test]
+    fn s25_pm_and_orchestrator_prompts_include_decision_evidence_prose_guidance() {
+        let pm = super::build_pm_role_prompt(Some("Desk"), "/tmp/project");
+        let orch = super::build_orchestrator_role_prompt("/tmp/home");
+        assert!(pm.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
+        assert!(orch.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
     }
 }

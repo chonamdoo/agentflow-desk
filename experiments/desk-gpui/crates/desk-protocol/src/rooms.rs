@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -5,6 +7,10 @@ use url::Url;
 
 use crate::bots::null_as_default;
 use crate::client::{DeskClient, decode_json_response};
+use crate::decision_evidence::{
+    CardEvidence, EvidenceClaim, OptionClaims, normalize_stored_decision,
+    parse_card_evidence_from_container, parse_claims_lossy,
+};
 use crate::error::DeskError;
 use crate::qa::QaRequest;
 use crate::sessions::MessageAttachment;
@@ -184,7 +190,12 @@ struct RoomMessageWire {
     tool_output_blob_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     truncated: bool,
-    #[serde(default, alias = "elapsedMs", alias = "duration_ms", alias = "elapsed_ms")]
+    #[serde(
+        default,
+        alias = "elapsedMs",
+        alias = "duration_ms",
+        alias = "elapsed_ms"
+    )]
     duration_ms: Option<u64>,
 }
 
@@ -194,11 +205,7 @@ impl<'de> Deserialize<'de> for RoomMessage {
         D: Deserializer<'de>,
     {
         let raw = RoomMessageWire::deserialize(deserializer)?;
-        let message_id = raw
-            .message_id
-            .or(raw.id)
-            .or(raw.msg_id)
-            .unwrap_or_default();
+        let message_id = raw.message_id.or(raw.id).or(raw.msg_id).unwrap_or_default();
         let sender_bot_id = raw
             .sender_bot_id
             .or(raw.bot_id)
@@ -337,7 +344,7 @@ impl RoomActionKind {
 }
 
 /// Normalized option inside an `action_proposal` room owner card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomActionProposalOption {
     pub option_id: String,
@@ -347,6 +354,28 @@ pub struct RoomActionProposalOption {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+}
+
+/// Room action proposal option paired with its `Stored`-validated evidence claims.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomActionProposalOptionWithClaims {
+    #[serde(flatten)]
+    pub option: RoomActionProposalOption,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact: Vec<EvidenceClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pros: Vec<EvidenceClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cons: Vec<EvidenceClaim>,
+}
+
+/// Evidence presence classification for room owner cards distinguishing legacy `NULL` from Q3 `"{}"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomCardEvidenceState {
+    Legacy,
+    MissingEvidence,
+    Present,
 }
 
 /// Host-persisted owner decision, clarification, or halt card on a multi-bot room.
@@ -371,6 +400,8 @@ pub struct RoomOwnerCard {
     pub status: Option<String>,
     #[serde(default)]
     pub options_json: Option<Value>,
+    #[serde(default)]
+    pub evidence_json: Option<Value>,
     #[serde(default)]
     pub expires_at: Option<Value>,
     #[serde(default)]
@@ -406,11 +437,115 @@ impl RoomOwnerCard {
     /// Returns `true` if the card status is expired or its `expiresAt` timestamp has passed.
     pub fn is_expired_at(&self, now_ms: i64) -> bool {
         self.effective_status() == RoomOwnerCardStatus::Expired
-            || self.expires_at_ms().is_some_and(|exp| exp > 0 && now_ms >= exp)
+            || self
+                .expires_at_ms()
+                .is_some_and(|exp| exp > 0 && now_ms >= exp)
     }
 
     /// Parses structured next-action options from `optionsJson` (either JSON string or value).
     pub fn parsed_action_options(&self) -> Vec<RoomActionProposalOption> {
+        self.raw_options_and_claims()
+            .into_iter()
+            .map(|(opt, _)| opt)
+            .collect()
+    }
+
+    /// Returns `true` when `evidenceJson` is present and non-null (distinguishing Q3 `"{}"` from legacy `NULL`).
+    pub fn has_evidence_envelope(&self) -> bool {
+        self.evidence_json.as_ref().is_some_and(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        })
+    }
+
+    /// Parses structured next-action options paired with `Stored`-validated option claims.
+    pub fn parsed_action_options_with_claims(&self) -> Vec<RoomActionProposalOptionWithClaims> {
+        let raw_pairs = self.raw_options_and_claims();
+        let entries: Vec<(String, OptionClaims)> = raw_pairs
+            .iter()
+            .map(|(opt, claims)| (opt.option_id.clone(), claims.clone()))
+            .collect();
+        let (guarded_options, _, _) =
+            normalize_stored_decision(&entries, &OptionClaims::default(), self.raw_card_evidence());
+        raw_pairs
+            .into_iter()
+            .zip(guarded_options)
+            .map(
+                |((option, _), (_, claims))| RoomActionProposalOptionWithClaims {
+                    option,
+                    impact: claims.impact,
+                    pros: claims.pros,
+                    cons: claims.cons,
+                },
+            )
+            .collect()
+    }
+
+    /// Parses `Stored`-validated per-option claims keyed by `optionId`.
+    pub fn parsed_option_claims(&self) -> BTreeMap<String, OptionClaims> {
+        self.parsed_action_options_with_claims()
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.option.option_id,
+                    OptionClaims {
+                        impact: entry.impact,
+                        pros: entry.pros,
+                        cons: entry.cons,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Parses card-level `evidenceJson` and applies the `Stored` render guard across option claims and evidence.
+    pub fn parsed_evidence(&self) -> CardEvidence {
+        let raw_pairs = self.raw_options_and_claims();
+        let entries: Vec<(String, OptionClaims)> = raw_pairs
+            .iter()
+            .map(|(opt, claims)| (opt.option_id.clone(), claims.clone()))
+            .collect();
+        let (_, _, guarded_evidence) =
+            normalize_stored_decision(&entries, &OptionClaims::default(), self.raw_card_evidence());
+        guarded_evidence
+    }
+
+    /// Classifies whether this room card is a legacy card (`NULL`), a new card without evidence (`"{}"`), or carries evidence.
+    pub fn evidence_state(&self) -> RoomCardEvidenceState {
+        let options = self.parsed_action_options_with_claims();
+        let has_option_claims = options
+            .iter()
+            .any(|o| !o.impact.is_empty() || !o.pros.is_empty() || !o.cons.is_empty());
+        let ev = self.parsed_evidence();
+        if has_option_claims || !ev.is_empty() {
+            RoomCardEvidenceState::Present
+        } else if self.has_evidence_envelope() {
+            RoomCardEvidenceState::MissingEvidence
+        } else {
+            RoomCardEvidenceState::Legacy
+        }
+    }
+
+    fn raw_card_evidence(&self) -> CardEvidence {
+        let Some(raw) = self.evidence_json.as_ref() else {
+            return CardEvidence::default();
+        };
+        let decoded = match raw {
+            Value::Null => return CardEvidence::default(),
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(val) => val,
+                Err(_) => return CardEvidence::default(),
+            },
+            other => other.clone(),
+        };
+        decoded
+            .as_object()
+            .map(parse_card_evidence_from_container)
+            .unwrap_or_default()
+    }
+
+    fn raw_options_and_claims(&self) -> Vec<(RoomActionProposalOption, OptionClaims)> {
         let Some(raw) = self.options_json.as_ref() else {
             return Vec::new();
         };
@@ -431,7 +566,17 @@ impl RoomOwnerCard {
         };
         arr.into_iter()
             .enumerate()
-            .filter_map(|(ix, item)| parse_action_proposal_option(ix, item))
+            .filter_map(|(ix, item)| {
+                let claims = item
+                    .as_object()
+                    .map(|obj| OptionClaims {
+                        impact: parse_claims_lossy(obj.get("impact")),
+                        pros: parse_claims_lossy(obj.get("pros")),
+                        cons: parse_claims_lossy(obj.get("cons")),
+                    })
+                    .unwrap_or_default();
+                parse_action_proposal_option(ix, item).map(|opt| (opt, claims))
+            })
             .collect()
     }
 }
@@ -637,7 +782,8 @@ pub fn merge_room_messages_page(
 
     let mut prepended_count = 0usize;
     for msg in incoming {
-        let is_new = !existing_ids.contains(&msg.message_id) && !by_id.contains_key(&msg.message_id);
+        let is_new =
+            !existing_ids.contains(&msg.message_id) && !by_id.contains_key(&msg.message_id);
         if is_new
             && let (Some(in_seq), Some(first_seq)) = (msg.seq_order, first_existing_seq)
             && in_seq < first_seq
@@ -840,11 +986,7 @@ impl RoomSummary {
 
     /// Returns the effective bounded hop ceiling (default 6 for pipeline rooms).
     pub fn effective_max_hops(&self) -> u32 {
-        if self.max_hops == 0 {
-            6
-        } else {
-            self.max_hops
-        }
+        if self.max_hops == 0 { 6 } else { self.max_hops }
     }
 
     pub fn effective_workspace_label(&self) -> Option<String> {
@@ -947,7 +1089,9 @@ impl RoomCardCommitResult {
     /// Parses a flexible JSON commit response (including server `execution` envelope and room snapshot).
     pub fn from_value(raw: Value) -> Self {
         let obj = raw.as_object();
-        let execution = obj.and_then(|m| m.get("execution")).and_then(Value::as_object);
+        let execution = obj
+            .and_then(|m| m.get("execution"))
+            .and_then(Value::as_object);
         let card = obj
             .and_then(|m| m.get("card"))
             .and_then(|v| serde_json::from_value::<RoomOwnerCard>(v.clone()).ok());
@@ -976,9 +1120,7 @@ impl RoomCardCommitResult {
             .and_then(Value::as_bool);
         let af_run_id = execution
             .and_then(|e| e.get("afRunId").or_else(|| e.get("af_run_id")))
-            .or_else(|| {
-                obj.and_then(|m| m.get("afRunId").or_else(|| m.get("af_run_id")))
-            })
+            .or_else(|| obj.and_then(|m| m.get("afRunId").or_else(|| m.get("af_run_id"))))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1258,8 +1400,9 @@ impl DeskClient {
                 "create_room requires a non-empty room name".to_string(),
             ));
         }
-        let body = serde_json::to_value(req)
-            .map_err(|err| DeskError::InvalidConfig(format!("invalid create_room payload: {err}")))?;
+        let body = serde_json::to_value(req).map_err(|err| {
+            DeskError::InvalidConfig(format!("invalid create_room payload: {err}"))
+        })?;
         let env: RoomOrEnvelope = self
             .send_room_request(Method::POST, None, &[], None, Some(&body))
             .await?;
@@ -1324,7 +1467,13 @@ impl DeskClient {
             DeskError::InvalidConfig(format!("invalid send_room_message payload: {err}"))
         })?;
         let env: RoomDetailOrEnvelope = self
-            .send_room_request(Method::POST, Some(room_id), &["messages"], None, Some(&body))
+            .send_room_request(
+                Method::POST,
+                Some(room_id),
+                &["messages"],
+                None,
+                Some(&body),
+            )
             .await?;
         Ok(env.into_detail())
     }
@@ -1680,7 +1829,10 @@ mod tests {
         let committed = &d.room.owner_cards[2];
         assert_eq!(committed.effective_status(), RoomOwnerCardStatus::Committed);
         assert!(!committed.is_pending());
-        assert_eq!(committed.committed_ref.as_deref(), Some("docs/research/mvp.md"));
+        assert_eq!(
+            committed.committed_ref.as_deref(),
+            Some("docs/research/mvp.md")
+        );
     }
 
     #[test]
@@ -1736,10 +1888,16 @@ mod tests {
         assert!(min_val.get("replyTarget").is_none());
         let steer_val = serde_json::to_value(&steer).expect("steer");
         assert_eq!(steer_val["sendMode"], "steer");
-        assert_eq!(steer_val["replyTarget"], serde_json::json!({ "mode": "all" }));
+        assert_eq!(
+            steer_val["replyTarget"],
+            serde_json::json!({ "mode": "all" })
+        );
         assert_eq!(steer_val["attachments"][0]["type"], "image");
         assert_eq!(steer_val["attachments"][0]["mediaType"], "image/png");
-        assert_eq!(steer_val["attachments"][0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(
+            steer_val["attachments"][0]["source"]["data"],
+            "iVBORw0KGgo="
+        );
     }
 
     #[test]
@@ -1769,7 +1927,10 @@ mod tests {
             }
         });
         let parsed = RoomCardCommitResult::from_value(raw);
-        assert_eq!(parsed.committed_action.as_deref(), Some("start_coding_new_branch"));
+        assert_eq!(
+            parsed.committed_action.as_deref(),
+            Some("start_coding_new_branch")
+        );
         assert_eq!(parsed.committed_ref.as_deref(), Some("feat/room-ux"));
         assert!(parsed.prefill.is_some());
         assert_eq!(
@@ -1957,7 +2118,10 @@ mod tests {
             Some("/tmp/desk-workspaces/rooms/room-ws-1")
         );
         assert_eq!(detail.room.workspace_label.as_deref(), Some("테스트"));
-        assert_eq!(detail.room.effective_workspace_label().as_deref(), Some("테스트"));
+        assert_eq!(
+            detail.room.effective_workspace_label().as_deref(),
+            Some("테스트")
+        );
         assert_eq!(detail.messages[0].duration_ms, Some(3420));
         assert_eq!(detail.messages[1].duration_ms, None);
 
@@ -1984,8 +2148,7 @@ mod tests {
             "state": "IDLE",
             "members": ["bot-1"]
         }"#;
-        let legacy: RoomSummary =
-            serde_json::from_str(legacy_no_ws).expect("parse legacy summary");
+        let legacy: RoomSummary = serde_json::from_str(legacy_no_ws).expect("parse legacy summary");
         assert_eq!(legacy.workspace_path, None);
         assert_eq!(legacy.workspace_label, None);
         assert_eq!(legacy.effective_workspace_label(), None);

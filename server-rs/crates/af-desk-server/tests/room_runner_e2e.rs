@@ -1818,6 +1818,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Ready to implement".to_string(),
                 prompt: Some("Start coding branch".to_string()),
                 options_json: r#"[{"optionId":"code-1","actionKind":"start_coding_new_branch","label":"Start coding"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1851,6 +1852,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Spin up new project".to_string(),
                 prompt: None,
                 options_json: r#"[{"optionId":"proj-1","actionKind":"create_new_project","label":"Create project"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1879,6 +1881,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Continue 1:1".to_string(),
                 prompt: None,
                 options_json: r#"[{"optionId":"bot-1","actionKind":"continue_with_bot","label":"Continue 1:1"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1904,6 +1907,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Expired proposal".to_string(),
                 prompt: None,
                 options_json: "[]".to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() - 5_000),
             },
         )
@@ -1928,6 +1932,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Negative validation checks".to_string(),
                 prompt: None,
                 options_json: r#"[{"optionId":"opt-save","actionKind":"save_research_artifact","label":"Save"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -1993,6 +1998,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Empty options".to_string(),
                 prompt: None,
                 options_json: "[]".to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -2017,6 +2023,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "Two save options".to_string(),
                 prompt: None,
                 options_json: r#"[{"optionId":"s1","actionKind":"save_research_artifact","label":"Save A"},{"optionId":"s2","actionKind":"save_research_artifact","label":"Save B"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
@@ -2079,6 +2086,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
                 reason: "No target bot".to_string(),
                 prompt: None,
                 options_json: r#"[{"optionId":"bot-opt","actionKind":"continue_with_bot","label":"Continue"}]"#.to_string(),
+                evidence_json: None,
                 expires_at: Some(af_desk_db::write::now_millis() + 60_000),
             },
         )
