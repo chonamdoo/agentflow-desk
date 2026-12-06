@@ -1,9 +1,9 @@
 <!--
 문서: design/SPEC/notes/evidence-decision-cards.md
-작성: claude-fable-5-2 (dc1 본문 설계) + 2026-12-06 승인 결정 통합 (dc1 GPUI 안 A-1, dc2 삼각검증 안 A, 게이트 5건 승인 반영)
-상태: 설계 확정 (2026-12-06 게이트 결정 반영 완료)
+작성: claude-fable-5-2 (dc1 본문 설계) + 2026-12-06 승인 결정 통합 (dc1 GPUI 안 A-1, dc2 삼각검증 안 A, 게이트 5건 및 Q2-A·Q4-A 승인 반영)
+상태: 설계 확정 (2026-12-06 전체 결정 반영 완료)
 기준: origin/main 717e8a84d (2026-12-06)
-결정: D1 (2026-12-06), dc1 GPUI 안 A-1 (2026-12-06), dc2 삼각검증 안 A (2026-12-06), 게이트 5건 Q1=S2·Q3=(b)·Q5=§5표·Q7=(a)·dc2 agy=(a) (2026-12-06)
+결정: D1 (2026-12-06), dc1 GPUI 안 A-1 (2026-12-06), dc2 삼각검증 안 A (2026-12-06), 게이트 5건 Q1=S2·Q3=(b)·Q5=§5표·Q7=(a)·dc2 agy=(a) (2026-12-06), Q2-A·Q4-A (2026-12-06, approved-2026-12-06-n.md)
 대상 코드: server-rs, experiments/desk-gpui (desk-protocol + desk-gpui), Rust 전용
 -->
 
@@ -18,7 +18,7 @@
 - 모든 신규 필드는 선택적(`#[serde(default)]`)이다. 신규 필드가 없는 구 카드는 저장 바이트와 렌더가 오늘과 같다.
 - GPUI `rustfmt` / Stage 2 블로커는 실측 결과(`genui_view.rs` 10건, `bots_pane.rs` 1건)를 바탕으로 **안 A-1**(`dc1-genui-fmt` 선행 PR + 신규 클린 모듈 `evidence_decision_card.rs`, `bots_pane.rs` 미수정)이 2026-12-06 승인됐다(§6.7).
 - 삼각검증(`dc2`)은 **안 (A)**(호스트 실행, 고위험 액션 자동·나머지 수동 버튼, 단일 구독 기본 `off`, Class B 격리 모듈, 선택 필드 `triangulation`)이 2026-12-06 승인됐다(§13).
-- 2026-12-06 추가 승인으로 Q1=S2(`evidence_json`/`evidenceJson`), Q3=(b)(근거 없는 새 룸 카드 `{}` 기록 및 `"근거 미제시"` 1행 표시), Q5(§5 수치 상한 표), Q7=(a)(근거 없는 `impact`의 `[미확인]` 이동), `dc2` `agy` 2차 확인자=(a)(`submit_triangulation_vote` + `dc2` 서버 PR에서 `ADR-0011` §2.1/§2.3 도구 표 개정)가 모두 확정됐다. Q2·Q4만 비차단 미결정으로 남는다(§12).
+- 2026-12-06 추가 승인으로 Q1=S2(`evidence_json`/`evidenceJson`), Q3=(b)(근거 없는 새 룸 카드 `{}` 기록 및 `"근거 미제시"` 1행 표시), Q5(§5 수치 상한 표), Q7=(a)(근거 없는 `impact`의 `[미확인]` 이동), `dc2` `agy` 2차 확인자=(a)(`submit_triangulation_vote` + `dc2` 서버 PR에서 `ADR-0011` §2.1/§2.3 도구 표 개정)에 이어, **Q2-A**(옵션 없는 결정 블록에 `recommendation` 미허용, 호스트 제거 후 `unverified` 이동 `field: "recommendation"`, `origin: "host"`, `code: "option_mismatch"`)와 **Q4-A**(1:1 봇·데스크 코어는 프롬프트 안내 + 인라인 `choice_list` JSON 정규화 유지, 신규 MCP 결정 도구 미신설)까지 모두 확정됐다(§12).
 
 ## 1. 범위
 
@@ -242,7 +242,7 @@
 
 **옵션이 없는 블록** (`form`, `ask_approval`·`ask_form`의 산출 블록): 같은 컨테이너에 블록 수준 `impact`·`pros`·`cons`·`unverified`를 둔다. 주장의 대상은 "이 요청을 수락(제출)했을 때"다.
 
-- 이 블록들의 `recommendation.optionId` 값 영역은 D1이 정하지 않았다(§12 Q2). 결정 전에는 호스트가 `recommendation`을 `option_mismatch`로 처리한다.
+- **Q2-A 확정(2026-12-06, §12):** 옵션 없는 결정 블록(`form`, 향후 단일 요청형 `ask_approval`·`ask_form`)에는 `recommendation`을 허용하지 않는다. 입력에 `recommendation`이 들어오면 호스트가 이를 제거하고 사유를 `unverified`로 옮긴다(`field: "recommendation"`, `origin: "host"`, `code: "option_mismatch"`, `optionId` 생략; §4.5). 향후 `ask_approval`·`ask_form`이 다중 선택형 옵션 배열을 가지면 기존 `options[].id` 일치 규칙이 적용된다.
 - `ask_approval`·`ask_form`의 실제 페이로드 형태는 `[미확인]`이다(§11 U5). `ask_approval`이 구현되더라도 `GENUI_FORBIDDEN_KINDS`(`approval_button`, `genui.rs:36-42`)와 호스트 승인 CAS 경계(`CONTRACTS.md` §26.2)를 유지한다.
 
 ### 2.4 Rust 타입
@@ -546,7 +546,7 @@ evidence_normalized moved=<n> dropped_evidence=<n> dropped_claims=<n> recommenda
 | `optionId` 불일치 (자동 부여 id `opt-1`.. 포함한 정규화 후 옵션 id 집합에 없음) | `recommendation` 제거. `reason`을 `unverified`로 이동: `{ text: reason, field: "recommendation", origin: "host", code: "option_mismatch" }`, `optionId` 생략 |
 | 유효 근거 0개 | `recommendation` 제거. `reason`을 `unverified`로 이동: `{ text: reason, optionId, field: "recommendation", origin: "host", code: "no_evidence" }` |
 | `reason`이 정리 후 빈 값 | `recommendation` 제거, 이동 없음 |
-| 옵션 없는 GenUI 블록 | Q2 결정 전까지 `option_mismatch`로 처리 |
+| 옵션 없는 GenUI 블록 (`form`, 향후 `ask_approval`·`ask_form`) | **Q2-A 확정:** `recommendation`을 허용하지 않는다. 호스트가 `recommendation`을 제거하고 사유를 `unverified`로 이동: `{ text: reason, field: "recommendation", origin: "host", code: "option_mismatch" }`, `optionId` 생략 |
 
 - 클라이언트가 자동으로 붙이는 `dismiss` 옵션(`genui_view.rs:2339-2371`)은 서버 옵션 집합에 없다. 입력에 `dismiss` 옵션이 없는데 그것을 추천하면 불일치다.
 
@@ -889,10 +889,10 @@ When you ask the user to choose between options, structure the message per optio
 
 - 도구 `description`에 §7.1 문구.
 - 옵션이 있는 도구: 옵션 `properties`에 §7.2의 `impact`·`pros`·`cons`, 최상위에 `recommendation`·`unverified`.
-- 옵션이 없는 도구: 최상위에 `impact`·`pros`·`cons`·`unverified`. `recommendation`은 Q2 결정 후.
+- 옵션이 없는 도구(`form`, 향후 단일 요청형 `ask_approval`·`ask_form`): 최상위에 `impact`·`pros`·`cons`·`unverified`만 두고 `recommendation`은 허용하지 않는다(**Q2-A 확정**; 입력 시 호스트가 제거 후 `unverified`에 `field: "recommendation"`, `origin: "host"`, `code: "option_mismatch"`로 이동).
 - `af` 코어의 `waiting.kind == "human"`과 Web·모바일 렌더링은 이 안내의 대상이 아니다(§1.2).
 
-1:1 봇과 데스크 코어에 구조화 결정 도구를 새로 노출할지는 별도 결정이다(§12 Q4). 그 전까지 산문 응답에는 호스트 강제가 없고, 직접 fenced `choice_list` JSON과 `POST /api/bots/:botId/genui`에는 §4의 호스트 강제가 적용된다.
+**Q4-A 확정(2026-12-06, §12):** 1:1 봇과 데스크 코어(PM·Home Orchestrator)에는 새 MCP 결정 도구를 신설하지 않고 현행 방식(§7.4–§7.5 프롬프트 안내 `DECISION_EVIDENCE_PROSE_GUIDANCE` + 인라인 fenced `choice_list` JSON의 §4 호스트 정규화)을 유지한다. 산문 응답에는 호스트 강제가 없으며, 인라인 `choice_list` JSON과 `POST /api/bots/:botId/genui`에는 §4의 호스트 강제가 적용된다.
 
 ## 8. 테스트 명세
 
@@ -993,7 +993,7 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 
 ## 9. `design/SPEC/CONTRACTS.md` 변경 (2026-12-06 승인 확정 반영)
 
-승인된 `dc1` 형태(D1), 승인된 `dc2` 선택 필드 `triangulation`(`approved-2026-12-06-b.md:20`), 그리고 2026-12-06 승인된 세부 결정 **Q1=S2**·**Q3=(b)**·**Q5(§5 표)**·**Q7=(a)**(`approved-2026-12-06-d.md`)를 담는다. 미결정 항목(Q2 옵션 없는 카드의 추천 값 영역, Q4 1:1 봇 구조화 결정 도구)은 넣지 않는다(§9.4, §12).
+승인된 `dc1` 형태(D1), 승인된 `dc2` 선택 필드 `triangulation`(`approved-2026-12-06-b.md:20`), 그리고 2026-12-06 승인된 세부 결정 **Q1=S2**·**Q3=(b)**·**Q5(§5 표)**·**Q7=(a)**(`approved-2026-12-06-d.md`)를 담는다. 후속 승인된 **Q2-A**·**Q4-A**(`approved-2026-12-06-n.md`)는 기존 §26.8 6항(옵션 불일치 추천 제거 및 `unverified` 이동)과 현행 프롬프트·인라인 경로를 그대로 정식 규칙으로 확정한 결정이므로 `CONTRACTS.md` §26.8 문구 추가 변경 없이 이 노트에 확정 기록한다(§9.4, §12).
 
 ### 9.1 변경 대상 행 (`origin/main` `b6d2ae148`)
 
@@ -1080,8 +1080,8 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 | 근거 없는 새 룸 카드 `"{}"` 기록 vs 레거시 `NULL` (Q3=(b)) | **승인 반영 (2026-12-06)** | §26.8 7항 반영 |
 | §5 수치 상한 표 (Q5) | **승인 반영 (2026-12-06)** | §26.8 끝줄 §5 참조 반영 |
 | 근거 없는 `impact`의 `unverified` 이동 (Q7=(a)) | **승인 반영 (2026-12-06)** | §26.8 5항 반영 |
-| 옵션 없는 카드의 `recommendation.optionId` 영역 (Q2) | **미결정 (비차단)** | U5 확인 후 결정; 그 전 기본 동작은 `option_mismatch` |
-| 1:1 봇·데스크 코어 구조화 결정 도구 신설 (Q4) | **미결정 (비차단)** | 별도 논의 전까지 산문 규칙 + 인라인 블록 유지 |
+| 옵션 없는 카드(`form`, 향후 `ask_approval`·`ask_form`)의 `recommendation` 미허용 (Q2-A) | **승인 확정 (2026-12-06, 계약 무변경)** | `CONTRACTS.md` §26.8에 "Q2 결정 전/후" 미결 문구가 없고 6항이 옵션 불일치 추천 제거·`unverified` 이동을 이미 규정하므로 계약 무변경; 본문 §2.3·§4.5·§7.6·§12에 정식 규칙 확정(`field: "recommendation"`, `origin: "host"`, `code: "option_mismatch"`) |
+| 1:1 봇·데스크 코어 현행 경로 유지 (Q4-A) | **승인 확정 (2026-12-06, 계약 무변경)** | 새 MCP 결정 도구 미신설; 프롬프트 안내 + 인라인 `choice_list` JSON 정규화 유지(§7.6·§12, `ADR-0011` 무변경) |
 
 ## 10. 구현 순서 (승인된 2-Lane 배정 반영)
 
@@ -1098,7 +1098,7 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 - **게이트 확정 결과 (2026-12-06 승인 완료, `approved-2026-12-06-d.md`):**
   - 순서 1(`dc1-server-protocol`) 게이트였던 **Q1=S2**(`evidence_json`/`evidenceJson`), **Q3=(b)**(근거 없는 새 룸 카드 `"{}"` 기록·`"근거 미제시"` 1행 표시·`NULL` 레거시 불변), **Q5**(§5 수치 상한 표 원안), **Q7=(a)**(근거 없는 `impact`의 `[미확인]` 이동)이 모두 승인되어 게이트가 해제됐다.
   - 순서 4(`dc2-server-protocol`) 게이트였던 §13.2.1의 **`agy` 2차 확인자 경로**도 **안 (a)**(`submit_triangulation_vote` per-turn Desk MCP 도구 추가 + 같은 `dc2-server-protocol` PR에서 `ADR-0011` §2.1/§2.3 도구 표 개정)로 승인되어 게이트가 해제됐다.
-  - **비차단 미결정:** Q2(옵션 없는 카드의 `recommendation.optionId` 값 영역 — U5 확인 전까지 `option_mismatch` 유지)와 Q4(1:1 봇 구조화 결정 도구)만 미결정으로 남으며 `dc1`·`dc2` 착수를 막지 않는다.
+  - **후속 확정 (2026-12-06 승인 완료, `approved-2026-12-06-n.md`):** 비차단 미결정으로 남았던 **Q2=Q2-A**(옵션 없는 결정 블록의 `recommendation` 미허용 및 호스트 제거·`unverified` 이동 `option_mismatch` 정식화)와 **Q4=Q4-A**(1:1 봇·데스크 코어에 새 MCP 결정 도구 미신설, 프롬프트 안내 + 인라인 `choice_list` JSON 정규화 유지)가 모두 확정됐다. 병합된 `dc1-server-protocol` 정규화 로직과 충돌이 없으며 추가 코드·`CONTRACTS.md` 변경이 필요하지 않다.
 - 수락 명령:
   - 서버/DB: `cargo test --manifest-path server-rs/Cargo.toml --locked -p af-desk-db -p af-desk-server`
   - 프로토콜/GPUI: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --locked -p desk-protocol -p desk-gpui` (및 `--features gallery`), `sh tools/gallery-gate.sh --only '*'`
@@ -1108,7 +1108,7 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 
 | ID | 미확인 사항 | 확인 수단 | 영향 |
 |---|---|---|---|
-| U5 | `ask_approval`·`ask_form`의 향후 서버 페이로드 형태와 산출 블록 kind | 호출부 설계 시점 확인(현재 `server-rs` 정의 0건) | §2.3 옵션 없는 블록, Q2 |
+| U5 | `ask_approval`·`ask_form`의 향후 서버 페이로드 형태와 산출 블록 kind | 호출부 설계 시점 확인(현재 `server-rs` 정의 0건) | §2.3 옵션 없는 블록(Q2-A 재검토 조건: 실제 도입 및 이진 선택 UI 확정 시) |
 | U8 | 1:1 봇·세션 메시지 저장 경로 전부가 저장 전 `af_redact`를 지나는지 | `bot_chat_runner.rs`·`session_runner.rs`·`af-desk-db` 저장 함수에서 `inspect_chat_markdown_for_persistence` 호출 전수 검색 | §4.6 G2 `command_output` 시크릿 노출 방지 |
 | U16 | `af_redact` 시험이 사용하는 정본 시크릿 픽스처 문자열 | `server-rs/crates/af-redact/src/` 시험 열람 | S15 픽스처 |
 | U20 | 공백 없는 256자 경로·2048자 URL의 GPUI 실제 줄바꿈·클리핑 동작 | `dc1-gpui` `LongText` 갤러리 픽스처로 `sh tools/gallery-gate.sh --only '*'` 실측 | §6.5, L01·L03 |
@@ -1119,14 +1119,14 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 
 ## 12. 별도 결정 항목 (`dc1` 세부 결정 기록)
 
-2026-12-06 승인(`approved-2026-12-06-b.md`, `approved-2026-12-06-d.md`)으로 Q1·Q3·Q5·Q6·Q7이 확정됐고, Q2·Q4만 비차단 미결정으로 남는다.
+2026-12-06 승인(`approved-2026-12-06-b.md`, `approved-2026-12-06-d.md`, `approved-2026-12-06-n.md`)으로 Q1~Q7 전 항목이 확정됐다.
 
 | ID | 항목 | 선택지 | 결정 상태 | 근거 |
 |---|---|---|---|---|
 | Q1 | 카드 수준 필드 저장 위치 | S1 `options_json` 객체화 / S2 `evidence_json` 컬럼 / S3 옵션 분산 | **S2 승인 (2026-12-06)** | §3.2. 구 서버가 배열만 읽고(`bots_platform.rs:1528-1531`) 모든 DB SQL이 컬럼명을 명시(`rooms.rs:734-737,1061-1065`) |
-| Q2 | 옵션 없는 결정 카드(`ask_approval`, `ask_form`)의 `recommendation.optionId` 값 영역 | (a) 예약 값 2개(`accept`, `decline`) 도입 / (b) 이 카드에는 추천을 싣지 않음 | **미결정 (비차단)** — U5 확인 후 결정(그 전 기본 동작은 `option_mismatch`) | `server-rs` 정의 0건(§1.3) |
+| Q2 | 옵션 없는 결정 카드(`form`, 향후 `ask_approval`·`ask_form`)의 `recommendation.optionId` 값 영역 | Q2-A: 옵션 없는 카드에 `recommendation` 미허용 고정(호스트 제거 후 `unverified` 이동: `field: "recommendation"`, `origin: "host"`, `code: "option_mismatch"`) / Q2-B: 예약 값 2개(`accept`, `decline`) 도입 | **Q2-A 승인 (2026-12-06)** | 현재 실존하는 옵션 없는 블록 `GenUiKind::Form`에는 제출 버튼 1개뿐이며 거절 액션이 없고(`genui_view.rs:1105-1163`) 폼 제출이 `bot_approvals` 호스트 승인으로 직결된다(`bots_platform.rs:4714-4720`, `genui.rs:36-45`). `ask_approval`·`ask_form` 서버 정의는 0건(§1.3, U5)이다. 재검토 조건: U5 해소로 이진 선택 UI와 호스트 승인 CAS 경계가 확정될 때 별도 결정으로 재검토 |
 | Q3 | 근거 필드가 전혀 없는 신규 카드의 표시 | (a) 구 카드와 같게 렌더 / (b) 호스트가 `evidence_json`에 `{}`를 기록하고 렌더러가 "근거 미제시" 1행 표시 / (c) MCP 경로만 `isError`로 재시도 강제 | **(b) 승인 (2026-12-06), 룸 카드 한정** | (a)는 프롬프트를 무시한 카드가 눈에 띄지 않는다. (b)는 `NULL` 여부로 구 카드와 구분되어 구 카드 렌더가 불변이다. (c)는 태그 경로(`room_runner.rs:414-417`)에 적용 불가 |
-| Q4 | 1:1 봇·데스크 코어에 구조화 결정 도구 노출 | (a) 현행 유지: 산문 규칙 + 인라인 블록 / (b) 서버 도구 신설 | **미결정 (비차단)** — 별도 논의 | 현재 정의 0건(§1.3). (b)는 신규 기능·`ADR-0011` 개정 범위 |
+| Q4 | 1:1 봇·데스크 코어(PM·Home Orchestrator)에 구조화 결정 도구 노출 | Q4-A: 현행 유지(프롬프트 안내 + 인라인 `choice_list` JSON 정규화, 신규 MCP 결정 도구 없음) / Q4-B: 1:1 봇 전용 구조화 결정 MCP 도구 신설 | **Q4-A 승인 (2026-12-06)** | 인라인 `choice_list` JSON은 1:1 봇(`bots_pane.rs:16391-16449`)과 데스크 코어 세션(`thread_pane.rs:6812-6853`) 모두에 `on_select_choice`가 이미 배선돼 있으며 `desk-protocol`이 §4 정규화를 강제한다. 반면 서버 GenUI 블록(`bot_genui`)은 메모리 전용이고 `bots_pane.rs:9803` `on_select_choice`가 `None`이며 새 MCP 도구는 `ADR-0011` 개정이 필요하다. 재검토 조건: `dc1-gpui`·`bots_pane.rs` 정리 후 인라인 JSON 깨짐·산문 이탈 비율 과다 또는 1:1 봇 서버 영속 저장·`dc2` 삼각검증 요구 확정 시 별도 설계 PR로 재검토 |
 | Q5 | §5 수치 상한 | 표의 값 승인 / 조정 | **§5 표 원안 승인 (2026-12-06)** | 48 KiB 합계가 요청 본문 64 KiB(`agy_routing.rs:48`) 안에 든다. `Dense`·`LongText` 실측 후 조정 가능 |
 | Q6 | `link` 근거의 클릭 열기 (`room_link_handler` 및 `bots_pane.rs:9803` `on_select_choice`) | (a) 1차 텍스트 표시만(안 A-1 승인) / (b) 후속 PR에서 `bots_pane.rs` 선행 포맷 후 클릭 열기 배선 | **(a) 승인 (2026-12-06)**; (b)는 후속 과제 | `approved-2026-12-06-b.md:9`, `GENUI_PRIVACY_REJECTED_KINDS`(`genui.rs:28-33`) |
 | Q7 | 근거 없는 `impact`의 이동 | (a) `pros`·`cons`와 같이 이동 / (b) `impact`는 제자리에 두고 표식만 | **(a) 승인 (2026-12-06)** | D1의 "확인되지 않은 주장은 `[미확인]` 목록에 분리" 항. (b)로 바꿀 때 변경 지점은 §4.3 N4 한 곳 |

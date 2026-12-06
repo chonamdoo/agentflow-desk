@@ -165,7 +165,7 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 | `rejected` | 사람이 물렸거나 이슈가 닫혔다 | `reason` |
 | `failed` | run이 `aborted`·`failed`로 끝났거나 시작이 끝내 거절됐다 | `code` |
 
-`HeldReason`: `protected_path`, `too_large`, `diff_incomplete`, `ci_red`, `item_budget`, `needs_human`(board의 `waiting.kind == human`), `publish_failed`, `issue_closed`.
+`HeldReason`: `protected_path`, `too_large`, `diff_incomplete`, `comment_policy`(프로젝트 `noCommentPolicy == true`일 때 주석 금지 위반, 2차 Phase 2), `ci_red`, `item_budget`, `needs_human`(board의 `waiting.kind == human`), `publish_failed`, `issue_closed`.
 
 전이는 `next(state, event) -> Result<ItemState, Rejected>` 하나다. 사건과 전이는 다음과 같다.
 
@@ -181,7 +181,7 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 | `RunEnded{aborted\|failed}` | board | `building`·`held` → `failed` |
 | `Published{pr}` | `af publish` 결과 또는 board의 `prs[]` | `verifying(publish)` → `verifying(gates)` |
 | `PublishFailed` | `af publish` 3회 실패 | → `held(publish_failed)` |
-| `GatesEvaluated{report}` | 순수 검사 | 통과 → `verifying(ci)`. 보호 경로 → `held(protected_path)`. 크기 초과 → `held(too_large)`. diff 불완전 → `held(diff_incomplete)` |
+| `GatesEvaluated{report}` | 순수 검사 | 통과 → `verifying(ci)`. 실패 시 고정 우선순위 **`protected_path` > `diff_incomplete` > `too_large` > `comment_policy`**로 첫 위반 사유의 `held(...)`로 전이한다. `comment_policy`(2차 Phase 2)는 프로젝트 `noCommentPolicy == true`일 때 `CONTRACTS.md` §7.7이 이미 허용한 읽기 전용 `git diff`(`AfPort::diff`)를 `af-adr-lint` 주석 검사기로 평가해 새 주석 위반이 1건 이상이면 `held(comment_policy)`와 보통 우선순위 INBOX를 낸다(`noCommentPolicy == false` 기존 프로젝트 미적용, `af` 호출·`run.done` 차단 0건) |
 | `CiObserved{green\|none_after_grace}` | `GithubPort` | `verifying(ci)` → `ready` |
 | `CiObserved{red}` | `GithubPort` | → `held(ci_red)`. 실패 1건으로 센다 |
 | `HeadMoved{sha}` | `GithubPort` | `ready`·`verifying(gates\|ci)` → `verifying(gates)`(`done_sha` 유지). 검사는 head 커밋 하나에만 유효하다 |
@@ -202,7 +202,7 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 - I2. 한 이슈에 끝나지 않은 run은 하나뿐이다. `request_id`는 `af start`를 부르기 전에 항목에 적고, 같은 항목은 같은 `request_id`로만 다시 부른다. 코어도 같은 origin의 끝나지 않은 run을 `conflict_state`로 거절한다(`CONTRACTS.md:197`).
 - I3. `RunDone` 없이 `verifying`으로 가지 않는다. `MergedObserved` 없이 `merged`로 가지 않는다. 종료 코드 0이나 세션 종료는 사건이 아니다.
 - I4. 사람이 중단한 run(`RunEnded{aborted}`)은 `Retry` 없이 다시 시작되지 않는다. kill switch로 중단한 것은 사람의 Resume 뒤에만 다시 시작된다(`DESIGN.md:270`의 X19).
-- I5. `held(protected_path)`와 `trust = admitted`인 항목은 어느 단계에서도 자동 병합 대상이 되지 않는다(3차를 위한 예약).
+- I5. `held(protected_path)`와 `trust = admitted`인 항목은 어느 단계에서도 자동 병합 대상이 되지 않는다(3차를 위한 예약). `held(comment_policy)`는 `too_large`·`diff_incomplete`와 같은 일반 게이트 보류이므로 I5 영구 제외 대상에 넣지 않는다.
 - I6. kill switch가 켜진 동안 `plan()`은 `AfAbort` 말고는 효과를 내지 않는다.
 
 할 일은 `plan(state, loop, observations) -> Vec<Effect>`가 정한다. 효과는 `AfStart`, `AfPublish`, `AfAbort`, `RaiseInbox`, `ResolveInbox`뿐이다. 효과 대기열을 따로 저장하지 않는다. 상태만 보면 다음 효과가 다시 나오고, 모든 효과는 멱등이다(`af start`는 `request_id`로, `af publish`는 기존 `pr.opened`를 돌려주는 것으로(`CONTRACTS.md:279`), `af abort`는 수렴으로).
@@ -278,12 +278,13 @@ pass 한 번의 순서:
 | 열린 PR | 2 | `verifying` + `ready` 수가 이 값이면 새 빌드를 시작하지 않는다 |
 | 일일 예산 | **필수, 기본값 없음** | 없으면 `software_factory`·`dark_factory`로 바꾸는 요청을 `409 daily_budget_required`로 거절한다. 오늘 쓴 금액이 넘으면 `paused(daily_budget)`. 새 시작만 막고 다음 지역 자정에 풀린다 |
 | 항목 상한 | 꺼짐 | 켜면 넘은 항목을 `held(item_budget)`로 보내고 INBOX에 높은 우선순위로 올린다. 자동 중단은 하지 않는다(§7 H6) |
-| 연속 실패 정지 | 3 | `failed`와 `held(ci_red)`가 연속 3건이면 `paused(failures)`. `Resume`이 풀고 수를 지운다. `too_large`, `protected_path`, 일시적 거절은 세지 않는다 |
+| 연속 실패 정지 | 3 | `failed`와 `held(ci_red)`가 연속 3건이면 `paused(failures)`. `Resume`이 풀고 수를 지운다. `too_large`, `protected_path`, `diff_incomplete`, `comment_policy`, 일시적 거절은 세지 않는다 |
 | 자동 재시도 | 0회 | 실패한 run을 스스로 다시 시작하지 않는다(I4). 일시적 거절(`busy`, `on_hold`, `at_capacity`)은 실패가 아니라서 pass마다 다시 부른다 |
 | 리뷰·수정 라운드 | 코어 정책 `review_rounds_max` | Desk는 라운드를 더하지 않는다. `REVIEW.md:5-9`의 상한을 넘는 재리뷰를 열 길이 Desk에 없다 |
 | 크기 | 리뷰 대상 줄 1,000, 파일 50 (옛 TS는 5,000줄, 파일 제한 없음; `factory-api.ts:345-347`) | 넘으면 `held(too_large)`. 잠금 파일과 생성물은 `af-review-gate` 정책의 제외 목록을 따른다 |
 | 보호 경로 | `.agent-flow/**`, `.github/**`, `LICENSE*`, 프로젝트의 vision 경로, 그리고 `limits.protectedPaths` | diff가 닿으면 `held(protected_path)` |
 | diff 완전성 | 켜짐 | 매니페스트가 잘린 diff를 감지하면(`af-review-gate/src/manifest.rs:335`) `held(diff_incomplete)` |
+| 주석 금지 정책 (2차 Phase 2) | 프로젝트 `noCommentPolicy` 따름 (기본 `false`) | `noCommentPolicy == true`일 때 `CONTRACTS.md` §7.7이 허용한 읽기 전용 `git diff`(`AfPort::diff`)를 `af-adr-lint` 주석 검사기로 평가해 새 주석 위반이 1건 이상이면 `held(comment_policy)`와 보통 우선순위 INBOX를 낸다. `noCommentPolicy == false` 기존 프로젝트에는 미적용(`af` 호출·계약 변경 0건). 연속 실패 정지에는 세지 않는다 |
 | 신뢰 작성자 | `gh`가 로그인한 계정 + `limits.trustedAuthors` | 그 밖의 이슈는 `ignored`. `admit`으로 들어온 것은 `trust = admitted`로 표시가 남는다 |
 | 접수 대상 | 공장을 켠 뒤 열린 이슈, 또는 라벨 `af-factory` | 그 전의 이슈는 라벨이 있어야 한다 |
 | 접수량 | pass마다 3, 5분마다 | — |
@@ -292,6 +293,8 @@ pass 한 번의 순서:
 | 자동 병합 | 끔. 켤 수 없다 | §3.7 |
 | kill switch | — | §3.4 |
 | boot-hold, E-STOP | — | pass의 문지기에서 끝난다. 기존 라우트 차단(`server:boot_hold.rs:109`)은 그대로다 |
+
+`verifying(gates)` 실패 시 게이트 우선순위는 **`protected_path` > `diff_incomplete` > `too_large` > `comment_policy`**로 고정한다. `comment_policy`(2차 Phase 2)는 `run.done`과 `af publish`를 막지 않고 PR이 열린 뒤 `ready` 승격만 보류하며, `CONTRACTS.md` §7.7이 이미 허용한 읽기 전용 `git diff`(`AfPort::diff`)만 사용한다(§7.7 개정 없음). `af-factory-core`의 입출력 없는 경량 경계(§3.1)를 유지하기 위해 호스트(`server:factory/loop_task.rs`)가 `noCommentPolicy == true`일 때만 `af-adr-lint`로 평가한 순수 결과(위반 건수·요약)를 `GateEvalInput`으로 넘긴다.
 
 일일 예산의 원본은 `af cost --since <지역 자정>`이다(읽기 전용·무잠금, `af:crates/af-cli/src/cost.rs:1, 40-59, 280-290, 479-485`, 출력 형식 `af-cost/1`, `currency: "USD"`, `valuation: "recorded_estimate_not_billing"`). 스키마상 `summary.{calls, usd, known_usd, usd_missing, total_tokens, known_total_tokens}`를 내보내며 `usd_missing > 0`이면 `summary.usd`는 `null`이 되고 `known_usd`에만 합계가 남는다. Desk의 usage 원장은 쓰지 않는다. 공장의 비용은 `af` run 안에서 생기기 때문이다. 실제 구독 로그인(`claude`/`codex`) run에서 `summary.usd`와 `summary.known_usd`에 어떤 값이 찍히는지와 최종 집계 필드 선택은 S8 첫 작업(R5)으로 실측 확인한다 `[미확인]`.
 
@@ -325,6 +328,9 @@ pass 한 번의 순서:
 | T8 | 같은 이슈를 두 번 봄(접수 중복, 제목 수정) | 2 | 항목 1개 | 유일 색인을 빼면 항목 2개로 실패 |
 | T8b | (3차) 같은 제목의 후속 이슈 | 2 | 열린 이슈에 잇고 새로 만들지 않음 | — |
 | T9 | 크기 초과 / 보호 경로 / 잘린 diff | 0, 2 | 각각 `held(too_large)`, `held(protected_path)`, `held(diff_incomplete)`. `ready`가 되지 않음 | 각 검사를 끄면 `ready`가 돼 실패 |
+| T9b | (2차 Phase 2) `noCommentPolicy == true` 프로젝트 PR diff에 금지 주석 1건 이상 추가 | 0, 2 | `held(comment_policy)`, 보통 우선순위 INBOX 1건, `ready` 미전이, 추가 `af` 쓰기 호출 0건, 연속 실패 카운터 0 증가 | `comment_policy` 게이트를 끄면 `verifying(ci)`·`ready`로 통과해 실패; 연속 실패 제외를 끄면 카운터가 올라 실패 |
+| T9c | (2차 Phase 2) `noCommentPolicy == false` 프로젝트 PR diff에 금지 주석 추가, 또는 `noCommentPolicy == true`이지만 기존 주석만 존재·허용 예외만 추가 | 0, 2 | `comment_policy` 미발동, `verifying(ci)` 통과(`noCommentPolicy == false` 기존 프로젝트 동작 무변경) | `noCommentPolicy` 가드 또는 diff-only·허용 예외 판정을 끄면 오보류 `held(comment_policy)`가 되어 실패 |
+| T9d | (2차 Phase 2) `comment_policy` 위반과 `protected_path`·`diff_incomplete`·`too_large`가 동시 발생 | 0, 2 | 고정 우선순위 `protected_path` > `diff_incomplete` > `too_large` > `comment_policy`에 따라 상위 사유로 `held` | 우선순위 순서를 바꾸면 하위 `comment_policy`가 상위 사유를 가려 실패 |
 | T10 | `ready` 뒤 PR의 head가 움직임 | 2 | `verifying(gates)`로 돌아감 | head 비교를 빼면 `ready`에 남아 실패 |
 | T11 | boot-hold, E-STOP | 3 | pass가 문지기에서 끝남. `af`·`gh` 호출 0건 | 문지기를 빼면 호출이 기록돼 실패 |
 | T12 | `af start`가 `at_capacity` | 2 | `queued`에 남음. 실패로 세지 않음 | 일시적 거절 구분을 빼면 `failed`가 돼 실패 |
@@ -372,6 +378,7 @@ pass 한 번의 순서:
 | S8 | 일일 예산, 항목 상한, 연속 실패, kill switch 중단, Resume | 하루 지출이 묶이고, 멈추면 멈춘다 | `cargo test -p af-desk-server --test factory_loop_e2e safety_` (T2, T4, T5, T14) | S7, H6 |
 | S9 | 지표, scorecard 채우기, `af-factory-eval score` | 공장의 품질을 숫자로 본다 | `cargo test -p af-factory-core metrics` 와 `cargo run -p af-factory-eval -- score tools/factory-eval/fixtures` | S7 |
 | — | **여기까지가 1차 출하다** | | | |
+| S7b (2차 Phase 2) | 주석 금지 게이트 `held(comment_policy)`: `af-factory-core`(`HeldReason::CommentPolicy`, 우선순위, 연속 실패 제외) + 호스트 `loop_task.rs`(`noCommentPolicy == true`일 때 §7.7 읽기 전용 `git diff`로 `af-adr-lint` 평가 후 순수 결과 전달) + `factory_loop_model` 재검증 | `noCommentPolicy`를 켠 프로젝트의 공장 PR이 새 금지 주석을 넣으면 `ready` 승격을 보류하고 사람에게 알린다 | `cargo test -p af-factory-core` 와 `cargo test -p af-desk-server --test factory_loop_e2e comment_policy_` (T9b–T9d) 및 §5.1 모델 명령(반례 0) | S7 (S7 직후 별도 Phase 2 PR; `CONTRACTS.md` §7.7 무변경) |
 | S10 | 병합 관측 뒤 기본 브랜치 CI 감시, 회귀 정지, revert run, 트리 역 검사 | 병합이 main을 깨면 멈추고 되돌릴 PR이 준비된다 | `cargo test -p af-desk-server --test factory_loop_e2e regression_` (T3) | S8 |
 | S11 | 웹 어댑터, `set-type` | 웹에서도 공장을 본다 | 웹 단위 시험 `[제안: 명령은 그때 정한다]` | S7 |
 | S12 | 문서 전용 변경의 자동 병합 | 문서 PR이 사람 없이 병합된다 | T-auto `[제안]` | `CONTRACTS.md` §16.6 개정(Q8), 리뷰 게이트의 `tier`·`eligibility`·`breaker` |
@@ -420,8 +427,8 @@ AGENTS.md 3항과 `IMPLEMENTER-GUIDE.md:80-94`에 따라 구현 전에 묻는다
 
 | 분류 | 항목 | Unship 조건 |
 |---|---|---|
-| A (영구) | 항목 상태 기계와 I1~I6, kill switch·boot-hold·E-STOP 문지기, 일일 예산과 항목 상한의 존재, 신뢰 작성자와 보호 경로, 크기 검사의 존재, `request_id`를 미리 적는 것, `GithubPort`가 토큰을 다루지 않는 것 | 없음 |
-| 정책 값 (사람이 정한다) | 동시 빌드 1, 열린 PR 2, 연속 실패 3, 크기 1,000줄·50파일, CI 유예 10분, 감시 120분 | 값만 바꾼다. A의 코드는 이 값이 없어도 안전한 쪽으로 닫힌다 |
+| A (영구) | 항목 상태 기계와 I1~I6, kill switch·boot-hold·E-STOP 문지기, 일일 예산과 항목 상한의 존재, 신뢰 작성자와 보호 경로, 크기 검사 및 `held(comment_policy)` 결정적 diff 주석 검사 게이트의 존재(`noCommentPolicy == false` 무영향 보장), `request_id`를 미리 적는 것, `GithubPort`가 토큰을 다루지 않는 것 | 없음 |
+| 정책 값 (사람이 정한다) | 동시 빌드 1, 열린 PR 2, 연속 실패 3, 크기 1,000줄·50파일, CI 유예 10분, 감시 120분, 프로젝트별 `noCommentPolicy`(기본 `false`) | 값만 바꾼다. A의 코드는 이 값이 없어도 안전한 쪽으로 닫힌다 |
 | B (지울 수 있다) | 30초 폴링 pass | 코어가 사건 흐름(`af status --all --watch --events`, ADR-0025 §4)을 주면 구독으로 바꾼다 |
 | B | `gh` 출력 해석(`GhCli`) | 코어가 이슈·PR·CI 상태를 board로 내보내면 지운다. `prs[]`는 이미 있다 |
 | B | 키워드 유형 분류 | 이슈 템플릿이나 라벨이 유형을 항상 주면 지운다 |
@@ -447,6 +454,7 @@ B의 코드는 `server:factory/github_gh.rs`, `loop_task.rs`의 주기 부분, `
 | R10 | S2가 고치는 파일이 104개다 | 다른 브랜치와 충돌한다 | 다른 작업이 적을 때 한 번에 넣는다 |
 | R11 | `dark_factory`·`software_factory` 모드인 기존 프로젝트가 1차 출하 뒤 예고 없이 빌드를 시작한다 | 사용자가 기대하지 않은 지출 | 일일 예산이 없는 프로젝트의 루프는 `paused(daily_budget_required)`로 시작하게 한다 `[제안]`. 기존 행에 예산이 있는지는 `[미확인]` |
 | R12 | 이슈 본문이 워커를 유도한다(프롬프트 주입) | 신뢰 작성자만 받으므로 범위가 좁다. `admit`된 이슈는 위험이 남는다 | 신뢰하지 않는 입력 표시, 보호 경로, 사람 병합 |
+| R13 | `[미확인]` `verifying(gates)` 시점 대상 PR `head_sha`의 로컬 전체 파일 조회(`git show <head_sha>:<path>`) 가능 여부 및 `comment_policy` 위반 상세(`file:line`, `kind`)의 `GateReport`·GPUI 표시 경로 | 전체 파일 본문이 없으면 `af-adr-lint`가 `synthesize_content()` 부분 문맥 폴백으로 동작하며(`user-project-no-comment-policy.md` §4.2), GPUI 보류 사유 표시 위치도 S7 배선과 맞춰야 한다 | S7 및 S7b(2차 Phase 2) 구현 시 실측 확인 |
 
 ## 10. 결정 기록 (2026-12-05, 사용자)
 
@@ -462,3 +470,5 @@ B의 코드는 `server:factory/github_gh.rs`, `loop_task.rs`의 주기 부분, `
 | H6 | (가) 예산 초과는 중단하지 않고 `held`와 INBOX로 알린다 | `af abort --cause`는 `user|hold`뿐이다(`CONTRACTS.md:210`). 계약 변경 없음 |
 
 2026-12-06 반영 완료 (`df-h2h3`, 사용자 승인 안 A — 닫힌 5동사 `status`·`cost`·`start`·`publish`·`abort`, `af merge` 등 나머지 금지): H4(Rust 붙이기 루프 A1 `#236`·A2 `#251`·A3 `#256`–`#267`)와 S1–S5(`#216`, `#219`, `#243`, `#250`, `#261`, `#269`)가 병합된 뒤, H1·H2·H3 계약 개정(`CONTRACTS.md` §7.7 신설 및 §1·§7.1·§7.2·§18.4·§19·§20.2·§26.3·§26.4 개정, `DESIGN.md` T9 부분 개정·T11·§0.8·§13, `M1.md`, `IMPLEMENTER-GUIDE.md` §3 규칙 8·§8, `ADR-0002` §2.3, `design/model/factory_loop_output.txt`)을 한 PR로 반영했다. 이 PR이 병합되면 S6(빌드)에 착수한다.
+
+2026-12-06 추가 결정 (`approved-2026-12-06-n.md`, 사용자 승인 안 A — 공장 `held(comment_policy)`): `CONTRACTS.md` §7.7은 개정하지 않는다(§7.7이 이미 허용한 읽기 전용 `git diff`만 사용하고 새 `af` 동사·`af abort`·`run.done` 차단을 도입하지 않으며, 세부 `HeldReason`과 게이트 검사는 이 설계 노트와 `af-factory-core`가 소유한다). 이 설계 노트에 `HeldReason::comment_policy`(§3.3), 전이표 및 고정 우선순위 `protected_path > diff_incomplete > too_large > comment_policy`(§3.3·§4), 연속 실패 정지 제외 및 I5 비대상(§3.3·§4), T9b–T9d 시험 행렬(§5.2), Class A·정책 값 경계(§8)를 확정하고, 코드 구현은 S7 직후 별도 Phase 2 PR(`S7b`)에서 진행한다.
