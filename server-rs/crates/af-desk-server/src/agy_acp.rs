@@ -47,9 +47,9 @@ pub const AGY_ACP_ENV_DEFAULTS: [(&str, &str); 1] = [("AGY_CLI_DISABLE_AUTO_UPDA
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 const ACP_PROVIDER: &str = SupportedProvider::Agy.id();
-const ACP_CLIENT_NAME: &str = "agentflow-desk";
-const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
-const ACP_CLIENT_VERSION: &str = "0.7.14";
+pub(crate) const ACP_CLIENT_NAME: &str = "agentflow-desk";
+pub(crate) const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
+pub(crate) const ACP_CLIENT_VERSION: &str = "0.7.14";
 const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACP_ERROR_CHARS: usize = 2000;
 const MAX_SEEN_TOOL_CALLS: usize = 256;
@@ -1449,6 +1449,7 @@ struct TurnState<F> {
     active_model: Option<String>,
     active_config_model: Option<String>,
     active_thought_level: Option<String>,
+    active_thought_levels: Option<Vec<String>>,
     cancelling: bool,
     capabilities: AgentCapabilities,
     capture_updates: bool,
@@ -1499,6 +1500,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             active_model: None,
             active_config_model: None,
             active_thought_level: None,
+            active_thought_levels: None,
             cancelling: false,
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
@@ -1546,6 +1548,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if let Some(level) = config_option_current_value(value, THOUGHT_LEVEL_CONFIG_ID) {
             self.active_thought_level = Some(level);
+        }
+        if let Some(levels) = config_option_values(value, THOUGHT_LEVEL_CONFIG_ID) {
+            self.active_thought_levels = Some(levels);
         }
     }
 
@@ -2811,6 +2816,7 @@ where
     } = resolve_model_selection(model, effort, &models, &levels)
     {
         let prev_thought_level = state.active_thought_level.take();
+        let prev_thought_levels = state.active_thought_levels.take();
         let model_outcome = apply_config_option_if_changed(
             conn,
             state,
@@ -2829,10 +2835,22 @@ where
                 if state.active_thought_level.is_none() {
                     state.active_thought_level = prev_thought_level;
                 }
+                if state.active_thought_levels.is_none() {
+                    state.active_thought_levels = prev_thought_levels;
+                }
             }
         }
         if model_outcome.is_applied() {
-            if let Some(level) = thought_level {
+            let effective_thought_level = if model == base {
+                let effective_levels = state
+                    .active_thought_levels
+                    .as_deref()
+                    .unwrap_or(levels.as_slice());
+                effort.filter(|level| effective_levels.iter().any(|value| value == level))
+            } else {
+                thought_level
+            };
+            if let Some(level) = effective_thought_level {
                 let _ = apply_config_option_if_changed(
                     conn,
                     state,

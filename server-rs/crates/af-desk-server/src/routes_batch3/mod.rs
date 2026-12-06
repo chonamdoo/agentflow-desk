@@ -279,21 +279,7 @@ impl<'a> Batch3Context<'a> {
         let Ok(provider) = crate::providers::SupportedProvider::from_id(provider_id) else {
             return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
         };
-        if !provider.descriptor().models.reasoning_effort {
-            return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
-        }
-        match self
-            .model_discovery
-            .cached_model_efforts(provider, model_id)
-        {
-            Some(efforts) if efforts.is_empty() => {
-                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
-            }
-            Some(efforts) => {
-                parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
-            }
-            None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
-        }
+        validate_provider_effort_patch(self.model_discovery, provider, model_id, raw, false)
     }
 
     pub(crate) async fn chat_model_selection(
@@ -428,26 +414,22 @@ impl<'a> Batch3Context<'a> {
             TurnEffortPatch::Unchanged
         } else if matches!(raw_effort, Some(Value::Null)) {
             TurnEffortPatch::Clear
-        } else if !provider.descriptor().models.reasoning_effort {
-            parse_turn_effort_patch(raw_effort, EffortValidationPolicy::Unsupported)?
         } else {
+            reject_agy_suffixed_model_with_effort(
+                self.model_discovery,
+                provider,
+                requested_model,
+                raw_effort,
+            )?;
             let lookup_model = (!sanitized_model.eq_ignore_ascii_case("default"))
                 .then_some(sanitized_model.as_str());
-            match self
-                .model_discovery
-                .cached_model_efforts(provider, lookup_model)
-            {
-                Some(efforts) if efforts.is_empty() => {
-                    parse_turn_effort_patch(raw_effort, EffortValidationPolicy::Unsupported)?
-                }
-                Some(efforts) => parse_turn_effort_patch(
-                    raw_effort,
-                    EffortValidationPolicy::AllowedList(&efforts),
-                )?,
-                None => {
-                    parse_turn_effort_patch(raw_effort, EffortValidationPolicy::CanonicalFallback)?
-                }
-            }
+            validate_provider_effort_patch(
+                self.model_discovery,
+                provider,
+                lookup_model,
+                raw_effort,
+                false,
+            )?
         };
         let (effort, clear_effort) = match effort_patch {
             TurnEffortPatch::Set(val) => (Some(val), false),
@@ -503,19 +485,86 @@ pub(crate) fn validate_and_normalize_session_create_effort(
         .filter(|s| !s.is_empty());
     if let Some(raw_provider) = provider_id
         && let Ok(provider) = crate::providers::SupportedProvider::from_id(raw_provider)
-        && provider.descriptor().models.reasoning_effort
     {
-        match model_discovery.cached_model_efforts(provider, model_id) {
-            Some(efforts) if efforts.is_empty() => {
-                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
-            }
-            Some(efforts) => {
-                parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
-            }
-            None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
-        }
+        validate_provider_effort_patch(model_discovery, provider, model_id, raw, true)
     } else {
         parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
+    }
+}
+
+fn reject_agy_suffixed_model_with_effort(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider: crate::providers::SupportedProvider,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+) -> Result<(), DbError> {
+    let has_explicit_effort = raw
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_cached_live_agy = provider == crate::providers::SupportedProvider::Agy
+        && model_discovery
+            .cached_model_efforts(provider, None)
+            .is_some();
+    if provider == crate::providers::SupportedProvider::Agy
+        && has_explicit_effort
+        && let Some(mid) = model_id
+        && (provider.descriptor().models.reasoning_effort || has_cached_live_agy)
+    {
+        let base_efforts = mid
+            .trim()
+            .rsplit_once('-')
+            .and_then(|(base, _)| model_discovery.cached_model_efforts(provider, Some(base)))
+            .unwrap_or_default();
+        if crate::providers::agy_model_discovery::has_effort_suffix_matching(mid, &base_efforts) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_effort",
+                message: "Effort-suffixed agy model IDs cannot be combined with a separate effort"
+                    .into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_provider_effort_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider: crate::providers::SupportedProvider,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+    allow_legacy_cold_create: bool,
+) -> Result<TurnEffortPatch, DbError> {
+    reject_agy_suffixed_model_with_effort(model_discovery, provider, model_id, raw)?;
+    let cached = model_discovery.cached_model_efforts(provider, model_id);
+    if !provider.descriptor().models.reasoning_effort {
+        if provider == crate::providers::SupportedProvider::Agy {
+            if let Some(efforts) = cached {
+                return if efforts.is_empty() {
+                    parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+                } else {
+                    parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+                };
+            }
+            if model_discovery
+                .cached_model_efforts(provider, None)
+                .is_some()
+            {
+                return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
+            }
+        }
+        if allow_legacy_cold_create {
+            return parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback);
+        }
+        return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
+    }
+    match cached {
+        Some(efforts) if efforts.is_empty() => {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+        }
+        Some(efforts) => {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+        }
+        None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
     }
 }
 

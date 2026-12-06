@@ -1,6 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub mod agy;
+pub mod agy_model_discovery;
 pub mod claude;
 pub mod codex;
 pub mod drivers;
