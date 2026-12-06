@@ -2,11 +2,14 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomCardActionKind
+import com.agentflow.mobile.core.model.RoomCardEvidenceState
 import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
+import com.agentflow.mobile.core.model.TriangulationIndependence
+import com.agentflow.mobile.core.model.TriangulationOutcome
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
@@ -503,5 +506,65 @@ class RoomOwnerCardsAndParityTest {
         assertFalse(olderPage.hasMore)
         assertNull(olderPage.nextBeforeSeq)
         assertEquals(listOf(40 to null, 40 to "41"), capturedQueries)
+    }
+
+    @Test
+    fun mapsRoomOwnerCardDecisionEvidenceMissingEnvelopeLegacyNullAndFallback() {
+        val richCardJson = json.parseToJsonElement(
+            """
+            {
+              "cardId": "card-ev-1",
+              "kind": "action_proposal",
+              "roomId": "room-1",
+              "reason": "구현 방향 결정",
+              "status": "pending",
+              "optionsJson": "[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"브랜치 시작\",\"impact\":[{\"text\":\"1개 파일 수정\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"a.rs\",\"line\":12}]}],\"pros\":[{\"text\":\"근거 없는 장점\"}]}]",
+              "evidenceJson": "{\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"범위 최소\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"a.rs\",\"line\":12}]},\"triangulation\":{\"mode\":\"auto\",\"independence\":\"cross_provider\",\"outcome\":\"agree\",\"votes\":[{\"source\":\"proposer\",\"optionId\":\"opt-1\",\"reason\":\"최소 변경\"},{\"source\":\"provider:other\",\"optionId\":\"opt-1\",\"reason\":\"동의\"}]}}"
+            }
+            """.trimIndent(),
+        )
+        val richCard = DeskMappers.mapRoomOwnerCard(richCardJson, "room-1")!!
+        assertEquals(RoomCardEvidenceState.PRESENT, richCard.evidenceState)
+        assertEquals(1, richCard.options.single().claims.impact.size)
+        assertTrue(richCard.options.single().claims.pros.isEmpty())
+        assertEquals("opt-1", richCard.evidence.recommendation?.optionId)
+        assertEquals("no_evidence", richCard.evidence.unverified.single().code)
+        assertEquals(TriangulationOutcome.AGREE, richCard.evidence.triangulation?.parsedOutcome)
+        assertEquals(TriangulationIndependence.CROSS_PROVIDER, richCard.evidence.triangulation?.parsedIndependence)
+
+        val missingCard = DeskMappers.mapRoomOwnerCard(
+            json.parseToJsonElement("""{"cardId":"card-empty","kind":"action_proposal","status":"pending","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidenceJson":"{}"}"""),
+            "room-1",
+        )!!
+        assertEquals(RoomCardEvidenceState.MISSING_EVIDENCE, missingCard.evidenceState)
+
+        val legacyCard = DeskMappers.mapRoomOwnerCard(
+            json.parseToJsonElement("""{"cardId":"card-old","kind":"action_proposal","status":"pending","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidenceJson":null}"""),
+            "room-1",
+        )!!
+        assertEquals(RoomCardEvidenceState.LEGACY, legacyCard.evidenceState)
+
+        val malformedCard = DeskMappers.mapRoomOwnerCard(
+            json.parseToJsonElement("""{"cardId":"card-bad","kind":"action_proposal","status":"pending","optionsJson":"[{\"optionId\":\" opt-1\\u202E \",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\\u001B\",\"pros\":\"oops\"}]","evidenceJson":"{\"triangulation\":{\"outcome\":\"future_unknown\"}}"}"""),
+            "room-1",
+        )!!
+        assertEquals(RoomCardEvidenceState.LEGACY, malformedCard.evidenceState)
+        assertEquals(1, malformedCard.options.size)
+        assertEquals("opt-1", malformedCard.options.single().optionId)
+        assertEquals("저장", malformedCard.options.single().label)
+        assertNull(malformedCard.evidence.triangulation)
+
+        listOf("\"{broken\"", "\"null\"", "\"[]\"", "\"123\"", "\"{\\\"futureField\\\":1}\"", "123", "[]").forEach { rawEv ->
+            val card = DeskMappers.mapRoomOwnerCard(
+                json.parseToJsonElement("""{"cardId":"card-deg","kind":"action_proposal","status":"pending","optionsJson":"[]","evidenceJson":$rawEv}"""),
+                "room-1",
+            )!!
+            assertEquals("Expected LEGACY for evidenceJson=$rawEv", RoomCardEvidenceState.LEGACY, card.evidenceState)
+        }
+        val snakeFallbackCard = DeskMappers.mapRoomOwnerCard(
+            json.parseToJsonElement("""{"cardId":"card-snake","kind":"action_proposal","status":"pending","optionsJson":"[]","evidenceJson":null,"evidence_json":"{}"}"""),
+            "room-1",
+        )!!
+        assertEquals(RoomCardEvidenceState.MISSING_EVIDENCE, snakeFallbackCard.evidenceState)
     }
 }

@@ -66,6 +66,13 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
+import com.agentflow.mobile.core.designsystem.components.DecisionCardDefaults
+import com.agentflow.mobile.core.designsystem.components.DecisionCardEvidenceHeader
+import com.agentflow.mobile.core.designsystem.components.DecisionMissingEvidenceRow
+import com.agentflow.mobile.core.designsystem.components.DecisionOptionCard
+import com.agentflow.mobile.core.designsystem.components.DecisionRecommendationBanner
+import com.agentflow.mobile.core.designsystem.components.DecisionTriangulationSection
+import com.agentflow.mobile.core.designsystem.components.DecisionUnverifiedSection
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -94,9 +101,11 @@ import com.agentflow.mobile.core.designsystem.components.WorkingStepState
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -105,6 +114,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardCommitExecution
+import com.agentflow.mobile.core.model.RoomCardEvidenceState
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
@@ -121,6 +131,10 @@ import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.delay
 
 internal val CANONICAL_ROOM_MODE_OPTIONS: List<Pair<String, String>> = listOf(
@@ -207,7 +221,7 @@ fun RoomThreadScreen(
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
-    val memberBots = remember(room, installedBots) {
+    val memberBots = remember(room?.members, room?.memberDetails, installedBots) {
         val memberIds = room?.members.orEmpty().ifEmpty {
             room?.memberDetails.orEmpty().map { it.botId }
         }
@@ -228,7 +242,7 @@ fun RoomThreadScreen(
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
                 isActiveMember = active,
             )
-        }
+        }.toImmutableList()
     }
     val activeMemberBots = remember(memberBots) { memberBots.filter { it.isActiveMember } }
     val activeMemberBotIds = remember(activeMemberBots) { activeMemberBots.mapTo(mutableSetOf()) { it.botId } }
@@ -385,27 +399,36 @@ fun RoomThreadScreen(
                     key = { "rcard-" + it.cardId },
                     contentType = { "rcard-" + it.kind.wire },
                 ) { card ->
-                    RoomOwnerCardView(
-                        card = card,
-                        participants = memberBots,
-                        nowMs = liveNowMs,
-                        canMutate = canMutate,
-                        canResumeRoom = room.canResume,
-                        isRoomEstopped = room.isEstopped,
-                        isCommitting = card.cardId in state.committingCardIds,
-                        isResuming = state.isSending,
-                        onResume = { onResumeRoom(null) },
-                        onCommitOption = { option ->
+                    val effectiveStatus = card.effectiveStatus(liveNowMs)
+                    val botDisplayName = remember(card.botId, memberBots) {
+                        card.botId?.let { id -> memberBots.firstOrNull { it.botId == id }?.displayName ?: id }
+                    }
+                    val onResume = remember(onResumeRoom) { { onResumeRoom(null) } }
+                    val onCommitOption = remember(card, onCommitOwnerCard) {
+                        { option: RoomOwnerCardOption ->
                             onCommitOwnerCard(
                                 card,
                                 option.actionKind,
                                 option.optionId,
                                 option.params.takeIf { it.isNotEmpty() },
                             )
-                        },
-                        onDismissCard = {
-                            onCommitOwnerCard(card, RoomCardActionKind.DISMISS, null, null)
-                        },
+                        }
+                    }
+                    val onDismissCard = remember(card, onCommitOwnerCard) {
+                        { onCommitOwnerCard(card, RoomCardActionKind.DISMISS, null, null) }
+                    }
+                    RoomOwnerCardView(
+                        card = card,
+                        botDisplayName = botDisplayName,
+                        effectiveStatus = effectiveStatus,
+                        canMutate = canMutate,
+                        canResumeRoom = room.canResume,
+                        isRoomEstopped = room.isEstopped,
+                        isCommitting = card.cardId in state.committingCardIds,
+                        isResuming = state.isSending,
+                        onResume = onResume,
+                        onCommitOption = onCommitOption,
+                        onDismissCard = onDismissCard,
                     )
                 }
             }
@@ -825,10 +848,10 @@ private fun RoomCommitHandoffCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RoomOwnerCardView(
+internal fun RoomOwnerCardView(
     card: RoomOwnerCard,
-    participants: List<RoomParticipantInfo>,
-    nowMs: Long,
+    botDisplayName: String?,
+    effectiveStatus: RoomOwnerCardStatus,
     canMutate: Boolean,
     canResumeRoom: Boolean,
     isRoomEstopped: Boolean,
@@ -837,9 +860,10 @@ private fun RoomOwnerCardView(
     onResume: () -> Unit,
     onCommitOption: (RoomOwnerCardOption) -> Unit,
     onDismissCard: () -> Unit,
+    modifier: Modifier = Modifier,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val effectiveStatus = card.effectiveStatus(nowMs)
     val isSettled = effectiveStatus.isSettled
     val statusTone = when (effectiveStatus) {
         RoomOwnerCardStatus.PENDING -> StatusTone.NEEDS
@@ -847,17 +871,23 @@ private fun RoomOwnerCardView(
         RoomOwnerCardStatus.DISMISSED -> StatusTone.IDLE
         RoomOwnerCardStatus.EXPIRED -> StatusTone.FAILED
     }
-    val botDisplayName = card.botId?.let { id ->
-        participants.firstOrNull { it.botId == id }?.displayName ?: id
-    }
     val borderOverride = when {
         isSettled -> tokens.line
         card.kind == RoomOwnerCardKind.HALTED_BUDGET || card.kind == RoomOwnerCardKind.HALTED_LOOP ->
             tokens.failed.copy(alpha = 0.40f)
         else -> tokens.needs.copy(alpha = 0.45f)
     }
+    val evidenceState = card.evidenceState
+    val optionLabels = remember(card.options) {
+        card.options.associate { DecisionEvidenceSanitizer.cleanText(it.optionId) to it.actionKind.labelKo }.toImmutableMap()
+    }
+    val recommendation = card.evidence.recommendation
+    val recOptionId = recommendation?.optionId?.let(DecisionEvidenceSanitizer::cleanText)
+    val triangulation = card.evidence.triangulation
+    val splitOptionIds = remember(triangulation) { triangulation?.splitOptionIds ?: persistentSetOf() }
+    val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }.toImmutableList() }
 
-    DsCard(borderColorOverride = borderOverride) {
+    DsCard(modifier = modifier, borderColorOverride = borderOverride) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -889,6 +919,22 @@ private fun RoomOwnerCardView(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
+            }
+            when (evidenceState) {
+                RoomCardEvidenceState.MISSING_EVIDENCE -> DecisionMissingEvidenceRow(Modifier.fillMaxWidth())
+                RoomCardEvidenceState.PRESENT -> {
+                    DecisionCardEvidenceHeader(Modifier.fillMaxWidth())
+                    if (recommendation != null) DecisionRecommendationBanner(recommendation, optionLabels[recOptionId], Modifier.fillMaxWidth(), onOpenUrl)
+                    DecisionTriangulationSection(triangulation, Modifier.fillMaxWidth(), optionLabels)
+                    if (card.kind != RoomOwnerCardKind.ACTION_PROPOSAL) {
+                        DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
+                    }
+                }
+                RoomCardEvidenceState.LEGACY -> Unit
+            }
+            if ((isSettled || !canMutate) && card.kind == RoomOwnerCardKind.ACTION_PROPOSAL && evidenceState == RoomCardEvidenceState.PRESENT) {
+                RoomActionProposalOptionsBlock(actionOptions, true, false, false, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
+                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
             }
             if (isSettled) {
                 val settledActionLabel = RoomCardActionKind.fromWire(card.committedAction)?.settledLabelKo
@@ -928,35 +974,10 @@ private fun RoomOwnerCardView(
                     }
 
                     RoomOwnerCardKind.ACTION_PROPOSAL -> {
-                        val actionOptions = card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            actionOptions.forEachIndexed { idx, option ->
-                                val canonicalLabel = option.actionKind.labelKo
-                                val buttonLabel = if (isCommitting) "처리 중…" else canonicalLabel
-                                if (idx == 0) {
-                                    PrimaryActionButton(
-                                        label = buttonLabel,
-                                        onClick = { onCommitOption(option) },
-                                        enabled = !isCommitting,
-                                    )
-                                } else {
-                                    SecondaryActionButton(
-                                        label = buttonLabel,
-                                        onClick = { onCommitOption(option) },
-                                        enabled = !isCommitting,
-                                    )
-                                }
-                                val secondaryText = listOfNotNull(
-                                    option.label.takeIf { it.isNotBlank() && it != canonicalLabel },
-                                    option.description?.takeIf { it.isNotBlank() },
-                                ).joinToString(" · ")
-                                if (secondaryText.isNotEmpty()) {
-                                    Text(
-                                        text = secondaryText,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.fg3,
-                                    )
-                                }
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                            RoomActionProposalOptionsBlock(actionOptions, evidenceState == RoomCardEvidenceState.PRESENT, true, isCommitting, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
+                            if (evidenceState == RoomCardEvidenceState.PRESENT) {
+                                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
                             }
                             SecondaryActionButton(
                                 label = if (isCommitting) "처리 중…" else "닫기",
@@ -976,6 +997,56 @@ private fun RoomOwnerCardView(
 
                     RoomOwnerCardKind.UNKNOWN -> Unit
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomActionProposalOptionsBlock(
+    actionOptions: ImmutableList<RoomOwnerCardOption>,
+    evidencePresent: Boolean,
+    actionable: Boolean,
+    isCommitting: Boolean,
+    recommendedOptionId: String?,
+    splitOptionIds: ImmutableSet<String>,
+    onCommitOption: (RoomOwnerCardOption) -> Unit,
+    modifier: Modifier = Modifier,
+    onOpenUrl: ((String) -> Unit)? = null,
+) {
+    if (actionOptions.isEmpty()) return
+    val tokens = AgentFlowTokens.colors
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+        actionOptions.forEachIndexed { idx, option ->
+            val canonical = option.actionKind.labelKo
+            val btnLabel = if (isCommitting) "처리 중…" else canonical
+            val cleanLabel = DecisionEvidenceSanitizer.cleanText(option.label)
+            val cleanDesc = DecisionEvidenceSanitizer.cleanText(option.description)
+            val secondary = listOfNotNull(cleanLabel.takeIf { it.isNotEmpty() && it != canonical }, cleanDesc.takeIf(String::isNotEmpty)).joinToString(" · ")
+            val onOptionClick = remember(option, onCommitOption) { { onCommitOption(option) } }
+            if (evidencePresent) {
+                val cleanOptId = DecisionEvidenceSanitizer.cleanText(option.optionId)
+                val isRec = recommendedOptionId == cleanOptId
+                val isSplit = cleanOptId in splitOptionIds
+                DecisionOptionCard(
+                    titleContent = {
+                        when {
+                            !actionable -> Text(canonical, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            idx == 0 -> PrimaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
+                            else -> SecondaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
+                        }
+                    },
+                    claims = option.claims,
+                    modifier = Modifier.fillMaxWidth(),
+                    emphasized = isRec || isSplit,
+                    supportingContent = secondary.takeIf(String::isNotEmpty)?.let { s -> { Text(s, style = MaterialTheme.typography.labelSmall, color = tokens.fg3) } },
+                    trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
+                    onOpenUrl = onOpenUrl,
+                )
+            } else if (actionable) {
+                if (idx == 0) PrimaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
+                else SecondaryActionButton(btnLabel, onOptionClick, enabled = !isCommitting)
+                if (secondary.isNotEmpty()) Text(secondary, style = MaterialTheme.typography.labelSmall, color = tokens.fg3)
             }
         }
     }

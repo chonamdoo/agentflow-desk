@@ -2,7 +2,9 @@ package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -190,7 +192,8 @@ data class RoomOwnerCardOption(
     val label: String,
     val description: String? = null,
     val botId: String? = null,
-    val params: Map<String, String> = emptyMap(),
+    val params: ImmutableMap<String, String> = persistentMapOf(),
+    val claims: DecisionOptionClaims = DecisionOptionClaims(),
 )
 
 @Immutable
@@ -205,13 +208,23 @@ data class RoomOwnerCard(
     val prompt: String? = null,
     val status: RoomOwnerCardStatus = RoomOwnerCardStatus.PENDING,
     val optionsJson: String? = null,
-    val options: List<RoomOwnerCardOption> = emptyList(),
+    val options: ImmutableList<RoomOwnerCardOption> = persistentListOf(),
     val expiresAtEpochMs: Long? = null,
     val committedAction: String? = null,
     val committedRef: String? = null,
     val createdAtEpochMs: Long = 0L,
     val seqOrder: Int = 0,
+    val evidenceJson: String? = null,
+    val evidence: DecisionCardEvidence = DecisionCardEvidence(),
+    val hasEmptyEvidenceEnvelope: Boolean = false,
 ) {
+    val evidenceState: RoomCardEvidenceState
+        get() = when {
+            options.any { !it.claims.isEmpty } || !evidence.isEmpty -> RoomCardEvidenceState.PRESENT
+            hasEmptyEvidenceEnvelope || evidenceJson?.let(DecisionEvidenceJsonParser::isEmptyObjectJson) == true -> RoomCardEvidenceState.MISSING_EVIDENCE
+            else -> RoomCardEvidenceState.LEGACY
+        }
+
     fun effectiveStatus(nowMs: Long): RoomOwnerCardStatus {
         if (status != RoomOwnerCardStatus.PENDING) return status
         val expires = expiresAtEpochMs ?: return RoomOwnerCardStatus.PENDING

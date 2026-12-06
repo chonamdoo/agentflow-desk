@@ -5,11 +5,18 @@ import com.agentflow.mobile.core.model.A2UiComponentNode
 import com.agentflow.mobile.core.model.A2UiSurface
 import com.agentflow.mobile.core.model.A2UiSurfaceValidator
 import com.agentflow.mobile.core.model.A2UiValidationResult
+import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
+import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
+import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiPayload
 import com.agentflow.mobile.core.model.GenUiPolicyGate
 import com.agentflow.mobile.core.model.GenUiRequest
+import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.GenUiStatus
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -64,13 +71,19 @@ object GenUiActivityMapper {
                 }
                 is A2UiValidationResult.Valid -> {
                     if (rawComponentType.isNullOrBlank()) {
+                        val enrichedPayload = attachDecisionEvidence(
+                            basePayload = validated.payload,
+                            content = content,
+                            payloadObj = content["payload"] as? JsonObject,
+                            allowOptions = validated.kind == GenUiAllowedKind.SELECT_LIST,
+                        )
                         return GenUiRequest(
                             id = activity.messageId,
                             botDisplayName = botDisplayName,
                             componentType = validated.kind.wireType,
                             title = content["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                                 ?: validated.title,
-                            payload = validated.payload,
+                            payload = enrichedPayload,
                             blockId = blockId,
                             status = status,
                             submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -83,9 +96,17 @@ object GenUiActivityMapper {
 
         val componentType = rawComponentType ?: return null
         val title = content["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val payload = (content["payload"] as? JsonObject)?.let {
-            runCatching { json.decodeFromJsonElement(GenUiPayload.serializer(), it) }.getOrNull()
-        } ?: GenUiPayload()
+        val nestedContent = content["content"] as? JsonObject
+        val payloadObj = content["payload"] as? JsonObject
+        val basePayloadObj = (nestedContent?.get("payload") as? JsonObject) ?: payloadObj ?: nestedContent
+        val basePayload = decodeBasePayload(basePayloadObj)
+        val allowOptions = GenUiAllowedKind.fromWire(componentType) == GenUiAllowedKind.SELECT_LIST
+        val payload = attachDecisionEvidence(
+            basePayload = basePayload,
+            content = content,
+            payloadObj = payloadObj,
+            allowOptions = allowOptions,
+        )
         return GenUiRequest(
             id = activity.messageId,
             botDisplayName = botDisplayName,
@@ -95,6 +116,113 @@ object GenUiActivityMapper {
             blockId = blockId,
             status = status,
             submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun decodeBasePayload(payloadObj: JsonObject?): GenUiPayload {
+        if (payloadObj == null) return GenUiPayload()
+        val excluded = setOf("options", "items", "impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation")
+        return runCatching { json.decodeFromJsonElement(GenUiPayload.serializer(), JsonObject(payloadObj.filterKeys { it !in excluded })) }
+            .getOrDefault(GenUiPayload())
+    }
+
+    private fun hasNonEmptyOptions(obj: JsonObject?): Boolean =
+        ((obj?.get("options") as? JsonArray)?.isNotEmpty() == true) ||
+            ((obj?.get("items") as? JsonArray)?.isNotEmpty() == true)
+
+    private fun resolveDecisionContainer(content: JsonObject, payloadObj: JsonObject?, allowOptions: Boolean): JsonObject? {
+        val nestedContent = content["content"] as? JsonObject
+        if (nestedContent != null) {
+            val nestedPayload = nestedContent["payload"] as? JsonObject
+            return when {
+                allowOptions && hasNonEmptyOptions(nestedPayload) -> nestedPayload
+                allowOptions && hasNonEmptyOptions(nestedContent) -> nestedContent
+                nestedPayload != null && DecisionEvidenceJsonParser.hasAnyEvidenceKey(nestedPayload) -> nestedPayload
+                DecisionEvidenceJsonParser.hasAnyEvidenceKey(nestedContent) -> nestedContent
+                else -> nestedPayload ?: nestedContent
+            }
+        }
+        return when {
+            allowOptions && hasNonEmptyOptions(payloadObj) -> payloadObj
+            allowOptions && hasNonEmptyOptions(content) -> content
+            DecisionEvidenceJsonParser.hasAnyEvidenceKey(payloadObj) -> payloadObj
+            DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) -> content
+            else -> payloadObj ?: content
+        }
+    }
+
+    private fun JsonObject.firstCleanString(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+        val prim = this[key] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
+        if (prim is JsonNull || !prim.isString) return@firstNotNullOfOrNull null
+        DecisionEvidenceSanitizer.cleanText(prim.contentOrNull).takeIf(String::isNotEmpty)
+    }
+
+    private fun parseSelectOptionsLossy(container: JsonObject?): ImmutableList<GenUiSelectOption> {
+        val optionsArr = (container?.get("options") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
+        val itemsArr = (container?.get("items") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
+        val array = optionsArr ?: itemsArr ?: return persistentListOf()
+        return array.mapIndexedNotNull { idx, elem ->
+            val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val id = obj.firstCleanString("id", "optionId") ?: "opt-${idx + 1}"
+            val title = obj.firstCleanString("title", "label").orEmpty()
+            val subtitle = obj.firstCleanString("subtitle", "detail", "description").orEmpty()
+            val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
+            GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons)
+        }.toImmutableList()
+    }
+
+    private fun attachDecisionEvidence(
+        basePayload: GenUiPayload,
+        content: JsonObject,
+        payloadObj: JsonObject?,
+        allowOptions: Boolean,
+    ): GenUiPayload {
+        val container = resolveDecisionContainer(content, payloadObj, allowOptions)
+        val mergedOptions: ImmutableList<GenUiSelectOption> = if (!allowOptions) {
+            persistentListOf()
+        } else {
+            val parsedOptions = parseSelectOptionsLossy(container)
+            when {
+                basePayload.options.isNotEmpty() && parsedOptions.isNotEmpty() -> {
+                    val baseIdCounts = basePayload.options.groupingBy { DecisionEvidenceSanitizer.cleanText(it.id) }.eachCount()
+                    val queues = mutableMapOf<String, ArrayDeque<GenUiSelectOption>>()
+                    parsedOptions.forEach { queues.getOrPut(it.id, ::ArrayDeque).addLast(it) }
+                    basePayload.options.map { o ->
+                        val cleanId = DecisionEvidenceSanitizer.cleanText(o.id)
+                        val q = queues[cleanId]
+                        if (q.isNullOrEmpty()) {
+                            o
+                        } else if ((baseIdCounts[cleanId] ?: 0) == 1 && q.size > 1) {
+                            val all = q.toList().also { q.clear() }
+                            o.copy(
+                                impact = all.flatMap { it.impact }.toImmutableList(),
+                                pros = all.flatMap { it.pros }.toImmutableList(),
+                                cons = all.flatMap { it.cons }.toImmutableList(),
+                            )
+                        } else {
+                            val matched = q.removeFirst()
+                            o.copy(impact = matched.impact, pros = matched.pros, cons = matched.cons)
+                        }
+                    }.toImmutableList()
+                }
+                parsedOptions.isNotEmpty() -> parsedOptions
+                else -> basePayload.options
+            }
+        }
+        val blockClaims = DecisionEvidenceJsonParser.parseOptionClaims(container)
+        val cardEvidence = DecisionEvidenceJsonParser.parseCardEvidence(container)
+        return DecisionEvidenceSanitizer.normalizeStoredPayload(
+            payload = basePayload.copy(
+                options = mergedOptions,
+                impact = blockClaims.impact,
+                pros = blockClaims.pros,
+                cons = blockClaims.cons,
+                recommendation = cardEvidence.recommendation,
+                unverified = cardEvidence.unverified,
+                unverifiedOverflow = cardEvidence.unverifiedOverflow,
+                triangulation = cardEvidence.triangulation,
+            ),
+            allowOptions = allowOptions,
         )
     }
 
