@@ -1,8 +1,12 @@
 pub mod add_account_modal;
 pub mod add_bot_modal;
 pub mod add_project_modal;
+pub mod af_start_modal;
+pub mod af_workflow_modal;
+pub mod agent_config_pane;
 pub mod banners_showcase;
 pub mod bot_avatars;
+pub mod bot_import_views;
 pub mod bots_chat;
 pub mod channels_ops;
 pub mod connect_wizard_modal;
@@ -17,15 +21,20 @@ pub mod icons;
 pub mod mcp_install_modal;
 pub mod mcp_marketplace;
 pub mod mobile_pairing_view;
+pub mod model_picker;
 pub mod new_session_modal;
 pub mod project_header;
 pub mod provider_accounts_view;
 pub mod routine_modal;
+pub mod selectable_text;
 pub mod self_improvement;
 pub mod settings_general;
 pub mod setup_view;
 pub mod thread_composer;
 pub mod thread_working_card;
+pub mod turn_diff;
+pub mod workflow_modal;
+pub mod workflow_progress;
 
 use gpui::{
     AnyElement, Div, FontWeight, IntoElement, ParentElement, ScrollHandle, Styled, div, px, rgb,
