@@ -27,6 +27,7 @@ struct BranchCase {
     label: &'static str,
     branch: &'static str,
     expect_truncated: bool,
+    expect_hangul_in_shown: bool,
 }
 
 const BRANCH_CASES: &[BranchCase] = &[
@@ -34,23 +35,37 @@ const BRANCH_CASES: &[BranchCase] = &[
         label: "long-ascii",
         branch: "feature/very-long-branch-name-for-clip-verification",
         expect_truncated: true,
+        expect_hangul_in_shown: false,
+    },
+    BranchCase {
+        label: "long-gallery",
+        branch: "feature/very-long-branch-name-for-clip-verification-한국어-브랜치",
+        expect_truncated: true,
+        expect_hangul_in_shown: false,
     },
     BranchCase {
         label: "long-mixed-ko",
-        branch: "feature/very-long-branch-name-for-clip-verification-한국어-브랜치",
+        branch: "feat/한국어-브랜치-이름-클리핑-검증용-테스트",
         expect_truncated: true,
+        expect_hangul_in_shown: true,
     },
     BranchCase {
         label: "long-ko",
         branch: "브랜치/한국어-매우-긴-브랜치-이름-클리핑-검증용-테스트",
         expect_truncated: true,
+        expect_hangul_in_shown: true,
     },
     BranchCase {
         label: "short",
         branch: "main",
         expect_truncated: false,
+        expect_hangul_in_shown: false,
     },
 ];
+
+fn has_hangul(text: &str) -> bool {
+    text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+}
 
 fn intersects(a: &Bounds<Pixels>, b: &Bounds<Pixels>) -> bool {
     a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
@@ -262,6 +277,12 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                             case.branch, branch_text.shown
                         ));
                     }
+                    if case.expect_hangul_in_shown && !has_hangul(&branch_text.shown) {
+                        return Err(format!(
+                            "{tag}: expected truncation inside Korean text for {:?}, got {:?}",
+                            case.branch, branch_text.shown
+                        ));
+                    }
                     if text_w < VERTICAL_CRUSH_MAX_WIDTH_PX {
                         return Err(format!(
                             "{tag}: truncated branch text collapsed too narrow: text_w={text_w:.1}"
@@ -293,14 +314,237 @@ fn measure_project_header_bar(window: &mut Window, cx: &mut App) -> Result<usize
                     ));
                 }
                 println!(
-                    "project_header_layout {tag} center={center_w:.0}: parent_w={right_group_w:.1} badge_w={badge_w:.1} inner_w={:.1} text_w={text_w:.1} shaped_w={shaped_w:.2} h={text_h:.1} lines={} shown={:?} delete_btn=(x={del_l:.1}, y={del_y:.1}, w={del_w:.1}, h={del_h:.1}, r={del_r:.1}/{center_w:.0})",
+                    "project_header_badge {tag} center={center_w:.0}: parent_w={right_group_w:.1} badge_w={badge_w:.1} inner_w={:.1} text_w={text_w:.1} shaped_w={shaped_w:.2} h={text_h:.1} lines={} shown={:?}",
                     badge_inner_r - badge_inner_l,
                     branch_text.wrapped_lines,
                     branch_text.shown
                 );
+                if case.label == "long-ascii" {
+                    println!(
+                        "project_header_layout {mode:?}@{win_w:.0}x{win_h:.0} center={center_w:.0}: delete_btn=(x={del_l:.1}, y={del_y:.1}, w={del_w:.1}, h={del_h:.1}, r={del_r:.1}/{center_w:.0})"
+                    );
+                }
                 checked += 1;
             }
         }
+    }
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for &(win_w, win_h) in &[(900.0, 640.0), (1440.0, 900.0)] {
+            let center_w = win_w - SIDEBAR_WIDTH_PX;
+            let tag = format!("branch-none {mode:?}@{win_w:.0}x{win_h:.0}");
+            let probe = Rc::new(RefCell::new(ProjectHeaderLayoutProbe::default()));
+            let bar = render_project_header_tab_bar(
+                ProjectHeaderBarProps {
+                    palette,
+                    active_tab: ProjectHeaderTab::Chat,
+                    task_count: 12,
+                    branch: None,
+                    custom_workflow_count: 3,
+                    has_project: true,
+                    can_start_work: true,
+                },
+                ProjectHeaderBarActions {
+                    on_chat: noop(),
+                    on_tasks_pr: noop(),
+                    on_qa: noop(),
+                    on_factory: noop(),
+                    on_workflows: Some(noop()),
+                    on_new_task: noop(),
+                    on_delete_project: Some(noop()),
+                },
+                Some(probe.clone()),
+            );
+            let mut root = div()
+                .w(px(center_w))
+                .h(px(win_h))
+                .overflow_hidden()
+                .child(bar)
+                .into_any_element();
+            root.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(center_w)),
+                    AvailableSpace::Definite(px(win_h)),
+                ),
+                window,
+                cx,
+            );
+            let measured = probe.borrow();
+            if measured.right_items.len() != 3 {
+                return Err(format!(
+                    "{tag}: expected 3 right items without branch, got {}",
+                    measured.right_items.len()
+                ));
+            }
+            if measured.branch_text.is_some() {
+                return Err(format!("{tag}: unexpected branch_text when branch is None"));
+            }
+            if intersects(&measured.groups[0], &measured.groups[1]) {
+                return Err(format!("{tag}: groups overlap"));
+            }
+            for (idx, item) in measured.right_items.iter().enumerate() {
+                check_no_vertical_crush(&format!("{tag} right item #{idx}"), item)?;
+            }
+            checked += 1;
+
+            let empty_tag = format!("branch-empty {mode:?}@{win_w:.0}x{win_h:.0}");
+            let empty_probe = Rc::new(RefCell::new(ProjectHeaderLayoutProbe::default()));
+            let empty_bar = render_project_header_tab_bar(
+                ProjectHeaderBarProps {
+                    palette,
+                    active_tab: ProjectHeaderTab::Chat,
+                    task_count: 12,
+                    branch: Some(""),
+                    custom_workflow_count: 3,
+                    has_project: true,
+                    can_start_work: true,
+                },
+                ProjectHeaderBarActions {
+                    on_chat: noop(),
+                    on_tasks_pr: noop(),
+                    on_qa: noop(),
+                    on_factory: noop(),
+                    on_workflows: Some(noop()),
+                    on_new_task: noop(),
+                    on_delete_project: Some(noop()),
+                },
+                Some(empty_probe.clone()),
+            );
+            let mut empty_root = div()
+                .w(px(center_w))
+                .h(px(win_h))
+                .overflow_hidden()
+                .child(empty_bar)
+                .into_any_element();
+            empty_root.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(center_w)),
+                    AvailableSpace::Definite(px(win_h)),
+                ),
+                window,
+                cx,
+            );
+            let empty_measured = empty_probe.borrow();
+            if empty_measured.right_items.len() != 4 {
+                return Err(format!(
+                    "{empty_tag}: expected 4 right items for empty branch, got {}",
+                    empty_measured.right_items.len()
+                ));
+            }
+            let empty_badge = &empty_measured.right_items[0];
+            check_no_vertical_crush(&format!("{empty_tag} badge"), empty_badge)?;
+            if f32::from(empty_badge.size.width) > 140.5 {
+                return Err(format!(
+                    "{empty_tag}: empty badge exceeded max_w(140): w={:.1}",
+                    f32::from(empty_badge.size.width)
+                ));
+            }
+            let empty_text = empty_measured
+                .branch_text
+                .as_ref()
+                .ok_or_else(|| format!("{empty_tag}: branch_text missing for empty branch"))?;
+            check_no_vertical_crush(&format!("{empty_tag} branch text"), &empty_text.bounds)?;
+            if !empty_text.shown.is_empty()
+                || empty_text.wrapped_lines != 1
+                || f32::from(empty_text.shaped_width) > CLIP_TOLERANCE_PX
+            {
+                return Err(format!(
+                    "{empty_tag}: unexpected empty branch metrics: shown={:?} lines={} shaped_w={:.2}",
+                    empty_text.shown,
+                    empty_text.wrapped_lines,
+                    f32::from(empty_text.shaped_width)
+                ));
+            }
+            checked += 1;
+        }
+
+        let narrow_w = 140.0;
+        let narrow_h = 640.0;
+        let narrow_branch = "feature/very-long-branch-name-for-clip-verification";
+        let narrow_tag = format!("narrow-shrink {mode:?}@center={narrow_w:.0}");
+        let narrow_probe = Rc::new(RefCell::new(ProjectHeaderLayoutProbe::default()));
+        let narrow_bar = render_project_header_tab_bar(
+            ProjectHeaderBarProps {
+                palette,
+                active_tab: ProjectHeaderTab::Chat,
+                task_count: 12,
+                branch: Some(narrow_branch),
+                custom_workflow_count: 3,
+                has_project: true,
+                can_start_work: true,
+            },
+            ProjectHeaderBarActions {
+                on_chat: noop(),
+                on_tasks_pr: noop(),
+                on_qa: noop(),
+                on_factory: noop(),
+                on_workflows: Some(noop()),
+                on_new_task: noop(),
+                on_delete_project: Some(noop()),
+            },
+            Some(narrow_probe.clone()),
+        );
+        let mut narrow_root = div()
+            .w(px(narrow_w))
+            .h(px(narrow_h))
+            .overflow_hidden()
+            .child(narrow_bar)
+            .into_any_element();
+        narrow_root.prepaint_as_root(
+            point(px(0.0), px(0.0)),
+            size(
+                AvailableSpace::Definite(px(narrow_w)),
+                AvailableSpace::Definite(px(narrow_h)),
+            ),
+            window,
+            cx,
+        );
+        let narrow_measured = narrow_probe.borrow();
+        let badge = &narrow_measured.right_items[0];
+        let badge_l = f32::from(badge.left());
+        let badge_r = f32::from(badge.right());
+        let badge_w = f32::from(badge.size.width);
+        let badge_inner_r = badge_r - BADGE_BORDER_PX;
+        check_no_vertical_crush(&format!("{narrow_tag} badge"), badge)?;
+        if badge_l < -CLIP_TOLERANCE_PX
+            || badge_r > narrow_w + CLIP_TOLERANCE_PX
+            || badge_w >= 140.0
+        {
+            return Err(format!(
+                "{narrow_tag}: badge did not shrink inside narrow center={narrow_w:.0}: l={badge_l:.1} r={badge_r:.1} w={badge_w:.1}"
+            ));
+        }
+        let branch_text = narrow_measured
+            .branch_text
+            .as_ref()
+            .ok_or_else(|| format!("{narrow_tag}: branch_text missing"))?;
+        check_no_vertical_crush(&format!("{narrow_tag} branch text"), &branch_text.bounds)?;
+        let text_l = f32::from(branch_text.bounds.left());
+        let text_w = f32::from(branch_text.bounds.size.width);
+        let text_h = f32::from(branch_text.bounds.size.height);
+        let shaped_w = f32::from(branch_text.shaped_width);
+        if branch_text.wrapped_lines != 1
+            || !(10.0..=24.0).contains(&text_h)
+            || shaped_w > text_w + CLIP_TOLERANCE_PX
+            || text_l + shaped_w > badge_inner_r + CLIP_TOLERANCE_PX
+            || !branch_text.shown.ends_with('…')
+            || branch_text.shown == narrow_branch
+            || branch_text.shown.chars().count() <= 1
+            || text_w < VERTICAL_CRUSH_MAX_WIDTH_PX
+        {
+            return Err(format!(
+                "{narrow_tag}: narrow badge failed ellipsis/clip/crush check: badge_w={badge_w:.1} text_w={text_w:.1} shaped_w={shaped_w:.2} h={text_h:.1} lines={} shown={:?}",
+                branch_text.wrapped_lines, branch_text.shown
+            ));
+        }
+        println!(
+            "project_header_badge {narrow_tag}: badge_w={badge_w:.1} text_w={text_w:.1} shaped_w={shaped_w:.2} h={text_h:.1} lines={} shown={:?}",
+            branch_text.wrapped_lines, branch_text.shown
+        );
+        checked += 1;
     }
     Ok(checked)
 }

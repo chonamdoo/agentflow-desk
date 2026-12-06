@@ -219,12 +219,12 @@ pub fn render_project_header_tab_bar(
     let mut right_group = div()
         .flex()
         .flex_wrap()
+        .max_w_full()
         .items_center()
         .gap_x(px(space::S2U))
         .gap_y(px(space::S1_5U))
         .when_some(props.branch, |d, branch| {
             let branch_text = StyledText::new(branch.to_string());
-            let branch_layout = branch_text.layout().clone();
             let branch_probe = probe.clone();
             d.child(
                 div()
@@ -241,7 +241,8 @@ pub fn render_project_header_tab_bar(
                     .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.text_tertiary))
-                    .when_some(branch_probe, move |badge, probe| {
+                    .when_some(branch_probe, |badge, probe| {
+                        let branch_layout = branch_text.layout().clone();
                         badge.on_children_prepainted(move |_, _, _| {
                             let shaped_width = branch_layout
                                 .line_layout_for_index(0)
