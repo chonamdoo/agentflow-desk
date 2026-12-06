@@ -938,6 +938,10 @@ async fn handle_rooms_route(
                                     reply_target: RoomReplyTarget::Auto,
                                     deep_drill: create_deep_drill,
                                     attachments: Vec::new(),
+                                    owner_initiated:
+                                        crate::triangulation::is_triangulation_owner_actor(
+                                            ctx.actor,
+                                        ),
                                 },
                             );
                         }
@@ -1044,10 +1048,16 @@ async fn handle_rooms_route(
     }
     if let Some(cards_rest) = action.strip_prefix("cards/") {
         let (card_id, card_action) = cards_rest.split_once('/')?;
-        if card_id.is_empty() || card_action != "commit" {
+        if card_id.is_empty() {
             return None;
         }
-        return Some(handle_room_card_commit(rid, card_id, ctx).await);
+        return match card_action {
+            "commit" => Some(handle_room_card_commit(rid, card_id, ctx).await),
+            "triangulate" => {
+                Some(crate::triangulation::handle_room_card_triangulate(rid, card_id, ctx).await)
+            }
+            _ => None,
+        };
     }
     if action.contains('/') {
         return None;
@@ -1181,6 +1191,9 @@ async fn handle_rooms_route(
                                 reply_target,
                                 deep_drill: room_deep_drill,
                                 attachments: saved_attachments,
+                                owner_initiated: crate::triangulation::is_triangulation_owner_actor(
+                                    ctx.actor,
+                                ),
                             },
                         );
                     } else if should_spawn && is_stop_and_send && !has_members {
@@ -1275,6 +1288,9 @@ async fn handle_rooms_route(
                             reply_target: RoomReplyTarget::Auto,
                             deep_drill: false,
                             attachments: Vec::new(),
+                            owner_initiated: crate::triangulation::is_triangulation_owner_actor(
+                                ctx.actor,
+                            ),
                         },
                     );
                     Some(json_response_opts(
@@ -4689,6 +4705,15 @@ async fn handle_bot_subroute(
     }
 
     if let Some(genui_rest) = tail.strip_prefix("genui/") {
+        if let Some(block_id) = genui_rest.strip_suffix("/triangulate")
+            && !block_id.is_empty()
+            && !block_id.contains('/')
+            && *method == Method::POST
+        {
+            return Some(
+                crate::triangulation::handle_bot_genui_triangulate(&bot_id, block_id, ctx).await,
+            );
+        }
         if let Some(block_id) = genui_rest.strip_suffix("/submit")
             && !block_id.is_empty()
             && !block_id.contains('/')

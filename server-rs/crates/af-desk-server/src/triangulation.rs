@@ -22,6 +22,14 @@ use crate::decision_evidence::{
 use crate::oncall_repro_switch::{CLASS_B_OFF_ENV, is_class_b_off_value};
 use crate::providers::{BotRouting, SupportedProvider};
 
+pub mod runtime;
+pub use runtime::{
+    AutoRoomTriangulationRequest, HostSecondVoteRunner, SECOND_VOTE_TIMEOUT,
+    build_second_vote_transport, extract_genui_block_input, extract_room_card_input,
+    handle_bot_genui_triangulate, handle_room_card_triangulate, merge_genui_block_triangulation,
+    spawn_auto_room_card_triangulation,
+};
+
 pub type RawSecondVote = TriangulationVoteCall;
 
 pub const AUTO_TRIANGULATION_ACTION_KINDS: [&str; 2] =
@@ -586,6 +594,21 @@ fn sanitize_vote_refs(raw_refs: &[String]) -> Vec<String> {
         .collect()
 }
 
+pub fn has_valid_proposer_recommendation(card: &TriangulationCardInput) -> bool {
+    let Some(rec) = card.evidence.recommendation.as_ref() else {
+        return false;
+    };
+    let rec_opt_id = rec.option_id.trim();
+    let rec_reason = bounded_trimmed_text(
+        &redact_clean_text(&rec.reason),
+        MAX_RECOMMENDATION_REASON_CHARS,
+    );
+    !rec_opt_id.is_empty()
+        && card.options.iter().any(|opt| opt.option_id == rec_opt_id)
+        && !rec_reason.is_empty()
+        && !rec.evidence.is_empty()
+}
+
 pub async fn run_triangulation(
     card: &TriangulationCardInput,
     plan: &TriangulationPlan,
@@ -600,6 +623,9 @@ pub async fn run_triangulation(
     else {
         return None;
     };
+    if !has_valid_proposer_recommendation(card) {
+        return None;
+    }
     let rec = card.evidence.recommendation.as_ref()?;
     let sanitized = sanitize_second_vote_input(card, independence);
     let rec_opt_id = rec.option_id.trim();
@@ -607,16 +633,6 @@ pub async fn run_triangulation(
         &redact_clean_text(&rec.reason),
         MAX_RECOMMENDATION_REASON_CHARS,
     );
-    if rec_opt_id.is_empty()
-        || !sanitized
-            .allowed_option_ids
-            .iter()
-            .any(|id| id == rec_opt_id)
-        || rec_reason.is_empty()
-        || rec.evidence.is_empty()
-    {
-        return None;
-    }
     let p_refs: Vec<String> = rec
         .evidence
         .iter()

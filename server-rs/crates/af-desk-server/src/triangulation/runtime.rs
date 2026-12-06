@@ -1,0 +1,841 @@
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use af_desk_db::{
+    DbError, DeskDb, is_provider_disabled, models::RateLimitWindowRecord, read_disabled_providers,
+};
+use bytes::Bytes;
+use http::StatusCode as S;
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Map, Value, json};
+
+use super::{
+    RawSecondVote, SanitizedSecondVoteInput, SecondVoteRunner, SubscriptionCandidate,
+    TriangulationCardInput, TriangulationOptionInput, TriangulationPlan, TriangulationPlanInput,
+    build_second_vote_prompt, collect_usable_subscription_providers,
+    extract_second_vote_from_turn_output, has_valid_proposer_recommendation,
+    is_triangulation_disabled, is_triangulation_owner_actor, plan_triangulation, run_triangulation,
+};
+use crate::{
+    agy_routing::{RoutingCall, RoutingToolset},
+    decision_evidence::{CardEvidence, CardTriangulation, OptionClaims},
+    event_hub::{Batch4State, sync_db_events_and_notify},
+    providers::{
+        AccountRuntimeEnv, BotRouting, IsolationScope, ProfileDirEnv, ResolvedPermission,
+        SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
+        drivers::{ProviderCli, TurnHandles, run_turn},
+    },
+    routes_batch1::{db_error_response, run_db},
+    routes_batch3::{Batch3Context, Batch3State},
+    routes_wave0::json_response_opts,
+    session_runner::{ToolProfile, TurnPermissionPolicy},
+    workspace_isolation::{ensure_scratch_session_workspace_dir, sibling_workspace_root},
+};
+
+pub const SECOND_VOTE_TIMEOUT: Duration = Duration::from_secs(45);
+const GENUI_SLOTS: [&str; 4] = ["/content/payload", "/content", "/payload", ""];
+
+pub struct AutoRoomTriangulationRequest {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+    pub room_id: String,
+    pub card_id: String,
+    pub proposer_provider: Option<SupportedProvider>,
+}
+
+pub fn build_second_vote_transport(
+    checker: &SubscriptionCandidate,
+    input: &SanitizedSecondVoteInput,
+    account_env: &AccountRuntimeEnv,
+    cwd: &Path,
+) -> TurnTransport {
+    let use_mcp = matches!(
+        checker.provider.descriptor().capabilities.bot_routing,
+        BotRouting::DeskMcpTools
+    );
+    let prompt = build_second_vote_prompt(input, use_mcp);
+    let (instructions, ids) = (TurnInstructions::empty(), input.allowed_option_ids.clone());
+    let permission = ResolvedPermission::from_parts(
+        ToolProfile::NoTools,
+        TurnPermissionPolicy::UnattendedReject,
+        true,
+    );
+    let routing = use_mcp.then_some(RoutingToolset::Triangulation { option_ids: ids });
+    checker.provider.launch(&TurnRequest {
+        prompt: &prompt,
+        resume_token: None,
+        model: checker.default_model.as_deref(),
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission,
+        isolation: IsolationScope::Bot,
+        account_env,
+        routing,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: Some(cwd),
+    })
+}
+
+pub struct HostSecondVoteRunner {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub data_dir: PathBuf,
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+}
+
+impl HostSecondVoteRunner {
+    pub fn new(db: Arc<DeskDb>, state: Arc<Batch3State>, data_dir: PathBuf, cwd: PathBuf) -> Self {
+        Self {
+            db,
+            state,
+            data_dir,
+            cwd,
+            timeout: SECOND_VOTE_TIMEOUT,
+        }
+    }
+}
+
+impl SecondVoteRunner for HostSecondVoteRunner {
+    fn request_vote<'a>(
+        &'a self,
+        checker: &'a SubscriptionCandidate,
+        input: &'a SanitizedSecondVoteInput,
+    ) -> Pin<Box<dyn Future<Output = Result<RawSecondVote, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let disabled = read_disabled_providers(&self.data_dir);
+            if is_provider_disabled(checker.provider.id(), &disabled) {
+                return Err("provider_disabled".into());
+            }
+            let pid = checker.provider.id();
+            let canon_data = std::fs::canonicalize(&self.data_dir).map_err(|e| e.to_string())?;
+            let canon_cwd = std::fs::canonicalize(&self.cwd).map_err(|e| e.to_string())?;
+            if !canon_cwd.is_dir() || canon_cwd.starts_with(&canon_data) {
+                return Err("isolated_cwd_required".into());
+            }
+            let cli =
+                ProviderCli::resolve(&self.state, checker.provider, &self.data_dir, &canon_cwd)
+                    .map_err(|e| e.message)?;
+            let mut res = crate::bot_chat_runner::resolve_account_runtime_env(
+                &self.db,
+                &self.data_dir,
+                pid,
+                Some(&checker.account_id),
+                None,
+                true,
+            )
+            .await
+            .map_err(|e| e.message)?;
+            if checker.provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
+                for (k, v) in crate::session_runner::resolve_agy_env_for_session(
+                    &self.state,
+                    &self.db,
+                    &self.data_dir,
+                    Some(&checker.account_id),
+                )
+                .await
+                {
+                    res.env.entry(k).or_insert(v);
+                }
+            }
+            let acc_env = AccountRuntimeEnv {
+                env: res.env,
+                env_remove: res.env_remove,
+            };
+            let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd);
+            let handles = TurnHandles {
+                provider_label: pid,
+                heartbeat_interval: self.state.progress_heartbeat_interval(),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                cancel_rx: None,
+            };
+            let out =
+                tokio::time::timeout(self.timeout, run_turn(&cli, &transport, handles, |_| {}))
+                    .await
+                    .map_err(|_| "triangulation_timeout".to_string())?
+                    .map_err(|e| e.message)?;
+            let mcp = match out.routing_call.map(|b| *b) {
+                Some(RoutingCall::TriangulationVote(v)) => Some(v),
+                _ => None,
+            };
+            extract_second_vote_from_turn_output(
+                checker.provider,
+                &out.parsed.text,
+                mcp,
+                &input.allowed_option_ids,
+            )
+        })
+    }
+}
+
+fn non_empty(val: Option<&Value>) -> Option<String> {
+    let s = val?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn parse_claims(obj: &Map<String, Value>) -> OptionClaims {
+    let f = |k| {
+        obj.get(k)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    };
+    OptionClaims {
+        impact: f("impact"),
+        pros: f("pros"),
+        cons: f("cons"),
+    }
+}
+
+fn mk_opt(
+    id: &str,
+    act: Option<String>,
+    o: &Map<String, Value>,
+    k: [&str; 4],
+) -> TriangulationOptionInput {
+    let pick = |a, b: &str| {
+        non_empty(o.get(a)).or_else(|| (!b.is_empty()).then(|| non_empty(o.get(b))).flatten())
+    };
+    TriangulationOptionInput {
+        option_id: id.into(),
+        action_kind: act,
+        label: pick(k[0], k[1]).unwrap_or_default(),
+        description: pick(k[2], k[3]),
+        claims: parse_claims(o),
+    }
+}
+
+fn room_options_array(card: &Value) -> Option<Vec<Value>> {
+    let val = match card.get("optionsJson")? {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
+        other => other.clone(),
+    };
+    val.as_array().filter(|a| !a.is_empty()).cloned()
+}
+
+pub fn extract_room_card_input(
+    card: &Value,
+    proposer_provider: Option<SupportedProvider>,
+    repo_root: Option<PathBuf>,
+) -> Option<TriangulationCardInput> {
+    let options = room_options_array(card)?
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let o = item.as_object()?;
+            let id = non_empty(o.get("optionId")).unwrap_or_else(|| format!("opt-{}", i + 1));
+            Some(mk_opt(
+                &id,
+                non_empty(o.get("actionKind")),
+                o,
+                ["label", "", "description", ""],
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let evidence: CardEvidence = match card.get("evidenceJson") {
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_default(),
+        Some(Value::Object(m)) => {
+            serde_json::from_value(Value::Object(m.clone())).unwrap_or_default()
+        }
+        _ => CardEvidence::default(),
+    };
+    let question = non_empty(card.get("prompt"))
+        .or_else(|| non_empty(card.get("reason")))
+        .unwrap_or_default();
+    Some(TriangulationCardInput {
+        question,
+        options,
+        evidence,
+        proposer_provider,
+        repo_root,
+    })
+}
+
+fn genui_slot(block: &Value) -> Option<&'static str> {
+    GENUI_SLOTS.into_iter().find(|&ptr| {
+        block
+            .pointer(ptr)
+            .and_then(Value::as_object)
+            .is_some_and(|o| {
+                o.get("options").is_some_and(Value::is_array)
+                    || o.get("items").is_some_and(Value::is_array)
+            })
+    })
+}
+
+pub fn extract_genui_block_input(
+    block: &Value,
+    proposer_provider: Option<SupportedProvider>,
+    repo_root: Option<PathBuf>,
+) -> Option<TriangulationCardInput> {
+    let c = block.pointer(genui_slot(block)?)?.as_object()?;
+    let arr = c
+        .get("options")
+        .or_else(|| c.get("items"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())?;
+    let options = arr
+        .iter()
+        .map(|item| {
+            let o = item.as_object()?;
+            Some(mk_opt(
+                &non_empty(o.get("id"))?,
+                None,
+                o,
+                ["title", "label", "subtitle", "description"],
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let evidence: CardEvidence =
+        serde_json::from_value(Value::Object(c.clone())).unwrap_or_default();
+    let question = non_empty(block.get("title"))
+        .or_else(|| non_empty(c.get("title")))
+        .or_else(|| non_empty(block.pointer("/content/title")))
+        .unwrap_or_default();
+    Some(TriangulationCardInput {
+        question,
+        options,
+        evidence,
+        proposer_provider,
+        repo_root,
+    })
+}
+
+pub fn merge_genui_block_triangulation(block: &mut Value, tri: &CardTriangulation) -> bool {
+    if block["status"].as_str().unwrap_or("open") != "open" {
+        return false;
+    }
+    let (Some(ptr), Ok(val)) = (genui_slot(block), serde_json::to_value(tri)) else {
+        return false;
+    };
+    block
+        .pointer_mut(ptr)
+        .and_then(Value::as_object_mut)
+        .map(|m| m.insert("triangulation".into(), val))
+        .is_some()
+}
+
+fn candidate_project_id(card: &Value) -> Option<String> {
+    let mut found: Option<String> = None;
+    for opt in room_options_array(card)? {
+        if let Some(pid) = non_empty(opt.pointer("/params/projectId")) {
+            match &found {
+                None => found = Some(pid),
+                Some(prev) if *prev == pid => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
+fn registered_repo_root(db: &DeskDb, project_id: Option<&str>) -> Option<PathBuf> {
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
+    db.list_projects(false)
+        .ok()?
+        .into_iter()
+        .find(|p| p.id == pid)
+        .map(|p| PathBuf::from(p.path))
+}
+
+fn bot_configured_provider(db: &DeskDb, bot_id: &str) -> Option<SupportedProvider> {
+    let pref = db
+        .get_bot_provider_preference(bot_id)
+        .ok()
+        .flatten()
+        .and_then(|p| p.harness);
+    pref.or_else(|| db.get_active_bot_binding_harness(bot_id).ok().flatten())
+        .and_then(|h| SupportedProvider::from_id(&h).ok())
+}
+
+fn room_card_proposer(db: &DeskDb, room: &Value, card: &Value) -> Option<SupportedProvider> {
+    let (bot_id, chain) = (
+        non_empty(card.get("botId"))?,
+        non_empty(card.get("chainId")),
+    );
+    if let Some(msgs) = room["messages"].as_array()
+        && let Some(prov) = msgs.iter().rev().find_map(|m| {
+            let ok = m["senderBotId"].as_str() == Some(bot_id.as_str())
+                && chain
+                    .as_deref()
+                    .is_none_or(|c| m["chainId"].as_str() == Some(c));
+            ok.then(|| m["provider"].as_str())
+                .flatten()
+                .and_then(|p| SupportedProvider::from_id(p).ok())
+        })
+    {
+        return Some(prov);
+    }
+    bot_configured_provider(db, &bot_id)
+}
+
+type HostQuota = (Vec<Value>, Vec<RateLimitWindowRecord>);
+
+struct LoadedRoomCard {
+    room: Value,
+    card: Value,
+    quota: HostQuota,
+    repo_root: Option<PathBuf>,
+    proposer: Option<SupportedProvider>,
+}
+
+async fn load_card_ctx(
+    db: &Arc<DeskDb>,
+    room_id: &str,
+    card_id: &str,
+    explicit: Option<SupportedProvider>,
+) -> Result<LoadedRoomCard, DbError> {
+    let (rid, cid) = (room_id.to_string(), card_id.to_string());
+    run_db(db, move |d| {
+        let (room, card) = (d.get_p4_room(&rid)?, d.get_p4_room_owner_card(&rid, &cid)?);
+        let quota = (d.list_provider_accounts()?, d.usage_limits()?.windows);
+        let repo_root = registered_repo_root(d, candidate_project_id(&card).as_deref());
+        let proposer = explicit.or_else(|| room_card_proposer(d, &room, &card));
+        Ok(LoadedRoomCard {
+            room,
+            card,
+            quota,
+            repo_root,
+            proposer,
+        })
+    })
+    .await
+}
+
+async fn plan_and_run(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    data_dir: &Path,
+    input: &TriangulationCardInput,
+    quota: &HostQuota,
+    requested_manual: bool,
+) -> Option<CardTriangulation> {
+    let disabled = read_disabled_providers(data_dir);
+    let probe_cwd = sibling_workspace_root(data_dir);
+    let usable = collect_usable_subscription_providers(&quota.0, &|p| {
+        !is_provider_disabled(p.id(), &disabled)
+            && ProviderCli::resolve(state, p, data_dir, &probe_cwd).is_ok()
+    });
+    let kinds: Vec<String> = input
+        .options
+        .iter()
+        .filter_map(|o| o.action_kind.clone())
+        .collect();
+    let plan = plan_triangulation(&TriangulationPlanInput {
+        class_b_off: is_triangulation_disabled(),
+        has_valid_proposer_recommendation: has_valid_proposer_recommendation(input),
+        option_action_kinds: &kinds,
+        proposer_provider: input.proposer_provider,
+        usable_providers: &usable,
+        rate_limit_windows: &quota.1,
+        requested_manual,
+    });
+    if !matches!(plan, TriangulationPlan::Run { .. }) {
+        return None;
+    }
+    let cwd = ensure_scratch_session_workspace_dir(data_dir, "triangulation").ok()?;
+    let runner = HostSecondVoteRunner::new(Arc::clone(db), Arc::clone(state), data_dir.into(), cwd);
+    run_triangulation(input, &plan, &runner).await
+}
+
+type HttpErr = Box<Response<Full<Bytes>>>;
+
+fn he(ctx: &Batch3Context<'_>, st: S, code: &str, msg: &str) -> HttpErr {
+    Box::new(ctx.err(st, code, msg))
+}
+
+fn check_access(ctx: &Batch3Context<'_>) -> Result<(), HttpErr> {
+    if !is_triangulation_owner_actor(ctx.actor) {
+        let code = "subscription_owner_only_required";
+        return Err(he(ctx, S::FORBIDDEN, code, "Owner required"));
+    }
+    if is_triangulation_disabled() {
+        let code = "triangulation_disabled";
+        return Err(he(ctx, S::SERVICE_UNAVAILABLE, code, "AFDESK_B_OFF"));
+    }
+    Ok(())
+}
+
+async fn run_manual(
+    ctx: &Batch3Context<'_>,
+    input: &TriangulationCardInput,
+    quota: &HostQuota,
+) -> Result<CardTriangulation, HttpErr> {
+    if !has_valid_proposer_recommendation(input) {
+        let code = "no_proposer_recommendation";
+        return Err(he(ctx, S::BAD_REQUEST, code, "No recommendation"));
+    }
+    plan_and_run(ctx.db, ctx.state, ctx.data_dir, input, quota, true)
+        .await
+        .ok_or_else(|| he(ctx, S::CONFLICT, "triangulation_unavailable", "Unavailable"))
+}
+
+pub fn spawn_auto_room_card_triangulation(req: AutoRoomTriangulationRequest) {
+    if is_triangulation_disabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        if is_triangulation_disabled() {
+            return;
+        }
+        let Ok(ld) =
+            load_card_ctx(&req.db, &req.room_id, &req.card_id, req.proposer_provider).await
+        else {
+            return;
+        };
+        if ld.room["state"].as_str() == Some("ARCHIVED")
+            || ld.card["kind"].as_str() != Some("action_proposal")
+            || ld.card["status"].as_str() != Some("pending")
+        {
+            return;
+        }
+        let Some(input) = extract_room_card_input(&ld.card, ld.proposer, ld.repo_root) else {
+            return;
+        };
+        let Some(tri) =
+            plan_and_run(&req.db, &req.state, &req.data_dir, &input, &ld.quota, false).await
+        else {
+            return;
+        };
+        let Ok(val) = serde_json::to_value(&tri) else {
+            return;
+        };
+        let (rid, cid) = (req.room_id, req.card_id);
+        if let Ok(Some(_)) = run_db(&req.db, move |d| {
+            d.merge_p4_room_owner_card_triangulation(&rid, &cid, &val)
+        })
+        .await
+        {
+            sync_db_events_and_notify(&req.db, &req.realtime).await;
+        }
+    });
+}
+
+fn check_room_card_pending(
+    room: &Value,
+    card: &Value,
+    ctx: &Batch3Context<'_>,
+) -> Result<(), HttpErr> {
+    if room["state"].as_str() == Some("ARCHIVED") {
+        return Err(he(ctx, S::CONFLICT, "room_archived", "Archived"));
+    }
+    if card["kind"].as_str() != Some("action_proposal") {
+        let code = "card_not_action_proposal";
+        return Err(he(ctx, S::BAD_REQUEST, code, "Invalid kind"));
+    }
+    match card["status"].as_str().unwrap_or("pending") {
+        "pending" => Ok(()),
+        "expired" => Err(he(ctx, S::GONE, "card_expired", "Card expired")),
+        _ => Err(he(ctx, S::CONFLICT, "card_already_settled", "Settled")),
+    }
+}
+
+pub async fn handle_room_card_triangulate(
+    room_id: &str,
+    card_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    if let Err(resp) = check_access(ctx) {
+        return *resp;
+    }
+    let b1 = ctx.as_batch1();
+    let ld = match load_card_ctx(ctx.db, room_id, card_id, None).await {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if let Err(resp) = check_room_card_pending(&ld.room, &ld.card, ctx) {
+        return *resp;
+    }
+    let Some(input) = extract_room_card_input(&ld.card, ld.proposer, ld.repo_root) else {
+        return ctx.err(S::BAD_REQUEST, "invalid_card_options", "Invalid options");
+    };
+    let tri = match run_manual(ctx, &input, &ld.quota).await {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    let Ok(tri_val) = serde_json::to_value(&tri) else {
+        let code = "triangulation_serialize_failed";
+        return ctx.err(S::INTERNAL_SERVER_ERROR, code, "Serialize failed");
+    };
+    let (rid, cid, tri_db) = (room_id.to_string(), card_id.to_string(), tri_val.clone());
+    match run_db(ctx.db, move |d| {
+        d.merge_p4_room_owner_card_triangulation(&rid, &cid, &tri_db)
+    })
+    .await
+    {
+        Ok(Some(card)) => {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            let body = json!({ "roomId": room_id, "cardId": card_id, "card": card, "triangulation": tri_val });
+            json_response_opts(S::OK, &body, ctx.csp_host, ctx.skip_csp)
+        }
+        Ok(None) => {
+            let (r_id, c_id) = (room_id.to_string(), card_id.to_string());
+            let cur = run_db(ctx.db, move |d| {
+                Ok((
+                    d.get_p4_room(&r_id)?,
+                    d.get_p4_room_owner_card(&r_id, &c_id)?,
+                ))
+            })
+            .await;
+            cur.ok()
+                .and_then(|(r, c)| check_room_card_pending(&r, &c, ctx).err().map(|b| *b))
+                .unwrap_or_else(|| ctx.err(S::CONFLICT, "card_already_settled", "Card not pending"))
+        }
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+fn with_open_genui<F: FnOnce(&mut Value) -> bool>(
+    ctx: &Batch3Context<'_>,
+    key: &str,
+    f: F,
+) -> Result<Value, HttpErr> {
+    let Ok(mut g) = ctx.state.bot_genui.lock() else {
+        let code = "state_lock_failed";
+        return Err(he(ctx, S::INTERNAL_SERVER_ERROR, code, "Lock failed"));
+    };
+    let Some(entry) = g.get_mut(key) else {
+        return Err(he(ctx, S::NOT_FOUND, "block_not_found", "Not found"));
+    };
+    if entry["status"].as_str().unwrap_or("open") != "open" || !f(entry) {
+        let code = "block_already_submitted";
+        return Err(he(ctx, S::CONFLICT, code, "Block not open"));
+    }
+    Ok(entry.clone())
+}
+
+fn build_genui_ws_content(merged: &Value) -> Value {
+    let content_obj = merged.get("content").filter(|v| v.is_object());
+    let payload_obj = merged.get("payload").filter(|v| v.is_object());
+    let mut ws_c = content_obj
+        .or(payload_obj)
+        .cloned()
+        .unwrap_or_else(|| merged.clone());
+    if let Some(obj) = ws_c.as_object_mut() {
+        if content_obj.is_some()
+            && !obj.contains_key("payload")
+            && let Some(p) = payload_obj
+        {
+            obj.insert("payload".into(), p.clone());
+        }
+        for k in ["kind", "componentType", "title", "subtitle"] {
+            if !obj.contains_key(k)
+                && let Some(v) = merged.get(k).filter(|v| !v.is_null())
+            {
+                obj.insert(k.into(), v.clone());
+            }
+        }
+    }
+    ws_c
+}
+
+pub async fn handle_bot_genui_triangulate(
+    bot_id: &str,
+    block_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    if let Err(resp) = check_access(ctx) {
+        return *resp;
+    }
+    let key = format!("{bot_id}:{block_id}");
+    let snapshot = match with_open_genui(ctx, &key, |_| true) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let b1 = ctx.as_batch1();
+    let bid_db = bot_id.to_string();
+    let pid = [
+        "/projectId",
+        "/content/projectId",
+        "/content/payload/projectId",
+        "/payload/projectId",
+    ]
+    .into_iter()
+    .find_map(|p| non_empty(snapshot.pointer(p)));
+    let explicit =
+        non_empty(snapshot.get("provider")).and_then(|p| SupportedProvider::from_id(&p).ok());
+    let loaded = run_db(ctx.db, move |d| {
+        let root = match pid.as_deref() {
+            Some(p) => registered_repo_root(d, Some(p)),
+            None => d.resolve_bot_project_dir(&bid_db).ok().flatten(),
+        };
+        let proposer = explicit.or_else(|| bot_configured_provider(d, &bid_db));
+        Ok((
+            (d.list_provider_accounts()?, d.usage_limits()?.windows),
+            root,
+            proposer,
+        ))
+    })
+    .await;
+    let (quota, repo_root, proposer) = match loaded {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let Some(input) = extract_genui_block_input(&snapshot, proposer, repo_root) else {
+        return ctx.err(S::BAD_REQUEST, "invalid_genui_block", "No decision options");
+    };
+    let tri = match run_manual(ctx, &input, &quota).await {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    let merged = match with_open_genui(ctx, &key, |e| merge_genui_block_triangulation(e, &tri)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let ws_c = build_genui_ws_content(&merged);
+    let ws_p = json!({ "blockId": block_id, "botId": bot_id, "runId": merged["runId"], "status": merged["status"].as_str().unwrap_or("open"), "content": ws_c, "updatedAt": chrono::Utc::now().to_rfc3339() });
+    ctx.realtime
+        .publish_ephemeral_event("bot.genui_block", Some(bot_id.to_string()), None, ws_p);
+    let body =
+        json!({ "botId": bot_id, "blockId": block_id, "block": merged, "triangulation": tri });
+    json_response_opts(S::OK, &body, ctx.csp_host, ctx.skip_csp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decision_evidence::{TriangulationEvidenceCheck, TriangulationVote};
+    use crate::providers::StreamDialect as D;
+    use crate::triangulation::sanitize_second_vote_input;
+    use SupportedProvider as P;
+    use TurnTransport as T;
+
+    fn cand(provider: P) -> SubscriptionCandidate {
+        SubscriptionCandidate {
+            account_id: format!("acc-{}", provider.id()),
+            provider,
+            priority: 1,
+            created_at: "2026-12-06T00:00:00Z".into(),
+            default_model: Some("test-model".into()),
+        }
+    }
+
+    fn pj(s: &str) -> Value {
+        serde_json::from_str(s).expect("json")
+    }
+
+    #[test]
+    fn transport_and_extractors_enforce_no_tools_anchoring_and_genui_containers() {
+        let raw_card = pj(
+            r#"{"cardId":"c1","kind":"action_proposal","status":"pending","prompt":"Pick","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"A\",\"params\":{\"projectId\":\"proj-1\"},\"pros\":[{\"text\":\"Fast\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/lib.rs\",\"line\":1},{\"kind\":\"link\",\"url\":\"https://example.com/spec\"}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"proj-1\"}}]","evidenceJson":"{\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"SECRET_PROPOSER_ANCHOR\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/lib.rs\",\"line\":1}]},\"unverified\":[{\"text\":\"PROPOSER_UNV_LEAK\",\"field\":\"recommendation\",\"origin\":\"host\"},{\"text\":\"KEEP_OPEN_RISK\",\"field\":\"cons\",\"origin\":\"agent\"}]}"}"#,
+        );
+        let card = extract_room_card_input(&raw_card, Some(P::Claude), None).expect("card");
+        assert!(has_valid_proposer_recommendation(&card));
+        let san = sanitize_second_vote_input(&card, "cross_provider");
+        let (env, cwd) = (AccountRuntimeEnv::default(), Path::new("/tmp"));
+        let c = |p: P, d: D, b: &str, r: &[&str]| {
+            let t = build_second_vote_transport(&cand(p), &san, &env, cwd);
+            let T::OneShotCli { spawn, dialect, .. } = t else {
+                panic!("{p:?}")
+            };
+            let txt = spawn.args.join("\n");
+            assert!(dialect == d && !txt.contains(b) && !txt.contains("WebFetch"));
+            assert!(r.iter().all(|x| txt.contains(x)) && txt.contains("KEEP_OPEN_RISK"));
+            assert!(txt.contains("link:https://example.com/spec"));
+            assert!(!txt.contains("SECRET_PROPOSER_ANCHOR") && !txt.contains("PROPOSER_UNV_LEAK"));
+        };
+        let cr = &["--tools", "dontAsk"];
+        let xr = &["approval_policy=\"never\"", "read-only"];
+        c(P::Claude, D::ClaudeStreamJson, "--resume", cr);
+        c(P::Codex, D::CodexJsonl, "--search", xr);
+
+        let t = build_second_vote_transport(&cand(P::Agy), &san, &env, cwd);
+        let T::AcpSession { plan, .. } = t else {
+            panic!("agy")
+        };
+        let (tp, pp) = (plan.tool_profile, plan.permission_policy);
+        assert!(tp == ToolProfile::NoTools && pp == TurnPermissionPolicy::UnattendedReject);
+        let ids = vec!["opt-1".into(), "opt-2".into()];
+        let exp = Some(RoutingToolset::Triangulation { option_ids: ids });
+        assert!(plan.resume_session_id.is_none() && plan.routing == exp);
+        assert!(plan.prompt.contains("submit_triangulation_vote"));
+        assert!(!plan.prompt.contains("SECRET_PROPOSER_ANCHOR"));
+        let fq = pj(
+            r#"{"toolCall":{"toolCallId":"f1","kind":"fetch"},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"reject-once","kind":"reject_once"}]}"#,
+        );
+        let dec = crate::agy_acp::permission_outcome_for_policy(tp, pp, &fq);
+        assert_eq!(dec["optionId"], "reject-once");
+
+        assert_eq!(candidate_project_id(&raw_card).as_deref(), Some("proj-1"));
+        let diff = pj(
+            r#"{"optionsJson":"[{\"optionId\":\"a\",\"params\":{\"projectId\":\"p1\"}},{\"optionId\":\"b\",\"params\":{\"projectId\":\"p2\"}}]"}"#,
+        );
+        assert!(candidate_project_id(&diff).is_none());
+        assert!(extract_room_card_input(&json!({ "optionsJson": "[]" }), None, None).is_none());
+        let form = pj(r#"{"status":"open","content":{"fields":[{"name":"x"}]}}"#);
+        assert!(extract_genui_block_input(&form, None, None).is_none());
+
+        let tri = CardTriangulation {
+            mode: "manual".into(),
+            independence: "same_provider".into(),
+            votes: vec![TriangulationVote {
+                source: "proposer".into(),
+                option_id: "a".into(),
+                reason: "ok".into(),
+                evidence_refs: vec![],
+            }],
+            outcome: "agree".into(),
+            evidence_check: TriangulationEvidenceCheck::default(),
+        };
+        let b = r#"{"options":[{"id":"a","title":"A"},{"id":"b","title":"B"}],"recommendation":{"optionId":"a","reason":"Backed","evidence":[{"kind":"measured_value","metric":"n","value":"1"}]}}"#;
+        let top = r#"{"status":"open","options":[{"id":"a","title":"A"}],"recommendation":{"optionId":"a","reason":"R","evidence":[{"kind":"measured_value","metric":"n","value":"1"}]}}"#;
+        let s1 = format!(r#"{{"status":"open","content":{{"payload":{b}}}}}"#);
+        let s2 = format!(r#"{{"status":"open","content":{b}}}"#);
+        let s3 = format!(r#"{{"status":"open","payload":{b}}}"#);
+        let (c1, c2, c3, c4) = ("/content/payload", "/content", "/payload", "");
+        for (raw, k) in [(s1, c1), (s2, c2), (s3, c3), (top.into(), c4)] {
+            let mut blk = pj(&raw);
+            let ex = extract_genui_block_input(&blk, Some(P::Claude), None).expect("ex");
+            let ok = has_valid_proposer_recommendation(&ex);
+            assert!(ok && merge_genui_block_triangulation(&mut blk, &tri));
+            let ptr = format!("{k}/triangulation/outcome");
+            assert_eq!(blk.pointer(&ptr).and_then(Value::as_str), Some("agree"));
+        }
+        let mut closed = pj(&format!(r#"{{"status":"submitted","content":{b}}}"#));
+        assert!(!merge_genui_block_triangulation(&mut closed, &tri));
+
+        let w1 = r#"{"kind":"choice_list","title":"T1","subtitle":"S1","content":null,"payload":{"options":[{"id":"a"}],"triangulation":{"outcome":"agree"}}}"#;
+        let ws1 = build_genui_ws_content(&pj(w1));
+        assert!(ws1["kind"] == "choice_list" && ws1["title"] == "T1");
+        assert!(ws1["subtitle"] == "S1" && ws1["triangulation"]["outcome"] == "agree");
+        let w2 = r#"{"kind":"choice_list","subtitle":"S2","content":{"title":"Meta"},"payload":{"options":[{"id":"a"}],"triangulation":{"outcome":"split"}}}"#;
+        let ws2 = build_genui_ws_content(&pj(w2));
+        assert!(ws2["kind"] == "choice_list" && ws2["title"] == "Meta");
+        assert!(ws2["subtitle"] == "S2" && ws2["payload"]["triangulation"]["outcome"] == "split");
+    }
+
+    #[tokio::test]
+    async fn host_second_vote_runner_rejects_data_dir_or_blocked_scratch_cwd() {
+        let root = std::env::temp_dir().join(format!("af-tri-cwd-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let mig = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&mig)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let iso = ensure_scratch_session_workspace_dir(&data_dir, "triangulation").expect("iso");
+        assert!(iso.is_dir() && !iso.starts_with(std::fs::canonicalize(&data_dir).expect("c")));
+        let c = pj(r#"{"prompt":"Q","optionsJson":"[{\"optionId\":\"a\",\"label\":\"A\"}]"}"#);
+        let inp = extract_room_card_input(&c, None, None).expect("c");
+        let san = sanitize_second_vote_input(&inp, "same_provider");
+        let runner = HostSecondVoteRunner::new(db, state, data_dir.clone(), data_dir.clone());
+        let res = runner.request_vote(&cand(P::Claude), &san).await;
+        assert_eq!(res.unwrap_err(), "isolated_cwd_required");
+        let _ = std::fs::remove_dir_all(sibling_workspace_root(&data_dir));
+        std::fs::write(sibling_workspace_root(&data_dir), "block").expect("file");
+        assert!(ensure_scratch_session_workspace_dir(&data_dir, "triangulation").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

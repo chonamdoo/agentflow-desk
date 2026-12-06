@@ -83,6 +83,7 @@ pub struct RoomRunRequest {
     pub reply_target: RoomReplyTarget,
     pub deep_drill: bool,
     pub attachments: Vec<SavedChatAttachment>,
+    pub owner_initiated: bool,
 }
 
 struct ActiveRoomRunGuard {
@@ -3240,6 +3241,40 @@ async fn execute_room_chain(
                     .await;
                 }
                 sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                if commit.action_proposal.is_some()
+                    && req.owner_initiated
+                    && !crate::triangulation::is_triangulation_disabled()
+                    && let Some(card_id) = outcome.room["ownerCards"]
+                        .as_array()
+                        .and_then(|cards| {
+                            cards.iter().rev().find(|c| {
+                                c["kind"].as_str() == Some("action_proposal")
+                                    && c["status"].as_str() == Some("pending")
+                                    && c["botId"].as_str() == Some(current_bot_id.as_str())
+                                    && expected_chain_id
+                                        .as_deref()
+                                        .is_none_or(|cid| c["chainId"].as_str() == Some(cid))
+                            })
+                        })
+                        .and_then(|c| c["cardId"].as_str())
+                        .map(ToString::to_string)
+                {
+                    let proposer_provider = commit
+                        .provider
+                        .as_deref()
+                        .and_then(|id| SupportedProvider::from_id(id).ok());
+                    crate::triangulation::spawn_auto_room_card_triangulation(
+                        crate::triangulation::AutoRoomTriangulationRequest {
+                            db: Arc::clone(&runtime.db),
+                            state: Arc::clone(&runtime.state),
+                            realtime: Arc::clone(&runtime.realtime),
+                            data_dir: runtime.data_dir.clone(),
+                            room_id: req.room_id.clone(),
+                            card_id,
+                            proposer_provider,
+                        },
+                    );
+                }
 
                 *local_visits.entry(current_bot_id.clone()).or_insert(0) += 1;
                 turns_executed += 1;
@@ -4281,6 +4316,7 @@ mod tests {
             reply_target: RoomReplyTarget::Auto,
             deep_drill: false,
             attachments: Vec::new(),
+            owner_initiated: true,
         };
         assert_eq!(
             pick_initial_bot(&standup_snap, &members, &req).as_deref(),
