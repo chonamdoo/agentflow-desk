@@ -16,7 +16,7 @@
 기능 추가·수정 후 커밋/배포 전에 아래 게이트를 순서대로 통과시킵니다.
 
 ```bash
-# 1) Rust 서버 핵심 회귀 테스트 (27개 통합 스위트 + 단위 테스트)
+# 1) Rust 서버 핵심 회귀 테스트 (26개 기본 통합 스위트 + skills_sync_e2e + 단위 테스트)
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --lib schedule::tests
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
@@ -31,8 +31,8 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --test bot_message_phase_e2e --test bot_resume_reseed_e2e --test bot_runner_mcp_4axis \
   --test bot_runtime_4axis_routes --test bot_skill_health_api --test batch4_realtime_cutover \
   --test desk_ux_reliability_wave_b --test oncall_repro_e2e --test qa_browser_cdp \
-  --test qa_mobile_local_e2e --test qa_summary_e2e --test runtime_reliability_hardening \
-  --test skills_sync_e2e
+  --test qa_mobile_local_e2e --test qa_summary_e2e --test runtime_reliability_hardening
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync --test skills_sync_e2e
 
 # 2) Mac GPUI 프로토콜 + 실측 레이아웃 감사 (Dark/Light, 좁은 폭 포함)
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --tests
@@ -113,7 +113,7 @@ sh tools/lint-diff.sh --staged
 
 | ID | 시나리오 | 검증 대상 / API / 테스트 | 기준 결과 |
 |---|---|---|---|
-| **G25** | MCP 마켓플레이스 설치 목록·봇별 MCP 프리뷰·스킬 동기화 | `GET /api/mcp-marketplace/installs`, `GET /api/mcp/preview?botId=...`, `bot_runner_mcp_4axis` (`3/3`), `skills_sync_e2e` (`5/5`) | PASS |
+| **G25** | MCP 마켓플레이스 설치 목록·봇별 MCP 프리뷰·스킬 동기화 | `GET /api/mcp-marketplace/installs`, `GET /api/mcp/preview?botId=...`, `bot_runner_mcp_4axis` (`3/3`), `skills_sync_e2e` (`--features skills-sync`, `5/5`) | PASS |
 | **G26** | 봇 템플릿 카탈로그·다중 기기 페어링·기기 해지 즉시 `401` 무효화 | `GET /api/bots/templates`, `GET /api/mobile/devices`, `DELETE /api/mobile/devices/{id}` → `401`, `mobile_pair_e2e`, `tailscale_serve_pairing` (`17/17`), `security_fs_cors_repairing` (`4/4`) | PASS |
 | **G27** | Mac GPUI 전체 팬 실측 레이아웃 감사 (Dark/Light, 좁은 창 폭 클리핑·겹침 0건) | `pane_layout_audit` (`schedule_pane`, `inbox_pane`, `qa_pane`, `bots_pane`, `thread_pane+diff`, `task_pane`, `mcp_marketplace`, `working_card`, `turn_diff`, `media_preview`, `settings_computer_control`) | PASS |
 

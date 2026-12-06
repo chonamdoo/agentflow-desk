@@ -53,7 +53,10 @@ impl StartupPlan {
 
     pub fn allows(self, step: StartupStep) -> bool {
         match self.mode {
-            HostMode::Normal => true,
+            HostMode::Normal => {
+                BOOT_HOLD_ALLOWED_STARTUP_STEPS.contains(&step)
+                    || NORMAL_ONLY_STARTUP_STEPS.contains(&step)
+            }
             HostMode::BootHold => BOOT_HOLD_ALLOWED_STARTUP_STEPS.contains(&step),
             HostMode::Quarantine | HostMode::Adopting => false,
         }
@@ -192,6 +195,43 @@ mod tests {
             .chain(NORMAL_ONLY_STARTUP_STEPS.iter())
         {
             assert!(plan.allows(*step), "expected {step:?} allowed in normal");
+        }
+    }
+
+    #[cfg(feature = "skills-sync")]
+    #[test]
+    fn skills_sync_startup_steps_match_feature_enabled_plans() {
+        let normal = StartupPlan::for_mode(HostMode::Normal);
+        let boot_hold = StartupPlan::for_mode(HostMode::BootHold);
+        assert!(normal.allows(StartupStep::BuildSkillsSync));
+        assert!(normal.allows(StartupStep::SpawnSkillsSyncLoop));
+        assert!(boot_hold.allows(StartupStep::BuildSkillsSync));
+        assert!(!boot_hold.allows(StartupStep::SpawnSkillsSyncLoop));
+        assert!(
+            normal
+                .enabled_steps()
+                .contains(&StartupStep::BuildSkillsSync)
+        );
+        assert!(
+            normal
+                .enabled_steps()
+                .contains(&StartupStep::SpawnSkillsSyncLoop)
+        );
+    }
+
+    #[cfg(not(feature = "skills-sync"))]
+    #[test]
+    fn skills_sync_startup_steps_disallowed_when_feature_disabled() {
+        let normal = StartupPlan::for_mode(HostMode::Normal);
+        let boot_hold = StartupPlan::for_mode(HostMode::BootHold);
+        for step in [
+            StartupStep::BuildSkillsSync,
+            StartupStep::SpawnSkillsSyncLoop,
+        ] {
+            assert!(!normal.allows(step), "normal must disallow {step:?}");
+            assert!(!boot_hold.allows(step), "boot-hold must disallow {step:?}");
+            assert!(!normal.enabled_steps().contains(&step));
+            assert!(!boot_hold.enabled_steps().contains(&step));
         }
     }
 
