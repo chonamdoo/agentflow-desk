@@ -4206,7 +4206,9 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
             "commandTemplate": {
                 "command": "npx",
                 "args": ["-y", "@modelcontextprotocol/server-slack@2025.4.25"],
-                "env": Value::Null
+                "env": {
+                    "SLACK_TEAM_ID": "{{teamId}}"
+                }
             },
             "urlTemplate": Value::Null,
             "requiredSecrets": [

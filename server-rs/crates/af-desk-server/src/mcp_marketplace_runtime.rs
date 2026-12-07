@@ -961,17 +961,6 @@ async fn probe_http_mcp(
         }
     };
 
-    if parsed.scheme() != "http" {
-        let msg = "Direct HTTPS MCP probe is not available without TLS transport; verify via loopback HTTP test or stdio".to_string();
-        return McpProbeOutcome {
-            ok: false,
-            error: Some(msg.clone()),
-            tool_manifest_sha256: None,
-            discovered_tools: Vec::new(),
-            result_json: err_result_json(elapsed_ms(started), "transport", &msg, false, None),
-        };
-    }
-
     let mut headers: Vec<(String, String)> = Vec::new();
     if let Some(hmap) = spec.get("headers").and_then(Value::as_object) {
         for (k, v) in hmap {
@@ -992,6 +981,22 @@ async fn probe_http_mcp(
             headers.push((k.clone(), v.clone()));
         }
     }
+    if let Err(msg) = validate_http_header_inputs(&parsed, &headers) {
+        let safe_err = scrub_secret_output(&msg, secrets);
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(safe_err.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(
+                elapsed_ms(started),
+                "config_validation",
+                &safe_err,
+                false,
+                None,
+            ),
+        };
+    }
 
     let probe_fut = async {
         let init_req = json!({
@@ -1004,7 +1009,7 @@ async fn probe_http_mcp(
                 "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        let init_reply = post_http_jsonrpc(&parsed, &headers, &init_req)
+        let (init_reply, session_id) = post_mcp_jsonrpc(&parsed, &headers, &init_req)
             .await
             .map_err(|e| ("initialize", e))?;
         let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
@@ -1031,13 +1036,18 @@ async fn probe_http_mcp(
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
+        let mut list_headers = headers.clone();
+        if let Some(sid) = session_id {
+            list_headers.push(("Mcp-Session-Id".to_string(), sid));
+        }
+
         let list_req = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list",
             "params": {}
         });
-        let list_reply = post_http_jsonrpc(&parsed, &headers, &list_req)
+        let (list_reply, _) = post_mcp_jsonrpc(&parsed, &list_headers, &list_req)
             .await
             .map_err(|e| ("tools_list", e))?;
         let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
@@ -1107,11 +1117,333 @@ async fn probe_http_mcp(
     }
 }
 
+struct TempFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn has_crlf_or_nul(raw: &str) -> bool {
+    raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+fn validate_http_header_inputs(url: &Url, headers: &[(String, String)]) -> Result<(), String> {
+    if has_crlf_or_nul(url.as_str()) {
+        return Err("MCP URL contains forbidden control characters".to_string());
+    }
+    for (k, v) in headers {
+        if k.is_empty()
+            || has_crlf_or_nul(k)
+            || k.bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b':' || b.is_ascii_control())
+        {
+            return Err("Invalid HTTP header name".to_string());
+        }
+        if has_crlf_or_nul(v) {
+            return Err("HTTP header value contains forbidden CR/LF/NUL characters".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn escape_curl_config_value(raw: &str) -> Result<String, String> {
+    if has_crlf_or_nul(raw) {
+        return Err("Curl config value contains forbidden CR/LF/NUL characters".to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {
+                return Err("Curl config value contains control characters".to_string());
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_mcp_http_response_body(bytes: &[u8]) -> Result<Value, String> {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(bytes) {
+        return Ok(parsed);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut fallback: Option<Value> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data:")
+            && let Ok(parsed) = serde_json::from_str::<Value>(rest.trim())
+        {
+            if parsed.get("result").is_some() || parsed.get("error").is_some() {
+                return Ok(parsed);
+            }
+            if fallback.is_none() {
+                fallback = Some(parsed);
+            }
+        }
+    }
+    fallback.ok_or_else(|| "HTTP MCP server returned non-JSON body".to_string())
+}
+
+fn sanitize_mcp_session_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || has_crlf_or_nul(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_mcp_session_id_from_header_dump(raw: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in raw.lines() {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("mcp-session-id")
+            && let Some(clean) = sanitize_mcp_session_id(val)
+        {
+            found = Some(clean);
+        }
+    }
+    found
+}
+
+fn allow_loopback_http_policy() -> bool {
+    cfg!(any(test, feature = "test-support")) || std::env::var("AFDESK_TEST").as_deref() == Ok("1")
+}
+
+async fn resolve_and_validate_https_target_ip(
+    url: &Url,
+    allow_loopback: bool,
+) -> Result<Option<(String, u16, IpAddr)>, String> {
+    let port = url.port_or_known_default().ok_or("URL missing port")?;
+    let Some(Host::Domain(dom)) = url.host() else {
+        return Ok(None);
+    };
+    let resolved = tokio::net::lookup_host((dom, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for MCP endpoint: {e}"))?;
+    let mut first_ip: Option<IpAddr> = None;
+    for sock in resolved {
+        let ip = sock.ip();
+        let blocked = match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_loopback() {
+                    !(allow_loopback && dom.eq_ignore_ascii_case("localhost"))
+                } else {
+                    is_non_public_ipv4(v4)
+                }
+            }
+            IpAddr::V6(v6) => {
+                if v6.is_loopback() {
+                    !(allow_loopback && dom.eq_ignore_ascii_case("localhost"))
+                } else {
+                    is_non_public_ipv6(v6)
+                }
+            }
+        };
+        if blocked {
+            return Err(
+                "Resolved MCP endpoint IP is private or loopback and blocked by SSRF policy"
+                    .to_string(),
+            );
+        }
+        if first_ip.is_none() {
+            first_ip = Some(ip);
+        }
+    }
+    let ip = first_ip.ok_or_else(|| "DNS resolution returned no addresses".to_string())?;
+    Ok(Some((dom.to_string(), port, ip)))
+}
+
+async fn post_mcp_jsonrpc(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(Value, Option<String>), String> {
+    validate_http_header_inputs(url, headers)?;
+    match url.scheme() {
+        "http" => post_http_jsonrpc(url, headers, body).await,
+        "https" => post_https_jsonrpc_via_curl(url, headers, body).await,
+        _ => Err("Remote MCP endpoint must use https://".to_string()),
+    }
+}
+
+async fn post_https_jsonrpc_via_curl(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let allow_loopback = allow_loopback_http_policy();
+    let pinned_dns = resolve_and_validate_https_target_ip(url, allow_loopback).await?;
+    let body_json = serde_json::to_string(body).map_err(|e| e.to_string())?;
+
+    let mut cfg = String::new();
+    cfg.push_str(&format!(
+        "url = \"{}\"\n",
+        escape_curl_config_value(url.as_str())?
+    ));
+    cfg.push_str("request = \"POST\"\n");
+    cfg.push_str("header = \"Content-Type: application/json\"\n");
+    cfg.push_str("header = \"Accept: application/json, text/event-stream\"\n");
+    for (k, v) in headers {
+        let escaped_k = escape_curl_config_value(k)?;
+        let escaped_v = escape_curl_config_value(v)?;
+        cfg.push_str(&format!("header = \"{escaped_k}: {escaped_v}\"\n"));
+    }
+    cfg.push_str(&format!(
+        "data-raw = \"{}\"\n",
+        escape_curl_config_value(&body_json)?
+    ));
+
+    let header_dump_path = std::env::temp_dir().join(format!(
+        "af-mcp-https-hdr-{}-{}.txt",
+        std::process::id(),
+        new_uuid()
+    ));
+    let _header_guard = TempFileGuard {
+        path: header_dump_path.clone(),
+    };
+
+    let mut cmd = Command::new("curl");
+    cmd.env_clear()
+        .arg("-sS")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("-all")
+        .arg("--max-redirs")
+        .arg("0")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("--connect-timeout")
+        .arg("5")
+        .arg("--max-time")
+        .arg("10")
+        .arg("--max-filesize")
+        .arg(MCP_STDIO_MAX_LINE_BYTES.to_string())
+        .arg("-D")
+        .arg(&header_dump_path)
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("--config")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if let Some((dom, port, ip)) = pinned_dns {
+        let formatted_ip = match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        cmd.arg("--resolve")
+            .arg(format!("{dom}:{port}:{formatted_ip}"));
+    }
+
+    for safe_key in [
+        "PATH",
+        "SYSTEMROOT",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+    ] {
+        if let Some(val) = std::env::var_os(safe_key) {
+            cmd.env(safe_key, val);
+        }
+    }
+    crate::vault::scrub_child_command_env(&mut cmd);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn HTTPS transport (curl): {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .await
+            .map_err(|e| format!("Failed to write HTTPS request config: {e}"))?;
+        drop(stdin);
+    }
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "HTTPS transport stdout unavailable".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "HTTPS transport stderr unavailable".to_string())?;
+
+    let max_stdout = (MCP_STDIO_MAX_LINE_BYTES + 64) as u64;
+    let stdout_fut = async move {
+        let mut buf = Vec::new();
+        stdout_pipe
+            .take(max_stdout)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("HTTPS stdout read failed: {e}"))?;
+        Ok::<Vec<u8>, String>(buf)
+    };
+    let stderr_fut = async move {
+        let mut buf = Vec::new();
+        stderr_pipe
+            .take(MCP_STDERR_TAIL_BYTES as u64)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("HTTPS stderr read failed: {e}"))?;
+        Ok::<Vec<u8>, String>(buf)
+    };
+
+    let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("HTTPS transport wait failed: {e}"))?;
+
+    if stdout_bytes.len() > MCP_STDIO_MAX_LINE_BYTES + 16 {
+        return Err("HTTPS response exceeded size limit".to_string());
+    }
+    if !status.success() {
+        let err_tail = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        if err_tail.is_empty() {
+            return Err(format!("HTTPS transport exited with status {status}"));
+        }
+        return Err(format!("HTTPS transport failed: {err_tail}"));
+    }
+
+    let split_pos = stdout_bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or_else(|| "HTTPS transport missing HTTP status marker".to_string())?;
+    let body_bytes = &stdout_bytes[..split_pos];
+    if body_bytes.len() > MCP_STDIO_MAX_LINE_BYTES {
+        return Err("HTTPS response exceeded size limit".to_string());
+    }
+    let status_str = String::from_utf8_lossy(&stdout_bytes[split_pos + 1..]);
+    let http_status: u16 = status_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid HTTPS status code '{}'", status_str.trim()))?;
+    if !(200..300).contains(&http_status) {
+        return Err(format!("HTTP status {http_status}"));
+    }
+    let session_id = std::fs::read_to_string(&header_dump_path)
+        .ok()
+        .and_then(|raw| parse_mcp_session_id_from_header_dump(&raw));
+    let parsed = parse_mcp_http_response_body(body_bytes)?;
+    Ok((parsed, session_id))
+}
+
 async fn post_http_jsonrpc(
     url: &Url,
     headers: &[(String, String)],
     body: &Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<String>), String> {
     let host = url.host_str().ok_or("URL missing host")?;
     let port = url.port_or_known_default().ok_or("URL missing port")?;
     let addr = format!("{host}:{port}");
@@ -1147,6 +1479,11 @@ async fn post_http_jsonrpc(
         .await
         .map_err(|e| format!("HTTP send failed: {e}"))?;
     let status = resp.status();
+    let session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_mcp_session_id);
     let bytes = Limited::new(resp.into_body(), MCP_STDIO_MAX_LINE_BYTES)
         .collect()
         .await
@@ -1155,24 +1492,12 @@ async fn post_http_jsonrpc(
     if !status.is_success() {
         return Err(format!("HTTP status {status}"));
     }
-    if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
-        return Ok(parsed);
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("data:")
-            && let Ok(parsed) = serde_json::from_str::<Value>(rest.trim())
-        {
-            return Ok(parsed);
-        }
-    }
-    Err("HTTP MCP server returned non-JSON body".to_string())
+    let parsed = parse_mcp_http_response_body(&bytes)?;
+    Ok((parsed, session_id))
 }
 
 fn validate_mcp_http_url(raw: &str) -> Result<Url, String> {
-    let allow_loopback = cfg!(any(test, feature = "test-support"))
-        || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
-    validate_mcp_http_url_with_policy(raw, allow_loopback)
+    validate_mcp_http_url_with_policy(raw, allow_loopback_http_policy())
 }
 
 fn validate_mcp_http_url_with_policy(raw: &str, allow_loopback: bool) -> Result<Url, String> {
@@ -1826,5 +2151,44 @@ mod tests {
         .expect_err("secrets without installId must be rejected");
         assert_eq!(err.0, 400);
         assert_eq!(err.1, "invalid_install_id");
+    }
+
+    #[test]
+    fn http_header_validation_rejects_crlf_and_nul() {
+        let url = Url::parse("https://example.com/mcp").expect("url");
+        assert!(
+            validate_http_header_inputs(
+                &url,
+                &[("Authorization".to_string(), "Bearer ok".to_string())]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_http_header_inputs(
+                &url,
+                &[(
+                    "Authorization".to_string(),
+                    "Bearer bad\r\nX-Injected: 1".to_string()
+                )]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_http_header_inputs(&url, &[("Bad\nKey".to_string(), "val".to_string())])
+                .is_err()
+        );
+        assert!(
+            validate_http_header_inputs(
+                &url,
+                &[("Authorization".to_string(), "val\0nul".to_string())]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_mcp_session_id_from_header_dump(
+                "HTTP/2 200 \r\ncontent-type: application/json\r\nMcp-Session-Id: sess-42\r\n\r\n"
+            ),
+            Some("sess-42".to_string())
+        );
     }
 }
