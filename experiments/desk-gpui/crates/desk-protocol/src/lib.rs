@@ -238,10 +238,12 @@ pub use ops_studios::{
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
     FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
-    GithubConnectionStatus, GithubIssueRecord, GithubPrRecord, IncidentActionResponse,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectAutomationSettings, ProjectVisionResponse,
-    ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
-    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
+    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
+    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
+    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
+    ProjectVisionResponse, ScorecardParticipantRow, StartThinkSessionRequest,
+    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
+    UpsertGithubIssueRequest,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,
