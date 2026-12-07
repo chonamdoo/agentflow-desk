@@ -195,6 +195,14 @@ case "$prompt" in
         fi
         exit 0
         ;;
+    *"FOLLOWUP_CROSS_CHAIN"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-follow-$count\",\"last_agent_message\":\"FOLLOWUP_FINDING_ONE\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-follow-$count\",\"result\":\"FOLLOWUP_FINDING_TWO\"}"
+        fi
+        exit 0
+        ;;
     *"DRAIN_QUEUED_FOLLOWUP"*)
         if [ "$provider" = "codex" ]; then
             printf '%s\n' "{\"thread_id\":\"t-drain-$count\",\"last_agent_message\":\"QUEUED_DRAIN_CODEX_OK\"}"
@@ -432,7 +440,28 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
         "canceled item should not execute"
     );
 
-    let prev_chain_id = drained["activeChainId"]
+    let (st, follow_send) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/messages",
+            json!({ "content": "FOLLOWUP_CROSS_CHAIN check next step" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{follow_send}");
+    let after_follow = fixture
+        .wait_for_room_condition("room-summary-1", "followup chain completed", |r| {
+            r["state"].as_str() == Some("COMPLETED")
+                && r["messages"].as_array().is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("FOLLOWUP_FINDING_TWO"))
+                    })
+                })
+        })
+        .await;
+
+    let prev_chain_id = after_follow["activeChainId"]
         .as_str()
         .expect("activeChainId")
         .to_string();
@@ -457,10 +486,13 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
         .expect("newChainId")
         .to_string();
     assert_ne!(new_cid, prev_chain_id);
+    let returned_summary = new_chain["summary"].as_str().expect("summary str");
     assert!(
-        new_chain["summary"]
-            .as_str()
-            .is_some_and(|s| s.contains("Focus only on rollout checks next.")),
+        returned_summary.contains("BOT_B_SUBSTANTIVE_FINDING")
+            && returned_summary.contains("QUEUED_DRAIN_CLAUDE_OK")
+            && returned_summary.contains("FOLLOWUP_FINDING_TWO")
+            && returned_summary.contains("Focus only on rollout checks next.")
+            && !returned_summary.contains("already covered upstream"),
         "{new_chain}"
     );
 
@@ -485,9 +517,11 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
             .any(|m| {
                 m["authorRef"].as_str() == Some("summary")
                     && m["status"].as_str() == Some("summary")
-                    && m["content"]
-                        .as_str()
-                        .is_some_and(|c| c.contains("이전 체인 컨텍스트 요약"))
+                    && m["content"].as_str().is_some_and(|c| {
+                        c.contains("이전 체인 컨텍스트 요약")
+                            && c.contains("BOT_B_SUBSTANTIVE_FINDING")
+                            && c.contains("FOLLOWUP_FINDING_TWO")
+                    })
             }),
         "{after_chain}"
     );

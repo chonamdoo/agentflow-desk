@@ -7022,6 +7022,7 @@ fn build_preset_bot_create_request(
         origin_template_id: Some(spec.slug_base.clone()),
         exec_host_id: Some("local".to_string()),
         agent_harness: Some(spec.agent_harness.clone()),
+        account_id: None,
         capabilities: None,
         avatar_seed: Some(spec.avatar_seed.clone()),
         subagent_config: None,

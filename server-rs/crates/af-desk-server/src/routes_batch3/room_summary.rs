@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use af_desk_db::rooms::attach_room_workspace_fields;
 use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
@@ -92,24 +90,22 @@ fn build_chain_summary_payload(
     note: Option<&str>,
     install_token: &str,
 ) -> (String, String) {
-    let active_chain_id = room.get("activeChainId").and_then(Value::as_str);
     let messages = room
         .get("messages")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let relevant: Vec<&Value> = messages
+    let start_after_summary = messages
+        .iter()
+        .rposition(|m| m.get("status").and_then(Value::as_str) == Some("summary"))
+        .map(|ix| ix + 1)
+        .unwrap_or(0);
+    let relevant: Vec<&Value> = messages[start_after_summary..]
         .iter()
         .filter(|m| {
             let status = m.get("status").and_then(Value::as_str).unwrap_or("");
-            if status == "passed" || status == "summary" {
-                return false;
-            }
-            match active_chain_id {
-                Some(cid) => m.get("chainId").and_then(Value::as_str) == Some(cid),
-                None => true,
-            }
+            status != "passed" && status != "summary"
         })
         .collect();
 
@@ -171,7 +167,7 @@ async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<
     let rid = room_id.to_string();
     let token = ctx.install_token.to_string();
     let res = run_db(ctx.db, move |db| {
-        let mut room = db.get_p4_room(&rid)?;
+        let room = db.get_p4_room(&rid)?;
         let cp = room
             .get("activeChainId")
             .and_then(Value::as_str)
@@ -182,7 +178,6 @@ async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<
             None,
             &token,
         );
-        attach_room_workspace_fields(&mut room, Path::new("."));
         let mode = room
             .get("mode")
             .and_then(Value::as_str)
