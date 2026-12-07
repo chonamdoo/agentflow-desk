@@ -6,8 +6,10 @@ pub mod bot_browser_db;
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_skill_health;
+pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
+pub mod bot_workflows;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
@@ -60,6 +62,7 @@ pub use bot_skill_health::{
     MIN_HEALTH_WINDOW_DAYS, SkillHealthEntry, clamp_health_window_days, classify_bot_health,
     compute_cache_hit_ratio, load_bundled_skill_ids,
 };
+pub use bot_skills_tone::{BotToneFile, ImportBotSkillFile, ImportBotSkillInput};
 pub use channel_pairings::{
     CHANNEL_ALLOWED_SCOPES, CHANNEL_PROVIDERS, ChannelPairingsList, ConfirmChannelPairingInput,
     CreateChannelPairingRequestInput, DEFAULT_PAIRING_TOKEN_TTL_MS, DEFAULT_PENDING_PAIRING_TTL_MS,

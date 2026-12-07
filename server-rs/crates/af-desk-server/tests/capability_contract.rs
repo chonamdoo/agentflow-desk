@@ -147,6 +147,26 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/images/test", "images.connection_test"),
     ("GET", "/api/setup/claude-sdk", "setup.claude_sdk"),
     ("POST", "/api/setup/claude-sdk/install", "setup.claude_sdk"),
+    (
+        "GET",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "PATCH",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "DELETE",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "POST",
+        "/api/bots/b-1/workflows/w-1/run",
+        "bots.workflow_definitions",
+    ),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -528,9 +548,9 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
 
     for (method, path) in [
         ("HEAD", "/api/automations/upcoming"),
-        ("PUT", "/api/bots/b-1/workflows/w-1"),
-        ("DELETE", "/api/bots/b-1/workflows/w-1"),
-        ("PATCH", "/api/bots/b-1/workflows/w-1"),
+        ("PUT", "/api/voice/local"),
+        ("DELETE", "/api/voice/local/m-1"),
+        ("PATCH", "/api/tts"),
         ("OPTIONS", "/api/stt"),
     ] {
         let row = rows()

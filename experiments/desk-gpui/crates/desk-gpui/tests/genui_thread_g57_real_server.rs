@@ -33,6 +33,7 @@ mod model_picker;
 mod features {
     pub mod qa;
     pub mod workflows {
+        pub mod review_slots_panel;
         pub mod workflow_progress;
     }
 }
