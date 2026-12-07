@@ -4109,21 +4109,12 @@ pub async fn handle(
             && segs[3] == "complete"
             && *method == Method::POST
         {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let output = body.get("output").cloned().unwrap_or(body);
-            let rid = segs[0].to_string();
-            let hid = segs[2].to_string();
-            let res = run_db(ctx.db, move |db| {
-                db.complete_workflow_handoff(&rid, &hid, &output)
-            })
-            .await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(
+                crate::routes_batch3::bot_workflows::handle_workflow_handoff_complete(
+                    segs[0], segs[2], ctx,
+                )
+                .await,
+            );
         }
     }
 
@@ -6019,31 +6010,11 @@ async fn handle_bot_subroute(
         }
     }
 
-    if tail == "workflows" {
-        if *method == Method::GET {
-            let bid = bot_id.clone();
-            let res = run_db(ctx.db, move |db| db.list_workflow_runs(Some(&bid))).await;
-            return Some(match res {
-                Ok(workflows) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "botId": bot_id, "workflows": workflows, "items": workflows }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        if *method == Method::POST {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let res = run_db(ctx.db, move |db| db.create_workflow_run(&bot_id, &body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
+    if tail == "workflows" || tail.starts_with("workflows/") {
+        return crate::routes_batch3::bot_workflows::handle_bot_workflows_subroute(
+            method, &bot_id, tail, ctx,
+        )
+        .await;
     }
 
     if tail == "library" && *method == Method::GET {
