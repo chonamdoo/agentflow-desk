@@ -1,4 +1,10 @@
-import { drainText, type FactoryStatus, type WorkType } from "@codeden/contracts";
+import {
+  drainText,
+  type FactoryStatus,
+  spendTodayTokens,
+  spendTodayUsd,
+  type WorkType,
+} from "@codeden/contracts";
 import type { ViewCard } from "../stages";
 import { type AgentInputs, type SceneAgent, sceneAgents } from "./agents";
 import { type BayCrate, bayCount, repairBay } from "./repair-bay";
@@ -60,7 +66,13 @@ export interface Scene {
 /** Spend today against the daily budget, as the figures measure it (USD first, else tokens). */
 export function budgetGauge(f: FactoryStatus): number | null {
   const { usd, tokens } = f.limits.dailyBudget;
-  const fraction = usd ? f.spendToday.usd / usd : tokens ? f.spendToday.tokens / tokens : null;
+  const spendUsd = spendTodayUsd(f.spendToday);
+  const spendTokens = spendTodayTokens(f.spendToday);
+  const fraction = usd
+    ? spendUsd / usd
+    : tokens && spendTokens !== null
+      ? spendTokens / tokens
+      : null;
   return fraction === null ? null : Math.min(1, Math.max(0, fraction));
 }
 

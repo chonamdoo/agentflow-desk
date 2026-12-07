@@ -289,6 +289,33 @@ describe("the Factory view's figures (#181)", () => {
     expect(t.failures?.note).toBe("1 fast merge reverted, 7 days");
   });
 
+  it("formats scalar spendToday from server-rs safely across positive, zero, null, and unbudgeted states", () => {
+    const scalar = byId(status({ spendToday: 12.5 }));
+    expect(scalar.spend).toMatchObject({ value: "$13", detail: "of $20" });
+    expect(scalar.spend?.bar).toEqual({ value: 12.5, max: 20, warn: true });
+
+    const zero = byId(status({ spendToday: 0 }));
+    expect(zero.spend).toMatchObject({ value: "$0.00", detail: "of $20" });
+    expect(zero.spend?.bar).toEqual({ value: 0, max: 20, warn: true });
+
+    const fromNull = byId(status({ spendToday: null as unknown as FactoryStatus["spendToday"] }));
+    expect(fromNull.spend).toMatchObject({ value: "$0.00", detail: "of $20" });
+    expect(fromNull.spend?.bar).toEqual({ value: 0, max: 20, warn: true });
+
+    const unbudgeted = byId(status({ spendToday: 4.5, limits: FactoryLimits.parse({}) }));
+    expect(unbudgeted.spend).toMatchObject({ value: "$4.50", detail: "no budget set" });
+    expect(unbudgeted.spend?.bar).toEqual({ value: 4.5, max: 0, warn: true });
+
+    const scalarWithTokenBudget = byId(
+      status({
+        spendToday: 12.5,
+        limits: FactoryLimits.parse({ dailyBudget: { tokens: 1_800_000 } }),
+      }),
+    );
+    expect(scalarWithTokenBudget.spend).toMatchObject({ value: "$13", detail: "no budget set" });
+    expect(scalarWithTokenBudget.spend?.bar).toEqual({ value: 12.5, max: 0, warn: true });
+  });
+
   it("shows no median without merges", () => {
     expect(byId(f).median).toMatchObject({ value: "—", detail: "no merges in 7 days" });
     expect(shortDuration(20_000)).toBe("1m");

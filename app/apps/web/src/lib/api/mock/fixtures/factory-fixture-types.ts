@@ -4,6 +4,7 @@ import type {
   FactoryLimits,
   FactoryLoopState,
   FactoryPrEntry,
+  FactorySpendToday,
   FactoryStats,
   GitHubIssueRef,
   GitHubPrRef,
@@ -77,7 +78,7 @@ export interface FactoryFixture {
   loopState: FactoryLoopState;
   killSwitch: boolean;
   limits: FactoryLimits;
-  spendToday: { tokens: number; usd: number };
+  spendToday: FactorySpendToday;
   mergesToday: number;
   consecutiveFailures: number;
   backlog: FixtureWorkItem[];

@@ -897,6 +897,59 @@ export const FactoryWip = z.object({
 });
 export type FactoryWip = z.infer<typeof FactoryWip>;
 
+const nonNegFiniteNumber = z.number().finite().nonnegative();
+
+/** Legacy `{ tokens, usd }` shape kept for older fixtures and token-budget snapshots. */
+export const FactorySpendTodayLegacy = z.object({
+  tokens: z.int().nonnegative(),
+  usd: nonNegFiniteNumber,
+});
+
+function normalizeNegZero(value: unknown): unknown {
+  return typeof value === "number" && Object.is(value, -0) ? 0 : value;
+}
+
+/**
+ * Today's factory spend (`FactoryStatus.spendToday`): `server-rs` emits a scalar USD number (`0`
+ * when idle, `null`/`undefined` when absent), while legacy `{ tokens, usd }` objects remain
+ * accepted without Zod errors.
+ */
+export const FactorySpendToday = z.preprocess(
+  (v) => {
+    if (v === null || v === undefined) return 0;
+    if (typeof v === "number") return normalizeNegZero(v);
+    if (typeof v === "object" && !Array.isArray(v)) {
+      const obj = v as { tokens?: unknown; usd?: unknown };
+      if (Object.is(obj.usd, -0) || Object.is(obj.tokens, -0)) {
+        return {
+          ...obj,
+          ...("usd" in obj ? { usd: normalizeNegZero(obj.usd) } : {}),
+          ...("tokens" in obj ? { tokens: normalizeNegZero(obj.tokens) } : {}),
+        };
+      }
+    }
+    return v;
+  },
+  z.union([nonNegFiniteNumber, FactorySpendTodayLegacy]),
+);
+export type FactorySpendToday = z.infer<typeof FactorySpendToday>;
+
+/** Extracts today's USD spend from either scalar `spendToday` or legacy `{ tokens, usd }`. */
+export function spendTodayUsd(spendToday: FactorySpendToday | null | undefined): number {
+  if (spendToday === null || spendToday === undefined) return 0;
+  const raw = typeof spendToday === "number" ? spendToday : spendToday.usd;
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/** Extracts today's token spend when a legacy object carries it; `null` for scalar USD. */
+export function spendTodayTokens(spendToday: FactorySpendToday | null | undefined): number | null {
+  if (spendToday === null || spendToday === undefined || typeof spendToday === "number") {
+    return null;
+  }
+  if (!Number.isFinite(spendToday.tokens) || spendToday.tokens < 0) return null;
+  return Object.is(spendToday.tokens, -0) ? 0 : spendToday.tokens;
+}
+
 /** `GET /api/projects/:id/factory`: everything the factory panel shows. */
 export const FactoryStatus = z.object({
   projectId: Id,
@@ -914,7 +967,7 @@ export const FactoryStatus = z.object({
   drain: FactoryDrainStatus.nullable().default(null),
   limits: FactoryLimits,
   tuning: FactoryTuning,
-  spendToday: z.object({ tokens: z.int().nonnegative(), usd: z.number().nonnegative() }),
+  spendToday: FactorySpendToday,
   mergesToday: z.int().nonnegative(),
   /** Today's merges, failures and reverts and the 7-day median time to merge. */
   stats: FactoryStats.prefault({}),

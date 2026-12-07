@@ -1,24 +1,32 @@
 import {
+  AutonomyMode,
   type FactoryAdmitRequest,
   FactoryDigest,
   type FactoryDismissRequest,
   type FactoryFileFollowUpRequest,
   type FactoryItem,
   FactoryItemResponse,
+  FactoryItemStage,
   type FactoryLesson,
   FactoryLessonResponse,
+  FactoryLimits,
   FactoryLoop,
+  FactoryLoopState,
   type FactoryRetryOptions,
   FactoryScorecard,
   type FactorySetTypeRequest,
   type FactorySpecDecisionRequest,
+  FactorySpendToday,
   type FactorySpotCheckRequestInit,
   FactorySpotCheckResponse,
   FactoryStatus,
+  FactoryTuning,
+  FactoryWorkItem,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
   GlobalKillSwitchSettings,
   type GlobalStopSetting,
+  isFactoryMode,
   type KillSwitchMode,
   type KillSwitchRequestInit,
   KillSwitchResponse,
@@ -26,6 +34,7 @@ import {
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
+  Timestamp,
   VisionResponse,
 } from "@codeden/contracts";
 import { ApiRequestError, type Fetcher } from "./http";
@@ -140,19 +149,223 @@ export class FactoryNotConnectedError extends Error {
   }
 }
 
-function detachedWorkerReason(v: unknown): string | null {
-  if (typeof v !== "object" || v === null || !("worker" in v)) return null;
-  const { worker } = v;
-  if (typeof worker !== "object" || worker === null) return null;
-  if (!("attached" in worker) || worker.attached !== false) return null;
-  return "reason" in worker && typeof worker.reason === "string" ? worker.reason : "";
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function parseFactoryStatus(v: unknown): FactoryStatus {
+function detachedWorkerReason(v: unknown): string | null {
+  if (!isRecord(v) || !isRecord(v.worker)) return null;
+  if (v.worker.attached !== false) return null;
+  return typeof v.worker.reason === "string" ? v.worker.reason : "";
+}
+
+function isAttachedWorker(v: unknown): boolean {
+  return isRecord(v) && isRecord(v.worker) && v.worker.attached === true;
+}
+
+function parseOptionalTimestamp(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const parsed = Timestamp.safeParse(v);
+  return parsed.success ? parsed.data : null;
+}
+
+function adaptFactoryLimits(raw: unknown): FactoryLimits {
+  if (!isRecord(raw)) return FactoryLimits.parse({});
+  if (isRecord(raw.dailyBudget) || isRecord(raw.itemBudget)) {
+    const parsed = FactoryLimits.safeParse(raw);
+    if (parsed.success) return parsed.data;
+  }
+  const dailyUsd =
+    typeof raw.dailyBudgetUsd === "number" && raw.dailyBudgetUsd > 0
+      ? raw.dailyBudgetUsd
+      : undefined;
+  const itemUsd =
+    typeof raw.itemBudgetUsd === "number" && raw.itemBudgetUsd > 0 ? raw.itemBudgetUsd : undefined;
+  const maxConcurrent =
+    typeof raw.maxConcurrentBuilds === "number" &&
+    Number.isInteger(raw.maxConcurrentBuilds) &&
+    raw.maxConcurrentBuilds > 0
+      ? raw.maxConcurrentBuilds
+      : undefined;
+  const failureLimit =
+    typeof raw.consecutiveFailureLimit === "number" &&
+    Number.isInteger(raw.consecutiveFailureLimit) &&
+    raw.consecutiveFailureLimit > 0
+      ? raw.consecutiveFailureLimit
+      : undefined;
+  const parsed = FactoryLimits.safeParse({
+    ...(dailyUsd !== undefined ? { dailyBudget: { usd: dailyUsd } } : {}),
+    ...(itemUsd !== undefined ? { itemBudget: { usd: itemUsd } } : {}),
+    ...(maxConcurrent !== undefined ? { maxConcurrentSessions: maxConcurrent } : {}),
+    ...(failureLimit !== undefined ? { pauseAfterConsecutiveFailures: failureLimit } : {}),
+    ...(Array.isArray(raw.protectedPaths) ? { protectedPaths: raw.protectedPaths } : {}),
+    ...(Array.isArray(raw.trustedAuthors) ? { trustedAuthors: raw.trustedAuthors } : {}),
+    ...(typeof raw.autoMerge === "boolean" ? { autoMerge: raw.autoMerge } : {}),
+  });
+  return parsed.success ? parsed.data : FactoryLimits.parse({});
+}
+
+function mapRustItemStage(rawStage: unknown): FactoryWorkItem["stage"] {
+  if (rawStage === "queued") return "backlog";
+  if (rawStage === "ready") return "verifying";
+  if (rawStage === "held") return "escalated";
+  const parsed = FactoryItemStage.safeParse(rawStage);
+  return parsed.success ? parsed.data : "candidate";
+}
+
+function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
+  if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) return null;
+  const stateObj = isRecord(entry.item) ? entry.item : {};
+  const dataObj = isRecord(stateObj.data) ? stateObj.data : {};
+  const rawStage = entry.stage ?? dataObj.stage ?? stateObj.stage;
+  const stage = mapRustItemStage(rawStage);
+  const workKey =
+    typeof entry.workKey === "string" && entry.workKey.length > 0
+      ? entry.workKey
+      : typeof stateObj.work_key === "string" && stateObj.work_key.length > 0
+        ? stateObj.work_key
+        : `item:${entry.id}`;
+  const rawIssue = isRecord(stateObj.issue) ? stateObj.issue : null;
+  const issueNumber =
+    rawIssue &&
+    typeof rawIssue.number === "number" &&
+    Number.isInteger(rawIssue.number) &&
+    rawIssue.number > 0
+      ? rawIssue.number
+      : null;
+  const issue =
+    issueNumber !== null && rawIssue
+      ? {
+          number: issueNumber,
+          url:
+            typeof rawIssue.url === "string" && /^https?:\/\//.test(rawIssue.url)
+              ? rawIssue.url
+              : `https://github.com/local/issues/${issueNumber}`,
+        }
+      : null;
+  const title =
+    typeof stateObj.title === "string" && stateObj.title.length > 0
+      ? stateObj.title
+      : rawIssue && typeof rawIssue.title === "string" && rawIssue.title.length > 0
+        ? rawIssue.title
+        : workKey;
+  const trustRaw = stateObj.trust;
+  const trust =
+    trustRaw === "admitted" || trustRaw === "untrusted" || trustRaw === "trusted"
+      ? trustRaw
+      : "trusted";
+  const parsed = FactoryWorkItem.safeParse({
+    id: entry.id,
+    title,
+    workKey,
+    issue,
+    pr: null,
+    score: null,
+    sessionId: null,
+    stage,
+    step: rawStage === "ready" ? "merge" : undefined,
+    trust,
+    source: workKey.startsWith("issue:") || workKey.startsWith("issue-") ? "issue" : "discovery",
+    reason: typeof stateObj.reason === "string" ? stateObj.reason : null,
+    note: typeof stateObj.note === "string" ? stateObj.note : null,
+    updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
+  });
+  return parsed.success ? parsed.data : null;
+}
+
+function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
+  if (!isRecord(v) || typeof v.projectId !== "string" || v.projectId.length === 0) return null;
+  if (!isAttachedWorker(v)) return null;
+  if (!("loop" in v) && !Array.isArray(v.items)) return null;
+
+  const loopWrapper = isRecord(v.loop) ? v.loop : null;
+  const innerLoop = loopWrapper && isRecord(loopWrapper.loop) ? loopWrapper.loop : loopWrapper;
+  const rawState =
+    typeof loopWrapper?.state === "string"
+      ? loopWrapper.state
+      : typeof v.state === "string"
+        ? v.state
+        : "idle";
+  const mappedState = rawState === "ready" ? "verifying" : rawState;
+  const loopStateParsed = FactoryLoopState.safeParse(mappedState);
+  const loopState = loopStateParsed.success ? loopStateParsed.data : "idle";
+
+  const modeParsed = AutonomyMode.safeParse(innerLoop?.mode);
+  const mode = modeParsed.success ? modeParsed.data : "software_factory";
+  const spendParsed = FactorySpendToday.safeParse(innerLoop?.spendToday);
+  if (!spendParsed.success) return null;
+  const spendToday = spendParsed.data;
+  const consecutiveFailures =
+    typeof innerLoop?.consecutiveFailures === "number" &&
+    Number.isInteger(innerLoop.consecutiveFailures) &&
+    innerLoop.consecutiveFailures >= 0
+      ? innerLoop.consecutiveFailures
+      : 0;
+  const mergesToday =
+    typeof innerLoop?.mergesToday === "number" &&
+    Number.isInteger(innerLoop.mergesToday) &&
+    innerLoop.mergesToday >= 0
+      ? innerLoop.mergesToday
+      : 0;
+
+  const items = Array.isArray(v.items)
+    ? v.items.map(adaptRustWorkItem).filter((item): item is FactoryWorkItem => item !== null)
+    : [];
+  const backlog = items.filter((w) => w.stage === "candidate" || w.stage === "backlog");
+  const inProgress = items.filter(
+    (w) => w.stage === "building" || w.stage === "verifying" || w.stage === "escalated",
+  );
+  const recent = items.filter(
+    (w) =>
+      w.stage === "merged" ||
+      w.stage === "reverted" ||
+      w.stage === "rejected" ||
+      w.stage === "failed",
+  );
+  const ignored = items.filter((w) => w.stage === "ignored");
+  const limits = adaptFactoryLimits(innerLoop?.limits);
+
+  const stopReason = typeof innerLoop?.reason === "string" ? innerLoop.reason : null;
+  const globalKillSwitch = stopReason === "global_kill_switch";
+  const killSwitch =
+    typeof innerLoop?.killSwitch === "boolean"
+      ? innerLoop.killSwitch
+      : stopReason === "project_kill_switch" || (loopState === "stopped" && stopReason === null);
+
+  return FactoryStatus.parse({
+    projectId: v.projectId,
+    mode,
+    experimental: isFactoryMode(mode),
+    loopState,
+    pausedReason: typeof innerLoop?.pausedReason === "string" ? innerLoop.pausedReason : null,
+    killSwitch,
+    globalKillSwitch,
+    limits,
+    tuning: FactoryTuning.parse({}),
+    spendToday,
+    mergesToday,
+    consecutiveFailures,
+    activeSessions: inProgress.filter((w) => w.stage === "building").length,
+    backlog,
+    inProgress,
+    mergeChecks: [],
+    recent,
+    ignored,
+    visionExists: innerLoop?.pausedReason !== "vision_required",
+    lastDigest: null,
+    lastTickAt:
+      parseOptionalTimestamp(innerLoop?.lastPassAt) ??
+      parseOptionalTimestamp(loopWrapper?.updatedAt),
+  });
+}
+
+function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boolean } {
   const status = FactoryStatus.safeParse(v);
-  if (status.success) return status.data;
+  if (status.success) return { status: status.data, adapted: false };
   const reason = detachedWorkerReason(v);
   if (reason !== null) throw new FactoryNotConnectedError(reason);
+  const adapted = adaptAttachedFactoryProjectState(v);
+  if (adapted) return { status: adapted, adapted: true };
   throw status.error;
 }
 
@@ -183,8 +396,46 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     }
     return result;
   };
+  const enrichFromSnapshot = async (id: string, parsed: FactoryStatus): Promise<FactoryStatus> => {
+    try {
+      const snap = await get<unknown>("/snapshot");
+      if (!isRecord(snap) || !Array.isArray(snap.projects)) return parsed;
+      const proj = snap.projects.find((item) => isRecord(item) && item.id === id);
+      if (!isRecord(proj)) return parsed;
+      const limits = proj.factoryLimits ? adaptFactoryLimits(proj.factoryLimits) : parsed.limits;
+      const globalKillSwitch =
+        isRecord(snap.settings) &&
+        isRecord(snap.settings.factory) &&
+        typeof snap.settings.factory.killSwitch === "boolean"
+          ? snap.settings.factory.killSwitch
+          : parsed.globalKillSwitch;
+      const killSwitch = typeof proj.killSwitch === "boolean" ? proj.killSwitch : parsed.killSwitch;
+      const modeParsed = AutonomyMode.safeParse(proj.autonomyMode);
+      const mode = modeParsed.success ? modeParsed.data : parsed.mode;
+      return FactoryStatus.parse({
+        ...parsed,
+        limits,
+        killSwitch,
+        globalKillSwitch,
+        loopState: killSwitch || globalKillSwitch ? "stopped" : parsed.loopState,
+        mode,
+        experimental: isFactoryMode(mode),
+      });
+    } catch {
+      return parsed;
+    }
+  };
+  const fetchFactoryStatus = async (
+    method: "GET" | "POST",
+    path: string,
+    id: string,
+  ): Promise<FactoryStatus> => {
+    const raw = method === "GET" ? await get<unknown>(path) : await post<unknown>(path, {});
+    const { status, adapted } = parseFactoryStatus(raw);
+    return adapted ? enrichFromSnapshot(id, status) : status;
+  };
   return {
-    status: (id) => get(`${p(id)}/factory`, parseFactoryStatus),
+    status: (id) => fetchFactoryStatus("GET", `${p(id)}/factory`, id),
     item: (id, itemId) =>
       get(`${p(id)}/factory/items/${enc(itemId)}`, (v) => FactoryItemResponse.parse(v)),
     scorecard: (id, days) =>
@@ -199,10 +450,10 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
         const ack = await post<unknown>(`${p(projectId)}/factory/resume`, {});
         return parseProjectSwitch(ack, projectId, false);
       }
-      const ack = await post<unknown>(
-        `${p(projectId)}/kill-switch`,
-        { on, ...opts } satisfies KillSwitchRequestInit,
-      );
+      const ack = await post<unknown>(`${p(projectId)}/kill-switch`, {
+        on,
+        ...opts,
+      } satisfies KillSwitchRequestInit);
       const legacy = KillSwitchResponse.safeParse(ack);
       return legacy.success ? legacy.data : parseProjectSwitch(ack, projectId, on);
     },
@@ -221,8 +472,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       const legacy = FactoryLoop.safeParse(ack);
       return legacy.success ? legacy.data : parseProjectSwitch(ack, id, false);
     },
-    tick: (id) => post(`${p(id)}/factory/tick`, {}, parseFactoryStatus),
-    runScout: (id) => post(`${p(id)}/factory/scout`, {}, parseFactoryStatus),
+    tick: (id) => fetchFactoryStatus("POST", `${p(id)}/factory/tick`, id),
+    runScout: (id) => fetchFactoryStatus("POST", `${p(id)}/factory/scout`, id),
     digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),
     admit: (id, req) => post(`${p(id)}/factory/admit`, req, item),
     setType: (id, req) => post(`${p(id)}/factory/set-type`, req, item),
