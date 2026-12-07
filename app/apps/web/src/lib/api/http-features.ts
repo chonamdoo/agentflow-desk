@@ -3,6 +3,8 @@ import {
   AfCompositionDetailResponse,
   AfCompositionListResponse,
   AfDeleteCompositionResponse,
+  AfReviewMutationResponse,
+  AfReviewStatusResponse,
   AfSaveCompositionResponse,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
@@ -265,5 +267,14 @@ export function httpAfCompositionsApi(http: Fetcher): AfCompositionsApi {
         undefined,
         (v) => AfDeleteCompositionResponse.parse(v),
       ),
+    getAfReviewStatus: (projectId, opts) =>
+      http.get(
+        `/af/review/status${qs({ projectId, refresh: opts?.refresh ? 1 : undefined })}`,
+        (v) => AfReviewStatusResponse.parse(v),
+      ),
+    updateAfReviewConfig: (req) =>
+      http.call("PUT", "/af/review/config", req, (v) => AfReviewMutationResponse.parse(v)),
+    setAfReviewFloor: (req) =>
+      http.post("/af/review/floor", req, (v) => AfReviewMutationResponse.parse(v)),
   };
 }
