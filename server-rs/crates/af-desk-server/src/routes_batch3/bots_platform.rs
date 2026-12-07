@@ -1773,17 +1773,11 @@ fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
     }
 }
 
-fn browser_ops_unavailable_response(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
-    json_response_opts(
-        StatusCode::NOT_IMPLEMENTED,
-        &json!({
-            "error": {
-                "code": "capability_unavailable",
-                "message": "Bot browser runs are not available in this build.",
-                "capability": "bots.browser",
-                "reason": "not_built",
-            }
-        }),
+fn browser_ops_missing_dependency_response(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    crate::capability::unavailable_response_with_message(
+        crate::capability::Capability::BotsBrowser,
+        crate::capability::Reason::MissingDependency,
+        "Headless browser binary is unavailable for bot browser runs.",
         ctx.csp_host,
         ctx.skip_csp,
     )
@@ -4261,7 +4255,26 @@ async fn handle_bot_subroute(
                 Err(r) => return Some(*r),
             };
             if body.get("domain").and_then(Value::as_str) == Some("browser_ops") {
-                return Some(browser_ops_unavailable_response(ctx));
+                if !ctx
+                    .state
+                    .live_browser()
+                    .is_some_and(|m| m.has_browser_binary())
+                {
+                    return Some(browser_ops_missing_dependency_response(ctx));
+                }
+                let bid_browser = bot_id.clone();
+                let browser_policy =
+                    match run_db(ctx.db, move |db| db.bot_browser_policy(&bid_browser)).await {
+                        Ok(p) => p,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                if !browser_policy.has_read_capability {
+                    return Some(ctx.err(
+                        StatusCode::FORBIDDEN,
+                        "browser_read_capability_required",
+                        "Bot requires browser.read capability for browser_ops runs",
+                    ));
+                }
             }
             if let Err(resp) = check_bot_agy_read_only(
                 ctx,
@@ -6478,37 +6491,11 @@ async fn handle_bot_subroute(
         }
     }
 
-    if *method == Method::POST && tail == "browser/wall/resolve" {
-        let body = match ctx.parse_json() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let action = body
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("continue")
-            .to_string();
-        let run_id = body
-            .get("runId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let bid = bot_id.clone();
-        let res = run_db(ctx.db, move |db| db.get_bot(&bid)).await;
-        return Some(match res {
-            Ok(_) => json_response_opts(
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "botId": bot_id,
-                    "action": action,
-                    "runId": run_id,
-                    "runState": null
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-            Err(err) => db_error_response(err, &b1),
-        });
+    if tail.starts_with("browser/")
+        && let Some(resp) =
+            crate::features::browser_live::bots_routes::handle(method, &bot_id, tail, ctx).await
+    {
+        return Some(resp);
     }
 
     if tail == "turns/prepare" && *method == Method::POST {

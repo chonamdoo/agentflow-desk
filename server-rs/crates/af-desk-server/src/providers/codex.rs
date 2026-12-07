@@ -264,6 +264,27 @@ fn append_codex_mcp_server_args(
     ));
 }
 
+fn append_codex_stdio_mcp_server_args(
+    args: &mut Vec<String>,
+    server_name: &str,
+    command: &Path,
+    server_args: &[String],
+    allowed_tool_names: &[String],
+) {
+    let quoted_cmd = serde_json::to_string(&command.display().to_string())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    args.push("-c".to_string());
+    args.push(format!("mcp_servers.{server_name}.command={quoted_cmd}"));
+    let args_toml = serde_json::to_string(server_args).unwrap_or_else(|_| "[]".to_string());
+    args.push("-c".to_string());
+    args.push(format!("mcp_servers.{server_name}.args={args_toml}"));
+    let tools_toml = serde_json::to_string(allowed_tool_names).unwrap_or_else(|_| "[]".to_string());
+    args.push("-c".to_string());
+    args.push(format!(
+        "mcp_servers.{server_name}.enabled_tools={tools_toml}"
+    ));
+}
+
 impl TurnLauncher for CodexAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let mut args = Vec::new();
@@ -361,6 +382,17 @@ impl TurnLauncher for CodexAdapter {
                         &wi.allowed_tool_names,
                     );
                 }
+                if request.permission.allows_skill_mcp(IsolationScope::Session)
+                    && let Some(sm) = &request.skill_mcp
+                {
+                    append_codex_stdio_mcp_server_args(
+                        &mut args,
+                        &sm.server_name,
+                        &sm.command,
+                        &sm.args,
+                        &sm.allowed_tool_names,
+                    );
+                }
             }
             IsolationScope::Bot => {
                 let mut trailing_separator = false;
@@ -393,6 +425,17 @@ impl TurnLauncher for CodexAdapter {
                         }
                     }
                 }
+                if request.permission.allows_skill_mcp(IsolationScope::Bot)
+                    && let Some(sm) = &request.skill_mcp
+                {
+                    append_codex_stdio_mcp_server_args(
+                        &mut args,
+                        &sm.server_name,
+                        &sm.command,
+                        &sm.args,
+                        &sm.allowed_tool_names,
+                    );
+                }
                 if trailing_separator {
                     args.push("--".to_string());
                 }
@@ -414,6 +457,7 @@ impl TurnLauncher for CodexAdapter {
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
+            interactive_control: None,
         }
     }
 }

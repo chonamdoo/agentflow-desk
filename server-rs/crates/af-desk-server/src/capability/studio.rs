@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, not_built, route};
+use super::{Capability, Row, Verb, live_browser_available, not_built, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -7,9 +7,8 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/sessions/**/browser/**"),
             route(Verb::Any, "/api/browser/**"),
             route(Verb::Any, "/ws/browser"),
-            route(Verb::Any, "/ws/browser-host"),
         ],
-        state: not_built,
+        state: live_browser_available,
     },
     Row {
         capability: Capability::VoiceSpeech,

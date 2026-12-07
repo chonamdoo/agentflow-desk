@@ -484,6 +484,31 @@ fn escape_curl_config_value(raw: &str) -> String {
     out
 }
 
+fn build_safe_curl_args(allow_http: bool, connect_to: &str) -> Vec<String> {
+    let proto_value = if allow_http { "=http,https" } else { "=https" };
+    vec![
+        "-q".to_string(),
+        "--noproxy".to_string(),
+        "*".to_string(),
+        "--proto".to_string(),
+        proto_value.to_string(),
+        "--globoff".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--max-time".to_string(),
+        CONNECTOR_HTTP_TIMEOUT_SECS.to_string(),
+        "--max-filesize".to_string(),
+        MAX_CONNECTOR_HTTP_BODY_BYTES.to_string(),
+        "--connect-to".to_string(),
+        connect_to.to_string(),
+        "-sS".to_string(),
+        "--write-out".to_string(),
+        "\n%{http_code}".to_string(),
+        "--config".to_string(),
+        "-".to_string(),
+    ]
+}
+
 pub(crate) async fn safe_connector_http_request(
     method: &str,
     url_str: &str,
@@ -573,35 +598,22 @@ pub(crate) async fn safe_connector_http_request(
 
     let mut cmd = Command::new("curl");
     cmd.env_clear();
-    if let Some(path_env) = std::env::var_os("PATH") {
-        cmd.env("PATH", path_env);
+    for env_key in [
+        "PATH",
+        "SYSTEMROOT",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+    ] {
+        if let Some(val) = std::env::var_os(env_key) {
+            cmd.env(env_key, val);
+        }
     }
     scrub_child_command_env(&mut cmd);
     cmd.env_remove(crate::config::TOKEN_ENV_VAR);
-    cmd.arg("-q")
-        .arg("--noproxy")
-        .arg("*")
-        .arg("--proto")
-        .arg("=http,https")
-        .arg("--proto-redir")
-        .arg("-all")
-        .arg("--globoff")
-        .arg("--max-redirs")
-        .arg("0")
-        .arg("--max-time")
-        .arg(CONNECTOR_HTTP_TIMEOUT_SECS.to_string())
-        .arg("--max-filesize")
-        .arg(MAX_CONNECTOR_HTTP_BODY_BYTES.to_string())
-        .arg("--connect-to")
-        .arg(format!(
-            "{host}:{port}:{connect_ip}:{}",
-            connect_addr.port()
-        ))
-        .arg("-sS")
-        .arg("--write-out")
-        .arg("\n%{http_code}")
-        .arg("--config")
-        .arg("-")
+    let allow_http = parsed.scheme() == "http";
+    let connect_to = format!("{host}:{port}:{connect_ip}:{}", connect_addr.port());
+    cmd.args(build_safe_curl_args(allow_http, &connect_to))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2664,4 +2676,93 @@ pub async fn handle_connector_send_execute(
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_safe_curl_args;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::process::Command;
+
+    #[test]
+    fn safe_curl_args_omit_proto_redir_and_enforce_proto_and_no_redirects() {
+        let prod_args = build_safe_curl_args(false, "api.example.com:443:93.184.216.34:443");
+        assert!(
+            !prod_args
+                .iter()
+                .any(|a| a == "--proto-redir" || a == "-L" || a == "--location"),
+            "prod_args={prod_args:?}"
+        );
+        assert!(prod_args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(prod_args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+
+        let test_args = build_safe_curl_args(true, "slack.test:80:127.0.0.1:9999");
+        assert!(
+            !test_args
+                .iter()
+                .any(|a| a == "--proto-redir" || a == "-L" || a == "--location"),
+            "test_args={test_args:?}"
+        );
+        assert!(
+            test_args
+                .windows(2)
+                .any(|w| w == ["--proto", "=http,https"])
+        );
+        assert!(test_args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+    }
+
+    #[tokio::test]
+    async fn host_curl_accepts_safe_args_and_never_follows_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /redir") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let connect_to = format!("curl-check.test:80:127.0.0.1:{}", addr.port());
+        for (path, expected_code) in [("/ok", "200"), ("/redir", "302")] {
+            let mut child = Command::new("curl")
+                .args(build_safe_curl_args(true, &connect_to))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn host curl");
+            if let Some(mut stdin) = child.stdin.take() {
+                let cfg = format!("url = \"http://curl-check.test{path}\"\nrequest = \"GET\"\n");
+                stdin.write_all(cfg.as_bytes()).await.expect("write config");
+                drop(stdin);
+            }
+            let out = child.wait_with_output().await.expect("curl output");
+            assert!(
+                out.status.success(),
+                "host curl failed for {path}: status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                stdout.lines().last(),
+                Some(expected_code),
+                "stdout={stdout:?}"
+            );
+        }
+
+        let _ = server.await;
+    }
 }

@@ -1727,6 +1727,7 @@ async fn run_room_cli_pass(
                 .as_ref()
                 .map(|session| session.attachment.clone()),
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: launch_attachments,
             extra_readable_dirs: launch_extra_dirs,
             cwd: Some(params.cli.cwd.as_path()),
