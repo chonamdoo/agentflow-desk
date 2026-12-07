@@ -7,6 +7,7 @@ pub mod connectors_runtime;
 pub mod mobile_crypto;
 pub mod mobile_parity;
 pub mod qa_summary_turn;
+pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
@@ -42,6 +43,7 @@ pub struct ActiveTurnHandle {
 pub struct ActiveRoomRunHandle {
     pub run_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub activity_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 #[derive(Default)]
