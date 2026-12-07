@@ -1920,6 +1920,8 @@ pub struct DeskApp {
     picker_providers: Vec<PickerProvider>,
     settings_providers: serde_json::Value,
     sessions_meta: HashMap<String, SessionModelMeta>,
+    side_chat_sessions: HashSet<String>,
+    slash_commands_scope_key: Option<String>,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
@@ -2456,6 +2458,8 @@ impl DeskApp {
         let thread_active_project_for_new_task = thread_active_project_slot.clone();
         let thread_diff_tx = backend.ui_tx.clone();
         let backend_for_recovery = backend.clone();
+        let backend_for_side_chat = backend.clone();
+        let backend_for_compact = backend.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -2540,6 +2544,12 @@ impl DeskApp {
                 }),
                 Arc::new(|_| {}),
             );
+            pane.set_on_side_chat(Arc::new(move |sid, question| {
+                backend_for_side_chat.start_side_chat(sid, question);
+            }));
+            pane.set_on_compact_session(Arc::new(move |sid| {
+                backend_for_compact.compact_session(sid);
+            }));
             pane.set_on_transition_work_item(Arc::new(
                 move |sid, item_id, status, evidence_ref| {
                     backend_for_work_items.transition_work_item(sid, item_id, status, evidence_ref);
@@ -2662,11 +2672,13 @@ impl DeskApp {
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
         let backend_for_bot_decide = backend.clone();
+        let backend_for_bot_answer = backend.clone();
         let backend_for_attach_retry = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_decide_tx = backend.ui_tx.clone();
         let inbox_dismiss_tx = backend.ui_tx.clone();
         let inbox_bot_decide_tx = backend.ui_tx.clone();
+        let inbox_bot_answer_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
             InboxPane::new(
                 cx,
@@ -2694,6 +2706,12 @@ impl DeskApp {
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
+            .with_bot_question_answer_handler(Arc::new(move |card, selected_option| {
+                let _ = inbox_bot_answer_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
+                    card.card_id.clone(),
+                ));
+                backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
+            }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
             }))
@@ -2967,8 +2985,16 @@ impl DeskApp {
             let backend_for_room_page = backend.clone();
             let backend_for_tool_blob = backend.clone();
             let backend_for_bot_instructions_upgrade = backend.clone();
+            let backend_for_room_summarize_chain = backend.clone();
+            let backend_for_room_delete_queue = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
+            }));
+            pane.on_summarize_room_chain = Some(Arc::new(move |rid, stop_active| {
+                backend_for_room_summarize_chain.summarize_room_chain(rid, stop_active);
+            }));
+            pane.on_delete_room_queue_item = Some(Arc::new(move |rid, qid| {
+                backend_for_room_delete_queue.delete_room_queue_item(rid, qid);
             }));
             pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
                 backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
@@ -3047,6 +3073,22 @@ impl DeskApp {
                         },
                     );
                 }
+            }));
+            let backend_for_skill_import = backend.clone();
+            pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
+                backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
+            }));
+            let backend_for_skill_unpin = backend.clone();
+            pane.on_unpin_bot_skill = Some(Arc::new(move |bot_id, skill_id| {
+                backend_for_skill_unpin.unpin_bot_skill(bot_id, skill_id);
+            }));
+            let backend_for_tone_upload = backend.clone();
+            pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
+                backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
+            }));
+            let backend_for_tone_remove = backend.clone();
+            pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
+                backend_for_tone_remove.remove_bot_tone_file(bot_id);
             }));
             pane
         });
@@ -3945,6 +3987,8 @@ impl DeskApp {
             provider_registry: Default::default(),
             provider_registry_slot,
             sessions_meta: HashMap::new(),
+            side_chat_sessions: HashSet::new(),
+            slash_commands_scope_key: None,
             project_defaults: HashMap::new(),
             project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
@@ -4270,6 +4314,8 @@ impl DeskApp {
         self.sync_thread_model_picker(cx);
         self.backend.refresh_mcp_preview(target_pid, None);
         self.sync_thread_resumable_session(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         cx.notify();
         true
     }
@@ -5053,6 +5099,53 @@ impl DeskApp {
         self.backend.refresh_mcp_preview(pid, None);
         self.sync_thread_resumable_session(cx);
         self.sync_status_bar_usage(true);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
+    }
+
+    fn sync_thread_side_chat_context(&self, cx: &mut Context<Self>) {
+        let is_side_chat = self
+            .active_session_id
+            .as_deref()
+            .is_some_and(|sid| self.side_chat_sessions.contains(sid));
+        let workflow_btw_priority = self.selected_workflow().is_some();
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_side_chat_context(is_side_chat, workflow_btw_priority, cx);
+        });
+    }
+
+    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+        if let Some(sid) = self.active_session_id.clone() {
+            let key = format!("session:{sid}");
+            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
+                self.slash_commands_scope_key = Some(key.clone());
+                self.backend.load_session_slash_commands(key, sid);
+            }
+        } else if let Some(pid) = self
+            .draft_project_slot
+            .lock()
+            .expect("draft_project")
+            .clone()
+            .or_else(|| self.active_project_id.clone())
+        {
+            let provider = self
+                .project_defaults
+                .get(&pid)
+                .and_then(|d| d.provider.clone())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "claude".to_string());
+            let key = format!("project:{pid}:{provider}");
+            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
+                self.slash_commands_scope_key = Some(key.clone());
+                self.backend.load_project_slash_commands(key, pid, provider);
+            }
+        } else {
+            let key = "global".to_string();
+            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
+                self.slash_commands_scope_key = Some(key.clone());
+                self.backend.load_global_slash_commands(key, None);
+            }
+        }
     }
 
     fn activate_home_session(
@@ -5079,6 +5172,8 @@ impl DeskApp {
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
         self.sync_thread_model_picker(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
     }
 
     fn start_fresh_home_conversation(&mut self, cx: &mut Context<Self>) {
@@ -6233,6 +6328,58 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::SlashCommandsLoaded {
+                scope_key,
+                commands,
+            } => {
+                if self.slash_commands_scope_key.as_deref() == Some(scope_key.as_str()) {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_slash_commands(commands, cx);
+                    });
+                }
+            }
+            BackendMsg::SideChatStarted {
+                parent_session_id,
+                result,
+            } => {
+                match result {
+                    Ok(side_session_id) => {
+                        self.side_chat_sessions.insert(side_session_id.clone());
+                        let _ = self
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::SelectSession(side_session_id));
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(parent_session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.error_message = Some(err);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionCompacted { session_id, result } => {
+                match result {
+                    Ok(()) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.backend.request_thread(session_id, t_gen);
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.error_message = Some(err);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::JumpToSearchHit {
                 session_id,
                 thread_id,
@@ -6302,6 +6449,8 @@ impl DeskApp {
                 self.backend
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.sync_thread_resumable_session(cx);
+                self.sync_thread_side_chat_context(cx);
+                self.refresh_thread_slash_commands(cx);
                 cx.notify();
             }
             BackendMsg::SelectProject(project_id) => {
@@ -6408,6 +6557,8 @@ impl DeskApp {
                 self.sync_thread_model_picker(cx);
                 self.backend.refresh_mcp_preview(Some(project_id), None);
                 self.sync_thread_resumable_session(cx);
+                self.sync_thread_side_chat_context(cx);
+                self.refresh_thread_slash_commands(cx);
                 cx.notify();
             }
             BackendMsg::NavigateHome => {
@@ -8319,6 +8470,8 @@ impl DeskApp {
                 provider_preference,
                 provider_binding,
                 subagent_config,
+                skills,
+                tone_file,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -8338,6 +8491,7 @@ impl DeskApp {
                         }
                         if detail_loaded {
                             pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
+                            pane.set_bot_tone_file(&bot_id, tone_file, cx);
                         }
                     }
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
@@ -8349,6 +8503,7 @@ impl DeskApp {
                         automations,
                         cx,
                     );
+                    pane.set_bot_skills(&bot_id, skills, cx);
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     if allow_model_snapshot {
                         pane.set_bot_model_preference(
@@ -8363,6 +8518,18 @@ impl DeskApp {
                 if has_verified_settings {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
+                cx.notify();
+            }
+            BackendMsg::BotSkillsLoaded { bot_id, skills } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_skills(&bot_id, skills, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotToneLoaded { bot_id, tone_file } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_tone_file(&bot_id, tone_file, cx);
+                });
                 cx.notify();
             }
             BackendMsg::BotModelPatchFailed { bot_id, message } => {
@@ -10507,6 +10674,7 @@ impl DeskApp {
         let mut project_overviews = Vec::new();
 
         let mut sessions_meta = HashMap::new();
+        let mut side_chat_sessions: HashSet<String> = HashSet::new();
         let mut session_roles = HashMap::new();
         let mut session_providers = HashMap::new();
         let mut project_defaults = HashMap::new();
@@ -10584,6 +10752,9 @@ impl DeskApp {
                 }
             }
             for s in &snap.sessions {
+                if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
+                    side_chat_sessions.insert(s.id.clone());
+                }
                 session_roles.insert(s.id.clone(), s.role.clone());
                 session_providers.insert(s.id.clone(), s.provider.clone());
                 sessions_meta.insert(
@@ -11246,6 +11417,7 @@ impl DeskApp {
             }
         }
         self.sessions_meta = sessions_meta;
+        self.side_chat_sessions = side_chat_sessions;
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
         {
             let pending_guard = self
@@ -11266,6 +11438,8 @@ impl DeskApp {
         self.project_defaults = project_defaults;
         self.project_paths = project_paths;
         self.sync_pane_workspace_roots(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
                 self.resolve_workspace_context_for_session(&active_sid);
@@ -12764,154 +12938,20 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let has_projects = !self.projects.is_empty();
-        let subtitle = workspace_empty_subtitle(has_projects);
-
-        let mut actions_row = div()
-            .mt(px(space::S1U))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .id("empty-workspace-add-project-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX7))
-                    .px(px(space::S3_5U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| {
-                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
-                    }))
-                    .child(icon_svg(
-                        IconName::Folder,
-                        13.5,
-                        Hsla::from(rgb(palette.fg2)),
-                    ))
-                    .child("프로젝트 추가"),
-            );
-
-        if has_projects {
-            actions_row = actions_row.child(
-                div()
-                    .id("empty-workspace-new-task-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX7))
-                    .px(px(space::S3_5U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.begin_new_project_task(None, Some(window), cx);
-                    }))
-                    .child(icon_svg(IconName::Plus, 13.5, Hsla::from(rgb(palette.fg2))))
-                    .child("새 작업 만들기"),
-            );
-        }
-
-        let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
-        let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
-        let shortcuts = div()
-            .mt(px(space::S3U))
-            .w_full()
-            .max_w(px(270.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .child(render_shortcut_hint_row(
-                "새 작업 만들기",
-                &[primary_mod, "N"],
-                palette,
-            ))
-            .child(render_shortcut_hint_row(
-                "이전 프로젝트 선택",
-                &[primary_mod, shift_mod, "↑"],
-                palette,
-            ))
-            .child(render_shortcut_hint_row(
-                "다음 프로젝트 선택",
-                &[primary_mod, shift_mod, "↓"],
-                palette,
-            ));
-
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(space::S6U))
-            .bg(rgb(palette.bg))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(380.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(space::S4U))
-                    .child(
-                        div()
-                            .size(px(56.0))
-                            .rounded(px(radius::XL))
-                            .bg(rgb(palette.surface_elevated))
-                            .border_1()
-                            .border_color(rgba(palette.border_subtle))
-                            .shadow(palette.lift_2())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_svg(
-                                IconName::BrandMark,
-                                28.0,
-                                Hsla::from(rgb(palette.fg)),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(space::S1_5U))
-                            .child(
-                                div()
-                                    .text_size(px(26.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("AgentFlow"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T13))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(actions_row)
-                    .child(shortcuts),
-            )
+        let ui_tx = self.backend.ui_tx.clone();
+        let app = cx.entity();
+        render_workspace_empty_surface(
+            has_projects,
+            palette,
+            Some(Arc::new(move |_, _| {
+                let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
+            })),
+            Some(Arc::new(move |window, cx| {
+                app.update(cx, |this, cx| {
+                    this.begin_new_project_task(None, Some(window), cx);
+                });
+            })),
+        )
     }
 
     fn render_project_body(
@@ -15526,6 +15566,170 @@ pub(crate) fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
     }
 }
 
+pub(crate) fn workspace_empty_shortcut_rows(
+    has_projects: bool,
+) -> Vec<(&'static str, Vec<&'static str>)> {
+    let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
+    let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
+    let mut rows = Vec::with_capacity(3);
+    if has_projects {
+        rows.push(("새 작업 만들기", vec![primary_mod, "N"]));
+    }
+    rows.push(("이전 프로젝트 선택", vec![primary_mod, shift_mod, "↑"]));
+    rows.push(("다음 프로젝트 선택", vec![primary_mod, shift_mod, "↓"]));
+    rows
+}
+
+pub(crate) fn render_workspace_empty_surface(
+    has_projects: bool,
+    palette: &'static ThemePalette,
+    on_add_project: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
+    on_new_task: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
+) -> gpui::Div {
+    let subtitle = workspace_empty_subtitle(has_projects);
+
+    let mut actions_row = div()
+        .mt(px(space::S1U))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(space::S2_5U))
+        .child(
+            div()
+                .id("empty-workspace-add-project-btn")
+                .flex()
+                .items_center()
+                .gap(px(space::legacy::PX7))
+                .px(px(space::S3_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &on_add_project {
+                        cb(window, cx);
+                    }
+                })
+                .child(icon_svg(
+                    IconName::Folder,
+                    crate::theme::workspace_empty::BUTTON_ICON_PX,
+                    Hsla::from(rgb(palette.fg2)),
+                ))
+                .child("프로젝트 추가"),
+        );
+
+    if has_projects {
+        actions_row = actions_row.child(
+            div()
+                .id("empty-workspace-new-task-btn")
+                .flex()
+                .items_center()
+                .gap(px(space::legacy::PX7))
+                .px(px(space::S3_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &on_new_task {
+                        cb(window, cx);
+                    }
+                })
+                .child(icon_svg(
+                    IconName::Plus,
+                    crate::theme::workspace_empty::BUTTON_ICON_PX,
+                    Hsla::from(rgb(palette.fg2)),
+                ))
+                .child("새 작업 만들기"),
+        );
+    }
+
+    let mut shortcuts = div()
+        .mt(px(space::S3U))
+        .w_full()
+        .max_w(px(crate::theme::workspace_empty::SHORTCUTS_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U));
+    for (label, keys) in workspace_empty_shortcut_rows(has_projects) {
+        shortcuts = shortcuts.child(render_shortcut_hint_row(label, &keys, palette));
+    }
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(space::S6U))
+        .bg(rgb(palette.bg))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(crate::theme::workspace_empty::CARD_MAX_WIDTH_PX))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S4U))
+                .child(
+                    div()
+                        .size(px(crate::theme::workspace_empty::BRAND_TILE_SIZE_PX))
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.surface_elevated))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .shadow(palette.lift_2())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::BrandMark,
+                            crate::theme::workspace_empty::BRAND_MARK_ICON_PX,
+                            Hsla::from(rgb(palette.fg)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .text_size(px(space::legacy::PX26))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("AgentFlow"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T13))
+                                .text_color(rgb(palette.fg3))
+                                .child(subtitle),
+                        ),
+                )
+                .child(actions_row)
+                .child(shortcuts),
+        )
+}
+
 fn render_shortcut_hint_row(
     label: &'static str,
     keys: &[&'static str],
@@ -17200,6 +17404,7 @@ mod tests {
         assert_eq!(resolve_new_task_target_project(None, None, &[]), None);
 
         let mut sessions_meta = HashMap::new();
+        let _side_chat_sessions: HashSet<String> = HashSet::new();
         sessions_meta.insert(
             "sess-beta".to_string(),
             SessionModelMeta {
@@ -17496,6 +17701,7 @@ mod tests {
                 base_branch: None,
                 runner_id: None,
                 root_thread_id: None,
+                forked_from: None,
                 archived_at: archived.then(|| "2026-11-27T00:00:00Z".to_string()),
                 af_run: None,
                 created_at: updated_at.to_string(),
@@ -17889,6 +18095,19 @@ mod tests {
             workspace_empty_subtitle(false),
             "시작하려면 프로젝트를 추가하세요."
         );
+        let with_projects_rows = workspace_empty_shortcut_rows(true);
+        assert!(
+            with_projects_rows
+                .iter()
+                .any(|(label, keys)| *label == "새 작업 만들기" && keys.ends_with(&["N"]))
+        );
+        let empty_rows = workspace_empty_shortcut_rows(false);
+        assert!(
+            !empty_rows
+                .iter()
+                .any(|(label, _)| *label == "새 작업 만들기")
+        );
+        assert_eq!(empty_rows.len(), 2);
     }
 
     #[test]

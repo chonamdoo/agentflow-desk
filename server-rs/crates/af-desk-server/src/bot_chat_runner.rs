@@ -2429,7 +2429,7 @@ impl BotCliTurn {
                 };
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
-                let base_instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+                let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
                 let instructions = match pinned_skill {
                     Some((skill_label, skill_body)) => {
                         push_activity_event(

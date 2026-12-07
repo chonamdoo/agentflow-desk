@@ -63,7 +63,7 @@ describe("the composer's `/` and `@` menu for screen readers", () => {
 
     // Each option is named by its label and kind, and has an id to point at.
     const release = await screen.findByRole("option", { name: "/release, command" });
-    const review = screen.getByRole("option", { name: "/review, skill" });
+    const review = screen.getByRole("option", { name: "/skill:review, skill" });
     expect(release.id).not.toBe("");
     expect(review.id).not.toBe(release.id);
     expect(box.getAttribute("aria-activedescendant")).toBe(release.id);
@@ -90,7 +90,7 @@ describe("the composer's `/` and `@` menu for screen readers", () => {
     fireEvent.change(box, { target: { value: "/re" } });
     await waitFor(() => expect(status().textContent).toBe("2 results for /re"));
     const release = screen.getByRole("option", { name: "/release, command" });
-    const review = screen.getByRole("option", { name: "/review, skill" });
+    const review = screen.getByRole("option", { name: "/skill:review, skill" });
     const ids = { release: release.id, review: review.id };
     fireEvent.keyDown(box, { key: "ArrowDown" });
     expect(box.getAttribute("aria-activedescendant")).toBe(ids.review);
@@ -99,7 +99,7 @@ describe("the composer's `/` and `@` menu for screen readers", () => {
     fireEvent.change(box, { target: { value: "/r" } });
     await waitFor(() => expect(status().textContent).toBe("2 results for /r"));
     expect(screen.getByRole("option", { name: "/release, command" }).id).toBe(ids.release);
-    expect(screen.getByRole("option", { name: "/review, skill" }).id).toBe(ids.review);
+    expect(screen.getByRole("option", { name: "/skill:review, skill" }).id).toBe(ids.review);
     expect(box.getAttribute("aria-activedescendant")).toBe(ids.release);
 
     // Narrowed to one, /review moves to the top and keeps its id; the highlight follows it.

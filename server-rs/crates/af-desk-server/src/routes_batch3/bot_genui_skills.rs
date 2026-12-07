@@ -91,16 +91,17 @@ pub async fn handle_bot_genui_route(
     if tail == "genui" {
         if *method == Method::GET {
             let bid = bot_id.clone();
-            let res = run_db(ctx.db, move |db| db.list_bot_genui_blocks(&bid)).await;
-            return Some(match res {
-                Ok(items) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "blocks": items }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(
+                match run_db(ctx.db, move |db| db.list_bot_genui_blocks(&bid)).await {
+                    Ok(items) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "blocks": items }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
         }
         if *method == Method::POST {
             let mut body = match ctx.parse_json_or_empty() {
@@ -115,27 +116,23 @@ pub async fn handle_bot_genui_route(
                 .map(ToString::to_string)
                 .unwrap_or_else(new_uuid);
             if let Some(obj) = body.as_object_mut() {
-                obj.insert("blockId".to_string(), Value::String(block_id.clone()));
-                obj.insert("botId".to_string(), Value::String(bot_id.clone()));
-                obj.entry("status".to_string())
-                    .or_insert_with(|| Value::String("open".to_string()));
+                obj.insert("blockId".into(), Value::String(block_id));
+                obj.insert("botId".into(), Value::String(bot_id.clone()));
+                obj.entry("status").or_insert_with(|| json!("open"));
             }
             crate::decision_evidence::normalize_genui_block_agent_input(
                 &mut body,
                 &crate::agy_routing::redact_clean_text,
             );
             let bid = bot_id.clone();
-            let block_for_db = body.clone();
-            let res = run_db(ctx.db, move |db| {
-                db.create_bot_genui_block(&bid, &block_for_db)
-            })
-            .await;
-            return Some(match res {
-                Ok(stored) => {
-                    json_response_opts(StatusCode::CREATED, &stored, ctx.csp_host, ctx.skip_csp)
-                }
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(
+                match run_db(ctx.db, move |db| db.create_bot_genui_block(&bid, &body)).await {
+                    Ok(stored) => {
+                        json_response_opts(StatusCode::CREATED, &stored, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
         }
         return None;
     }

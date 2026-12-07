@@ -74,6 +74,7 @@ type WorkbenchApi = Pick<
   | "listSlashCommands"
   | "searchProjectMentions"
   | "listProjectSlashCommands"
+  | "listGlobalSlashCommands"
   | "listProjectChecks"
   | "openTerminal"
   | "artifactUrl"
@@ -293,6 +294,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     listSlashCommands: () => delay(slashCommands, 20),
     searchProjectMentions: (_projectId, query) => delay(mentionHits(query), 40),
     listProjectSlashCommands: () => delay(slashCommands, 20),
+    listGlobalSlashCommands: () => delay(slashCommands, 20),
     listProjectChecks: () =>
       delay([{ command: "pnpm typecheck" }, { command: "pnpm test", timeoutSec: 900 }], 20),
     openTerminal: (opts) => mockTerminal(opts),

@@ -2,6 +2,8 @@
 pub mod chat_send;
 #[path = "send_recovery.rs"]
 mod send_recovery;
+#[path = "slash_commands.rs"]
+pub mod slash_commands;
 #[path = "turn_diff.rs"]
 mod turn_diff;
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
     McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem,
-    StartSessionRequest,
+    SlashCommand, StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -77,6 +79,12 @@ use crate::working_card::{
     WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
     WorkingVisualState, default_failed_note, default_late_note, default_stopped_note,
     format_done_summary, render_working_card,
+};
+use slash_commands::{
+    COMPACT_RUNNING_REASON_KO, SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO,
+    SIDE_CHAT_NO_ATTACHMENTS_KO, SideChatVerb, SlashSuggestion, apply_slash_command,
+    build_slash_suggestions, extract_slash_command_query, is_compact_draft, parse_side_chat_draft,
+    render_slash_command_popup,
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
@@ -1490,6 +1498,12 @@ fn is_workflow_lookup(text: &str) -> bool {
 pub type WorkItemTransitionHandler =
     Arc<dyn Fn(String, String, String, Option<String>) + Send + Sync>;
 
+/// Callback invoked when the user triggers `/btw` or `/side` to open a read-only side chat.
+pub type SideChatHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+
+/// Callback invoked when the user triggers `/compact` from the thread composer.
+pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Returns the plain-Korean SSOT status badge specification for a work-item status.
 pub fn work_item_status_badge_spec(status: &str) -> StatusBadgeSpec {
     match status {
@@ -1738,6 +1752,13 @@ pub struct ThreadPane {
     mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
+    slash_commands: Vec<SlashCommand>,
+    slash_active_index: usize,
+    slash_dismissed_start: Option<usize>,
+    is_side_chat_session: bool,
+    workflow_btw_priority: bool,
+    on_side_chat: Option<SideChatHandler>,
+    on_compact_session: Option<CompactSessionHandler>,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
@@ -1886,6 +1907,13 @@ impl ThreadPane {
             mention_candidates: Vec::new(),
             mention_active_index: 0,
             mention_dismissed_start: None,
+            slash_commands: Vec::new(),
+            slash_active_index: 0,
+            slash_dismissed_start: None,
+            is_side_chat_session: false,
+            workflow_btw_priority: false,
+            on_side_chat: None,
+            on_compact_session: None,
             working_started_at: None,
             working_last_activity_at: None,
             working_final_elapsed_ms: None,
@@ -2649,6 +2677,101 @@ impl ThreadPane {
     fn reset_mention_nav(&mut self) {
         self.mention_active_index = 0;
         self.mention_dismissed_start = None;
+    }
+
+    fn reset_slash_nav(&mut self) {
+        self.slash_active_index = 0;
+        self.slash_dismissed_start = None;
+    }
+
+    pub fn set_slash_commands(&mut self, commands: Vec<SlashCommand>, cx: &mut Context<Self>) {
+        if self.slash_commands != commands {
+            self.slash_commands = commands;
+            self.slash_active_index = 0;
+            cx.notify();
+        }
+    }
+
+    pub fn set_side_chat_context(
+        &mut self,
+        is_side_chat: bool,
+        workflow_btw_priority: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_side_chat_session != is_side_chat
+            || self.workflow_btw_priority != workflow_btw_priority
+        {
+            self.is_side_chat_session = is_side_chat;
+            self.workflow_btw_priority = workflow_btw_priority;
+            cx.notify();
+        }
+    }
+
+    pub fn set_on_side_chat(&mut self, handler: SideChatHandler) {
+        self.on_side_chat = Some(handler);
+    }
+
+    pub fn set_on_compact_session(&mut self, handler: CompactSessionHandler) {
+        self.on_compact_session = Some(handler);
+    }
+
+    fn has_completed_reply(&self) -> bool {
+        self.items.iter().any(|it| {
+            it.role_kind == ThreadRoleKind::Assistant && it.meta.as_deref() != Some("작성 중…")
+        })
+    }
+
+    fn side_chat_disabled_reason(&self) -> Option<&'static str> {
+        if self.is_side_chat_session {
+            Some(SIDE_CHAT_NESTED_REASON_KO)
+        } else if self.session_id.is_none() || !self.has_completed_reply() {
+            Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn active_slash_popup(&self) -> Option<(Range<usize>, Vec<SlashSuggestion>, usize)> {
+        if self.composer.is_composing() || (self.search_open && self.search_focused) {
+            return None;
+        }
+        let cursor_byte = self.composer.selected_range().end;
+        let (range, query) = extract_slash_command_query(self.composer.text(), cursor_byte)?;
+        if self.slash_dismissed_start == Some(range.start) {
+            return None;
+        }
+        let compact_disabled =
+            (self.is_turn_active() || self.sending()).then_some(COMPACT_RUNNING_REASON_KO);
+        let items = build_slash_suggestions(
+            &self.slash_commands,
+            &query,
+            self.side_chat_disabled_reason(),
+            compact_disabled,
+            self.session_id.is_some(),
+        );
+        let active_ix = if items.is_empty() {
+            0
+        } else {
+            self.slash_active_index.min(items.len() - 1)
+        };
+        Some((range, items, active_ix))
+    }
+
+    pub(crate) fn apply_slash_pick(
+        &mut self,
+        range: Range<usize>,
+        insert: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (next_text, next_cursor) = apply_slash_command(self.composer.text(), range, insert);
+        self.composer.clear();
+        if !next_text.is_empty() {
+            self.composer.replace_text_in_range(None, &next_text);
+        }
+        self.composer.set_cursor_utf8(next_cursor);
+        self.reset_slash_nav();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
     }
 
     pub fn upsert_mention_candidate(
@@ -3899,8 +4022,55 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
+        if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
+            if parsed.command == SideChatVerb::Btw
+                && (self.workflow_btw_priority || self.on_side_chat.is_none())
+            {
+                cx.emit(InspectWorkflow(self.session_id.clone()));
+                return;
+            }
+            if let Some(handler) = self.on_side_chat.clone() {
+                if let Some(reason) = self.side_chat_disabled_reason() {
+                    self.error_message = Some(reason.to_string());
+                    cx.notify();
+                    return;
+                }
+                if !self.pending_attachments.is_empty() {
+                    self.error_message = Some(SIDE_CHAT_NO_ATTACHMENTS_KO.to_string());
+                    cx.notify();
+                    return;
+                }
+                if let Some(sid) = self.session_id.clone() {
+                    self.composer.clear();
+                    self.composer_scroll_y = px(0.0);
+                    self.reset_slash_nav();
+                    self.error_message = None;
+                    let question = (!parsed.question.is_empty()).then_some(parsed.question);
+                    handler(sid, question);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         if is_workflow_lookup(self.composer.text()) {
             cx.emit(InspectWorkflow(self.session_id.clone()));
+            return;
+        }
+        if is_compact_draft(self.composer.text())
+            && let (Some(sid), Some(handler)) =
+                (self.session_id.clone(), self.on_compact_session.clone())
+        {
+            if self.is_turn_active() || self.sending() {
+                self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
+                cx.notify();
+                return;
+            }
+            self.composer.clear();
+            self.composer_scroll_y = px(0.0);
+            self.reset_slash_nav();
+            self.error_message = None;
+            handler(sid);
+            cx.notify();
             return;
         }
         if can_interrupt_session(&self.session_status) || !self.can_send() {
@@ -4200,6 +4370,51 @@ impl ThreadPane {
             && !ks.modifiers.control
             && !ks.modifiers.alt
             && !ks.modifiers.platform
+            && let Some((range, items, active_ix)) = self.active_slash_popup()
+        {
+            let count = items.len();
+            match ks.key.as_str() {
+                "up" if count > 0 => {
+                    self.slash_active_index = if active_ix == 0 {
+                        count - 1
+                    } else {
+                        active_ix - 1
+                    };
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" if count > 0 => {
+                    self.slash_active_index = (active_ix + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" if count > 0 => {
+                    let picked = &items[active_ix];
+                    if picked.disabled_reason.is_none() {
+                        let insert = picked.insert.clone();
+                        self.apply_slash_pick(range, &insert, cx);
+                    } else if let Some(reason) = picked.disabled_reason.as_ref() {
+                        self.error_message = Some(reason.clone());
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.slash_dismissed_start = Some(range.start);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
             && let Some((range, filtered, active_ix)) = self.active_mention_popup()
         {
             let count = filtered.len();
@@ -4280,6 +4495,7 @@ impl ThreadPane {
                 if ks.modifiers.shift {
                     self.composer.insert_newline();
                     self.reset_mention_nav();
+                    self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.trigger_send(cx);
@@ -4293,6 +4509,7 @@ impl ThreadPane {
                 }
                 if self.composer.backspace() {
                     self.reset_mention_nav();
+                    self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -4304,6 +4521,7 @@ impl ThreadPane {
                 }
                 if self.composer.delete() {
                     self.reset_mention_nav();
+                    self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -4399,6 +4617,7 @@ impl ThreadPane {
         if let Some(text) = item.text() {
             self.composer.replace_text_in_range(None, &text);
             self.reset_mention_nav();
+            self.reset_slash_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -4476,6 +4695,7 @@ impl EntityInputHandler for ThreadPane {
         } else {
             self.composer.replace_text_in_range(range_utf16, text);
             self.reset_mention_nav();
+            self.reset_slash_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
@@ -4500,6 +4720,7 @@ impl EntityInputHandler for ThreadPane {
             self.composer
                 .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
             self.reset_mention_nav();
+            self.reset_slash_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
@@ -5464,7 +5685,9 @@ impl Render for ThreadPane {
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let turn_active = self.is_turn_active();
-        let lookup = is_workflow_lookup(self.composer.text());
+        let lookup = is_workflow_lookup(self.composer.text())
+            || parse_side_chat_draft(self.composer.text()).is_some()
+            || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
@@ -6856,6 +7079,38 @@ impl Render for ThreadPane {
             out = out.child(render_model_picker_anchored_overlay(
                 bounds,
                 self.build_model_picker_popover(palette, cx),
+            ));
+        }
+
+        if let Some((replace_range, suggestions, active_ix)) = self.active_slash_popup() {
+            let pane_for_hover = cx.entity().clone();
+            let pane_for_pick = cx.entity().clone();
+            out = out.child(render_slash_command_popup(
+                "thread-slash-popup",
+                &suggestions,
+                active_ix,
+                self.composer_bounds,
+                palette,
+                Arc::new(move |ix, app| {
+                    pane_for_hover.update(app, |this, cx| {
+                        if this.slash_active_index != ix {
+                            this.slash_active_index = ix;
+                            cx.notify();
+                        }
+                    });
+                }),
+                Arc::new(move |picked, window, app| {
+                    let range = replace_range.clone();
+                    pane_for_pick.update(app, |this, cx| {
+                        if picked.disabled_reason.is_none() {
+                            this.apply_slash_pick(range, &picked.insert, cx);
+                        } else if let Some(reason) = picked.disabled_reason.as_ref() {
+                            this.error_message = Some(reason.clone());
+                            cx.notify();
+                        }
+                        this.focus_handle.focus(window);
+                    });
+                }),
             ));
         }
 
@@ -11056,5 +11311,95 @@ mod tests {
             find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing"),
             None
         );
+    }
+
+    #[test]
+    fn thread_pane_slash_command_states_and_btw_routing_contract_g54() {
+        use desk_protocol::{SlashCommand, SlashCommandKind};
+
+        let remote_cmds = vec![
+            SlashCommand {
+                name: "code-review".to_string(),
+                description: "Review PR diff".to_string(),
+                kind: SlashCommandKind::Skill,
+                provider: Some("claude".to_string()),
+                argument_hint: Some("[ref]".to_string()),
+            },
+            SlashCommand {
+                name: "btw".to_string(),
+                description: "duplicate".to_string(),
+                kind: SlashCommandKind::Command,
+                provider: None,
+                argument_hint: None,
+            },
+        ];
+
+        let home_items = slash_commands::build_slash_suggestions(
+            &remote_cmds,
+            "",
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
+            None,
+            false,
+        );
+        assert!(
+            home_items
+                .iter()
+                .find(|s| s.name == "btw")
+                .and_then(|s| s.disabled_reason.as_deref())
+                == Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO)
+        );
+        assert!(
+            !home_items.iter().any(|s| s.name == "compact"),
+            "/compact must only appear inside an active session"
+        );
+        let review = home_items
+            .iter()
+            .find(|s| s.name == "code-review")
+            .expect("skill item present");
+        assert_eq!(review.label, "/skill:code-review");
+        assert_eq!(review.insert, "/skill:code-review");
+
+        let running_session_items = slash_commands::build_slash_suggestions(
+            &remote_cmds,
+            "",
+            None,
+            Some(slash_commands::COMPACT_RUNNING_REASON_KO),
+            true,
+        );
+        assert!(
+            running_session_items
+                .iter()
+                .find(|s| s.name == "btw")
+                .is_some_and(|s| s.disabled_reason.is_none())
+        );
+        assert!(
+            running_session_items
+                .iter()
+                .find(|s| s.name == "compact")
+                .is_some_and(|s| {
+                    s.disabled_reason.as_deref() == Some(slash_commands::COMPACT_RUNNING_REASON_KO)
+                })
+        );
+
+        let nested_items = slash_commands::build_slash_suggestions(
+            &remote_cmds,
+            "side",
+            Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
+            None,
+            true,
+        );
+        assert_eq!(
+            nested_items
+                .iter()
+                .find(|s| s.name == "side")
+                .and_then(|s| s.disabled_reason.as_deref()),
+            Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO)
+        );
+
+        assert!(is_workflow_lookup("/btw current blocker?"));
+        let parsed =
+            slash_commands::parse_side_chat_draft("/btw current blocker?").expect("btw draft");
+        assert_eq!(parsed.command, slash_commands::SideChatVerb::Btw);
+        assert_eq!(parsed.question, "current blocker?");
     }
 }
