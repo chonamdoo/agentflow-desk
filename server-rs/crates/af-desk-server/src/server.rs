@@ -156,6 +156,7 @@ pub struct ServerState {
     pub model_discovery: Arc<ModelDiscoveryCache>,
     pub tailscale_serve: Arc<TailscaleServeManager>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
+    pub vault: Arc<crate::vault::ServerVault>,
     pub ssh_attach: Arc<SshAttachManager>,
     #[cfg(feature = "skills-sync")]
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
@@ -697,6 +698,8 @@ impl ServerState {
         };
         #[cfg(not(feature = "skills-sync"))]
         let _ = trust_anchors;
+        let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
+        let _ = vault.load_persisted();
         Ok(Self {
             config,
             auth,
@@ -716,6 +719,7 @@ impl ServerState {
             model_discovery,
             tailscale_serve,
             publish_credential,
+            vault,
             ssh_attach,
             #[cfg(feature = "skills-sync")]
             skills_sync,

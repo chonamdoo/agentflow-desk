@@ -368,11 +368,15 @@ impl ProviderCli {
         }
         crate::publish_credential::strip_publish_credential_env(&mut cmd);
         for (key, value) in &spec.env {
+            if af_vault::is_scrubbed_vault_env_key(key) {
+                continue;
+            }
             let upper = key.to_ascii_uppercase();
             if !strip_prefixes.iter().any(|p| upper.starts_with(p)) {
                 cmd.env(key, value);
             }
         }
+        crate::vault::scrub_child_command_env(&mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3483,6 +3487,10 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         }
         let mut child_env = BTreeMap::new();
         child_env.insert("HOME".to_string(), dir.display().to_string());
+        child_env.insert(
+            af_vault::AFDESK_VAULT_KEY_ENV.to_string(),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        );
         let cli = ProviderCli {
             binary: script,
             path: "/bin:/usr/bin".to_string(),
@@ -3507,6 +3515,10 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         spec_env.insert("CODEX_HOME".to_string(), "/blocked/codex".to_string());
         spec_env.insert("AGY_HOME".to_string(), "/blocked/agy".to_string());
+        spec_env.insert(
+            af_vault::AFDESK_VAULT_KEY_ENV.to_string(),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        );
         spec_env.insert("AFDESK_TEST_ALLOWED".to_string(), "1".to_string());
         let spec = ProcessSpec {
             args: Vec::new(),
@@ -3526,6 +3538,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "AGY_HOME",
+            "AFDESK_VAULT_KEY",
             "CARGO_MANIFEST_DIR",
             "CARGO_PKG_NAME",
         ] {

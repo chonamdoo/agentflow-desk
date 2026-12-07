@@ -11,7 +11,9 @@ use crate::schema::CHECK_PROTOCOL_VERSION;
 mod checks;
 mod patterns;
 
-use patterns::{KEYCHAIN_CRATES, PATTERNS_SELF_PATH};
+use patterns::{
+    KEYCHAIN_CRATES, PATTERNS_SELF_PATH, VAULT_CARGO_TOML_PATH, VAULT_OS_KEYSTORE_PATH,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgyCheckMode {
@@ -61,14 +63,19 @@ impl AgyCheckMode {
 pub(crate) fn in_words(list: &str, needle: &str) -> bool {
     list.split(' ').any(|w| w == needle)
 }
-pub(crate) fn is_kc(raw: &str) -> bool {
-    in_words(
-        KEYCHAIN_CRATES,
-        &raw.trim()
-            .trim_matches(['"', '\''])
-            .to_ascii_lowercase()
-            .replace('_', "-"),
-    )
+fn norm_kc(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+        .replace('_', "-")
+}
+pub(crate) fn is_forbidden_kc_dep(path: &str, raw: &str) -> bool {
+    let n = norm_kc(raw);
+    in_words(KEYCHAIN_CRATES, &n) && !(path == VAULT_CARGO_TOML_PATH && n == "keyring")
+}
+pub(crate) fn is_forbidden_kc_ident(path: &str, raw: &str) -> bool {
+    let n = norm_kc(raw);
+    in_words(KEYCHAIN_CRATES, &n) && !(path == VAULT_OS_KEYSTORE_PATH && n == "keyring")
 }
 
 pub fn run_agy_terms_check(
@@ -350,25 +357,26 @@ fn split_inline_entries(rhs: &str) -> Option<Vec<String>> {
     Some(entries)
 }
 
-fn inline_pkg_is_kc(rhs: &str) -> bool {
+fn inline_pkg_is_kc(path: &str, rhs: &str) -> bool {
     let Some(entries) = split_inline_entries(rhs) else {
         return false;
     };
     entries.iter().any(|entry| {
         split_once_unq(entry, '=').is_some_and(|(k, v)| {
-            unquote_toml(k) == "package" && parse_toml_str(v).is_some_and(|p| is_kc(&p))
+            unquote_toml(k) == "package"
+                && parse_toml_str(v).is_some_and(|p| is_forbidden_kc_dep(path, &p))
         })
     })
 }
 
-fn inline_container_msg(rhs: &str) -> Option<&'static str> {
+fn inline_container_msg(path: &str, rhs: &str) -> Option<&'static str> {
     let entries = split_inline_entries(rhs)?;
     for entry in entries {
         if let Some((k, v)) = split_once_unq(&entry, '=') {
-            if is_kc(&unquote_toml(k)) {
+            if is_forbidden_kc_dep(path, &unquote_toml(k)) {
                 return Some("keychain crate dependency is forbidden (T1)");
             }
-            if inline_pkg_is_kc(v) {
+            if inline_pkg_is_kc(path, v) {
                 return Some("renamed keychain crate dependency is forbidden (T1)");
             }
         }
@@ -376,16 +384,21 @@ fn inline_container_msg(rhs: &str) -> Option<&'static str> {
     None
 }
 
-fn check_dep_kv(segs: &[String], rhs: &str, inline_dep_depth: &mut isize) -> Option<&'static str> {
+fn check_dep_kv(
+    path: &str,
+    segs: &[String],
+    rhs: &str,
+    inline_dep_depth: &mut isize,
+) -> Option<&'static str> {
     if segs.is_empty() {
-        return inline_container_msg(rhs);
+        return inline_container_msg(path, rhs);
     }
-    if is_kc(&segs[0]) {
+    if is_forbidden_kc_dep(path, &segs[0]) {
         Some("keychain crate dependency is forbidden (T1)")
     } else if (segs.len() == 2
         && segs[1] == "package"
-        && parse_toml_str(rhs).is_some_and(|v| is_kc(&v)))
-        || (segs.len() == 1 && inline_pkg_is_kc(rhs))
+        && parse_toml_str(rhs).is_some_and(|v| is_forbidden_kc_dep(path, &v)))
+        || (segs.len() == 1 && inline_pkg_is_kc(path, rhs))
     {
         Some("renamed keychain crate dependency is forbidden (T1)")
     } else {
@@ -418,7 +431,7 @@ fn check_cargo_toml(path: &str, content: &str, em: &mut Emitter) {
         if inline_dep_depth > 0 {
             if let Some((lhs, rhs)) = split_once_unq(t, '=')
                 && unquote_toml(lhs) == "package"
-                && parse_toml_str(rhs).is_some_and(|v| is_kc(&v))
+                && parse_toml_str(rhs).is_some_and(|v| is_forbidden_kc_dep(path, &v))
             {
                 em.emit(
                     path,
@@ -446,7 +459,7 @@ fn check_cargo_toml(path: &str, content: &str, em: &mut Emitter) {
                 section = TomlSection::DepContainer;
             } else if segs.len() >= 2 && is_dep_keyword(&segs[segs.len() - 2]) {
                 section = TomlSection::DepEntry;
-                if is_kc(&segs[segs.len() - 1]) {
+                if is_forbidden_kc_dep(path, &segs[segs.len() - 1]) {
                     em.emit(
                         path,
                         ln,
@@ -455,7 +468,7 @@ fn check_cargo_toml(path: &str, content: &str, em: &mut Emitter) {
                 }
             } else {
                 section = TomlSection::Other;
-                if segs.len() >= 2 && segs[1..].iter().any(|x| is_kc(x)) {
+                if segs.len() >= 2 && segs[1..].iter().any(|x| is_forbidden_kc_dep(path, x)) {
                     em.emit(
                         path,
                         ln,
@@ -473,17 +486,17 @@ fn check_cargo_toml(path: &str, content: &str, em: &mut Emitter) {
             .map(|s| unquote_toml(&s))
             .collect();
         let msg = match section {
-            TomlSection::DepContainer => check_dep_kv(&lhs_segs, rhs, &mut inline_dep_depth),
+            TomlSection::DepContainer => check_dep_kv(path, &lhs_segs, rhs, &mut inline_dep_depth),
             TomlSection::DepEntry => (lhs_segs.len() == 1
                 && lhs_segs[0] == "package"
-                && parse_toml_str(rhs).is_some_and(|v| is_kc(&v)))
+                && parse_toml_str(rhs).is_some_and(|v| is_forbidden_kc_dep(path, &v)))
             .then_some("renamed keychain crate dependency is forbidden (T1)"),
             TomlSection::Other => {
                 lhs_segs
                     .iter()
                     .position(|s| is_dep_keyword(s))
                     .and_then(|dep_idx| {
-                        check_dep_kv(&lhs_segs[dep_idx + 1..], rhs, &mut inline_dep_depth)
+                        check_dep_kv(path, &lhs_segs[dep_idx + 1..], rhs, &mut inline_dep_depth)
                     })
             }
         };

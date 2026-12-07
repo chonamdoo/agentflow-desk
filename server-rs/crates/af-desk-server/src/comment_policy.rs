@@ -237,7 +237,9 @@ enum WorktreeReadError {
 }
 
 fn resolve_git_toplevel(canonical_workdir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::vault::scrub_std_command_env(&mut cmd);
+    let output = cmd
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(canonical_workdir)
         .env_remove("GIT_DIR")

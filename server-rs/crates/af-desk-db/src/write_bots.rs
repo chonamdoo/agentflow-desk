@@ -2126,12 +2126,51 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let explicit_overlap_policy = input.get("overlapPolicy").and_then(Value::as_str);
+        let explicit_workflow_id = input
+            .get("workflowId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let trigger_source = input
+            .get("triggerSource")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let mut effective_state = initial_state.clone();
+                let mut resolved_routine_id = routine_id.clone();
+                let mut resolved_workflow_id = explicit_workflow_id.clone();
                 if let Some(ref rid) = routine_id {
+                    let routine_row = load_routine_cursor_meta_on_conn(tx, &bid, rid)?;
+                    let routine_meta = routine_row
+                        .as_ref()
+                        .and_then(|(_, wm, _, _)| wm.get("routineMeta"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some((canonical_rid, _, _, _)) = routine_row.as_ref() {
+                        resolved_routine_id = Some(canonical_rid.clone());
+                    }
+                    let canonical_rid = resolved_routine_id.as_deref().unwrap_or(rid);
+                    let overlap_policy = normalize_routine_overlap_policy(
+                        explicit_overlap_policy
+                            .or_else(|| routine_meta.get("overlapPolicy").and_then(Value::as_str)),
+                    );
+                    if resolved_workflow_id.is_none() {
+                        resolved_workflow_id = routine_meta
+                            .get("workflowId")
+                            .or_else(|| routine_meta.get("workflow_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
                     let active_run: Option<String> = tx
                         .query_row(
                             "SELECT run_id FROM bot_runs \
@@ -2139,14 +2178,49 @@ impl DeskDb {
                                AND finished_at IS NULL \
                                AND state IN ('RUNNING', 'WAITING_APPROVAL') \
                              LIMIT 1",
-                            params![bid, rid],
+                            params![bid, canonical_rid],
                             |r| r.get(0),
                         )
                         .optional()?;
                     if active_run.is_some() {
+                        match overlap_policy {
+                            "queue" => {
+                                let queued_count: i64 = tx.query_row(
+                                    "SELECT COUNT(*) FROM bot_runs \
+                                     WHERE bot_id = ?1 AND routine_id = ?2 \
+                                       AND finished_at IS NULL AND state = 'QUEUED'",
+                                    params![bid, canonical_rid],
+                                    |r| r.get(0),
+                                )?;
+                                if queued_count >= 16 {
+                                    return Err(DbError::Conflict {
+                                        code: "routine_run_queue_full",
+                                        message: format!(
+                                            "Routine {canonical_rid} queue limit reached"
+                                        ),
+                                    });
+                                }
+                                effective_state = "QUEUED".to_string();
+                            }
+                            "run_anyway" => {}
+                            _ => {
+                                return Err(DbError::Conflict {
+                                    code: "routine_run_active",
+                                    message: format!(
+                                        "Routine {canonical_rid} already has an active run"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if trigger_source.as_deref() == Some("first_chat")
+                        && !mark_first_chat_triggered_on_conn(tx, &bid, canonical_rid, now)?
+                    {
                         return Err(DbError::Conflict {
-                            code: "routine_run_active",
-                            message: format!("Routine {rid} already has an active run"),
+                            code: "first_chat_already_triggered",
+                            message: format!(
+                                "Routine {canonical_rid} first_chat already triggered"
+                            ),
                         });
                     }
                 }
@@ -2159,19 +2233,78 @@ impl DeskDb {
                         bid,
                         domain,
                         chain_id,
-                        routine_id,
+                        resolved_routine_id,
                         policy_epoch,
-                        initial_state,
+                        effective_state,
                         token_budget,
                         now
                     ],
                 )?;
+                let step_state = if effective_state == "QUEUED" {
+                    "planned"
+                } else {
+                    "gated"
+                };
                 tx.execute(
                     "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, state, started_at) \
-                     VALUES (?1, ?2, 1, 'llm_turn', 'write_external', 1, 'gated', ?3)",
-                    params![step_id, run_id, now],
+                     VALUES (?1, ?2, 1, 'llm_turn', 'write_external', 1, ?3, ?4)",
+                    params![step_id, run_id, step_state, now],
                 )?;
-                let event_payload = json!({ "runId": run_id, "botId": bid, "stepId": step_id, "routineId": routine_id, "state": initial_state });
+                let mut wf_run_id: Option<String> = None;
+                if let Some(ref wf_id) = resolved_workflow_id {
+                    let generated_wf_run_id = new_uuid();
+                    let wf_status = if effective_state == "QUEUED" {
+                        "PENDING"
+                    } else {
+                        "RUNNING"
+                    };
+                    let wf_state = json!({
+                        "botRunId": run_id,
+                        "routineId": resolved_routine_id,
+                        "workflowId": wf_id,
+                    });
+                    let wf_state_str = serde_json::to_string(&wf_state)?;
+                    let wf_sha = sha256_lower_hex(wf_state_str.as_bytes());
+                    tx.execute(
+                        "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_version, \
+                         definition_sha256, bot_id, status, step_count, completed_steps, current_step_index, \
+                         state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at) \
+                         VALUES (?1, ?2, 1, ?3, ?4, ?5, 1, 0, 0, 1, ?6, ?3, 0, 1, ?7, ?8, ?8)",
+                        params![
+                            generated_wf_run_id,
+                            wf_id,
+                            wf_sha,
+                            bid,
+                            wf_status,
+                            wf_state_str,
+                            policy_epoch,
+                            now
+                        ],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "workflow.run.created",
+                        &json!({
+                            "workflowRunId": generated_wf_run_id,
+                            "botId": bid,
+                            "workflowId": wf_id,
+                            "botRunId": run_id,
+                            "routineId": resolved_routine_id,
+                            "status": wf_status
+                        }),
+                    )?;
+                    wf_run_id = Some(generated_wf_run_id);
+                }
+                let event_payload = json!({
+                    "runId": run_id,
+                    "botId": bid,
+                    "stepId": step_id,
+                    "routineId": resolved_routine_id,
+                    "workflowId": resolved_workflow_id,
+                    "workflowRunId": wf_run_id,
+                    "state": effective_state
+                });
                 append_bot_run_event_on_conn(
                     tx,
                     &run_id,
@@ -2180,13 +2313,18 @@ impl DeskDb {
                     Some(now),
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
-                if routine_id.is_some() {
+                if resolved_routine_id.is_some() {
+                    let schedule_action = if effective_state == "QUEUED" {
+                        "routine_run_queued"
+                    } else {
+                        "routine_run_started"
+                    };
                     append_schedule_updated_on_conn(
                         tx,
                         &ScheduleUpdatedEvent {
-                            action: "routine_run_started",
+                            action: schedule_action,
                             bot_id: Some(&bid),
-                            routine_id: routine_id.as_deref(),
+                            routine_id: resolved_routine_id.as_deref(),
                             run_id: Some(&run_id),
                             paused: None,
                             estop: None,
@@ -2196,10 +2334,12 @@ impl DeskDb {
                 Ok(json!({
                     "runId": run_id,
                     "botId": bid,
-                    "routineId": routine_id,
+                    "routineId": resolved_routine_id,
+                    "workflowId": resolved_workflow_id,
+                    "workflowRunId": wf_run_id,
                     "stepId": step_id,
                     "domain": domain,
-                    "state": initial_state,
+                    "state": effective_state,
                     "prompt": prompt,
                     "policyEpoch": policy_epoch,
                     "createdAt": now,
@@ -2306,6 +2446,7 @@ impl DeskDb {
                     Some(now),
                 )?;
                 append_event_on_conn(tx, None, bot_event_type, &event_payload)?;
+                finalize_linked_workflow_runs_on_conn(tx, &row.bot_id, run_id, target_state, now)?;
                 if row.routine_id.is_some() {
                     let schedule_action = if target_state == "DONE" {
                         "routine_run_completed"
@@ -3442,6 +3583,12 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conv_id, "messageId": user_mid }),
                 )?;
+                if !client_msg_id
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("routine:"))
+                {
+                    observe_first_chat_on_conn(tx, &bid, now)?;
+                }
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id: &conv_id,
@@ -5114,6 +5261,7 @@ impl DeskDb {
         let mut meta = body.as_object().cloned().unwrap_or_default();
         meta.remove("routineId");
         meta.remove("paused");
+        normalize_routine_meta_fields(&mut meta);
         let watermark_json = serde_json::to_string(&json!({ "routineMeta": Value::Object(meta) }))?;
         let pipeline_state = if paused { "paused" } else { "enabled" };
         let now = now_millis();
@@ -5240,6 +5388,12 @@ impl DeskDb {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                let prev_mode = meta
+                    .get("scheduleMode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase);
+                let mut reset_first_chat_state = false;
                 if let Some(patch_obj) = patch.as_object() {
                     for (k, v) in patch_obj {
                         if k == "paused" {
@@ -5253,8 +5407,13 @@ impl DeskDb {
                         {
                             continue;
                         }
+                        if v.is_null() && matches!(k.as_str(), "quietHours" | "workflowId") {
+                            meta.remove(k.as_str());
+                            continue;
+                        }
                         meta.insert(k.clone(), v.clone());
                     }
+                    normalize_routine_meta_fields(&mut meta);
                     if let Some(dd) = patch_obj.get("deepDrill").and_then(Value::as_bool) {
                         if dd {
                             meta.insert(
@@ -5272,7 +5431,11 @@ impl DeskDb {
                         );
                     }
                     if let Some(mode) = patch_obj.get("scheduleMode").and_then(Value::as_str) {
-                        match mode.trim().to_ascii_lowercase().as_str() {
+                        let norm_mode = mode.trim().to_ascii_lowercase();
+                        if norm_mode == "first_chat" && prev_mode.as_deref() != Some("first_chat") {
+                            reset_first_chat_state = true;
+                        }
+                        match norm_mode.as_str() {
                             "custom" => {
                                 meta.remove("timeOfDay");
                                 meta.remove("daysOfWeek");
@@ -5297,13 +5460,25 @@ impl DeskDb {
                 }
                 if let Some(wm_obj) = wm.as_object_mut() {
                     wm_obj.insert("routineMeta".to_string(), Value::Object(meta));
+                    if reset_first_chat_state {
+                        wm_obj.remove("firstChatObservedAt");
+                        wm_obj.remove("firstChatTriggeredAt");
+                    }
                 }
                 let next_wm = serde_json::to_string(&wm)?;
-                tx.execute(
-                    "UPDATE bot_watch_cursors SET watermark_json = ?3, watch_disabled = ?4, updated_at = ?5 \
-                     WHERE bot_id = ?1 AND routine_id = ?2",
-                    params![bid, resolved, next_wm, i64::from(new_disabled), now],
-                )?;
+                if reset_first_chat_state {
+                    tx.execute(
+                        "UPDATE bot_watch_cursors SET watermark_json = ?3, watch_disabled = ?4, baseline_recorded = 0, updated_at = ?5 \
+                         WHERE bot_id = ?1 AND routine_id = ?2",
+                        params![bid, resolved, next_wm, i64::from(new_disabled), now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE bot_watch_cursors SET watermark_json = ?3, watch_disabled = ?4, updated_at = ?5 \
+                         WHERE bot_id = ?1 AND routine_id = ?2",
+                        params![bid, resolved, next_wm, i64::from(new_disabled), now],
+                    )?;
+                }
                 let next_state = if new_disabled { "paused" } else { "enabled" };
                 tx.execute(
                     "INSERT OR REPLACE INTO trigger_routine_state \
@@ -5396,6 +5571,175 @@ impl DeskDb {
                     },
                 )?;
                 Ok(json!({ "ok": true, "routineId": resolved_id }))
+            })
+        })
+    }
+
+    pub fn has_pending_first_chat_trigger(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let Some((_, wm, watch_disabled, baseline_recorded)) =
+                load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+            else {
+                return Ok(false);
+            };
+            if watch_disabled || baseline_recorded != 0 {
+                return Ok(false);
+            }
+            if wm.get("firstChatTriggeredAt").is_some_and(|v| !v.is_null()) {
+                return Ok(false);
+            }
+            if wm.get("firstChatObservedAt").is_some_and(|v| !v.is_null()) {
+                return Ok(true);
+            }
+            let has_chat: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_chat_messages \
+                 WHERE bot_id = ?1 AND role = 'user' \
+                   AND (client_message_id IS NULL OR client_message_id NOT LIKE 'routine:%'))",
+                params![bot_id],
+                |r| r.get(0),
+            )?;
+            Ok(has_chat)
+        })
+    }
+
+    pub fn mark_first_chat_routine_triggered(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        triggered_at_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                mark_first_chat_triggered_on_conn(tx, bot_id, routine_id, triggered_at_ms)
+            })
+        })
+    }
+
+    pub fn get_bot_run_state(&self, run_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn try_promote_queued_bot_run(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                let bot = get_bot_on_conn(tx, bot_id)?;
+                let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
+                if bot_state == "estopped" || bot_state == "archived" {
+                    return Ok(false);
+                }
+                let Some((canonical_rid, _, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
+                else {
+                    return Ok(false);
+                };
+                if watch_disabled {
+                    return Ok(false);
+                }
+                let active_exists: Option<String> = tx
+                    .query_row(
+                        "SELECT run_id FROM bot_runs \
+                         WHERE bot_id = ?1 AND routine_id = ?2 \
+                           AND finished_at IS NULL \
+                           AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                         LIMIT 1",
+                        params![bot_id, canonical_rid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if active_exists.is_some() {
+                    return Ok(false);
+                }
+                let next_queued: Option<String> = tx
+                    .query_row(
+                        "SELECT run_id FROM bot_runs \
+                         WHERE bot_id = ?1 AND routine_id = ?2 \
+                           AND finished_at IS NULL AND state = 'QUEUED' \
+                         ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                        params![bot_id, canonical_rid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if next_queued.as_deref() != Some(run_id) {
+                    return Ok(false);
+                }
+                let changed = promote_queued_run_on_conn(tx, bot_id, &canonical_rid, run_id, now)?;
+                Ok(changed)
+            })
+        })
+    }
+
+    pub fn promote_ready_queued_routine_runs(&self) -> Result<Vec<Value>, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if ensure_not_estopped_on_conn(tx).is_err() {
+                    return Ok(Vec::new());
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT r.run_id, r.bot_id, r.routine_id \
+                     FROM bot_runs r \
+                     INNER JOIN bots b ON b.bot_id = r.bot_id \
+                     WHERE r.routine_id IS NOT NULL \
+                       AND r.finished_at IS NULL \
+                       AND r.state = 'QUEUED' \
+                       AND b.state NOT IN ('archived', 'estopped') \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM bot_runs a \
+                           WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
+                             AND a.finished_at IS NULL \
+                             AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                       ) \
+                     ORDER BY r.created_at ASC, r.rowid ASC",
+                )?;
+                let candidates: Vec<(String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut promoted = Vec::new();
+                let mut seen_routines: HashSet<(String, String)> = HashSet::new();
+                for (run_id, bot_id, routine_id) in candidates {
+                    if !seen_routines.insert((bot_id.clone(), routine_id.clone())) {
+                        continue;
+                    }
+                    let Some((canonical_rid, wm, watch_disabled, _)) =
+                        load_routine_cursor_meta_on_conn(tx, &bot_id, &routine_id)?
+                    else {
+                        continue;
+                    };
+                    if watch_disabled {
+                        continue;
+                    }
+                    if !promote_queued_run_on_conn(tx, &bot_id, &canonical_rid, &run_id, now)? {
+                        continue;
+                    }
+                    let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+                    promoted.push(json!({
+                        "runId": run_id,
+                        "botId": bot_id,
+                        "routineId": canonical_rid,
+                        "meta": meta,
+                    }));
+                }
+                Ok(promoted)
             })
         })
     }
@@ -7633,6 +7977,232 @@ fn sanitize_bot_run_error(raw: Option<&str>) -> Option<String> {
     }
 }
 
+fn normalize_routine_overlap_policy(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("queue") => "queue",
+        Some("run_anyway" | "allow") => "run_anyway",
+        _ => "skip",
+    }
+}
+
+fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {
+    if let Some(wf_val) = meta
+        .get("workflowId")
+        .cloned()
+        .or_else(|| meta.get("workflow_id").cloned())
+    {
+        meta.remove("workflow_id");
+        match wf_val {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    meta.remove("workflowId");
+                } else {
+                    meta.insert("workflowId".to_string(), Value::String(trimmed.to_string()));
+                }
+            }
+            Value::Null => {
+                meta.remove("workflowId");
+            }
+            other => {
+                meta.insert("workflowId".to_string(), other);
+            }
+        }
+    }
+}
+
+fn load_routine_cursor_meta_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+) -> Result<Option<(String, Value, bool, i64)>, DbError> {
+    let scoped_alt = if routine_id.starts_with(&format!("{bot_id}:")) {
+        routine_id.to_string()
+    } else {
+        format!("{bot_id}:{routine_id}")
+    };
+    let row: Option<(String, String, i64, i64)> = conn
+        .query_row(
+            "SELECT routine_id, watermark_json, watch_disabled, baseline_recorded \
+             FROM bot_watch_cursors \
+             WHERE bot_id = ?1 AND routine_id IN (?2, ?3) LIMIT 1",
+            params![bot_id, routine_id, scoped_alt],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(rid, wm_raw, disabled, baseline)| {
+        let wm = serde_json::from_str(&wm_raw).unwrap_or_else(|_| json!({}));
+        (rid, wm, disabled != 0, baseline)
+    }))
+}
+
+fn is_first_chat_routine_meta(meta: &Value) -> bool {
+    let mode = meta
+        .get("scheduleMode")
+        .or_else(|| meta.get("schedule_mode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta.get("triggerKind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    mode.is_some_and(|m| m.eq_ignore_ascii_case("first_chat"))
+}
+
+fn observe_first_chat_on_conn(conn: &Connection, bot_id: &str, now_ms: i64) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT routine_id, watermark_json FROM bot_watch_cursors \
+         WHERE bot_id = ?1 AND watch_disabled = 0 AND baseline_recorded = 0",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([bot_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (rid, wm_raw) in rows {
+        let mut wm: Value = serde_json::from_str(&wm_raw).unwrap_or_else(|_| json!({}));
+        let is_first_chat = wm
+            .get("routineMeta")
+            .is_some_and(is_first_chat_routine_meta);
+        if !is_first_chat {
+            continue;
+        }
+        if wm.get("firstChatTriggeredAt").is_some_and(|v| !v.is_null())
+            || wm.get("firstChatObservedAt").is_some_and(|v| !v.is_null())
+        {
+            continue;
+        }
+        if let Some(obj) = wm.as_object_mut() {
+            obj.insert("firstChatObservedAt".to_string(), json!(now_ms));
+        }
+        let next_wm = serde_json::to_string(&wm)?;
+        conn.execute(
+            "UPDATE bot_watch_cursors SET watermark_json = ?3, updated_at = ?4 \
+             WHERE bot_id = ?1 AND routine_id = ?2",
+            params![bot_id, rid, next_wm, now_ms],
+        )?;
+    }
+    Ok(())
+}
+
+fn mark_first_chat_triggered_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+    triggered_at_ms: i64,
+) -> Result<bool, DbError> {
+    let Some((canonical_rid, mut wm, _, _)) =
+        load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+    else {
+        return Ok(false);
+    };
+    if let Some(obj) = wm.as_object_mut() {
+        obj.insert("firstChatTriggeredAt".to_string(), json!(triggered_at_ms));
+    }
+    let next_wm = serde_json::to_string(&wm)?;
+    let changed = conn.execute(
+        "UPDATE bot_watch_cursors SET baseline_recorded = 1, watermark_json = ?3, updated_at = ?4 \
+         WHERE bot_id = ?1 AND routine_id = ?2 AND baseline_recorded = 0",
+        params![bot_id, canonical_rid, next_wm, triggered_at_ms],
+    )?;
+    Ok(changed > 0)
+}
+
+fn finalize_linked_workflow_runs_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    bot_run_id: &str,
+    target_state: &str,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT workflow_run_id, workflow_id FROM workflow_runs \
+         WHERE bot_id = ?1 \
+           AND json_extract(state_json, '$.botRunId') = ?2 \
+           AND status IN ('PENDING', 'RUNNING', 'WAITING_HANDOFF')",
+    )?;
+    let linked: Vec<(String, String)> = stmt
+        .query_map(params![bot_id, bot_run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let (wf_status, wf_event) = match target_state {
+        "DONE" => ("SUCCEEDED", "workflow.run.completed"),
+        "CANCELLED" | "ESTOPPED" => ("CANCELLED", "workflow.run.cancelled"),
+        _ => ("FAILED", "workflow.run.failed"),
+    };
+    for (wf_run_id, wf_id) in linked {
+        if wf_status == "SUCCEEDED" {
+            conn.execute(
+                "UPDATE workflow_runs \
+                 SET status = 'SUCCEEDED', completed_steps = step_count, current_step_index = step_count, \
+                     state_seq = MAX(state_seq, 1), updated_at = ?2 \
+                 WHERE workflow_run_id = ?1",
+                params![wf_run_id, now_ms],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE workflow_runs SET status = ?2, updated_at = ?3 WHERE workflow_run_id = ?1",
+                params![wf_run_id, wf_status, now_ms],
+            )?;
+        }
+        append_event_on_conn(
+            conn,
+            None,
+            wf_event,
+            &json!({
+                "workflowRunId": wf_run_id,
+                "workflowId": wf_id,
+                "botId": bot_id,
+                "botRunId": bot_run_id,
+                "status": wf_status
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn promote_queued_run_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    canonical_rid: &str,
+    run_id: &str,
+    now_ms: i64,
+) -> Result<bool, DbError> {
+    let changed = conn.execute(
+        "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?2 \
+         WHERE run_id = ?1 AND state = 'QUEUED' AND finished_at IS NULL",
+        params![run_id, now_ms],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE bot_run_steps SET state = 'gated', started_at = ?2 \
+         WHERE run_id = ?1 AND state = 'planned'",
+        params![run_id, now_ms],
+    )?;
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'RUNNING', updated_at = ?3 \
+         WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
+           AND status = 'PENDING'",
+        params![bot_id, run_id, now_ms],
+    )?;
+    append_schedule_updated_on_conn(
+        conn,
+        &ScheduleUpdatedEvent {
+            action: "routine_run_started",
+            bot_id: Some(bot_id),
+            routine_id: Some(canonical_rid),
+            run_id: Some(run_id),
+            paused: None,
+            estop: None,
+        },
+    )?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod bot_name_dedup_tests {
     use std::fs;
@@ -8955,6 +9525,224 @@ mod bot_name_dedup_tests {
             assert_eq!(msgs[1]["phase"], phase.as_str());
             assert_eq!(msgs[1]["content"], "committed content");
         }
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn routine_policies_overlap_workflow_and_first_chat_persist_and_enforce() {
+        let (dir, db) = open_temp_db();
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Routine Policy DB Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-queue",
+                "title": "Queue Routine",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "overlapPolicy": "queue",
+                "workflowId": "  wf-daily-digest  ",
+                "paused": false
+            }),
+        )
+        .expect("create queue routine");
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-allow",
+                "title": "Allow Routine",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create allow routine");
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-first-chat",
+                "title": "First Chat Routine",
+                "scheduleMode": "first_chat",
+                "paused": false
+            }),
+        )
+        .expect("create first_chat routine");
+
+        let routines = db.list_bot_routines(&bot_id).expect("list routines");
+        let q_rt = routines
+            .iter()
+            .find(|r| r["routineId"].as_str() == Some(&format!("{bot_id}:rt-queue")))
+            .expect("queue routine");
+        assert_eq!(q_rt["workflowId"], "wf-daily-digest");
+
+        let q1 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-queue"), "prompt": "p1" }),
+            )
+            .expect("create q1");
+        assert_eq!(q1["state"], "RUNNING");
+        assert_eq!(q1["workflowId"], "wf-daily-digest");
+        let wf_run1 = q1["workflowRunId"].as_str().expect("wf_run1").to_string();
+
+        let q2 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-queue"), "prompt": "p2" }),
+            )
+            .expect("create q2");
+        assert_eq!(q2["state"], "QUEUED");
+        let q2_id = q2["runId"].as_str().expect("q2_id").to_string();
+        let wf_run2 = q2["workflowRunId"].as_str().expect("wf_run2").to_string();
+
+        assert!(
+            !db.try_promote_queued_bot_run(&bot_id, &format!("{bot_id}:rt-queue"), &q2_id)
+                .expect("cannot promote while q1 active")
+        );
+
+        db.finish_bot_run(q1["runId"].as_str().expect("q1_id"), "DONE", None)
+            .expect("finish q1");
+        let wf_runs = db.list_workflow_runs(Some(&bot_id)).expect("wf runs");
+        assert_eq!(
+            wf_runs
+                .iter()
+                .find(|w| w["workflowRunId"] == wf_run1)
+                .map(|w| w["status"].as_str()),
+            Some(Some("SUCCEEDED"))
+        );
+        assert_eq!(
+            wf_runs
+                .iter()
+                .find(|w| w["workflowRunId"] == wf_run2)
+                .map(|w| w["status"].as_str()),
+            Some(Some("PENDING"))
+        );
+
+        assert!(
+            db.try_promote_queued_bot_run(&bot_id, &format!("{bot_id}:rt-queue"), &q2_id)
+                .expect("promote q2 after q1 DONE")
+        );
+        assert_eq!(
+            db.get_bot_run_state(&q2_id).expect("q2 state").as_deref(),
+            Some("RUNNING")
+        );
+        let wf_runs_after = db.list_workflow_runs(Some(&bot_id)).expect("wf runs after");
+        assert_eq!(
+            wf_runs_after
+                .iter()
+                .find(|w| w["workflowRunId"] == wf_run2)
+                .map(|w| w["status"].as_str()),
+            Some(Some("RUNNING"))
+        );
+        db.finish_bot_run(&q2_id, "FAILED", Some("err"))
+            .expect("fail q2");
+        let wf_runs_final = db.list_workflow_runs(Some(&bot_id)).expect("wf runs final");
+        assert_eq!(
+            wf_runs_final
+                .iter()
+                .find(|w| w["workflowRunId"] == wf_run2)
+                .map(|w| w["status"].as_str()),
+            Some(Some("FAILED"))
+        );
+
+        let a1 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-allow") }),
+            )
+            .expect("allow run 1");
+        let a2 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-allow") }),
+            )
+            .expect("allow run 2 concurrent");
+        assert_eq!(a1["state"], "RUNNING");
+        assert_eq!(a2["state"], "RUNNING");
+
+        let fc_rid = format!("{bot_id}:rt-first-chat");
+        assert!(
+            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
+                .expect("not pending before chat")
+        );
+        db.upsert_bot_chat_turn_with_initial_content(
+            &bot_id,
+            &json!({
+                "conversationId": "conv-rt-ignore",
+                "content": "routine ping",
+                "clientMessageId": "routine:other:1"
+            }),
+            Some("working"),
+        )
+        .expect("routine turn");
+        assert!(
+            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
+                .expect("routine-origin chat must not trigger first_chat")
+        );
+        db.upsert_bot_chat_turn_with_initial_content(
+            &bot_id,
+            &json!({ "conversationId": "conv-user", "content": "hello bot" }),
+            Some("working"),
+        )
+        .expect("user chat");
+        assert!(
+            db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
+                .expect("user chat arms first_chat")
+        );
+        let fc_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": fc_rid,
+                    "triggerSource": "first_chat"
+                }),
+            )
+            .expect("trigger first_chat run");
+        assert!(
+            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
+                .expect("first_chat must not fire twice")
+        );
+        db.finish_bot_run(fc_run["runId"].as_str().expect("fc runId"), "DONE", None)
+            .expect("finish first_chat run");
+        let dup_fc = db.create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": fc_rid,
+                "triggerSource": "first_chat"
+            }),
+        );
+        assert!(matches!(
+            dup_fc,
+            Err(crate::DbError::Conflict {
+                code: "first_chat_already_triggered",
+                ..
+            })
+        ));
+
+        db.patch_bot_routine(
+            &bot_id,
+            "rt-queue",
+            &json!({ "workflowId": null, "quietHours": null }),
+        )
+        .expect("clear workflowId and quietHours");
+        let patched = db.list_bot_routines(&bot_id).expect("list after patch");
+        let q_patched = patched
+            .iter()
+            .find(|r| r["routineId"].as_str() == Some(&format!("{bot_id}:rt-queue")))
+            .expect("patched queue routine");
+        assert!(q_patched.get("workflowId").is_none());
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");

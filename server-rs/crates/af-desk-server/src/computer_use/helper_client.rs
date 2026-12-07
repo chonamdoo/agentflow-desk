@@ -211,6 +211,7 @@ pub fn current_platform_name() -> &'static str {
 
 pub async fn probe_helper_permissions(helper_bin: &Path) -> Option<HelperPermissionsStatus> {
     let mut cmd = Command::new(helper_bin);
+    crate::vault::scrub_child_command_env(&mut cmd);
     cmd.arg("--status")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -238,6 +239,7 @@ pub async fn open_permissions_pane(
     }
     if let Some(bin) = helper_bin {
         let mut cmd = Command::new(bin);
+        crate::vault::scrub_child_command_env(&mut cmd);
         cmd.arg("--permissions")
             .arg("--pane")
             .arg(pane.as_str())
@@ -457,6 +459,7 @@ impl HelperClient {
     pub async fn spawn_and_connect(config: &HelperSpawnConfig) -> Result<Self, HelperClientError> {
         let files = prepare_helper_runtime_files()?;
         let mut cmd = Command::new(&config.helper_bin);
+        crate::vault::scrub_child_command_env(&mut cmd);
         cmd.arg("--agent")
             .arg(&files.socket_path)
             .arg("--token-file")

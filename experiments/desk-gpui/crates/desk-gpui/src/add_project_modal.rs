@@ -66,6 +66,17 @@ pub fn validate_git_clone_url(raw: &str) -> Result<String, String> {
     Err("https://github.com/owner/repo, git@github.com:owner/repo.git 또는 owner/repo 형식을 입력해 주세요.".to_string())
 }
 
+pub fn expand_git_clone_url(raw: &str) -> Result<String, String> {
+    let trimmed = validate_git_clone_url(raw)?;
+    if let Some((owner, repo)) = trimmed.split_once('/')
+        && is_owner_repo_shorthand(&trimmed)
+    {
+        let repo_clean = repo.strip_suffix(".git").unwrap_or(repo);
+        return Ok(format!("https://github.com/{owner}/{repo_clean}.git"));
+    }
+    Ok(trimmed)
+}
+
 fn is_valid_clone_target(value: &str) -> bool {
     if is_owner_repo_shorthand(value) {
         return true;
@@ -82,9 +93,7 @@ fn is_valid_clone_target(value: &str) -> bool {
     if let Some(after_at) = value.strip_prefix("git@")
         && let Some((host, path)) = after_at.split_once(':')
     {
-        return !host.is_empty()
-            && !host.contains('/')
-            && has_non_empty_repo_tail(path);
+        return !host.is_empty() && !host.contains('/') && has_non_empty_repo_tail(path);
     }
     false
 }
@@ -96,7 +105,12 @@ fn is_owner_repo_shorthand(value: &str) -> bool {
     if repo.contains('/') {
         return false;
     }
-    is_slug_segment(owner) && is_slug_segment(repo)
+    let repo_clean = repo.strip_suffix(".git").unwrap_or(repo);
+    is_slug_segment(owner)
+        && is_slug_segment(repo)
+        && !repo_clean.is_empty()
+        && repo_clean != "."
+        && repo_clean != ".."
 }
 
 fn is_slug_segment(seg: &str) -> bool {
@@ -232,7 +246,7 @@ impl AddProjectModalState {
                 Ok(AddProjectSource::LocalFolder(path))
             }
             AddProjectTab::GitClone => {
-                let url = validate_git_clone_url(self.url_composer.text())?;
+                let url = expand_git_clone_url(self.url_composer.text())?;
                 Ok(AddProjectSource::GitClone(url))
             }
         }
@@ -832,11 +846,7 @@ fn render_source_card(
         .child(icon_svg(
             icon,
             18.0,
-            Hsla::from(rgb(if selected {
-                palette.ember
-            } else {
-                palette.fg3
-            })),
+            Hsla::from(rgb(if selected { palette.ember } else { palette.fg3 })),
         ))
         .child(
             div()
@@ -1404,10 +1414,7 @@ mod tests {
             validate_git_clone_url("git@github.com:owner/repo.git").unwrap(),
             "git@github.com:owner/repo.git"
         );
-        assert_eq!(
-            validate_git_clone_url("owner/repo").unwrap(),
-            "owner/repo"
-        );
+        assert_eq!(validate_git_clone_url("owner/repo").unwrap(), "owner/repo");
         assert_eq!(
             validate_git_clone_url("ssh://git@gitlab.example.com/team/app.git").unwrap(),
             "ssh://git@gitlab.example.com/team/app.git"
@@ -1529,5 +1536,35 @@ mod tests {
         state.reset();
         assert!(state.prefill_summary.is_none());
         assert!(state.prefill_starter_prompt.is_none());
+    }
+
+    #[test]
+    fn expands_owner_repo_shorthand_and_rejects_empty_git_tail() {
+        assert!(validate_git_clone_url("owner/.git").is_err());
+        assert!(validate_git_clone_url("owner/..git").is_err());
+        assert!(expand_git_clone_url("owner/.git").is_err());
+        assert_eq!(
+            expand_git_clone_url("  owner/repo  ").unwrap(),
+            "https://github.com/owner/repo.git"
+        );
+        assert_eq!(
+            expand_git_clone_url("owner/repo.git").unwrap(),
+            "https://github.com/owner/repo.git"
+        );
+        assert_eq!(
+            expand_git_clone_url("file:///tmp/bare.git").unwrap(),
+            "file:///tmp/bare.git"
+        );
+
+        let mut state = AddProjectModalState::default();
+        state.switch_tab(AddProjectTab::GitClone);
+        state
+            .url_composer
+            .replace_text_in_range(None, "  agentflow/desk  ");
+        assert!(state.is_valid());
+        assert_eq!(
+            state.build_source().unwrap(),
+            AddProjectSource::GitClone("https://github.com/agentflow/desk.git".to_string())
+        );
     }
 }

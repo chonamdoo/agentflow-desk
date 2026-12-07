@@ -29,6 +29,7 @@ use crate::schema::{GitRepoFixture, StageSkillFixture};
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
 pub const FORBIDDEN_ENV_PREFIXES: &str = "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_";
+pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 1] = ["AFDESK_VAULT_KEY"];
 pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
@@ -130,7 +131,16 @@ pub fn has_forbidden_env_prefix(key: &str) -> bool {
     })
 }
 
+pub fn is_forbidden_exact_env_key(key: &str) -> bool {
+    FORBIDDEN_EXACT_ENV_KEYS
+        .iter()
+        .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+}
+
 pub fn is_allowed_child_env_key(key: &str) -> bool {
+    if is_forbidden_exact_env_key(key) {
+        return false;
+    }
     ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&key)
         || PROFILE_ENV_KEYS.contains(&key)
         || ALLOWED_CHILD_ENV.split_ascii_whitespace().any(|k| k == key)
@@ -146,6 +156,9 @@ fn join_root_suffix(root: &str, suffix: &str) -> String {
 
 #[inline]
 fn passthrough_slot_index(key: &str) -> Option<usize> {
+    if is_forbidden_exact_env_key(key) {
+        return None;
+    }
     let idx = ALLOWED_PASSTHROUGH_ENV_KEYS
         .iter()
         .position(|allowed| *allowed == key)?;
@@ -153,6 +166,77 @@ fn passthrough_slot_index(key: &str) -> Option<usize> {
         return None;
     }
     Some(idx)
+}
+
+fn finalize_sanitized_server_env(
+    passthrough: impl IntoIterator<Item = (String, String)>,
+    root: &Path,
+) -> BTreeMap<String, String> {
+    let root_cow;
+    let r = match root.to_str() {
+        Some(s) => s,
+        None => {
+            root_cow = root.to_string_lossy();
+            root_cow.as_ref()
+        }
+    };
+    let bin = join_root_suffix(r, "/bin");
+    let home = join_root_suffix(r, "/home");
+    let xdg_cache = join_root_suffix(&home, "/.cache");
+    let xdg_config = join_root_suffix(&home, "/.config");
+    let xdg_data = join_root_suffix(&home, "/.local/share");
+    let mut env: BTreeMap<String, String> = [
+        ("AFDESK_DATA_DIR".to_owned(), join_root_suffix(r, "/data")),
+        (
+            "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY".to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            "AFDESK_DISABLE_ROUTINE_SCHEDULER".to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            "AFDESK_DISABLE_STORAGE_MAINTENANCE".to_owned(),
+            "1".to_owned(),
+        ),
+        ("AFDESK_ISOLATED_BIN_DIR".to_owned(), bin.clone()),
+        ("AFDESK_TEST".to_owned(), "1".to_owned()),
+        ("ALL_PROXY".to_owned(), CLOSED_LOOPBACK_PROXY_URL.to_owned()),
+        ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
+        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_SYSTEM".to_owned(), "/dev/null".to_owned()),
+        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+        ("HOME".to_owned(), home),
+        (
+            "HTTPS_PROXY".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        (
+            "HTTP_PROXY".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        ("NO_PROXY".to_owned(), "127.0.0.1,localhost,::1".to_owned()),
+        ("PATH".to_owned(), bin),
+        ("XDG_CACHE_HOME".to_owned(), xdg_cache),
+        ("XDG_CONFIG_HOME".to_owned(), xdg_config),
+        ("XDG_DATA_HOME".to_owned(), xdg_data),
+        ("all_proxy".to_owned(), CLOSED_LOOPBACK_PROXY_URL.to_owned()),
+        (
+            "http_proxy".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        (
+            "https_proxy".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        ("no_proxy".to_owned(), "127.0.0.1,localhost,::1".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    for (k, v) in passthrough {
+        env.entry(k).or_insert(v);
+    }
+    env
 }
 
 pub fn build_sanitized_server_env(
@@ -175,77 +259,32 @@ pub fn build_sanitized_server_env(
             }
         }
     }
-    let root_cow;
-    let r = match root.to_str() {
-        Some(s) => s,
-        None => {
-            root_cow = root.to_string_lossy();
-            root_cow.as_ref()
+    finalize_sanitized_server_env(slots.into_iter().flatten(), root)
+}
+
+pub fn build_sanitized_server_env_slices(
+    parent_env: &[(&str, &str)],
+    extra: &[(&str, &str)],
+    root: &Path,
+) -> BTreeMap<String, String> {
+    let mut slots: [Option<(&str, &str)>; ALLOWED_PASSTHROUGH_ENV_KEYS.len()] = Default::default();
+    for &(k, v) in parent_env {
+        if let Some(idx) = passthrough_slot_index(k) {
+            slots[idx] = Some((k, v));
         }
-    };
-    let bin = join_root_suffix(r, "/bin");
-    let home = join_root_suffix(r, "/home");
-    let mut env: BTreeMap<String, String> = [
-        ("AFDESK_DATA_DIR".to_owned(), join_root_suffix(r, "/data")),
-        (
-            "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY".to_owned(),
-            "1".to_owned(),
-        ),
-        (
-            "AFDESK_DISABLE_ROUTINE_SCHEDULER".to_owned(),
-            "1".to_owned(),
-        ),
-        (
-            "AFDESK_DISABLE_STORAGE_MAINTENANCE".to_owned(),
-            "1".to_owned(),
-        ),
-        ("AFDESK_ISOLATED_BIN_DIR".to_owned(), bin.clone()),
-        ("AFDESK_TEST".to_owned(), "1".to_owned()),
-        ("ALL_PROXY".to_owned(), CLOSED_LOOPBACK_PROXY_URL.to_owned()),
-        ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
-        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
-        ("GIT_CONFIG_SYSTEM".to_owned(), "/dev/null".to_owned()),
-        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
-        ("HOME".to_owned(), home.clone()),
-        (
-            "HTTPS_PROXY".to_owned(),
-            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
-        ),
-        (
-            "HTTP_PROXY".to_owned(),
-            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
-        ),
-        ("NO_PROXY".to_owned(), "127.0.0.1,localhost,::1".to_owned()),
-        ("PATH".to_owned(), bin),
-        (
-            "XDG_CACHE_HOME".to_owned(),
-            join_root_suffix(&home, "/.cache"),
-        ),
-        (
-            "XDG_CONFIG_HOME".to_owned(),
-            join_root_suffix(&home, "/.config"),
-        ),
-        (
-            "XDG_DATA_HOME".to_owned(),
-            join_root_suffix(&home, "/.local/share"),
-        ),
-        ("all_proxy".to_owned(), CLOSED_LOOPBACK_PROXY_URL.to_owned()),
-        (
-            "http_proxy".to_owned(),
-            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
-        ),
-        (
-            "https_proxy".to_owned(),
-            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
-        ),
-        ("no_proxy".to_owned(), "127.0.0.1,localhost,::1".to_owned()),
-    ]
-    .into_iter()
-    .collect();
-    for (k, v) in slots.into_iter().flatten() {
-        env.insert(k, v);
     }
-    env
+    for &(k, v) in extra {
+        if let Some(idx) = passthrough_slot_index(k) {
+            slots[idx] = Some((k, v));
+        }
+    }
+    finalize_sanitized_server_env(
+        slots
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.to_owned(), v.to_owned())),
+        root,
+    )
 }
 
 pub fn validate_loopback_url(raw_url: &str) -> Result<Url, SandboxError> {
@@ -1619,6 +1658,20 @@ mod tests {
 
     #[test]
     fn sanitized_server_env_filtering_precedence_and_canonical_json_parity() {
+        let prefix_bytes_from_str: Vec<&[u8]> = FORBIDDEN_ENV_PREFIXES
+            .split_ascii_whitespace()
+            .map(str::as_bytes)
+            .collect();
+        assert_eq!(
+            prefix_bytes_from_str.as_slice(),
+            &FORBIDDEN_ENV_PREFIX_BYTES
+        );
+
+        assert!(!has_forbidden_env_prefix(""));
+        assert!(!has_forbidden_env_prefix("A"));
+        assert!(!has_forbidden_env_prefix("AGY"));
+        assert!(!has_forbidden_env_prefix("äNTHROPIC_"));
+        assert!(has_forbidden_env_prefix("ANTHROPIC_ä"));
         assert!(has_forbidden_env_prefix("ANTHROPIC_API_KEY"));
         assert!(has_forbidden_env_prefix("anthropic_secret"));
         assert!(has_forbidden_env_prefix("openAi_key"));
@@ -1631,7 +1684,7 @@ mod tests {
         assert!(!has_forbidden_env_prefix("TMPDIR"));
         assert!(!has_forbidden_env_prefix("AWS_SECRET_ACCESS_KEY"));
 
-        let parent_env: Vec<(String, String)> = [
+        let parent_pairs: [(&str, &str); 14] = [
             ("TMPDIR", "/tmp/bench"),
             ("LANG", "en_US.UTF-8"),
             ("LC_ALL", "C.UTF-8"),
@@ -1646,21 +1699,25 @@ mod tests {
             ("PATH", "/usr/bin:/bin"),
             ("HOME", "/Users/bench"),
             ("AWS_SECRET_ACCESS_KEY", "aws-bench"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-        let extra_env: Vec<(String, String)> = [
+        ];
+        let extra_pairs: [(&str, &str); 3] = [
             ("LC_ALL", "C"),
             ("OPENAI_BASE_URL", "http://example.invalid"),
             ("HOME", "/host/extra-home"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
+        ];
+        let parent_env: Vec<(String, String)> = parent_pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let extra_env: Vec<(String, String)> = extra_pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
 
-        let map =
-            build_sanitized_server_env(parent_env, &extra_env, Path::new("/tmp/af-bench-sandbox"));
+        let root = Path::new("/tmp/af-bench-sandbox");
+        let map = build_sanitized_server_env(parent_env, &extra_env, root);
+        let map_slices = build_sanitized_server_env_slices(&parent_pairs, &extra_pairs, root);
+        assert_eq!(map, map_slices);
 
         assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/bench"));
         assert_eq!(map.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
@@ -1707,5 +1764,62 @@ mod tests {
             r#""no_proxy":"127.0.0.1,localhost,::1"}"#,
         );
         assert_eq!(canonical, expected);
+        assert_eq!(
+            serde_json::to_string(&map_slices).expect("slices json"),
+            expected
+        );
+
+        let dup_parent_pairs: [(&str, &str); 3] = [
+            ("TMPDIR", "/tmp/first"),
+            ("TMPDIR", "/tmp/second"),
+            ("HOME", "/host/ignored"),
+        ];
+        let extra_only_pairs: [(&str, &str); 2] = [("LC_ALL", "ja_JP.UTF-8"), ("LANG", "C.UTF-8")];
+        let dup_parent_owned: Vec<(String, String)> = dup_parent_pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let extra_only_owned: Vec<(String, String)> = extra_only_pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let extra_only_owned_res =
+            build_sanitized_server_env(dup_parent_owned, &extra_only_owned, root);
+        let extra_only_slices_res =
+            build_sanitized_server_env_slices(&dup_parent_pairs, &extra_only_pairs, root);
+        assert_eq!(extra_only_owned_res, extra_only_slices_res);
+        assert_eq!(
+            extra_only_owned_res.get("TMPDIR").map(String::as_str),
+            Some("/tmp/second")
+        );
+        assert_eq!(
+            extra_only_owned_res.get("LC_ALL").map(String::as_str),
+            Some("ja_JP.UTF-8")
+        );
+        assert_eq!(
+            extra_only_owned_res.get("LANG").map(String::as_str),
+            Some("C.UTF-8")
+        );
+        assert_eq!(
+            extra_only_owned_res.get("HOME").map(String::as_str),
+            Some("/tmp/af-bench-sandbox/home")
+        );
+    }
+
+    #[test]
+    fn sanitized_env_and_child_allowlist_always_scrub_afdesk_vault_key() {
+        let vault_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(!is_allowed_child_env_key("AFDESK_VAULT_KEY"));
+        assert!(!is_allowed_child_env_key("afdesk_vault_key"));
+        let parent_env = vec![
+            ("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned()),
+            ("afdesk_vault_key".to_owned(), vault_key.to_owned()),
+            ("TMPDIR".to_owned(), "/tmp/sbox".to_owned()),
+        ];
+        let extra = vec![("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned())];
+        let map = build_sanitized_server_env(parent_env, &extra, Path::new("/tmp/sbox-root"));
+        assert!(!map.contains_key("AFDESK_VAULT_KEY"));
+        assert!(!map.contains_key("afdesk_vault_key"));
+        assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/sbox"));
     }
 }

@@ -357,6 +357,7 @@ impl FactoryConflictKind {
                 | Self::InvalidTransition
                 | Self::SpecNotPending
                 | Self::LiveRunActive
+                | Self::Other
         )
     }
 }
@@ -437,7 +438,7 @@ fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictK
             "다른 변경이 먼저 반영되어 요청을 처리하지 못했습니다. 새로고침한 뒤 다시 시도해 주세요."
                 .to_string(),
         ),
-        "factory_item_work_key_exists" | "factory_item_origin_exists" => (
+        "factory_item_work_key_exists" | "factory_item_origin_exists" | "factory_item_exists" => (
             FactoryErrorKind::General,
             FactoryConflictKind::DuplicateItem,
             "같은 이슈나 작업 키를 가진 항목이 이미 목록에 있어요.".to_string(),
@@ -1257,15 +1258,56 @@ pub fn factory_control_success_ko(action: &str, response: &FactoryLoopRecord) ->
             Some("no_autonomous_worker_attached") => {
                 "작업자가 연결되지 않아 다음 단계를 실행하지 않았습니다.".to_string()
             }
-            Some("scout_not_implemented") => {
-                "할 일 찾기는 아직 지원하지 않아 실행하지 않았습니다.".to_string()
+            Some("gh_unauthenticated") => "GitHub 인증이 필요해 실행하지 못했습니다.".to_string(),
+            Some("github_repo_not_configured") => {
+                "GitHub 저장소가 연결되지 않아 할 일을 찾지 못했습니다.".to_string()
             }
+            Some("daily_budget") => {
+                "일일 예산 한도에 도달해 새 작업을 시작하지 않았습니다.".to_string()
+            }
+            Some("failures") => "연속 실패로 일시정지되어 실행하지 않았습니다.".to_string(),
+            Some("regression") => {
+                "기본 브랜치 회귀 감지로 일시정지되어 실행하지 않았습니다.".to_string()
+            }
+            Some("boot_hold") => "호스트가 안전 대기 상태여서 실행하지 않았습니다.".to_string(),
+            Some("estop") => "긴급 중지가 켜져 있어 실행하지 않았습니다.".to_string(),
+            _ if action == "factory/scout" => "새로운 할 일을 찾지 못했습니다.".to_string(),
             _ => "요청을 받았지만 실행하지 않았습니다.".to_string(),
         };
     }
+    let queued_count = response
+        .loop_data
+        .get("queuedCount")
+        .and_then(Value::as_u64);
+    let executed_count = response
+        .loop_data
+        .get("executedCount")
+        .and_then(Value::as_u64);
+    let intaken_count = response
+        .loop_data
+        .get("intakenQueued")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(
+            response
+                .loop_data
+                .get("intakenIgnored")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
     match action {
-        "factory/tick" => "다음 단계를 실행했습니다.".to_string(),
-        "factory/scout" => "할 일 찾기를 실행했습니다.".to_string(),
+        "factory/tick" => match (executed_count, queued_count) {
+            (Some(exec_n), Some(q_n)) => {
+                format!("다음 단계를 실행했습니다 (실행 {exec_n}건 · 대기 {q_n}건).")
+            }
+            _ => "다음 단계를 실행했습니다.".to_string(),
+        },
+        "factory/scout" => match (intaken_count, queued_count) {
+            (n, Some(q_n)) if n > 0 => {
+                format!("할 일 찾기를 실행했습니다 (가져옴 {n}건 · 대기 {q_n}건).")
+            }
+            _ => "할 일 찾기를 실행했습니다.".to_string(),
+        },
         "factory/resume" => "자동 실행을 다시 시작했습니다.".to_string(),
         "kill-switch" => "이 프로젝트의 자동 실행을 정지했습니다.".to_string(),
         _ => "요청을 완료했습니다.".to_string(),
@@ -2005,7 +2047,7 @@ impl FactoryIncidentsPane {
         cx.notify();
     }
 
-    fn run_factory_control(&mut self, action: &'static str, cx: &mut Context<Self>) {
+    pub fn run_factory_control(&mut self, action: &'static str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -6369,6 +6411,18 @@ mod tests {
                 super::FactoryErrorKind::General,
                 super::FactoryConflictKind::DuplicateItem,
                 false,
+            ),
+            (
+                "factory_item_exists",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::DuplicateItem,
+                false,
+            ),
+            (
+                "unrecognized_future_code",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::Other,
+                true,
             ),
             (
                 "no_open_pr",

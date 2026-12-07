@@ -8293,7 +8293,7 @@ mod tests {
 
     #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 18);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 19);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -8973,9 +8973,9 @@ mod tests {
         use std::collections::HashSet;
 
         assert_eq!(PickerCategory::TEMPLATE_GROUPS.len(), 6);
-        assert_eq!(BOT_TEMPLATES.len(), 34);
+        assert_eq!(BOT_TEMPLATES.len(), 35);
 
-        let expected_curated: [(&str, PickerCategory, Option<bool>); 34] = [
+        let expected_curated: [(&str, PickerCategory, Option<bool>); 35] = [
             ("PR 리뷰", PickerCategory::Coding, None),
             ("버그 조사", PickerCategory::Coding, None),
             ("의존성 업데이트", PickerCategory::Coding, None),
@@ -9016,6 +9016,7 @@ mod tests {
                 Some(false),
             ),
             ("코드 단순화 감사", PickerCategory::Coding, Some(false)),
+            ("코드 정원사", PickerCategory::Coding, Some(false)),
             (
                 "기획·의사결정 검증",
                 PickerCategory::PlanningDocs,
@@ -9081,6 +9082,11 @@ mod tests {
             BOT_QUICK_PRESETS
                 .iter()
                 .any(|p| p.slug_base == MARKET_RESEARCH_SLUG && p.display_name == "시장조사")
+        );
+        assert!(
+            BOT_QUICK_PRESETS
+                .iter()
+                .any(|p| p.slug_base == CODEBASE_GARDENER_SLUG && p.display_name == "코드 정원사")
         );
         let mut preset_slugs = HashSet::new();
         for preset in BOT_QUICK_PRESETS {
@@ -10065,5 +10071,117 @@ mod tests {
         link_state.write_mode = BotWriteModeChoice::WorkspaceWrite;
         let locked_link_req = link_state.build_request().expect("locked link req");
         assert_eq!(locked_link_req.write_mode.as_deref(), Some("read_only"));
+    }
+
+    #[test]
+    fn codebase_gardener_preset_and_template_enforce_ssot_and_safe_defaults() {
+        let preset = &BOT_QUICK_PRESETS[CODEBASE_GARDENER_PRESET_INDEX];
+        assert_eq!(preset.slug_base, CODEBASE_GARDENER_SLUG);
+        assert_eq!(preset.display_name, "코드 정원사");
+        assert_eq!(preset.execution_mode, "single_pass");
+        assert!(!preset.role.contains('`'));
+        assert!(!preset.role.contains("desk/codebase-gardener"));
+
+        let mut state = AddBotModalState::default();
+        state.apply_preset(CODEBASE_GARDENER_PRESET_INDEX);
+        assert_eq!(state.write_mode, BotWriteModeChoice::ReadOnly);
+        let preset_req = state.build_request().expect("gardener preset request");
+        assert_eq!(preset_req.slug, CODEBASE_GARDENER_SLUG);
+        assert_eq!(preset_req.display_name, "코드 정원사");
+        assert_eq!(
+            preset_req.origin_template_id.as_deref(),
+            Some(CODEBASE_GARDENER_SLUG)
+        );
+        assert_eq!(preset_req.execution_mode.as_deref(), Some("single_pass"));
+        assert_eq!(preset_req.autonomy_level, 0);
+        assert_eq!(preset_req.write_mode.as_deref(), Some("read_only"));
+        assert!(is_valid_server_slug(&preset_req.slug));
+
+        let instructions = preset_req
+            .instructions_md
+            .as_deref()
+            .expect("gardener default instructions");
+        assert!(
+            instructions.len() < 1_500,
+            "default instructions should stay concise and delegate to SSOT skill, got {} bytes",
+            instructions.len()
+        );
+        for required_phrase in [
+            "desk/codebase-gardener",
+            "references/report-template.md",
+            "최대 3건",
+            "Markdown",
+            "Mermaid",
+            "HTML",
+            "delegate-af",
+        ] {
+            assert!(
+                instructions.contains(required_phrase),
+                "gardener instructions missing '{required_phrase}'"
+            );
+        }
+
+        let tpl = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == CODEBASE_GARDENER_SLUG)
+            .expect("codebase-gardener template");
+        assert_eq!(tpl.category, PickerCategory::Coding);
+        assert!(!tpl.needs_setup);
+        assert!(tpl.bundle_items.iter().any(|item| {
+            item.detail == "codebase-gardener" && item.status == BundleItemStatus::Included
+        }));
+        assert!(tpl.bundle_items.iter().any(|item| {
+            item.status == BundleItemStatus::StartsOff && item.title.contains("주간")
+        }));
+        for label in [tpl.role, tpl.summary, tpl.sample_message, tpl.sample_note] {
+            assert!(
+                !label.contains('`'),
+                "plain-text UI label must not contain backticks: {label}"
+            );
+            assert!(
+                !label.contains("desk/codebase-gardener"),
+                "plain-text UI label must not expose internal skill path: {label}"
+            );
+        }
+
+        let mut tpl_state = AddBotModalState::default();
+        tpl_state.apply_template(tpl);
+        assert!(tpl_state.lock_safe_tier);
+        assert!(
+            tpl_state
+                .selected_template_badge_chips
+                .iter()
+                .any(|(label, _)| label.contains("자동화 1개 · 꺼진 채로"))
+        );
+        tpl_state.approval_tier = ApprovalTier::AskDangerousOnly;
+        tpl_state.write_mode = BotWriteModeChoice::WorkspaceWrite;
+        let locked_req = tpl_state.build_request().expect("locked gardener template");
+        assert_eq!(locked_req.autonomy_level, 0);
+        assert_eq!(locked_req.write_mode.as_deref(), Some("read_only"));
+        assert_eq!(locked_req.execution_mode.as_deref(), Some("single_pass"));
+
+        state.set_existing_bots(vec![picker_bot(
+            "b-gardener-1",
+            "codebase-gardener",
+            "코드 정원사",
+            "active",
+        )]);
+        state.apply_preset(CODEBASE_GARDENER_PRESET_INDEX);
+        let second_req = state.build_request().expect("second gardener preset");
+        assert_eq!(second_req.slug, "codebase-gardener-2");
+        assert_eq!(second_req.display_name, "코드 정원사 2");
+
+        assert_eq!(
+            resolve_latest_template_instructions("codebase-gardener-2", None, "커스텀"),
+            Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("codebase_gardener"), "커스텀"),
+            Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
+            Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
+        );
     }
 }
