@@ -864,16 +864,16 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
                 if v.is_null() {
                     continue;
                 }
-                let ok = v
-                    .as_object()
-                    .and_then(|o| o.get("level"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| TokenSaverLevel::parse(s).is_some());
+                let ok = v.as_object().is_some_and(|o| match o.get("level") {
+                    Some(Value::Null) | None => o.contains_key("level"),
+                    Some(Value::String(s)) => TokenSaverLevel::parse(s).is_some(),
+                    _ => false,
+                });
                 if !ok {
                     return Err(DbError::InvalidInput {
                         code: "invalid_settings_patch",
                         message: format!(
-                            "tokenSaver.projects.{pid}.level must be off, lite, full, or ultra"
+                            "tokenSaver.projects.{pid}.level must be off, lite, full, ultra, or null"
                         ),
                     });
                 }
@@ -1248,6 +1248,7 @@ pub fn resolve_session_body_with_enabled_provider(
     if let Some(pref) = preferred_provider {
         push_unique(pref);
     }
+    let role_lc = role.trim().to_ascii_lowercase();
     let project_override = project_id.and_then(|pid| {
         settings
             .get("providers")
@@ -1255,6 +1256,18 @@ pub fn resolve_session_body_with_enabled_provider(
             .and_then(|projs| projs.get(pid))
             .and_then(Value::as_object)
     });
+    let project_role_entry = project_override.and_then(|proj_obj| {
+        proj_obj
+            .get(role)
+            .or_else(|| proj_obj.get(role_lc.as_str()))
+            .and_then(Value::as_object)
+    });
+    if let Some(proj_role_prov) = project_role_entry
+        .and_then(|o| o.get("provider"))
+        .and_then(Value::as_str)
+    {
+        push_unique(proj_role_prov);
+    }
     if let Some(ov_prov) = project_override
         .and_then(|o| o.get("provider"))
         .and_then(Value::as_str)
@@ -1269,8 +1282,8 @@ pub fn resolve_session_body_with_enabled_provider(
         .get("providers")
         .and_then(|p| {
             p.get("roles")
-                .and_then(|r| r.get(role))
-                .or_else(|| p.get(role))
+                .and_then(|r| r.get(role).or_else(|| r.get(role_lc.as_str())))
+                .or_else(|| p.get(role).or_else(|| p.get(role_lc.as_str())))
         })
         .and_then(Value::as_object);
     if let Some(role_prov) = role_entry
@@ -1323,18 +1336,15 @@ pub fn resolve_session_body_with_enabled_provider(
             None => true,
         }
     };
-    let project_role_entry = project_id.and_then(|pid| {
-        settings
-            .get("providers")
-            .and_then(|p| p.get("projects"))
-            .and_then(|projs| projs.get(pid))
-            .and_then(|proj_obj| proj_obj.get(role))
-            .and_then(Value::as_object)
-    });
     let matched_defaults = [project_role_entry, project_override, role_entry]
         .into_iter()
         .flatten()
         .find(|entry| source_matches_chosen(Some(entry)));
+    let default_account_id = matched_defaults
+        .and_then(|d| d.get("accountId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(defaults) = matched_defaults
         && let Some(obj) = out.as_object_mut()
     {
@@ -1361,7 +1371,7 @@ pub fn resolve_session_body_with_enabled_provider(
             obj.insert("effort".to_string(), Value::String(effort.to_string()));
         }
     }
-    let resolved_account_id = resolve_session_account_id(db, &chosen, body);
+    let resolved_account_id = resolve_session_account_id(db, &chosen, body, default_account_id);
     let is_pm_role = role.trim().eq_ignore_ascii_case("pm");
     let explicit_autonomy = normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
     let unattended = is_unattended_session_input(body);
@@ -1406,7 +1416,12 @@ pub fn resolve_session_body_with_enabled_provider(
     Ok(out)
 }
 
-fn resolve_session_account_id(db: &crate::DeskDb, provider: &str, body: &Value) -> Option<String> {
+fn resolve_session_account_id(
+    db: &crate::DeskDb,
+    provider: &str,
+    body: &Value,
+    default_account_id: Option<&str>,
+) -> Option<String> {
     let norm_provider = normalize_provider_id(provider);
     let accounts = db.list_provider_accounts().unwrap_or_default();
     let matching_enabled: Vec<&Value> = accounts
@@ -1427,7 +1442,8 @@ fn resolve_session_account_id(db: &crate::DeskDb, provider: &str, body: &Value) 
         .get("accountId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or(default_account_id);
     match requested {
         Some(req_id) => {
             if matching_enabled
@@ -1897,6 +1913,54 @@ mod tests {
         )
         .expect("no accounts omits gracefully");
         assert!(no_accounts.get("accountId").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_role_slot_override_beats_project_default_and_global_role_provider() {
+        let dir = temp_dir("proj-role-slot");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let project_dir = dir.join("proj");
+        fs::create_dir_all(&project_dir).expect("mkdir proj");
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "ProjSlot",
+                "path": project_dir.display().to_string(),
+                "defaultProvider": "claude"
+            }))
+            .expect("create project");
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "pm": { "provider": "claude", "model": "claude-sonnet-4-6", "effort": "low" },
+                    "projects": {
+                        &project.id: {
+                            "pm": {
+                                "provider": "codex",
+                                "model": "gpt-5.3-codex",
+                                "effort": "high"
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .expect("patch settings");
+
+        let resolved = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "pm",
+            Some(&project.id),
+            None,
+            &json!({ "projectId": project.id, "role": "pm" }),
+        )
+        .expect("resolve project pm slot");
+        assert_eq!(resolved["provider"], "codex");
+        assert_eq!(resolved["model"], "gpt-5.3-codex");
+        assert_eq!(resolved["effort"], "high");
 
         let _ = fs::remove_dir_all(&dir);
     }

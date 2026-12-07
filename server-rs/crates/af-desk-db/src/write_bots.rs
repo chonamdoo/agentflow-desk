@@ -929,6 +929,15 @@ pub fn reconcile_open_bot_messages_on_conn(conn: &Connection) -> Result<usize, D
     Ok(changed)
 }
 
+struct UpdatedBotMessageMeta {
+    bot_id: String,
+    conversation_id: String,
+    content_revision: i64,
+    saved_phase: BotMessagePhase,
+    status_code: Option<String>,
+    reason_code: Option<String>,
+}
+
 fn update_bot_chat_message_on_conn(
     conn: &Connection,
     message_id: &str,
@@ -936,7 +945,7 @@ fn update_bot_chat_message_on_conn(
     phase: BotMessagePhase,
     reason_code: Option<&str>,
     tool_events_json: Option<&str>,
-) -> Result<(String, String, i64, BotMessagePhase), DbError> {
+) -> Result<UpdatedBotMessageMeta, DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
     let conv_id: String = conn
         .query_row(
@@ -982,7 +991,7 @@ fn update_bot_chat_message_on_conn(
         None => None,
     };
     let target_rank = i64::from(phase.rank());
-    let updated: Option<(String, String, i64, String)> = conn
+    let updated: Option<(String, String, i64, String, Option<String>, Option<String>)> = conn
         .query_row(
             "UPDATE bot_chat_messages
              SET content = ?2,
@@ -994,7 +1003,7 @@ fn update_bot_chat_message_on_conn(
                AND role = 'assistant'
                AND phase NOT IN ('done', 'failed')
                AND (CASE phase WHEN 'pending' THEN 0 WHEN 'pass1' THEN 1 ELSE 2 END) <= ?6
-             RETURNING bot_id, conversation_id, content_revision, phase",
+             RETURNING bot_id, conversation_id, content_revision, phase, status_code, reason_code",
             params![
                 message_id,
                 content,
@@ -1003,10 +1012,27 @@ fn update_bot_chat_message_on_conn(
                 reason_code,
                 target_rank
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((bot_id, conversation_id, content_revision, saved_phase_raw)) = updated else {
+    let Some((
+        bot_id,
+        conversation_id,
+        content_revision,
+        saved_phase_raw,
+        status_code,
+        saved_reason_code,
+    )) = updated
+    else {
         return Err(DbError::Conflict {
             code: "bot_message_phase_conflict",
             message: format!(
@@ -1016,7 +1042,14 @@ fn update_bot_chat_message_on_conn(
         });
     };
     let saved_phase = BotMessagePhase::parse(&saved_phase_raw).unwrap_or(phase);
-    Ok((bot_id, conversation_id, content_revision, saved_phase))
+    Ok(UpdatedBotMessageMeta {
+        bot_id,
+        conversation_id,
+        content_revision,
+        saved_phase,
+        status_code,
+        reason_code: saved_reason_code,
+    })
 }
 
 fn invalid_subagent_config(message: impl Into<String>) -> DbError {
@@ -3674,29 +3707,32 @@ impl DeskDb {
                 if phase != BotMessagePhase::Failed {
                     ensure_not_estopped_on_conn(tx)?;
                 }
-                let (bot_id, conversation_id, content_revision, saved_phase) =
-                    update_bot_chat_message_on_conn(
-                        tx,
-                        message_id,
-                        content,
-                        phase,
-                        reason_code,
-                        tool_events_json.as_deref(),
-                    )?;
-                append_event_on_conn(
+                let meta = update_bot_chat_message_on_conn(
                     tx,
-                    None,
-                    "bot.chat.message",
-                    &json!({
-                        "botId": bot_id,
-                        "conversationId": conversation_id,
-                        "messageId": message_id,
-                        "phase": saved_phase.as_str(),
-                        "isFinal": saved_phase.is_final(),
-                        "contentRevision": content_revision,
-                        "toolEvents": tool_events,
-                    }),
+                    message_id,
+                    content,
+                    phase,
+                    reason_code,
+                    tool_events_json.as_deref(),
                 )?;
+                let mut ev_payload = json!({
+                    "botId": meta.bot_id,
+                    "conversationId": meta.conversation_id,
+                    "messageId": message_id,
+                    "phase": meta.saved_phase.as_str(),
+                    "isFinal": meta.saved_phase.is_final(),
+                    "contentRevision": meta.content_revision,
+                    "toolEvents": tool_events,
+                });
+                if (meta.saved_phase == BotMessagePhase::Failed
+                    || meta.status_code.is_some()
+                    || meta.reason_code.is_some())
+                    && let Some(obj) = ev_payload.as_object_mut()
+                {
+                    obj.insert("statusCode".to_string(), json!(meta.status_code));
+                    obj.insert("reasonCode".to_string(), json!(meta.reason_code));
+                }
+                append_event_on_conn(tx, None, "bot.chat.message", &ev_payload)?;
                 Ok(())
             })
         })
@@ -3781,15 +3817,20 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
-                let (bot_id, conversation_id, content_revision, saved_phase) =
-                    update_bot_chat_message_on_conn(
-                        tx,
-                        message_id,
-                        content,
-                        BotMessagePhase::Done,
-                        None,
-                        tool_events_json.as_deref(),
-                    )?;
+                let meta = update_bot_chat_message_on_conn(
+                    tx,
+                    message_id,
+                    content,
+                    BotMessagePhase::Done,
+                    None,
+                    tool_events_json.as_deref(),
+                )?;
+                let (bot_id, conversation_id, content_revision, saved_phase) = (
+                    meta.bot_id,
+                    meta.conversation_id,
+                    meta.content_revision,
+                    meta.saved_phase,
+                );
                 let mut rotated = false;
                 if let Some(rot) = rotation
                     && rot.conversation_id == conversation_id

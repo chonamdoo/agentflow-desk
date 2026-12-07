@@ -787,11 +787,15 @@ pub fn format_session_turn_context_for_date(
 fn assemble_session_turn_prompt(
     user_prompt: &str,
     turn_context: Option<&str>,
+    token_saver_prefix: Option<&str>,
     skill_prefix: Option<&str>,
 ) -> String {
     let mut sections = Vec::new();
     if let Some(ctx) = turn_context.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(ctx);
+    }
+    if let Some(ts) = token_saver_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(ts);
     }
     if let Some(skills) = skill_prefix.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(skills);
@@ -2794,6 +2798,7 @@ async fn drain_next_queued_turn(
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
+    state.bump_session_limit_retry_epoch(session_id);
     if let Ok(mut guard) = state.active_turns.lock()
         && let Some(handle) = guard.remove(session_id)
     {
@@ -3083,7 +3088,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
         }
     }
-    let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
+    let mut env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
         let (home_dir, env_agy_home) =
             drivers::resolve_agy_home_and_env_with_isolated_home(isolated_home, data_dir);
         resolve_agy_account_env(
@@ -3101,7 +3106,7 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         BTreeMap::new()
     };
-    let env_remove = if subscription_only {
+    let mut env_remove = if subscription_only {
         let isolated = matched
             .as_ref()
             .is_some_and(|a| a["profileIsolation"] == "isolated_dir");
@@ -3114,6 +3119,29 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         Vec::new()
     };
+    if !subscription_only
+        && let Some(ref acc) = matched
+        && acc.get("authMode").and_then(Value::as_str) == Some("api_key")
+    {
+        let secret_keys = crate::bot_chat_runner::read_vault_secret_keys(data_dir);
+        let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
+        let Some(api_key) =
+            crate::bot_chat_runner::resolve_vault_secret_str(&secret_keys, vault_ref)
+        else {
+            let aid = acc.get("id").and_then(Value::as_str).unwrap_or("default");
+            return Err(CliTurnError::new(
+                "auth_required",
+                format!("선택한 계정({aid})의 API 키를 볼트에서 찾을 수 없습니다."),
+            ));
+        };
+        drivers::bind_api_key_env_for_spec(
+            &mut env,
+            &mut env_remove,
+            desc.account_env.api_key,
+            &api_key,
+            matched_endpoint,
+        );
+    }
     let resolved_id = matched.and_then(|mut a| match a.get_mut("id")?.take() {
         Value::String(id) => Some(id),
         _ => None,
@@ -3859,6 +3887,61 @@ mod turn_context_dedup {
     pub(super) struct TurnContextDeduplicator {
         next_seq: u64,
         entries: HashMap<String, Entry>,
+        token_saver_entries:
+            HashMap<String, (String, String, af_desk_db::settings::TokenSaverLevel)>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PendingTokenSaverDelivery {
+        session_id: String,
+        provider: String,
+        level: af_desk_db::settings::TokenSaverLevel,
+    }
+
+    impl PendingTokenSaverDelivery {
+        pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
+            let Some(normalized_resume) = normalize_resume_token(delivered_resume_token) else {
+                if let Ok(mut guard) = global_dedup().lock() {
+                    guard.token_saver_entries.remove(&self.session_id);
+                }
+                return;
+            };
+            if let Ok(mut guard) = global_dedup().lock() {
+                guard.token_saver_entries.insert(
+                    self.session_id,
+                    (
+                        normalize_provider(&self.provider),
+                        normalized_resume,
+                        self.level,
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(super) fn pending_token_saver_delivery(
+        session_id: &str,
+        provider: &str,
+        level: af_desk_db::settings::TokenSaverLevel,
+    ) -> PendingTokenSaverDelivery {
+        PendingTokenSaverDelivery {
+            session_id: session_id.to_string(),
+            provider: normalize_provider(provider),
+            level,
+        }
+    }
+
+    pub(super) fn delivered_token_saver_level(
+        session_id: &str,
+        provider: &str,
+        resume_token: Option<&str>,
+    ) -> Option<af_desk_db::settings::TokenSaverLevel> {
+        let normalized_resume = normalize_resume_token(resume_token)?;
+        let normalized_provider = normalize_provider(provider);
+        let guard = global_dedup().lock().ok()?;
+        let (prev_provider, prev_resume, level) = guard.token_saver_entries.get(session_id)?;
+        (prev_provider == &normalized_provider && prev_resume == &normalized_resume)
+            .then_some(*level)
     }
 
     impl TurnContextDeduplicator {
@@ -3930,6 +4013,7 @@ mod turn_context_dedup {
 
         pub(super) fn invalidate(&mut self, session_id: &str) {
             self.entries.remove(session_id);
+            self.token_saver_entries.remove(session_id);
         }
     }
 
@@ -4024,7 +4108,8 @@ mod turn_context_dedup {
 }
 
 pub use turn_context_dedup::{
-    PendingTurnContextDelivery, UNCHANGED_TURN_CONTEXT_MARKER, invalidate_session_turn_context,
+    PendingTokenSaverDelivery, PendingTurnContextDelivery, UNCHANGED_TURN_CONTEXT_MARKER,
+    invalidate_session_turn_context,
 };
 
 fn is_compacted_turn(session: &SessionRecord, prompt: &str) -> bool {
@@ -4067,6 +4152,7 @@ pub struct PreparedSessionTurnContext {
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
     pub persist_loaded_receipt: bool,
     pub turn_context_delivery: Option<PendingTurnContextDelivery>,
+    pub token_saver_delivery: Option<PendingTokenSaverDelivery>,
     pub project_path: Option<PathBuf>,
     pub skill_mcp: Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
 }
@@ -4076,6 +4162,9 @@ impl PreparedSessionTurnContext {
     pub fn commit_turn_context_delivered(self, delivered_resume_token: Option<&str>) {
         if let Some(delivery) = self.turn_context_delivery {
             delivery.commit_delivered(delivered_resume_token);
+        }
+        if let Some(ts_delivery) = self.token_saver_delivery {
+            ts_delivery.commit_delivered(delivered_resume_token);
         }
     }
 }
@@ -4215,6 +4304,7 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery: None,
+            token_saver_delivery: None,
             project_path: None,
             skill_mcp: None,
         };
@@ -4368,14 +4458,59 @@ async fn prepare_session_turn_context_with_options(
         TurnInstructions::empty()
     };
 
+    let (effective_ts_level, effective_ts_note) =
+        crate::agent_instructions::load_active_token_saver(
+            data_dir,
+            &role_lower,
+            session.project_id.as_deref(),
+        );
+    let token_saver_delivery = Some(turn_context_dedup::pending_token_saver_delivery(
+        &session.id,
+        &session.provider,
+        effective_ts_level,
+    ));
+    let resumed_token_saver_prefix = if inst_policy.channel.needs_role_prompt(has_resume) {
+        None
+    } else {
+        let prev_ts = turn_context_dedup::delivered_token_saver_level(
+            &session.id,
+            &session.provider,
+            session.resume_token.as_deref(),
+        );
+        let ts_changed = is_compacted_turn(session, prompt) || prev_ts != Some(effective_ts_level);
+        if ts_changed {
+            if let Some(note) = effective_ts_note {
+                Some(format!(
+                    "{}\n{note}",
+                    crate::agent_instructions::TOKEN_SAVER_SECTION_HEADER
+                ))
+            } else if prev_ts.is_some_and(|lvl| lvl != af_desk_db::settings::TokenSaverLevel::Off) {
+                Some(format!(
+                    "{}\nToken saver mode is off; respond with normal detail.",
+                    crate::agent_instructions::TOKEN_SAVER_SECTION_HEADER
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
     let project_path = project_meta.project_path;
     let Some(mut injection) = auto_injection else {
         return PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
+                turn_context.as_deref(),
+                resumed_token_saver_prefix.as_deref(),
+                None,
+            ),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
             skill_mcp: None,
         };
@@ -4452,11 +4587,13 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
+                resumed_token_saver_prefix.as_deref(),
                 skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
             skill_mcp,
         };
@@ -4465,10 +4602,16 @@ async fn prepare_session_turn_context_with_options(
     if inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
-            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
+                turn_context.as_deref(),
+                None,
+                None,
+            ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
             skill_mcp,
         }
@@ -4491,11 +4634,13 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
+                resumed_token_saver_prefix.as_deref(),
                 skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
             skill_mcp,
         }
@@ -6226,6 +6371,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut turn_context_delivery = prepared_turn.turn_context_delivery;
+        let mut token_saver_delivery = prepared_turn.token_saver_delivery;
         let (work_items_block, mut work_items_delivery) =
             crate::work_items::build_open_work_items_block(
                 &db,
@@ -6995,6 +7141,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 prefix_sha256 =
                     compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
                 turn_context_delivery = switched.prepared.turn_context_delivery;
+                token_saver_delivery = switched.prepared.token_saver_delivery;
                 loaded_receipt = switched.prepared.loaded_receipt;
                 persist_loaded_receipt = switched.prepared.persist_loaded_receipt;
                 work_items_delivery = switched.work_items_delivery;
@@ -7150,6 +7297,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .or(session.resume_token.as_deref());
                 if let Some(delivery) = turn_context_delivery {
                     delivery.commit_delivered(delivered_resume_token);
+                }
+                if let Some(ts_delivery) = token_saver_delivery {
+                    ts_delivery.commit_delivered(delivered_resume_token);
                 }
                 if let Some(delivery) = work_items_delivery {
                     delivery.commit_delivered(delivered_resume_token);
@@ -7457,6 +7607,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     fallback.as_ref(),
                 )
                 .await;
+                let reset_for_retry = limit_failover_terminal
+                    .as_ref()
+                    .and_then(|(_, _, r)| r.clone())
+                    .or_else(|| error.resets_at.clone());
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
@@ -7506,13 +7660,25 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
+                if error.code == "usage_limit_reached" && !is_compacted_turn(&session, &prompt) {
+                    maybe_schedule_usage_limit_auto_retry(
+                        &db,
+                        &state,
+                        &realtime,
+                        &data_dir,
+                        &session.id,
+                        &turn_id,
+                        reset_for_retry.as_deref(),
+                    )
+                    .await;
+                }
             }
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }
 
-fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
         .session_auto_retry_delays
@@ -7520,14 +7686,196 @@ fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
         .unwrap_or_else(|p| p.into_inner())
         .clone()
     {
-        return delays;
+        return Some(delays);
     }
     let _ = state;
-    vec![
-        Duration::from_secs(20),
-        Duration::from_secs(90),
-        Duration::from_secs(300),
-    ]
+    None
+}
+
+fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+    resolve_session_auto_retry_delays_override(state).unwrap_or_else(|| {
+        vec![
+            Duration::from_secs(20),
+            Duration::from_secs(90),
+            Duration::from_secs(300),
+        ]
+    })
+}
+
+async fn maybe_schedule_usage_limit_auto_retry(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+    failed_turn_id: &str,
+    resets_at: Option<&str>,
+) {
+    if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
+        return;
+    }
+    let Some(raw_reset) = resets_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(parsed_reset) = chrono::DateTime::parse_from_rfc3339(raw_reset) else {
+        return;
+    };
+    let reset_utc = parsed_reset.with_timezone(&chrono::Utc);
+    let now = chrono::Utc::now();
+    let delta = reset_utc.signed_duration_since(now);
+    if delta < chrono::TimeDelta::seconds(-5) || delta > chrono::TimeDelta::days(8) {
+        return;
+    }
+    let delay = match resolve_session_auto_retry_delays_override(state) {
+        Some(delays) => {
+            let Some(first) = delays.first().copied() else {
+                return;
+            };
+            first
+        }
+        None => {
+            let target = reset_utc + chrono::TimeDelta::minutes(1);
+            target
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+        }
+    };
+    let sid_check = session_id.to_string();
+    let failed_tid_check = failed_turn_id.to_string();
+    let eligible = run_db(db, move |d| {
+        let session = d.get_session(&sid_check)?;
+        if session.archived_at.is_some() || session.status != "idle" {
+            return Ok(false);
+        }
+        let turns = d.list_turns(&sid_check)?;
+        if turns.last().is_none_or(|t| t.id != failed_tid_check) {
+            return Ok(false);
+        }
+        let consecutive_limits = turns
+            .iter()
+            .rev()
+            .take_while(|t| {
+                t.status == "failed"
+                    && t.error
+                        .as_ref()
+                        .and_then(|val| val.get("code"))
+                        .and_then(Value::as_str)
+                        == Some("usage_limit_reached")
+            })
+            .count();
+        Ok(consecutive_limits <= 3)
+    })
+    .await
+    .unwrap_or(false);
+    if !eligible {
+        return;
+    }
+    let epoch = state.current_session_limit_retry_epoch(session_id);
+    let db_c = Arc::clone(db);
+    let state_c = Arc::clone(state);
+    let realtime_c = Arc::clone(realtime);
+    let data_dir_c = data_dir.to_path_buf();
+    let sid_c = session_id.to_string();
+    let failed_tid_c = failed_turn_id.to_string();
+    let mut shutdown_rx = state
+        .shutdown_rx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    tokio::spawn(async move {
+        let sleeper = tokio::time::sleep(delay);
+        tokio::pin!(sleeper);
+        let cancelled = loop {
+            match shutdown_rx.as_mut() {
+                Some(rx) => {
+                    tokio::select! {
+                        biased;
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                break true;
+                            }
+                        }
+                        _ = &mut sleeper => break false,
+                    }
+                }
+                None => {
+                    sleeper.await;
+                    break false;
+                }
+            }
+        };
+        if cancelled || state_c.current_session_limit_retry_epoch(&sid_c) != epoch {
+            return;
+        }
+        if !read_sessions_settings(&read_settings_json(&data_dir_c)).auto_retry {
+            return;
+        }
+        let session_lock = state_c.session_lock(&sid_c);
+        let _guard = session_lock.lock().await;
+        if state_c.current_session_limit_retry_epoch(&sid_c) != epoch {
+            return;
+        }
+        let has_active = state_c
+            .active_turns
+            .lock()
+            .is_ok_and(|g| g.contains_key(&sid_c));
+        if has_active {
+            return;
+        }
+        let retry_prompt =
+            "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
+        let prompt_c = retry_prompt.clone();
+        let sid_db = sid_c.clone();
+        let failed_tid_db = failed_tid_c.clone();
+        let prepared = run_db(&db_c, move |d| {
+            let session = d.get_session(&sid_db)?;
+            if session.archived_at.is_some() || session.status != "idle" {
+                return Ok(None);
+            }
+            let turns = d.list_turns(&sid_db)?;
+            if turns
+                .last()
+                .is_none_or(|t| t.id != failed_tid_db || t.status != "failed")
+            {
+                return Ok(None);
+            }
+            let val =
+                d.append_session_turn_message(&sid_db, "messages", &json!({ "text": prompt_c }))?;
+            if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
+            }
+            let refreshed = d.get_session(&sid_db)?;
+            let thread_id = val
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or(&sid_db)
+                .to_string();
+            let turn_id = val
+                .get("turnId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Ok(Some((refreshed, thread_id, turn_id)))
+        })
+        .await;
+        let Ok(Some((refreshed, thread_id, turn_id))) = prepared else {
+            return;
+        };
+        sync_db_events_and_notify(&db_c, &realtime_c).await;
+        spawn_session_turn(SpawnTurnParams {
+            db: db_c,
+            state: state_c,
+            realtime: realtime_c,
+            data_dir: data_dir_c,
+            session: refreshed,
+            thread_id,
+            turn_id,
+            prompt: retry_prompt,
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+        });
+    });
 }
 
 fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {

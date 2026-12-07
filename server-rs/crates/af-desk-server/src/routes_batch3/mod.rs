@@ -51,6 +51,7 @@ pub struct Batch3State {
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -92,6 +93,26 @@ impl Batch3State {
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.
+    pub fn bump_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
+        let mut guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(session_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns the current auto-retry generation for `session_id`.
+    pub fn current_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
+        let guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(session_id).copied().unwrap_or(0)
     }
 
     /// Returns the per-room async mutex used to serialize multi-bot chain execution and cancellation.

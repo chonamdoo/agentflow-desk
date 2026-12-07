@@ -233,6 +233,7 @@ async fn dispatch_session_turn_action_locked(
     saved_attachments: Vec<SavedChatAttachment>,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
+    ctx.state.bump_session_limit_retry_epoch(&sid);
 
     if is_control {
         cancel_active_turn(ctx.state, &sid);

@@ -1219,19 +1219,21 @@ pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
     }
 }
 
-async fn publish_phase_with_tool_events(
+async fn publish_phase_with_reason_and_tool_events(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     phase: BotMessagePhase,
     content: String,
+    reason_code: Option<String>,
     tool_events: Vec<Value>,
 ) -> Result<(), CliTurnError> {
     let message_id = turn.message_id.clone();
     run_db(&runtime.db, move |db| {
-        db.update_bot_chat_message_content_with_phase_and_tool_events(
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
             &message_id,
             &content,
             phase,
+            reason_code.as_deref(),
             &tool_events,
         )
     })
@@ -1239,6 +1241,17 @@ async fn publish_phase_with_tool_events(
     .map_err(bot_db_error)?;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     Ok(())
+}
+
+async fn publish_phase_with_tool_events(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    phase: BotMessagePhase,
+    content: String,
+    tool_events: Vec<Value>,
+) -> Result<(), CliTurnError> {
+    publish_phase_with_reason_and_tool_events(runtime, turn, phase, content, None, tool_events)
+        .await
 }
 
 async fn publish_phase(
@@ -2073,7 +2086,7 @@ fn provider_isolated_subscription_env_removals(norm_provider: &str) -> Vec<Strin
     provider_subscription_env_removals(norm_provider, true)
 }
 
-fn resolve_vault_secret_str(
+pub(crate) fn resolve_vault_secret_str(
     secret_keys: &BTreeMap<String, Value>,
     vault_ref: Option<&str>,
 ) -> Option<String> {
@@ -3782,7 +3795,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
         || LegacySubagentHarness::from_id(provider).is_some()
 }
 
-fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
+pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
     let file = data_dir.join("secrets.json");
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
@@ -4258,6 +4271,7 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
     if matches!(
         err.code,
         "auth_required"
+            | "endpoint_host_not_allowed"
             | "invalid_api_key"
             | "login_required"
             | "unauthorized"
@@ -6586,6 +6600,7 @@ async fn persist_terminal_failure_with_retries(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     initial_content: String,
+    reason_code: Option<&str>,
     tool_events: Vec<Value>,
 ) -> bool {
     let mut content = initial_content;
@@ -6593,11 +6608,12 @@ async fn persist_terminal_failure_with_retries(
     let mut used_safe_fallback = false;
     let mut attempt = 0usize;
     loop {
-        match publish_phase_with_tool_events(
+        match publish_phase_with_reason_and_tool_events(
             runtime,
             turn,
             BotMessagePhase::Failed,
             content.clone(),
+            reason_code.map(ToString::to_string),
             active_tool_events.clone(),
         )
         .await
@@ -6716,7 +6732,14 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             || format!("실행 실패 · {message}"),
             |analysis| combine_passes(analysis, &format!("실행 실패 · {message}")),
         );
-        if persist_terminal_failure_with_retries(runtime, turn, content, tool_events).await
+        if persist_terminal_failure_with_retries(
+            runtime,
+            turn,
+            content,
+            Some(error.code),
+            tool_events,
+        )
+        .await
             && let Some(ticket) = turn.ticket.as_ref()
         {
             ticket.mark_terminal_committed();
@@ -9621,6 +9644,7 @@ done
             &runtime,
             &turn,
             "실행 실패 · 일반 오류".to_string(),
+            Some("cli_error"),
             leaked_tool_events,
         )
         .await;
