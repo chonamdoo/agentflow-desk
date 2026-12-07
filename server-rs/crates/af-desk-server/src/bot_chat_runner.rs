@@ -1971,6 +1971,7 @@ pub fn try_build_bot_pass_invocation(
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -2750,7 +2751,7 @@ impl BotCliTurn {
             staged_ro_attachments.as_ref(),
             &mut owned_launch_extra_dirs,
         );
-        let (exec_transport, readonly_mcp_session) =
+        let (exec_transport, readonly_mcp_session, _skill_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let session =
                     crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
@@ -2761,12 +2762,31 @@ impl BotCliTurn {
                         Some(self.readonly_mcp_budget.clone()),
                     )
                     .await;
+                let skill_mcp_session =
+                    if effective_permission.allows_skill_mcp(IsolationScope::Bot) {
+                        crate::skill_mcp::maybe_prepare_bot_skill_mcp(
+                            Arc::clone(&self.db),
+                            cancel_ctx.runtime.data_dir.clone(),
+                            &self.bot_id,
+                            provider,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                let effective_instructions = match skill_mcp_session.as_ref() {
+                    Some(active) if !active.compact_index_section.is_empty() => pass
+                        .instructions
+                        .clone()
+                        .with_section(&active.compact_index_section),
+                    _ => pass.instructions.clone(),
+                };
                 let transport = match provider.try_launch(&TurnRequest {
                     prompt: &effective_prompt,
                     resume_token: pass.resume_token,
                     model: effective_model,
                     effort: self.effort.as_deref(),
-                    instructions: pass.instructions,
+                    instructions: &effective_instructions,
                     handoff_context: effective_context,
                     permission: effective_permission,
                     isolation: IsolationScope::Bot,
@@ -2774,6 +2794,9 @@ impl BotCliTurn {
                     routing,
                     readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
                     session_work_items_mcp: None,
+                    skill_mcp: skill_mcp_session
+                        .as_ref()
+                        .map(|item| item.attachment.clone()),
                     attachments: launch_attachments,
                     extra_readable_dirs: launch_extra_dirs,
                     cwd: Some(self.cli.cwd.as_path()),
@@ -2789,7 +2812,11 @@ impl BotCliTurn {
                         ));
                     }
                 };
-                (BotPassTransport::Official(transport), session)
+                (
+                    BotPassTransport::Official(transport),
+                    session,
+                    skill_mcp_session,
+                )
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
                 let mut spawn = legacy_readonly_subagent_invocation(
                     legacy,
@@ -2817,6 +2844,7 @@ impl BotCliTurn {
                         spawn,
                         harness: legacy,
                     },
+                    None,
                     None,
                 )
             } else {
@@ -7343,6 +7371,7 @@ mod tests {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -8399,6 +8428,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,

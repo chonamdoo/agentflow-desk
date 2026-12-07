@@ -1,0 +1,1396 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use af_desk_db::DeskDb;
+use af_desk_server::agent_instructions::{
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, session_skill_receipts_path,
+};
+use af_desk_server::providers::{
+    AccountRuntimeEnv, IsolationScope, ReadOnlyMcpAttachment, ResolvedPermission,
+    SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
+};
+use af_desk_server::session_runner::{
+    SkillMcpSessionOptions, ToolProfile, TurnPermissionPolicy,
+    prepare_session_turn_context_with_skill_mcp_options,
+};
+use af_desk_server::skill_mcp::{
+    SKILL_MCP_DESCRIPTION_MAX_BYTES, SKILL_MCP_INDEX_RULE, SKILL_MCP_PIN_MANIFEST_SCHEMA,
+    SKILL_MCP_SERVER_NAME, SKILL_MCP_TOOLS, is_skill_mcp_class_b_off_values,
+    maybe_prepare_bot_skill_mcp_with_af_bin, maybe_prepare_session_skill_mcp_with_af_bin,
+    probe_af_supports_skill_mcp, sanitize_mcp_description,
+};
+use af_skill_bundle::auto_resolve::{
+    AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID, resolve_auto_skills,
+};
+use af_skill_bundle::registry::find_reviewed_release;
+use af_skill_bundle::tree::sha256_lower_hex;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+struct TempDirGuard {
+    root: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create temp root");
+        Self { root }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    }
+}
+
+fn create_fake_af_skill_mcp_bin(dir: &Path) -> PathBuf {
+    let bin = dir.join("fake-af");
+    let script = r#"#!/usr/bin/env python3
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["skill", "mcp", "--help"]:
+    print("Usage: af skill mcp (--run <uuidv7> | --worktree <id> | --pin-manifest <path>)")
+    sys.exit(0)
+
+if len(args) == 4 and args[:3] == ["skill", "mcp", "--pin-manifest"]:
+    manifest_path = Path(args[3])
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != 1:
+        sys.stderr.write("bad schema\n")
+        sys.exit(2)
+    skills = {}
+    for entry in manifest.get("skills", []):
+        p = Path(entry["path"])
+        raw = p.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != entry["sha256"] or len(raw) != entry["bytes"]:
+            sys.stderr.write(f"sha mismatch for {entry['name']}\n")
+            sys.exit(2)
+        comp = {}
+        for f in entry.get("files", []):
+            fp = Path(f["path"])
+            fraw = fp.read_bytes()
+            if hashlib.sha256(fraw).hexdigest() != f["sha256"] or len(fraw) != f["bytes"]:
+                sys.stderr.write(f"companion sha mismatch for {entry['name']}/{f['rel']}\n")
+                sys.exit(2)
+            comp[f["rel"]] = fraw.decode("utf-8")
+        skills[entry["name"]] = {
+            "name": entry["name"],
+            "description": entry.get("description", ""),
+            "sha256": entry["sha256"],
+            "mandatory": entry.get("mandatory", False),
+            "bytes": entry["bytes"],
+            "text": raw.decode("utf-8"),
+            "files": comp,
+        }
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        rid = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+        if method == "initialize":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2026-07-28", "serverInfo": {"name": "af-skill-mcp"}}}
+        elif method == "tools/list":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "skills_list"}, {"name": "skills_get"}, {"name": "skill_resources_read"}]}}
+        elif method == "tools/call":
+            tname = params.get("name")
+            targs = params.get("arguments") or {}
+            if tname == "skills_list":
+                items = [{"name": s["name"], "description": s["description"], "mandatory": s["mandatory"], "sha256": s["sha256"], "bytes": s["bytes"]} for s in skills.values()]
+                resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps({"skills": items})}]}}
+            elif tname == "skills_get":
+                s = skills.get(targs.get("name", ""))
+                if not s:
+                    resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown skill"}}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": s["text"]}], "sha256": s["sha256"]}}
+            elif tname == "skill_resources_read":
+                s = skills.get(targs.get("name", ""))
+                rel = targs.get("rel", "")
+                if not s or rel not in s["files"]:
+                    resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "unknown resource"}}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": s["files"][rel]}]}}
+            else:
+                resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown tool"}}
+        elif method == "resources/read":
+            uri = params.get("uri", "")
+            prefix = "skill://"
+            if uri.startswith(prefix) and "/" in uri[len(prefix):]:
+                sname, rel = uri[len(prefix):].split("/", 1)
+                s = skills.get(sname)
+                if s and rel in s["files"]:
+                    resp = {"jsonrpc": "2.0", "id": rid, "result": {"contents": [{"uri": uri, "text": s["files"][rel]}]}}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "resource not found"}}
+            else:
+                resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "bad uri"}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+sys.stderr.write("unsupported args\n")
+sys.exit(2)
+"#;
+    write_executable(&bin, script);
+    bin
+}
+
+fn create_old_af_bin(dir: &Path) -> PathBuf {
+    let bin = dir.join("old-af");
+    let script = "#!/bin/sh\necho 'error: unrecognized subcommand mcp' >&2\nexit 2\n";
+    write_executable(&bin, script);
+    bin
+}
+
+fn create_rust_workspace(root: &Path) -> PathBuf {
+    let ws = root.join("rust-ws");
+    fs::create_dir_all(ws.join("src")).expect("create src");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .expect("write lib.rs");
+    ws
+}
+
+fn open_test_db_with_session(
+    data_dir: &Path,
+    workspace: &Path,
+    provider: &str,
+) -> (Arc<DeskDb>, af_desk_db::models::SessionRecord) {
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "demo",
+            "path": workspace.display().to_string(),
+            "defaultBranch": "main",
+        }))
+        .expect("create project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "coding",
+            "title": "skill-mcp test",
+            "provider": provider,
+            "permissionMode": "supervised",
+        }))
+        .expect("create session");
+    (db, session)
+}
+
+#[tokio::test]
+async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
+    let tmp = TempDirGuard::new("af-skill-mcp-e2e");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    assert!(probe_af_supports_skill_mcp(&fake_af));
+
+    let (db, session) = open_test_db_with_session(&data_dir, &ws, "claude");
+    let perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let prompt = "Implement a Rust parser module with tdd unit tests and security-audit review";
+    let prepared = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: perm,
+            af_bin_override: Some(fake_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+
+    let active = prepared
+        .skill_mcp
+        .as_ref()
+        .expect("skill_mcp session must attach when fake af supports --pin-manifest");
+    assert_eq!(active.attachment.server_name, SKILL_MCP_SERVER_NAME);
+    assert_eq!(
+        active.attachment.allowed_tool_names.len(),
+        SKILL_MCP_TOOLS.len()
+    );
+    assert!(active.attachment.mcp_config_path.is_some());
+    assert!(active.manifest_path.is_file());
+    assert!(active.skill_count >= 2);
+    assert_eq!(active.mandatory_count, 1);
+
+    let manifest_dir = active
+        .manifest_path
+        .parent()
+        .expect("manifest parent")
+        .to_path_buf();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(&active.manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    assert_eq!(manifest["schema"], json!(SKILL_MCP_PIN_MANIFEST_SCHEMA));
+    let manifest_skills = manifest["skills"].as_array().expect("skills array");
+    assert_eq!(manifest_skills.len(), active.skill_count);
+    for entry in manifest_skills {
+        let p = PathBuf::from(entry["path"].as_str().expect("path"));
+        assert!(p.is_absolute());
+        assert_eq!(fs::canonicalize(&p).expect("canonical"), p);
+        let raw = fs::read(&p).expect("read materialized SKILL.md");
+        assert_eq!(
+            sha256_lower_hex(&raw),
+            entry["sha256"].as_str().expect("sha")
+        );
+        assert_eq!(raw.len() as u64, entry["bytes"].as_u64().expect("bytes"));
+    }
+
+    assert!(prepared.effective_prompt.contains(SKILL_MCP_INDEX_RULE));
+    assert!(prepared.effective_prompt.contains(&format!(
+        "### Skill: {MANDATORY_CODING_PRINCIPLES_SKILL_ID}@"
+    )));
+    let non_mandatory = manifest_skills
+        .iter()
+        .find(|s| s["mandatory"] == json!(false))
+        .expect("at least one non-mandatory skill");
+    let non_mandatory_name = non_mandatory["name"].as_str().expect("name");
+    assert!(
+        prepared
+            .effective_prompt
+            .contains(&format!("<<<skill-mcp {non_mandatory_name} "))
+    );
+    assert!(
+        !prepared
+            .effective_prompt
+            .contains(&format!("### Skill: {non_mandatory_name}@"))
+    );
+
+    let mut child = Command::new(&active.attachment.command)
+        .args(&active.attachment.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fake af skill mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{req}").expect("write rpc");
+        stdin.flush().expect("flush rpc");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read rpc");
+        serde_json::from_str(&line).expect("parse rpc")
+    };
+
+    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
+
+    let listed = rpc(json!({
+        "jsonrpc":"2.0",
+        "id":2,
+        "method":"tools/call",
+        "params":{"name":"skills_list","arguments":{}}
+    }));
+    let list_json: Value = serde_json::from_str(
+        listed["result"]["content"][0]["text"]
+            .as_str()
+            .expect("list text"),
+    )
+    .expect("list payload");
+    assert_eq!(
+        list_json["skills"].as_array().expect("skills").len(),
+        active.skill_count
+    );
+
+    let fetched = rpc(json!({
+        "jsonrpc":"2.0",
+        "id":3,
+        "method":"tools/call",
+        "params":{"name":"skills_get","arguments":{"name":non_mandatory_name}}
+    }));
+    let fetched_text = fetched["result"]["content"][0]["text"]
+        .as_str()
+        .expect("fetched text");
+    assert_eq!(
+        sha256_lower_hex(fetched_text.as_bytes()),
+        non_mandatory["sha256"].as_str().expect("expected sha")
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait child");
+    assert!(status.success());
+
+    drop(prepared);
+    assert!(
+        !manifest_dir.exists(),
+        "dropping ActiveSkillMcpSession must remove temporary pin manifest dir"
+    );
+}
+
+#[tokio::test]
+async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no_tools_unattended_and_old_af()
+ {
+    assert!(is_skill_mcp_class_b_off_values(Some("1"), None));
+    assert!(is_skill_mcp_class_b_off_values(None, Some(" 1 ")));
+    assert!(!is_skill_mcp_class_b_off_values(Some("0"), Some("false")));
+    assert!(!is_skill_mcp_class_b_off_values(None, None));
+
+    let tmp = TempDirGuard::new("af-skill-mcp-fallback");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let old_af = create_old_af_bin(&tmp.root);
+    assert!(!probe_af_supports_skill_mcp(&old_af));
+
+    let (db, session) = open_test_db_with_session(&data_dir, &ws, "claude");
+    let prompt = "Implement a Rust state machine with tdd and security-audit checks";
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+
+    let baseline_full = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(old_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(baseline_full.skill_mcp.is_none());
+    assert!(!baseline_full.effective_prompt.contains("<<<skill-mcp "));
+    assert!(
+        baseline_full
+            .effective_prompt
+            .contains(AUTO_SKILLS_SECTION_HEADER)
+    );
+    assert!(
+        baseline_full
+            .effective_prompt
+            .contains("coding-and-review-principles@sha256:")
+    );
+    assert!(baseline_full.effective_prompt.contains("tdd@sha256:"));
+
+    let cases: [(&str, ResolvedPermission, Option<PathBuf>, bool); 5] = [
+        ("AF_B_OFF=1", supervised, Some(fake_af.clone()), true),
+        (
+            "NoTools",
+            ResolvedPermission::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                false,
+            ),
+            Some(fake_af.clone()),
+            false,
+        ),
+        (
+            "UnattendedReject",
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            ),
+            Some(fake_af.clone()),
+            false,
+        ),
+        ("old_af_without_skill_mcp", supervised, Some(old_af), false),
+        (
+            "missing_af",
+            supervised,
+            Some(tmp.root.join("nonexistent-af")),
+            false,
+        ),
+    ];
+
+    for (label, perm, af_bin, af_b_off) in cases {
+        let got = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &data_dir,
+            &session,
+            &ws.display().to_string(),
+            prompt,
+            SkillMcpSessionOptions {
+                permission: perm,
+                af_bin_override: af_bin,
+                afdesk_b_off: false,
+                af_b_off,
+            },
+        )
+        .await;
+        assert!(got.skill_mcp.is_none(), "{label} must not attach skill_mcp");
+        assert_eq!(
+            got.effective_prompt, baseline_full.effective_prompt,
+            "{label} must fall back to byte-identical full-body injection"
+        );
+        assert_eq!(
+            got.instructions, baseline_full.instructions,
+            "{label} instructions must remain byte-identical"
+        );
+    }
+
+    let afdesk_off = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(fake_af),
+            afdesk_b_off: true,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(
+        afdesk_off.skill_mcp.is_none(),
+        "AFDESK_B_OFF=1 must not attach skill_mcp"
+    );
+    assert!(
+        !afdesk_off
+            .effective_prompt
+            .contains(AUTO_SKILLS_SECTION_HEADER)
+            && !afdesk_off
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER)
+            && !afdesk_off.effective_prompt.contains("<<<skill-mcp "),
+        "AFDESK_B_OFF=1 must also bypass Class B pre-turn auto-skills dump per #352 F2"
+    );
+    assert!(afdesk_off.loaded_receipt.is_empty());
+    assert!(!afdesk_off.persist_loaded_receipt);
+    assert_eq!(
+        afdesk_off.instructions, baseline_full.instructions,
+        "AFDESK_B_OFF=1 must preserve Class A instructions byte-identically"
+    );
+}
+
+#[test]
+fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_worker_and_no_tools() {
+    let tmp = TempDirGuard::new("af-skill-mcp-providers");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+
+    let res = resolve_auto_skills(
+        &ws,
+        AutoSkillTaskKind::Coding,
+        Some("rust tdd security-audit"),
+        6,
+    )
+    .expect("resolve auto skills");
+    let claude_active = maybe_prepare_session_skill_mcp_with_af_bin(
+        &data_dir,
+        &fake_af,
+        SupportedProvider::Claude,
+        &res,
+        false,
+    )
+    .expect("claude active");
+    let codex_active = maybe_prepare_session_skill_mcp_with_af_bin(
+        &data_dir,
+        &fake_af,
+        SupportedProvider::Codex,
+        &res,
+        false,
+    )
+    .expect("codex active");
+    let agy_active = maybe_prepare_session_skill_mcp_with_af_bin(
+        &data_dir,
+        &fake_af,
+        SupportedProvider::Agy,
+        &res,
+        false,
+    )
+    .expect("agy active");
+
+    let env = AccountRuntimeEnv {
+        env: BTreeMap::new(),
+        env_remove: Vec::new(),
+    };
+    let instructions = TurnInstructions::empty();
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let bot_ro = ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer);
+    let no_tools =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+
+    let wi_cfg = tmp.root.join("wi.json");
+    fs::write(&wi_cfg, "{}").expect("wi cfg");
+    let wi = SessionWorkItemsMcpAttachment {
+        url: "http://127.0.0.1:4317/mcp".to_string(),
+        token: "tok".to_string(),
+        server_name: "afdesk_wi".to_string(),
+        token_env_var: "AFDESK_WI_TOKEN".to_string(),
+        allowed_tool_names: vec!["list_work_items".to_string()],
+        mcp_config_path: Some(wi_cfg),
+    };
+    let ro_cfg = tmp.root.join("ro.json");
+    fs::write(&ro_cfg, "{}").expect("ro cfg");
+    let ro = ReadOnlyMcpAttachment {
+        url: "http://127.0.0.1:4318/mcp".to_string(),
+        token: "rotok".to_string(),
+        server_name: "afdesk_ro".to_string(),
+        allowed_tool_names: vec!["get_project_brief".to_string()],
+        mcp_config_path: Some(ro_cfg),
+        codex_code_mode: None,
+    };
+
+    let TurnTransport::OneShotCli {
+        spawn: claude_sess, ..
+    } = SupportedProvider::Claude
+        .try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: supervised,
+            isolation: IsolationScope::Session,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: Some(wi),
+            skill_mcp: Some(claude_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        })
+        .expect("claude session")
+    else {
+        panic!("expected OneShotCli");
+    };
+    let mcp_cfg_count = claude_sess
+        .args
+        .iter()
+        .filter(|a| a.as_str() == "--mcp-config")
+        .count();
+    assert_eq!(mcp_cfg_count, 2);
+    let allowed_idx = claude_sess
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("allowedTools");
+    assert!(claude_sess.args[allowed_idx + 1].contains("mcp__af_skills__skills_get"));
+    assert!(claude_sess.args[allowed_idx + 1].contains("mcp__afdesk_wi__list_work_items"));
+
+    let TurnTransport::OneShotCli {
+        spawn: claude_bot, ..
+    } = SupportedProvider::Claude
+        .try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: bot_ro,
+            isolation: IsolationScope::Bot,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: Some(ro),
+            session_work_items_mcp: None,
+            skill_mcp: Some(claude_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        })
+        .expect("claude bot")
+    else {
+        panic!("expected OneShotCli");
+    };
+    assert!(
+        claude_bot
+            .args
+            .iter()
+            .any(|a| a.contains("mcp__af_skills__skills_list"))
+    );
+
+    for (scope, perm) in [
+        (IsolationScope::AfWorker, supervised),
+        (IsolationScope::Session, no_tools),
+        (IsolationScope::Bot, no_tools),
+    ] {
+        let TurnTransport::OneShotCli { spawn, .. } = SupportedProvider::Claude
+            .try_launch(&TurnRequest {
+                prompt: "hello",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: perm,
+                isolation: scope,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                skill_mcp: Some(claude_active.attachment.clone()),
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: Some(&ws),
+            })
+            .expect("claude blocked")
+        else {
+            panic!("expected OneShotCli");
+        };
+        assert!(
+            !spawn.args.iter().any(|a| a.contains("mcp__af_skills__")),
+            "Claude must never attach af_skills under {scope:?}/{perm:?}"
+        );
+    }
+
+    let TurnTransport::OneShotCli {
+        spawn: codex_bot, ..
+    } = SupportedProvider::Codex
+        .try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: bot_ro,
+            isolation: IsolationScope::Bot,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: Some(codex_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        })
+        .expect("codex bot")
+    else {
+        panic!("expected OneShotCli");
+    };
+    let cmd_idx = codex_bot
+        .args
+        .iter()
+        .position(|a| a.starts_with("mcp_servers.af_skills.command="))
+        .expect("codex command");
+    let args_idx = codex_bot
+        .args
+        .iter()
+        .position(|a| a.starts_with("mcp_servers.af_skills.args="))
+        .expect("codex args");
+    let sep_idx = codex_bot
+        .args
+        .iter()
+        .position(|a| a == "--")
+        .expect("codex trailing --");
+    assert!(cmd_idx < sep_idx && args_idx < sep_idx);
+    assert!(
+        codex_bot
+            .args
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.af_skills.enabled_tools=")
+                && a.contains("skills_get"))
+    );
+
+    let TurnTransport::OneShotCli {
+        spawn: codex_worker,
+        ..
+    } = SupportedProvider::Codex
+        .try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: supervised,
+            isolation: IsolationScope::AfWorker,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: Some(codex_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        })
+        .expect("codex worker")
+    else {
+        panic!("expected OneShotCli");
+    };
+    assert!(
+        !codex_worker
+            .args
+            .iter()
+            .any(|a| a.contains("mcp_servers.af_skills."))
+    );
+
+    let TurnTransport::AcpSession { plan: agy_sess, .. } = SupportedProvider::Agy
+        .try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: supervised,
+            isolation: IsolationScope::Session,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: Some(agy_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        })
+        .expect("agy session")
+    else {
+        panic!("expected Acp");
+    };
+    let entry = agy_sess
+        .skill_mcp
+        .as_ref()
+        .expect("agy skill_mcp")
+        .acp_server_entry();
+    assert_eq!(entry["name"], json!(SKILL_MCP_SERVER_NAME));
+    assert!(entry.get("type").is_none());
+    assert_eq!(entry["env"], json!([]));
+
+    let TurnTransport::AcpSession {
+        plan: agy_worker, ..
+    } = SupportedProvider::Agy
+        .try_launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: supervised,
+            isolation: IsolationScope::AfWorker,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: Some(agy_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&ws),
+        })
+        .expect("agy worker")
+    else {
+        panic!("expected Acp");
+    };
+    assert!(agy_worker.skill_mcp.is_none());
+}
+
+#[tokio::test]
+async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper() {
+    let tmp = TempDirGuard::new("af-skill-mcp-bot");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
+
+    let bot = db
+        .create_bot(&json!({
+            "botId": "bot-skill-mcp-test",
+            "title": "Gardener Bot",
+            "role": "custom",
+            "provider": "claude",
+            "autonomyLevel": 0,
+            "instructionsMd": "# Bot",
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId");
+
+    let rel = find_reviewed_release("tdd", "1.0.0")
+        .expect("reviewed releases")
+        .expect("tdd@1.0.0");
+    let bots_root = data_dir.join("bots");
+    db.install_bot_skill_release(bot_id, &bots_root, "tdd", "1.0.0", &rel.release.tree.sha256)
+        .expect("install tdd release");
+
+    let active = maybe_prepare_bot_skill_mcp_with_af_bin(
+        Arc::clone(&db),
+        data_dir.clone(),
+        bot_id,
+        fake_af.clone(),
+        SupportedProvider::Claude,
+        false,
+    )
+    .await
+    .expect("bot skill_mcp must attach for verified pinned release");
+    assert_eq!(active.skill_count, 1);
+    assert!(active.compact_index_section.contains("<<<skill-mcp tdd "));
+    assert!(active.compact_index_section.contains(SKILL_MCP_INDEX_RULE));
+
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(&active.manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    assert_eq!(manifest["skills"][0]["name"], json!("tdd"));
+    assert!(
+        !manifest["skills"][0]["files"]
+            .as_array()
+            .expect("companion files")
+            .is_empty(),
+        "multi-file reviewed release tdd@1.0.0 must expose verified companions"
+    );
+
+    let disabled = maybe_prepare_bot_skill_mcp_with_af_bin(
+        Arc::clone(&db),
+        data_dir.clone(),
+        bot_id,
+        fake_af.clone(),
+        SupportedProvider::Claude,
+        true,
+    )
+    .await;
+    assert!(
+        disabled.is_none(),
+        "Class B disable (AFDESK_B_OFF=1 / AF_B_OFF=1) must omit bot skill_mcp cleanly"
+    );
+
+    let pinned_skill_md = bots_root
+        .join(bot_id)
+        .join("skills")
+        .join("tdd")
+        .join("SKILL.md");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pinned_skill_md, fs::Permissions::from_mode(0o644))
+            .expect("make SKILL.md writable for tamper test");
+    }
+    fs::write(&pinned_skill_md, "tampered content").expect("tamper SKILL.md");
+    let tampered = maybe_prepare_bot_skill_mcp_with_af_bin(
+        Arc::clone(&db),
+        data_dir,
+        bot_id,
+        fake_af,
+        SupportedProvider::Claude,
+        false,
+    )
+    .await;
+    assert!(
+        tampered.is_none(),
+        "tampered pinned bot skill must fail closed without attaching skill_mcp"
+    );
+}
+
+#[tokio::test]
+async fn deterministic_20_turn_token_byte_comparison_across_providers() {
+    let tmp = TempDirGuard::new("af-skill-mcp-20turn");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+
+    for provider in ["claude", "codex", "agy"] {
+        let prov_dir_full = data_dir.join(format!("{provider}-full"));
+        let prov_dir_mcp = data_dir.join(format!("{provider}-mcp"));
+        fs::create_dir_all(&prov_dir_full).expect("full dir");
+        fs::create_dir_all(&prov_dir_mcp).expect("mcp dir");
+
+        let (db_full, mut sess_full) = open_test_db_with_session(&prov_dir_full, &ws, provider);
+        let (db_mcp, mut sess_mcp) = open_test_db_with_session(&prov_dir_mcp, &ws, provider);
+
+        let mut total_bytes_full = 0usize;
+        let mut total_bytes_mcp = 0usize;
+
+        for turn in 1..=20 {
+            let prompt = match turn {
+                1 => "Implement a Rust parser with tdd and security-audit checks",
+                7 | 14 => {
+                    "/compact summarize state and continue implementing Rust parser with tdd and security-audit"
+                }
+                11 => {
+                    "Add database-design schema and security-audit checks to the Rust parser with tdd"
+                }
+                _ => "Continue refining the Rust parser implementation with tdd and security-audit",
+            };
+            if turn > 1 {
+                sess_full.resume_token = Some(format!("resume-{provider}"));
+                sess_mcp.resume_token = Some(format!("resume-{provider}"));
+            }
+            let full = prepare_session_turn_context_with_skill_mcp_options(
+                &db_full,
+                &prov_dir_full,
+                &sess_full,
+                &ws.display().to_string(),
+                prompt,
+                SkillMcpSessionOptions {
+                    permission: perm,
+                    af_bin_override: Some(fake_af.clone()),
+                    afdesk_b_off: false,
+                    af_b_off: true,
+                },
+            )
+            .await;
+            let mcp = prepare_session_turn_context_with_skill_mcp_options(
+                &db_mcp,
+                &prov_dir_mcp,
+                &sess_mcp,
+                &ws.display().to_string(),
+                prompt,
+                SkillMcpSessionOptions {
+                    permission: perm,
+                    af_bin_override: Some(fake_af.clone()),
+                    afdesk_b_off: false,
+                    af_b_off: false,
+                },
+            )
+            .await;
+
+            assert!(mcp.skill_mcp.is_some());
+            assert_eq!(mcp.loaded_receipt, full.loaded_receipt);
+
+            let full_turn_bytes =
+                full.effective_prompt.len() + full.instructions.as_deref().map_or(0, str::len);
+            let mcp_turn_bytes =
+                mcp.effective_prompt.len() + mcp.instructions.as_deref().map_or(0, str::len);
+            total_bytes_full += full_turn_bytes;
+            total_bytes_mcp += mcp_turn_bytes;
+
+            if full.persist_loaded_receipt {
+                af_desk_server::agent_instructions::persist_session_skill_receipts(
+                    &prov_dir_full,
+                    &sess_full.id,
+                    &full.loaded_receipt,
+                )
+                .expect("persist full receipt");
+            }
+            if mcp.persist_loaded_receipt {
+                af_desk_server::agent_instructions::persist_session_skill_receipts(
+                    &prov_dir_mcp,
+                    &sess_mcp.id,
+                    &mcp.loaded_receipt,
+                )
+                .expect("persist mcp receipt");
+            }
+        }
+
+        let saved_bytes = total_bytes_full.saturating_sub(total_bytes_mcp);
+        let pct = (saved_bytes as f64 / total_bytes_full as f64) * 100.0;
+        println!(
+            "20TURN_METRICS provider={provider} full_bytes={total_bytes_full} mcp_bytes={total_bytes_mcp} saved_bytes={saved_bytes} saved_pct={pct:.2}% full_est_tokens={} mcp_est_tokens={}",
+            total_bytes_full / 4,
+            total_bytes_mcp / 4
+        );
+        assert!(
+            total_bytes_mcp < total_bytes_full,
+            "provider={provider} 20-turn MCP compact bytes ({total_bytes_mcp}) must be strictly smaller than full injection ({total_bytes_full})"
+        );
+    }
+}
+
+#[test]
+fn sanitize_mcp_description_redacts_secrets_strips_delimiters_and_caps_utf8() {
+    let synthetic_token = ["ghp", "_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"].concat();
+    let with_secret = format!("Use with token {synthetic_token} for auth");
+    assert_eq!(
+        sanitize_mcp_description(&with_secret),
+        "[withheld: secret-shaped content]"
+    );
+
+    let noisy = "Line1\n<<<inject>>>\t\u{202e}bidi\r\nLine2";
+    let clean = sanitize_mcp_description(noisy);
+    assert!(!clean.contains('<') && !clean.contains('>') && !clean.contains('\n'));
+    assert!(!clean.contains('\u{202e}'));
+
+    let long_ko = "가".repeat(300);
+    let capped = sanitize_mcp_description(&long_ko);
+    assert!(capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES);
+    assert!(capped.ends_with('…'));
+}
+
+const E2E_TEST_TOKEN: &str = "skill-mcp-e2e-token-0123456789abcdef";
+
+struct SubprocessServerGuard {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for SubprocessServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn http_json_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect to af-desk-server");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {E2E_TEST_TOKEN}"));
+    if !payload.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    (status, parsed)
+}
+
+async fn spawn_real_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_claude_bin: &Path,
+    af_bin: &Path,
+    extra_env: &[(&str, &str)],
+) -> SubprocessServerGuard {
+    let lock_home = root.join("lock-home");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(data_dir).expect("data dir");
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{E2E_TEST_TOKEN}\n")).expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_claude_bin)
+        .env("AF_BIN", af_bin)
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_home.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "af-desk-server exited before ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready json");
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+    let guard = SubprocessServerGuard { child, port };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let (StatusCode::OK, _) =
+            http_json_req(guard.port, Method::GET, "/api/health", None).await
+        {
+            return guard;
+        }
+        assert!(Instant::now() < deadline, "server did not become healthy");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn create_capturing_fake_claude(dir: &Path, capture_json: &Path) -> PathBuf {
+    let bin = dir.join("claude");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+instructions = ""
+mcp_servers = {{}}
+prompt = ""
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--append-system-prompt" and i + 1 < len(args):
+        instructions = args[i + 1]
+        i += 2
+        continue
+    if a == "--mcp-config" and i + 1 < len(args):
+        cfg_path = Path(args[i + 1])
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            mcp_servers = cfg.get("mcpServers", {{}})
+        i += 2
+        continue
+    if a == "-p" and i + 1 < len(args):
+        prompt = args[i + 1]
+        i += 2
+        continue
+    i += 1
+if not prompt and args and not args[-1].startswith("-"):
+    prompt = args[-1]
+
+Path({cap:?}).write_text(
+    json.dumps({{"prompt": prompt, "instructions": instructions, "mcpServers": mcp_servers}}),
+    encoding="utf-8",
+)
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-e2e-1"}}))
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}}))
+print(json.dumps({{"type": "result", "subtype": "success", "result": "ok"}}))
+"#,
+        cap = capture_json.display().to_string()
+    );
+    write_executable(&bin, &script);
+    bin
+}
+
+#[tokio::test]
+async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_disable() {
+    let tmp = TempDirGuard::new("af-skill-mcp-real-env");
+    let ws = create_rust_workspace(&tmp.root);
+    let pin_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let old_af = create_old_af_bin(&tmp.root);
+    let task_prompt = "Implement a Rust state machine with tdd unit tests";
+
+    let mut captures: BTreeMap<&str, (Value, bool)> = BTreeMap::new();
+    let matrix = [
+        ("old_af_ref", old_af.as_path(), &[][..]),
+        ("pin_af_default", pin_af.as_path(), &[][..]),
+        (
+            "pin_af_af_b_off",
+            pin_af.as_path(),
+            &[("AF_B_OFF", "1")][..],
+        ),
+        (
+            "pin_af_afdesk_b_off",
+            pin_af.as_path(),
+            &[("AFDESK_B_OFF", "1")][..],
+        ),
+    ];
+
+    for (label, af_bin, extra_env) in matrix {
+        let case_root = tmp.root.join(label);
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).expect("case data dir");
+        fs::write(
+            data_dir.join("INSTRUCTIONS.md"),
+            "CLASS_A_SHARED_SENTINEL_V1",
+        )
+        .expect("write INSTRUCTIONS.md");
+        let capture_path = case_root.join("capture.json");
+        let fake_claude = create_capturing_fake_claude(&case_root, &capture_path);
+
+        let srv =
+            spawn_real_desk_server(&case_root, &data_dir, &fake_claude, af_bin, extra_env).await;
+        let (st, proj) = http_json_req(
+            srv.port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": format!("Proj-{label}"), "path": ws.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "label={label}: {proj}");
+        let pid = proj["project"]["id"].as_str().expect("project id");
+
+        let (st, sess) = http_json_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": ws.display().to_string(),
+                "prompt": task_prompt
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "label={label}: {sess}");
+        let sid = sess["session"]["id"].as_str().expect("session id");
+
+        let (st, msg) = http_json_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": task_prompt })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "label={label}: {msg}");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if capture_path.is_file() {
+                let (st_s, sess_now) =
+                    http_json_req(srv.port, Method::GET, &format!("/api/sessions/{sid}"), None)
+                        .await;
+                if st_s == StatusCode::OK
+                    && sess_now["session"]["status"].as_str() != Some("running")
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for provider capture on {label}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let captured: Value =
+            serde_json::from_str(&fs::read_to_string(&capture_path).expect("read capture"))
+                .expect("parse capture");
+        let receipt_exists = session_skill_receipts_path(&data_dir, sid).is_file();
+        captures.insert(label, (captured, receipt_exists));
+        drop(srv);
+    }
+
+    let (ref_cap, ref_receipt) = &captures["old_af_ref"];
+    let ref_prompt = ref_cap["prompt"].as_str().expect("ref prompt");
+    let ref_inst = ref_cap["instructions"].as_str().expect("ref inst");
+    assert!(ref_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_none());
+    assert!(ref_prompt.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(ref_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(ref_prompt.contains("tdd@sha256:"));
+    assert!(!ref_prompt.contains("<<<skill-mcp "));
+    assert!(ref_inst.contains("CLASS_A_SHARED_SENTINEL_V1"));
+    assert!(*ref_receipt, "old_af reference must persist skill receipts");
+
+    let (pin_cap, pin_receipt) = &captures["pin_af_default"];
+    let pin_prompt = pin_cap["prompt"].as_str().expect("pin prompt");
+    assert!(
+        pin_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_some(),
+        "pin-aware af must attach af_skills MCP server"
+    );
+    assert!(pin_prompt.contains("<<<skill-mcp tdd "));
+    assert!(pin_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(pin_prompt.len() < ref_prompt.len());
+    assert!(*pin_receipt);
+
+    let (af_off_cap, af_off_receipt) = &captures["pin_af_af_b_off"];
+    assert!(
+        af_off_cap["mcpServers"]
+            .get(SKILL_MCP_SERVER_NAME)
+            .is_none(),
+        "AF_B_OFF=1 must omit af_skills MCP server"
+    );
+    assert_eq!(
+        af_off_cap["prompt"].as_str().expect("af_b_off prompt"),
+        ref_prompt,
+        "AF_B_OFF=1 must match old_af full-injection reference byte for byte"
+    );
+    assert_eq!(
+        af_off_cap["instructions"]
+            .as_str()
+            .expect("af_b_off instructions"),
+        ref_inst,
+        "AF_B_OFF=1 instructions must match reference byte for byte"
+    );
+    assert!(*af_off_receipt);
+
+    let (desk_off_cap, desk_off_receipt) = &captures["pin_af_afdesk_b_off"];
+    let desk_off_prompt = desk_off_cap["prompt"]
+        .as_str()
+        .expect("afdesk_b_off prompt");
+    assert!(
+        desk_off_cap["mcpServers"]
+            .get(SKILL_MCP_SERVER_NAME)
+            .is_none(),
+        "AFDESK_B_OFF=1 must omit af_skills MCP server"
+    );
+    assert!(
+        !desk_off_prompt.contains(AUTO_SKILLS_SECTION_HEADER)
+            && !desk_off_prompt.contains(AUTO_SKILLS_REMINDER_HEADER)
+            && !desk_off_prompt.contains("<<<skill-mcp "),
+        "AFDESK_B_OFF=1 must inject 0 B of Class B auto-skills on sessions per #352 F2"
+    );
+    assert!(
+        !*desk_off_receipt,
+        "AFDESK_B_OFF=1 must persist 0 skill receipts on sessions per #352 F2"
+    );
+    assert_eq!(
+        desk_off_cap["instructions"]
+            .as_str()
+            .expect("afdesk_b_off instructions"),
+        ref_inst,
+        "AFDESK_B_OFF=1 must preserve Class A instructions byte for byte"
+    );
+}
