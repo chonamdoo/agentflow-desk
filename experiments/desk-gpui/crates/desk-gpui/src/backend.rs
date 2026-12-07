@@ -9567,12 +9567,21 @@ fn item_to_view(
                 file_evidence: None,
             })
         }
-        Item::Other(v) => format_other_item(
-            id,
-            rec.item.kind_name(),
-            v,
-            turn.is_some_and(|t| t.status != TurnStatus::Running),
-        ),
+        Item::Other(v) => {
+            let kind = match rec.item.kind_name() {
+                "unknown" => v
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown"),
+                other => other,
+            };
+            format_other_item(
+                id,
+                kind,
+                v,
+                turn.is_some_and(|t| t.status != TurnStatus::Running),
+            )
+        }
     }
 }
 
@@ -14168,7 +14177,7 @@ Idle: 2
         let todo = item_to_view(
             &mk_record(Item::Other(serde_json::json!({
                 "id": "todo-1",
-                "type": "todo_list",
+                "kind": "todo_list",
                 "items": [
                     { "text": "Inspect providers", "completed": true },
                     { "text": "Wire WorkingCard", "completed": false }
