@@ -221,6 +221,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     let manual_sid = manual_run["sessionId"].as_str().expect("sid").to_string();
     assert_eq!(manual_run["run"]["sessionId"], manual_sid);
 
+    let db = state.db.as_ref().expect("db");
     let created_sess = db.get_session(&manual_sid).expect("session in db");
     assert_eq!(created_sess.project_id.as_deref(), Some(pid.as_str()));
     let items = db.list_items(&manual_sid).expect("session items");
