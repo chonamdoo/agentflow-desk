@@ -293,7 +293,8 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   const modeParsed = AutonomyMode.safeParse(innerLoop?.mode);
   const mode = modeParsed.success ? modeParsed.data : "software_factory";
   const spendParsed = FactorySpendToday.safeParse(innerLoop?.spendToday);
-  const spendToday = spendParsed.success ? spendParsed.data : 0;
+  if (!spendParsed.success) return null;
+  const spendToday = spendParsed.data;
   const consecutiveFailures =
     typeof innerLoop?.consecutiveFailures === "number" &&
     Number.isInteger(innerLoop.consecutiveFailures) &&
@@ -324,14 +325,21 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   const ignored = items.filter((w) => w.stage === "ignored");
   const limits = adaptFactoryLimits(innerLoop?.limits);
 
+  const stopReason = typeof innerLoop?.reason === "string" ? innerLoop.reason : null;
+  const globalKillSwitch = stopReason === "global_kill_switch";
+  const killSwitch =
+    typeof innerLoop?.killSwitch === "boolean"
+      ? innerLoop.killSwitch
+      : stopReason === "project_kill_switch" || (loopState === "stopped" && stopReason === null);
+
   return FactoryStatus.parse({
     projectId: v.projectId,
     mode,
     experimental: isFactoryMode(mode),
     loopState,
     pausedReason: typeof innerLoop?.pausedReason === "string" ? innerLoop.pausedReason : null,
-    killSwitch: loopState === "stopped",
-    globalKillSwitch: false,
+    killSwitch,
+    globalKillSwitch,
     limits,
     tuning: FactoryTuning.parse({}),
     spendToday,
@@ -351,13 +359,13 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   });
 }
 
-function parseFactoryStatus(v: unknown): FactoryStatus {
+function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boolean } {
   const status = FactoryStatus.safeParse(v);
-  if (status.success) return status.data;
+  if (status.success) return { status: status.data, adapted: false };
   const reason = detachedWorkerReason(v);
   if (reason !== null) throw new FactoryNotConnectedError(reason);
   const adapted = adaptAttachedFactoryProjectState(v);
-  if (adapted) return adapted;
+  if (adapted) return { status: adapted, adapted: true };
   throw status.error;
 }
 
@@ -388,15 +396,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     }
     return result;
   };
-  const enrichFromSnapshot = async (
-    id: string,
-    raw: unknown,
-    parsed: FactoryStatus,
-  ): Promise<FactoryStatus> => {
-    if (!isAttachedWorker(raw)) return parsed;
-    const loopWrapper = isRecord(raw) && isRecord(raw.loop) ? raw.loop : null;
-    const innerLoop = loopWrapper && isRecord(loopWrapper.loop) ? loopWrapper.loop : loopWrapper;
-    if (innerLoop && "limits" in innerLoop && innerLoop.limits) return parsed;
+  const enrichFromSnapshot = async (id: string, parsed: FactoryStatus): Promise<FactoryStatus> => {
     try {
       const snap = await get<unknown>("/snapshot");
       if (!isRecord(snap) || !Array.isArray(snap.projects)) return parsed;
@@ -431,8 +431,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     id: string,
   ): Promise<FactoryStatus> => {
     const raw = method === "GET" ? await get<unknown>(path) : await post<unknown>(path, {});
-    const parsed = parseFactoryStatus(raw);
-    return enrichFromSnapshot(id, raw, parsed);
+    const { status, adapted } = parseFactoryStatus(raw);
+    return adapted ? enrichFromSnapshot(id, status) : status;
   };
   return {
     status: (id) => fetchFactoryStatus("GET", `${p(id)}/factory`, id),

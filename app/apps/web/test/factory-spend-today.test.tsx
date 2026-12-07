@@ -170,5 +170,88 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
           (parse ? parse(detached) : detached) as T,
       }).status(storefront.id),
     ).rejects.toBeInstanceOf(FactoryNotConnectedError);
+
+    const attachedWithInlineLimitsGlobalStop = {
+      ...attachedWithoutInlineLimits,
+      loop: {
+        ...attachedWithoutInlineLimits.loop,
+        state: "stopped",
+        loop: {
+          ...attachedWithoutInlineLimits.loop.loop,
+          limits: { dailyBudgetUsd: 25 },
+          reason: "global_kill_switch",
+        },
+      },
+    };
+    const globalStopStatus = await httpFactoryApi({
+      ...fetcher,
+      get: async <T,>(path: string, parse?: (v: unknown) => T) => {
+        const body =
+          path === "/snapshot"
+            ? {
+                projects: [
+                  {
+                    id: storefront.id,
+                    autonomyMode: "software_factory",
+                    killSwitch: false,
+                    factoryLimits: { dailyBudgetUsd: 25 },
+                  },
+                ],
+                settings: { factory: { killSwitch: true } },
+              }
+            : attachedWithInlineLimitsGlobalStop;
+        return (parse ? parse(body) : body) as T;
+      },
+    }).status(storefront.id);
+    expect(globalStopStatus.killSwitch).toBe(false);
+    expect(globalStopStatus.globalKillSwitch).toBe(true);
+    expect(globalStopStatus.loopState).toBe("stopped");
+    expect(globalStopStatus.limits.dailyBudget.usd).toBe(25);
+
+    const directStatusPayload = {
+      ...makeStatus({
+        spendToday: 12.5,
+        limits: FactoryLimits.parse({ dailyBudget: { usd: 50 } }),
+      }),
+      worker: { attached: true, reason: "" },
+    };
+    const snapshotSpy = vi.fn(async () => ({
+      projects: [
+        {
+          id: storefront.id,
+          autonomyMode: "software_factory",
+          killSwitch: true,
+          factoryLimits: { dailyBudgetUsd: 25 },
+        },
+      ],
+      settings: { factory: { killSwitch: true } },
+    }));
+    const directStatus = await httpFactoryApi({
+      ...fetcher,
+      get: async <T,>(path: string, parse?: (v: unknown) => T) => {
+        const body = path === "/snapshot" ? await snapshotSpy() : directStatusPayload;
+        return (parse ? parse(body) : body) as T;
+      },
+    }).status(storefront.id);
+    expect(snapshotSpy).not.toHaveBeenCalled();
+    expect(directStatus.limits.dailyBudget.usd).toBe(50);
+    expect(directStatus.loopState).toBe("idle");
+    expect(directStatus.killSwitch).toBe(false);
+    expect(directStatus.globalKillSwitch).toBe(false);
+
+    const invalidSpend = {
+      ...attachedWithoutInlineLimits,
+      loop: {
+        ...attachedWithoutInlineLimits.loop,
+        loop: { ...attachedWithoutInlineLimits.loop.loop, spendToday: -99 },
+      },
+    };
+    await expect(
+      httpFactoryApi({
+        ...fetcher,
+        get: async <T,>(_path: string, parse?: (v: unknown) => T) =>
+          (parse ? parse(invalidSpend) : invalidSpend) as T,
+      }).status(storefront.id),
+    ).rejects.toThrow();
   });
 });
