@@ -1561,7 +1561,7 @@ async fn handle_github(
             && !num_raw.contains('/')
             && (*method == Method::GET || *method == Method::HEAD)
         {
-            let Ok(number) = num_raw.parse::<i64>() else {
+            let Some(number) = num_raw.parse::<i64>().ok().filter(|&n| n > 0) else {
                 return Some(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",

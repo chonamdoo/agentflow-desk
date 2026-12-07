@@ -74,6 +74,8 @@ fn spawn_test_server(root: &Path, gh_bin: &Path, token: &str) -> (u16, PathBuf, 
         migrations_dir.to_str().expect("mig utf8"),
     ])
     .env("AFDESK_TEST_GH_BIN", gh_bin)
+    .env("AFDESK_TOKEN", token)
+    .env("AFDESK_VAULT_KEY", "test-vault-secret-not-for-gh")
     .env("AFDESK_HOME", root)
     .env("AF_DESK_HOME", root)
     .env("HOME", &home_dir)
@@ -140,6 +142,10 @@ async fn g34_g35_github_connection_sync_issue_create_and_pr_merge_e2e() {
         "fake-gh",
         &format!(
             r#"#!/bin/sh
+if [ -n "${{AFDESK_TOKEN:-}}" ] || [ -n "${{AFDESK_VAULT_KEY:-}}" ]; then
+  echo "leaked server secret env" >&2
+  exit 99
+fi
 echo "$@" >> "{}"
 case "$1 $2" in
   "api user")
@@ -332,10 +338,37 @@ exit 1
     assert_eq!(st, StatusCode::NOT_FOUND, "{missing_issue}");
     assert_eq!(missing_issue["error"]["code"], "github_not_found");
 
+    let (st, zero_issue) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{}/github/issues/0", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{zero_issue}");
+    assert_eq!(zero_issue["error"]["code"], "invalid_request");
+
     let (st, pr_view) = http_req(port, token, Method::GET, "/api/prs/7", None).await;
     assert_eq!(st, StatusCode::OK, "{pr_view}");
     assert_eq!(pr_view["pr"]["number"], 7);
     assert_eq!(pr_view["pr"]["state"], "open");
+
+    let (st, canonical_pr_view) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/prs/{}:7", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{canonical_pr_view}");
+    assert_eq!(canonical_pr_view["pr"]["projectId"], proj.id);
+
+    let (st, single_slash_pr) =
+        http_req(port, token, Method::GET, "/api/prs/wrong-project/7", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{single_slash_pr}");
+    assert_eq!(single_slash_pr["error"]["code"], "pr_not_found");
 
     let (st, sync_second) = http_req(
         port,
@@ -346,6 +379,17 @@ exit 1
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{sync_second}");
+
+    let (st, mismatched_canonical) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/prs/{}:7/merge", proj.id),
+        Some(json!({ "projectId": second_proj.id, "method": "squash" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{mismatched_canonical}");
+    assert_eq!(mismatched_canonical["error"]["code"], "pr_not_found");
 
     let (st, ambiguous_merge) = http_req(
         port,
@@ -372,8 +416,8 @@ exit 1
         port,
         token,
         Method::POST,
-        "/api/prs/7/merge",
-        Some(json!({ "projectId": proj.id, "method": "squash" })),
+        &format!("/api/prs/{}:7/merge", proj.id),
+        Some(json!({ "method": "squash" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{merged}");

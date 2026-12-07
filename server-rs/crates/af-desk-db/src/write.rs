@@ -1940,19 +1940,58 @@ impl DeskDb {
                 message: "Pull request identifier is required".to_string(),
             });
         }
-        let number_str = trimmed.rsplit('/').next().unwrap_or(trimmed);
-        let number = number_str
-            .parse::<i64>()
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or_else(|| DbError::NotFound {
-                code: "pr_not_found",
-                message: format!("No pull request '{trimmed}'"),
-            })?;
-        let repo_prefix = trimmed
-            .rsplit_once('/')
-            .map(|(prefix, _)| prefix.trim().to_ascii_lowercase())
-            .filter(|s| s.contains('/'));
+        let not_found = || DbError::NotFound {
+            code: "pr_not_found",
+            message: format!("No pull request '{trimmed}'"),
+        };
+        let (number, ref_project_id, repo_prefix): (i64, Option<String>, Option<String>) =
+            if trimmed.contains(':') {
+                if trimmed.contains('/') {
+                    return Err(not_found());
+                }
+                let mut parts = trimmed.split(':');
+                let pid_part = parts.next().unwrap_or("").trim();
+                let num_part = parts.next().unwrap_or("").trim();
+                if pid_part.is_empty() || parts.next().is_some() {
+                    return Err(not_found());
+                }
+                let num = num_part
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(not_found)?;
+                if let Some(explicit_pid) = project_id
+                    && explicit_pid != pid_part
+                {
+                    return Err(not_found());
+                }
+                (num, Some(pid_part.to_string()), None)
+            } else if trimmed.contains('/') {
+                let segs: Vec<&str> = trimmed.split('/').collect();
+                if segs.len() != 3 || segs[0].trim().is_empty() || segs[1].trim().is_empty() {
+                    return Err(not_found());
+                }
+                let num = segs[2]
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(not_found)?;
+                let slug = format!(
+                    "{}/{}",
+                    segs[0].trim().to_ascii_lowercase(),
+                    segs[1].trim().to_ascii_lowercase()
+                );
+                (num, None, Some(slug))
+            } else {
+                let num = trimmed
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(not_found)?;
+                (num, None, None)
+            };
+        let effective_project_id = ref_project_id.as_deref().or(project_id);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT project_id, number, title, state, url, head_branch, base_branch,
@@ -1982,7 +2021,7 @@ impl DeskDb {
             let mut matches: Vec<Value> = rows
                 .into_iter()
                 .filter(|pr| {
-                    if let Some(pid) = project_id
+                    if let Some(pid) = effective_project_id
                         && pr.get("projectId").and_then(Value::as_str) != Some(pid)
                     {
                         return false;
@@ -1992,8 +2031,9 @@ impl DeskDb {
                             .get("url")
                             .and_then(Value::as_str)
                             .unwrap_or("")
+                            .trim_end_matches('/')
                             .to_ascii_lowercase();
-                        if !url_lc.contains(&format!("/{slug}/pull/{number}")) {
+                        if !url_lc.ends_with(&format!("/{slug}/pull/{number}")) {
                             return false;
                         }
                     }

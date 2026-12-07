@@ -115,6 +115,7 @@ impl GhCli {
         let bin = self.resolve_binary()?;
         let mut cmd = Command::new(&bin);
         strip_publish_credential_env(&mut cmd);
+        cmd.env_remove(crate::config::TOKEN_ENV_VAR);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
