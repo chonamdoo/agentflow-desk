@@ -688,6 +688,16 @@ impl ServerState {
                     Arc::clone(&power_gate),
                     shutdown_tx.subscribe(),
                 );
+                if std::env::var("AFDESK_DISABLE_AUTOMATION_SCHEDULER").as_deref() != Ok("1") {
+                    crate::automation_engine::spawn_automation_scheduler(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
+                        Arc::clone(&power_gate),
+                        shutdown_tx.subscribe(),
+                    );
+                }
             }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
@@ -1092,6 +1102,16 @@ impl RunningServer {
     /// Configures an in-process tool approval timeout override for isolated test runs.
     pub fn set_test_tool_approval_ttl(&self, ttl: Option<Duration>) {
         self.state.batch3_state.tool_approvals.set_ttl_override(ttl);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_session_auto_retry_delays(&self, delays: Option<Vec<Duration>>) {
+        *self
+            .state
+            .batch3_state
+            .session_auto_retry_delays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = delays;
     }
 
     #[cfg(any(test, feature = "test-support"))]
