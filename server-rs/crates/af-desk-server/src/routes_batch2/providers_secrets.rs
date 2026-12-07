@@ -17,7 +17,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use http::header::{AUTHORIZATION, HOST};
 use http::{Method, Request, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::Response;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -1000,23 +1000,458 @@ pub async fn handle(
     }
 
     if path == "/updates" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "currentVersion": ctx.version, "available": false }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(handle_get_updates(ctx).await);
     }
     if path == "/updates/notes" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "notes": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(handle_get_update_notes(ctx));
     }
 
     None
+}
+
+const UPDATE_CHECK_CACHE_FILE_NAME: &str = "update-check.json";
+const MAX_UPDATE_CHECK_BODY_BYTES: usize = 64 * 1024;
+const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckCache {
+    #[serde(default)]
+    latest: Option<String>,
+    #[serde(default)]
+    checked_at: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    notes: Vec<Value>,
+}
+
+fn effective_update_mode(settings: &Value) -> &'static str {
+    let updates = settings.get("updates").and_then(Value::as_object);
+    if let Some(mode) = updates
+        .and_then(|u| u.get("mode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        return match mode.to_ascii_lowercase().as_str() {
+            "off" => "off",
+            "auto" => "auto",
+            _ => "notify",
+        };
+    }
+    if updates
+        .and_then(|u| u.get("check"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return "off";
+    }
+    "notify"
+}
+
+fn env_disables_update_check() -> bool {
+    ["AFDESK_UPDATE_CHECK", "CODEDEN_UPDATE_CHECK"]
+        .into_iter()
+        .any(|var| std::env::var(var).ok().is_some_and(|val| val.trim() == "0"))
+}
+
+fn detect_install_source() -> &'static str {
+    if let Ok(raw) = std::env::var("AFDESK_INSTALL_SOURCE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "desktop" => return "desktop",
+            "packaged" => return "packaged",
+            "source" => return "source",
+            _ => {}
+        }
+    }
+    "source"
+}
+
+fn read_update_check_cache(data_dir: &Path) -> UpdateCheckCache {
+    let file = data_dir.join(UPDATE_CHECK_CACHE_FILE_NAME);
+    match fs::read_to_string(&file) {
+        Ok(raw) => serde_json::from_str::<UpdateCheckCache>(&raw).unwrap_or_default(),
+        Err(_) => UpdateCheckCache::default(),
+    }
+}
+
+fn write_update_check_cache(data_dir: &Path, cache: &UpdateCheckCache) {
+    if let Ok(encoded) = serde_json::to_vec_pretty(cache) {
+        let _ = write_private_json_file(data_dir, UPDATE_CHECK_CACHE_FILE_NAME, &encoded);
+    }
+}
+
+fn parse_semver_parts(raw: &str) -> ([u64; 3], Vec<String>) {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, p),
+        None => (trimmed, ""),
+    };
+    let mut nums = [0u64; 3];
+    for (idx, seg) in core.split('.').take(3).enumerate() {
+        nums[idx] = seg.parse::<u64>().unwrap_or(0);
+    }
+    let pre_parts = if pre.is_empty() {
+        Vec::new()
+    } else {
+        pre.split('.').map(ToString::to_string).collect()
+    };
+    (nums, pre_parts)
+}
+
+pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (ax, apre) = parse_semver_parts(a);
+    let (bx, bpre) = parse_semver_parts(b);
+    for i in 0..3 {
+        match ax[i].cmp(&bx[i]) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    match (apre.is_empty(), bpre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for i in 0..apre.len().max(bpre.len()) {
+                match (apre.get(i), bpre.get(i)) {
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(x), Some(y)) => {
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => x.cmp(y),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            Ordering::Equal
+        }
+    }
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    compare_versions(latest, current) == std::cmp::Ordering::Greater
+}
+
+async fn fetch_remote_update_check(feed_url: &str) -> Result<UpdateCheckCache, String> {
+    let parsed =
+        Url::parse(feed_url).map_err(|_| "올바르지 않은 업데이트 피드 URL입니다".to_string())?;
+    if parsed.scheme() != "http" {
+        return Err(
+            "현재 빌드에서는 HTTP 로컬/테스트 업데이트 피드만 조회할 수 있습니다".to_string(),
+        );
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("업데이트 피드 호스트가 비어 있습니다".to_string());
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return Err("업데이트 피드 포트를 확인할 수 없습니다".to_string());
+    };
+    let host_owned = host.trim_matches(['[', ']']).to_string();
+    let host_header = if parsed.port().is_some() {
+        format!("{host}:{port}")
+    } else {
+        host.to_string()
+    };
+    let target_uri = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+
+    let bytes = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
+        let stream = TcpStream::connect((host_owned.as_str(), port))
+            .await
+            .map_err(|err| format!("업데이트 서버 연결 실패: {err}"))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|err| format!("업데이트 핸드셰이크 실패: {err}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(if target_uri.is_empty() {
+                "/"
+            } else {
+                target_uri.as_str()
+            })
+            .header(HOST, &host_header)
+            .body(Full::new(Bytes::new()))
+            .map_err(|err| format!("업데이트 요청 생성 실패: {err}"))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|err| format!("업데이트 응답 실패: {err}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "업데이트 피드 오류 (HTTP {})",
+                resp.status().as_u16()
+            ));
+        }
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|err| format!("업데이트 응답 읽기 실패: {err}"))?
+            .to_bytes();
+        if body.len() > MAX_UPDATE_CHECK_BODY_BYTES {
+            return Err("업데이트 응답 크기가 제한을 초과했습니다".to_string());
+        }
+        Ok::<Bytes, String>(body)
+    })
+    .await
+    .map_err(|_| "업데이트 확인 시간이 초과되었습니다".to_string())??;
+
+    let payload: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "업데이트 응답 JSON 구문 오류".to_string())?;
+    let latest = payload
+        .get("latest")
+        .or_else(|| payload.get("version"))
+        .or_else(|| payload.get("tag_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|s| s.strip_prefix('v').unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| "업데이트 응답에 version 필드가 없습니다".to_string())?;
+    let notes = payload
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(UpdateCheckCache {
+        latest: Some(latest),
+        checked_at: Some(now_iso()),
+        error: None,
+        notes,
+    })
+}
+
+async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let q = parse_query_map(ctx.raw_query);
+    let refresh = q
+        .get("refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let settings = read_settings_json(ctx.data_dir);
+    let mode = effective_update_mode(&settings);
+    let enabled = mode != "off" && !env_disables_update_check();
+    let source = detect_install_source();
+    let mut cache = read_update_check_cache(ctx.data_dir);
+
+    if refresh && enabled {
+        let feed_url = std::env::var("AFDESK_UPDATE_CHECK_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(url) = feed_url {
+            match fetch_remote_update_check(&url).await {
+                Ok(fresh) => {
+                    cache = fresh;
+                }
+                Err(err) => {
+                    cache.checked_at = Some(now_iso());
+                    cache.error = Some(redact_sensitive_text(&err));
+                }
+            }
+            write_update_check_cache(ctx.data_dir, &cache);
+        } else {
+            cache.checked_at = Some(now_iso());
+            if cache.latest.is_none() {
+                cache.error = Some(
+                    "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요"
+                        .to_string(),
+                );
+            } else {
+                cache.error = None;
+            }
+            write_update_check_cache(ctx.data_dir, &cache);
+        }
+    }
+
+    let update_available = enabled
+        && cache
+            .latest
+            .as_deref()
+            .is_some_and(|latest| is_newer_version(latest, ctx.version));
+    let command = if source == "packaged" {
+        "npm i -g agentflow-desk@latest"
+    } else {
+        "git pull && cargo build --release --manifest-path server-rs/Cargo.toml"
+    };
+    let restart_command = if source == "source" {
+        ""
+    } else {
+        "agentflow-desk"
+    };
+
+    let mut payload = json!({
+        "current": ctx.version,
+        "currentVersion": ctx.version,
+        "latest": if enabled { cache.latest } else { None },
+        "updateAvailable": update_available,
+        "available": update_available,
+        "enabled": enabled,
+        "mode": mode,
+        "checkedAt": cache.checked_at,
+        "command": command,
+        "source": source,
+        "state": "idle",
+        "target": Value::Null,
+        "progress": Value::Null,
+        "installError": Value::Null,
+        "canRestart": false,
+        "restartCommand": restart_command,
+        "installed": [],
+        "rollbackTo": Value::Null,
+        "canRollback": false,
+        "warning": Value::Null,
+    });
+    if enabled
+        && let Some(err) = cache.error
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("error".to_string(), Value::String(err));
+    }
+
+    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
+fn read_changelog_text_bounded(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CHANGELOG_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
+    let clean = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let mut capturing = false;
+    let mut section = Vec::new();
+    let mut first_section = Vec::new();
+    let mut capturing_first = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") {
+            if capturing {
+                break;
+            }
+            if capturing_first {
+                capturing_first = false;
+            }
+            let heading = trimmed.trim_start_matches('#').trim();
+            let normalized = heading
+                .trim_start_matches('[')
+                .split([']', ' ', '('])
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('v');
+            if !clean.is_empty() && normalized == clean {
+                capturing = true;
+                continue;
+            }
+            if first_section.is_empty() {
+                capturing_first = true;
+                continue;
+            }
+        } else if capturing {
+            section.push(line);
+        } else if capturing_first {
+            first_section.push(line);
+        }
+    }
+
+    let chosen = if !section.is_empty() {
+        section
+    } else {
+        first_section
+    };
+    let text = chosen.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_markdown_bullets(body: &str) -> Vec<Value> {
+    body.lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            line.strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_string()))
+        })
+        .collect()
+}
+
+fn handle_get_update_notes(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let q = parse_query_map(ctx.raw_query);
+    let version = q
+        .get("version")
+        .map(|s| s.trim().strip_prefix('v').unwrap_or(s.trim()).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            ctx.version
+                .trim()
+                .strip_prefix('v')
+                .unwrap_or(ctx.version.trim())
+                .to_string()
+        });
+    let url = format!("https://github.com/chonamdoo/agentflow-desk/releases/tag/v{version}");
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_path) = std::env::var("AFDESK_CHANGELOG_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    candidates.push(ctx.data_dir.join("CHANGELOG.md"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("CHANGELOG.md"));
+        candidates.push(cwd.join("docs/CHANGELOG.md"));
+    }
+
+    let body = candidates
+        .iter()
+        .find_map(|path| read_changelog_text_bounded(path))
+        .and_then(|md| extract_changelog_section(&md, &version));
+
+    let cache = read_update_check_cache(ctx.data_dir);
+    let notes = if let Some(ref text) = body {
+        let bullets = extract_markdown_bullets(text);
+        if bullets.is_empty() {
+            vec![Value::String(text.clone())]
+        } else {
+            bullets
+        }
+    } else if cache.latest.as_deref() == Some(version.as_str()) {
+        cache.notes
+    } else {
+        Vec::new()
+    };
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "version": version,
+            "body": body,
+            "url": url,
+            "notes": notes,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 pub(crate) fn detect_current_host_kind() -> &'static str {
@@ -2412,6 +2847,28 @@ fn extract_non_empty_api_key(body: &mut Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn account_probe_status(
+    data_dir: &Path,
+    account_id: &str,
+) -> Option<(String, Option<String>)> {
+    let map = read_probes_map(data_dir);
+    map.get(account_id)
+        .map(|snap| (snap.auth_state.clone(), snap.error_message.clone()))
+}
+
+pub(crate) fn has_configured_secret(data_dir: &Path, keys: &[&str]) -> bool {
+    let map = read_secrets_map(data_dir);
+    keys.iter()
+        .any(|key| map.get(*key).is_some_and(|val| !val.trim().is_empty()))
+}
+
+pub(crate) fn account_secret_configured(data_dir: &Path, account: &Value) -> bool {
+    let Some(secret_key) = account_vault_secret_key(account) else {
+        return false;
+    };
+    has_configured_secret(data_dir, &[secret_key])
+}
+
 fn account_vault_secret_key(account: &Value) -> Option<&str> {
     account
         .get("vaultSecretRef")
@@ -3224,5 +3681,50 @@ exit 1
         assert_eq!(stale_snap["status"], "stale");
         assert!(stale_snap["worstRemainingPercent"].is_null());
         assert!(stale_snap["resetsAt"].is_null());
+    }
+
+    #[test]
+    fn update_semver_and_changelog_section_extractors_work() {
+        assert!(super::is_newer_version("1.2.0", "1.1.9"));
+        assert!(super::is_newer_version("v1.2.0", "1.2.0-rc.1"));
+        assert!(!super::is_newer_version("1.2.0-rc.1", "1.2.0"));
+        assert!(!super::is_newer_version("1.2.0", "1.2.0"));
+
+        let md = "## [1.4.0] - 2026-12-07\n- First bullet\n* Second bullet\n\n## [1.3.0]\n- Older bullet\n";
+        let sec = super::extract_changelog_section(md, "v1.4.0").expect("extract section");
+        assert_eq!(sec, "- First bullet\n* Second bullet");
+        assert_eq!(
+            super::extract_markdown_bullets(&sec),
+            vec![json!("First bullet"), json!("Second bullet")]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_update_check_reads_mock_http_feed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"version":"v2.5.0","notes":["Feature A"]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let cache =
+            super::fetch_remote_update_check(&format!("http://127.0.0.1:{port}/latest.json"))
+                .await
+                .expect("fetch update feed");
+        assert_eq!(cache.latest.as_deref(), Some("2.5.0"));
+        assert!(cache.checked_at.is_some());
+        assert_eq!(cache.notes, vec![json!("Feature A")]);
     }
 }
