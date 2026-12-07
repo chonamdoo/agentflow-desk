@@ -28,6 +28,14 @@ unicode-width = "0.2"
 signal-hook = "0.4"
 
 [[test]]
+name = "af_start_nav_real_server_journey"
+harness = false
+
+[[test]]
+name = "qa_commit_sha_and_artifact_journey"
+harness = false
+
+[[test]]
 name = "mention_bubble_layout"
 harness = false
 
@@ -101,4 +109,12 @@ harness = false
 
 [[test]]
 name = "composer_real_server_journey"
+harness = false
+
+[[test]]
+name = "channels_ops_real_server_journey"
+harness = false
+
+[[test]]
+name = "genui_thread_g57_real_server"
 harness = false

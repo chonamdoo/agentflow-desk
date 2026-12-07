@@ -450,13 +450,23 @@ fn apply_fake_control(
     if let Some(trf) = &fc.touch_repo_file {
         sb.write_repo_file(&trf.repo, &trf.rel_path, &trf.content)?;
     }
-    if committed_sha.is_some() || fc.af_board_mode.is_some() {
+    if committed_sha.is_some()
+        || fc.af_board_mode.is_some()
+        || fc.af_cost_usd.is_some()
+        || fc.af_cost_unknown.is_some()
+    {
         update_af_board_state(&fake_dir, |board| {
             if let Some(sha) = &committed_sha {
                 board.done_sha = Some(sha.clone());
             }
             if let Some(mode) = &fc.af_board_mode {
                 board.mode = mode.clone();
+            }
+            if let Some(usd) = fc.af_cost_usd {
+                board.cost_usd = Some(usd);
+            }
+            if let Some(unknown) = fc.af_cost_unknown {
+                board.cost_unknown = unknown;
             }
         })?;
     }

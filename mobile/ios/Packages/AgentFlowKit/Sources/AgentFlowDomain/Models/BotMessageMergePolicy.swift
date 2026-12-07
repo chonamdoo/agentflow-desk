@@ -27,6 +27,10 @@ public enum BotMessageMergePolicy {
         phase.isFinal
     }
 
+    public static func isTerminalEvent(_ event: BotChatMessageEvent) -> Bool {
+        isFinal(event.phase) || (event.phase == .pending && event.isFinal == true)
+    }
+
     public static func resolveTarget(
         activeBotId: String?,
         activeConversationId: String?,
@@ -117,6 +121,16 @@ public enum BotMessageMergePolicy {
         return preserveAuxiliaryFields(winner: incoming, fallback: local)
     }
 
+    private static func sortMessages(_ messages: [BotChatMessage]) -> [BotChatMessage] {
+        messages.sorted { lhs, rhs in
+            if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+            let lDate = lhs.createdAt ?? .distantPast
+            let rDate = rhs.createdAt ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.messageId < rhs.messageId
+        }
+    }
+
     public static func mergeMessages(
         existing: [BotChatMessage],
         incoming: [BotChatMessage]
@@ -128,13 +142,47 @@ public enum BotMessageMergePolicy {
         for candidate in incoming {
             byId[candidate.messageId] = pick(local: byId[candidate.messageId], incoming: candidate)
         }
-        return byId.values.sorted { lhs, rhs in
-            if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
-            let lDate = lhs.createdAt ?? .distantPast
-            let rDate = rhs.createdAt ?? .distantPast
-            if lDate != rDate { return lDate < rDate }
-            return lhs.messageId < rhs.messageId
+        return sortMessages(Array(byId.values))
+    }
+
+    public static func findRetractablePendingIds(
+        existing: [BotChatMessage],
+        incoming: [BotChatMessage]
+    ) -> Set<String> {
+        guard !existing.isEmpty, !incoming.isEmpty else {
+            return []
         }
+        let sorted = sortMessages(existing)
+        let incomingIds = Set(incoming.map(\.messageId))
+        guard let minSeq = incoming.map(\.seq).min(),
+              let maxSeq = incoming.map(\.seq).max() else {
+            return []
+        }
+        var candidates: Set<String> = []
+        for idx in sorted.indices {
+            let assistant = sorted[idx]
+            guard assistant.role == .assistant,
+                  assistant.phase == .pending,
+                  !incomingIds.contains(assistant.messageId),
+                  assistant.seq >= minSeq else {
+                continue
+            }
+            candidates.insert(assistant.messageId)
+            if idx > 0 {
+                let user = sorted[idx - 1]
+                if user.role == .user,
+                   normalizedId(user.conversationId) == normalizedId(assistant.conversationId),
+                   user.seq < assistant.seq,
+                   !incomingIds.contains(user.messageId),
+                   user.seq >= minSeq {
+                    candidates.insert(user.messageId)
+                }
+            }
+        }
+        if sorted.contains(where: { !candidates.contains($0.messageId) && $0.seq > maxSeq }) {
+            return []
+        }
+        return candidates
     }
 
     public static func shouldReleaseStream(
@@ -148,7 +196,7 @@ public enum BotMessageMergePolicy {
             return false
         }
         if let terminal = terminalEvent,
-           isFinal(terminal.phase),
+           isTerminalEvent(terminal),
            normalizedId(terminal.messageId) == targetMessageId,
            normalizedId(terminal.conversationId) == targetConversationId {
             return true
@@ -184,7 +232,14 @@ public enum BotMessageMergePolicy {
             merged = []
         } else {
             let scopedExisting = filterMessages(existingMessages, conversationId: targetConv)
-            merged = mergeMessages(existing: scopedExisting, incoming: scopedIncoming)
+            let retractableIds = findRetractablePendingIds(
+                existing: scopedExisting,
+                incoming: scopedIncoming
+            )
+            let survivingExisting = retractableIds.isEmpty
+                ? scopedExisting
+                : scopedExisting.filter { !retractableIds.contains($0.messageId) }
+            merged = mergeMessages(existing: survivingExisting, incoming: scopedIncoming)
         }
         let release: Bool
         if let streamMessageId = activeStreamMessageId {

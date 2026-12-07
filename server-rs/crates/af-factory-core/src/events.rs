@@ -167,6 +167,10 @@ pub enum ItemEvent {
         #[serde(default)]
         board_check: BoardRunCheck,
     },
+    Rereview {
+        #[serde(default)]
+        board_check: BoardRunCheck,
+    },
     Dismiss,
     KillSwitchAborted {
         next_request_id: String,
@@ -198,6 +202,7 @@ impl ItemEvent {
             Self::IssueClosedObserved => "issue_closed_observed",
             Self::ItemBudgetExceeded { .. } => "item_budget_exceeded",
             Self::Retry { .. } => "retry",
+            Self::Rereview { .. } => "rereview",
             Self::Dismiss => "dismiss",
             Self::KillSwitchAborted { .. } => "kill_switch_aborted",
             Self::Resume => "resume",
@@ -369,6 +374,7 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             new_request_id,
             board_check,
         } => handle_retry(state, &new_request_id, &board_check),
+        ItemEvent::Rereview { board_check } => handle_rereview(state, &board_check),
         ItemEvent::Dismiss => {
             let mut next_state = state.clone();
             next_state.data = StageData::Rejected {
@@ -1103,7 +1109,7 @@ fn handle_retry(
     board_check: &BoardRunCheck,
 ) -> Result<ItemState, Rejected> {
     match &state.data {
-        StageData::Failed { .. } => {
+        StageData::Failed { .. } | StageData::Verifying { .. } | StageData::Ready { .. } => {
             if let Some(run) = board_check.live_run_id() {
                 return Err(Rejected::LiveRunActive {
                     run: run.to_string(),
@@ -1125,6 +1131,23 @@ fn handle_retry(
                 return Err(Rejected::UnconfirmedBuildRun);
             }
         }
+        StageData::Building { run: Some(run), .. } => {
+            return Err(Rejected::LiveRunActive { run: run.clone() });
+        }
+        StageData::Building { run: None, .. } => {
+            if let Some(run) = board_check.live_run_id() {
+                return Err(Rejected::LiveRunActive {
+                    run: run.to_string(),
+                });
+            }
+            if !board_check.confirmed_no_live_run() {
+                return Err(Rejected::UnconfirmedBuildRun);
+            }
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "retry",
+            });
+        }
         _ => {
             return Err(Rejected::InvalidTransition {
                 stage: state.stage(),
@@ -1142,6 +1165,70 @@ fn handle_retry(
     next_state.data = StageData::Queued {
         request_id: req,
         resume_required: false,
+    };
+    Ok(next_state)
+}
+
+fn handle_rereview(state: &ItemState, board_check: &BoardRunCheck) -> Result<ItemState, Rejected> {
+    if let Some(run) = state.live_build_run() {
+        return Err(Rejected::LiveRunActive {
+            run: run.to_string(),
+        });
+    }
+    if let Some(run) = board_check.live_run_id() {
+        return Err(Rejected::LiveRunActive {
+            run: run.to_string(),
+        });
+    }
+    let (run, done_sha, pr) = match &state.data {
+        StageData::Verifying {
+            run,
+            done_sha,
+            pr: Some(pr),
+            ..
+        } => (run.clone(), done_sha.clone(), pr.clone()),
+        StageData::Ready {
+            run, done_sha, pr, ..
+        } => (run.clone(), done_sha.clone(), pr.clone()),
+        StageData::Held { previous, .. } => match previous.as_ref() {
+            HeldPreviousStage::Verifying {
+                run,
+                done_sha,
+                pr: Some(pr),
+                ..
+            }
+            | HeldPreviousStage::Ready {
+                run, done_sha, pr, ..
+            } => (run.clone(), done_sha.clone(), pr.clone()),
+            HeldPreviousStage::Building { .. } | HeldPreviousStage::Verifying { pr: None, .. } => {
+                return Err(Rejected::NoPrAttached);
+            }
+        },
+        StageData::Verifying { pr: None, .. }
+        | StageData::Building { .. }
+        | StageData::Failed { .. }
+        | StageData::Queued { .. }
+        | StageData::Candidate
+        | StageData::Ignored => return Err(Rejected::NoPrAttached),
+        StageData::Watching { .. }
+        | StageData::Merged { .. }
+        | StageData::Reverted { .. }
+        | StageData::Rejected { .. } => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "rereview",
+            });
+        }
+    };
+    let mut next_state = state.clone();
+    next_state.retry_count = next_state.retry_count.saturating_add(1);
+    next_state.data = StageData::Verifying {
+        substage: VerifySubstage::Gates,
+        run,
+        done_sha,
+        pr: Some(pr),
+        gates: None,
+        ci_wait_since: None,
     };
     Ok(next_state)
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
@@ -28,6 +29,9 @@ use super::af_workflow_codec::{
 };
 
 actions!(desk_af_start_modal, [AfStartModalPaste]);
+
+pub type AfStartClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type AfStartClickProbe = Arc<Mutex<HashMap<&'static str, AfStartClickHandler>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AfStartProviderChoice {
@@ -529,6 +533,8 @@ pub struct AfStartTaskModal {
     task_caret_x: Option<Pixels>,
     pub(crate) body_scroll: ScrollHandle,
     callbacks: AfStartModalCallbacks,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
+    pub click_probe: Option<AfStartClickProbe>,
 }
 
 impl AfStartTaskModal {
@@ -544,6 +550,8 @@ impl AfStartTaskModal {
             task_caret_x: None,
             body_scroll: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
+            click_probe: None,
         }
     }
 
@@ -1057,35 +1065,54 @@ impl Render for AfStartTaskModal {
                 let edit_cb = on_edit_flow.clone();
                 let kit_cb = on_install_kit.clone();
                 let tasks_cb = on_open_tasks_pr.clone();
+                let refusal_click: AfStartClickHandler = Rc::new(move |_, _| match kind {
+                    StartRefusalActionKind::EditWorkflow => {
+                        edit_cb(pid_for_action.clone(), sel_flow_id.clone());
+                    }
+                    StartRefusalActionKind::InstallKit => {
+                        kit_cb(pid_for_action.clone());
+                    }
+                    StartRefusalActionKind::OpenTasksPr => {
+                        tasks_cb();
+                    }
+                    StartRefusalActionKind::None => {}
+                });
+                if let Some(probe) = &self.click_probe
+                    && let Ok(mut map) = probe.lock()
+                {
+                    map.insert("af-start-refusal-action", Rc::clone(&refusal_click));
+                }
                 box_el = box_el.child(
-                    div().flex().items_center().gap(px(space::S1_5U)).child(
-                        div()
-                            .id("af-start-refusal-action")
-                            .px(px(space::legacy::PX9))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| match kind {
-                                StartRefusalActionKind::EditWorkflow => {
-                                    edit_cb(pid_for_action.clone(), sel_flow_id.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock()
+                                    && let Some(b) = children.first().copied()
+                                {
+                                    map.insert("af-start-refusal-action", b);
                                 }
-                                StartRefusalActionKind::InstallKit => {
-                                    kit_cb(pid_for_action.clone());
-                                }
-                                StartRefusalActionKind::OpenTasksPr => {
-                                    tasks_cb();
-                                }
-                                StartRefusalActionKind::None => {}
                             })
-                            .child(action_label),
-                    ),
+                        })
+                        .child(
+                            div()
+                                .id("af-start-refusal-action")
+                                .px(px(space::legacy::PX9))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| refusal_click(window, cx))
+                                .child(action_label),
+                        ),
                 );
             }
 
@@ -1859,7 +1886,26 @@ impl Render for AfStartTaskModal {
                     .items_center()
                     .justify_end()
                     .gap(px(space::S2U))
-                    .child(
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("af-start-cancel", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("af-start-submit", b);
+                                }
+                            }
+                        })
+                    })
+                    .child({
+                        let cancel_click: AfStartClickHandler =
+                            Rc::new(move |_, _| on_close_footer());
+                        if let Some(probe) = &self.click_probe
+                            && let Ok(mut map) = probe.lock()
+                        {
+                            map.insert("af-start-cancel", Rc::clone(&cancel_click));
+                        }
                         div()
                             .id("af-start-cancel")
                             .flex_shrink_0()
@@ -1874,10 +1920,21 @@ impl Render for AfStartTaskModal {
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .cursor_pointer()
-                            .on_click(move |_, _, _| on_close_footer())
-                            .child("취소"),
-                    )
-                    .child(
+                            .on_click(move |_, window, cx| cancel_click(window, cx))
+                            .child("취소")
+                    })
+                    .child({
+                        let modal_entity = cx.entity().clone();
+                        let submit_click: AfStartClickHandler = Rc::new(move |_, cx| {
+                            modal_entity.update(cx, |this, cx| {
+                                this.submit(cx);
+                            });
+                        });
+                        if let Some(probe) = &self.click_probe
+                            && let Ok(mut map) = probe.lock()
+                        {
+                            map.insert("af-start-submit", Rc::clone(&submit_click));
+                        }
                         div()
                             .id("af-start-submit")
                             .flex_shrink_0()
@@ -1890,15 +1947,13 @@ impl Render for AfStartTaskModal {
                             .text_color(action_fg)
                             .whitespace_nowrap()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit(cx);
-                            }))
+                            .on_click(move |_, window, cx| submit_click(window, cx))
                             .child(if self.state.submitting {
                                 "시작하는 중…"
                             } else {
                                 "시작하기"
-                            }),
-                    ),
+                            })
+                    }),
             )
     }
 }
@@ -1982,6 +2037,23 @@ mod tests {
             state.refusal_banner.as_ref().unwrap().action_kind,
             StartRefusalActionKind::InstallKit
         );
+
+        let closed_blocked = state.apply_start_result(Ok(AfStartRunOutcome::Refused {
+            status: 409,
+            diagnostic: AfStartRefusalDiagnostic::KitUpgradeBlocked {
+                exit_code: 78,
+                message: "active runs present".to_string(),
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+        }));
+        assert!(!closed_blocked);
+        let blocked_banner = state.refusal_banner.as_ref().unwrap();
+        assert_eq!(
+            blocked_banner.action_kind,
+            StartRefusalActionKind::OpenTasksPr
+        );
+        assert_eq!(blocked_banner.action_label_ko, Some("작업 · PR 보기"));
     }
 
     fn sample_af_start_registry(include_fourth: bool) -> ProviderRegistry {

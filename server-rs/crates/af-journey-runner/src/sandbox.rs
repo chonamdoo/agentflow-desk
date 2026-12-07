@@ -34,8 +34,15 @@ pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
 pub const PROFILE_ENV_KEYS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME"];
 const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AFDESK_RO_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
-const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0";
-const PROXY_KEYS: &str = "HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy";
+const FORBIDDEN_ENV_PREFIX_BYTES: [&[u8]; 7] = [
+    b"ANTHROPIC_",
+    b"OPENAI_",
+    b"GEMINI_",
+    b"GOOGLE_",
+    b"CLAUDE_",
+    b"CODEX_",
+    b"AGY_",
+];
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,10 +122,12 @@ fn write_mode(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), String>
 }
 
 pub fn has_forbidden_env_prefix(key: &str) -> bool {
-    let u = key.to_ascii_uppercase();
-    FORBIDDEN_ENV_PREFIXES
-        .split_ascii_whitespace()
-        .any(|p| u.starts_with(p))
+    let bytes = key.as_bytes();
+    FORBIDDEN_ENV_PREFIX_BYTES.iter().any(|prefix| {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 pub fn is_allowed_child_env_key(key: &str) -> bool {
@@ -127,36 +136,114 @@ pub fn is_allowed_child_env_key(key: &str) -> bool {
         || ALLOWED_CHILD_ENV.split_ascii_whitespace().any(|k| k == key)
 }
 
+#[inline]
+fn join_root_suffix(root: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(root.len() + suffix.len());
+    out.push_str(root);
+    out.push_str(suffix);
+    out
+}
+
+#[inline]
+fn passthrough_slot_index(key: &str) -> Option<usize> {
+    let idx = ALLOWED_PASSTHROUGH_ENV_KEYS
+        .iter()
+        .position(|allowed| *allowed == key)?;
+    if has_forbidden_env_prefix(key) {
+        return None;
+    }
+    Some(idx)
+}
+
 pub fn build_sanitized_server_env(
     parent_env: impl IntoIterator<Item = (String, String)>,
     extra: &[(String, String)],
     root: &Path,
 ) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    for (k, v) in parent_env.into_iter().chain(extra.iter().cloned()) {
-        if ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&k.as_str()) && !has_forbidden_env_prefix(&k) {
-            env.insert(k, v);
+    let mut slots: [Option<(String, String)>; ALLOWED_PASSTHROUGH_ENV_KEYS.len()] =
+        Default::default();
+    for (k, v) in parent_env {
+        if let Some(idx) = passthrough_slot_index(&k) {
+            slots[idx] = Some((k, v));
         }
     }
-    let r = root.display();
-    for (k, v) in [
-        ("PATH", format!("{r}/bin")),
-        ("HOME", format!("{r}/home")),
-        ("AFDESK_DATA_DIR", format!("{r}/data")),
-        ("AFDESK_ISOLATED_BIN_DIR", format!("{r}/bin")),
-        ("XDG_CONFIG_HOME", format!("{r}/home/.config")),
-        ("XDG_CACHE_HOME", format!("{r}/home/.cache")),
-        ("XDG_DATA_HOME", format!("{r}/home/.local/share")),
-    ] {
-        env.insert(k.into(), v);
-    }
-    for pair in FIXED_SERVER_ENV.split_ascii_whitespace() {
-        if let Some((k, v)) = pair.split_once('=') {
-            env.insert(k.into(), v.into());
+    for (k, v) in extra {
+        if let Some(idx) = passthrough_slot_index(k) {
+            match &mut slots[idx] {
+                Some((_, existing)) => existing.clone_from(v),
+                slot @ None => *slot = Some((k.clone(), v.clone())),
+            }
         }
     }
-    for k in PROXY_KEYS.split_ascii_whitespace() {
-        env.insert(k.into(), CLOSED_LOOPBACK_PROXY_URL.into());
+    let root_cow;
+    let r = match root.to_str() {
+        Some(s) => s,
+        None => {
+            root_cow = root.to_string_lossy();
+            root_cow.as_ref()
+        }
+    };
+    let bin = join_root_suffix(r, "/bin");
+    let home = join_root_suffix(r, "/home");
+    let mut env: BTreeMap<String, String> = [
+        ("AFDESK_DATA_DIR".to_owned(), join_root_suffix(r, "/data")),
+        (
+            "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY".to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            "AFDESK_DISABLE_ROUTINE_SCHEDULER".to_owned(),
+            "1".to_owned(),
+        ),
+        (
+            "AFDESK_DISABLE_STORAGE_MAINTENANCE".to_owned(),
+            "1".to_owned(),
+        ),
+        ("AFDESK_ISOLATED_BIN_DIR".to_owned(), bin.clone()),
+        ("AFDESK_TEST".to_owned(), "1".to_owned()),
+        ("ALL_PROXY".to_owned(), CLOSED_LOOPBACK_PROXY_URL.to_owned()),
+        ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
+        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_SYSTEM".to_owned(), "/dev/null".to_owned()),
+        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+        ("HOME".to_owned(), home.clone()),
+        (
+            "HTTPS_PROXY".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        (
+            "HTTP_PROXY".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        ("NO_PROXY".to_owned(), "127.0.0.1,localhost,::1".to_owned()),
+        ("PATH".to_owned(), bin),
+        (
+            "XDG_CACHE_HOME".to_owned(),
+            join_root_suffix(&home, "/.cache"),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_owned(),
+            join_root_suffix(&home, "/.config"),
+        ),
+        (
+            "XDG_DATA_HOME".to_owned(),
+            join_root_suffix(&home, "/.local/share"),
+        ),
+        ("all_proxy".to_owned(), CLOSED_LOOPBACK_PROXY_URL.to_owned()),
+        (
+            "http_proxy".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        (
+            "https_proxy".to_owned(),
+            CLOSED_LOOPBACK_PROXY_URL.to_owned(),
+        ),
+        ("no_proxy".to_owned(), "127.0.0.1,localhost,::1".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    for (k, v) in slots.into_iter().flatten() {
+        env.insert(k, v);
     }
     env
 }
@@ -1528,5 +1615,97 @@ mod tests {
             bot_id: Some("../evil".into()),
         }];
         assert!(stage_skill_fixtures_from(&fixtures, &root, &bad_bot).is_err());
+    }
+
+    #[test]
+    fn sanitized_server_env_filtering_precedence_and_canonical_json_parity() {
+        assert!(has_forbidden_env_prefix("ANTHROPIC_API_KEY"));
+        assert!(has_forbidden_env_prefix("anthropic_secret"));
+        assert!(has_forbidden_env_prefix("openAi_key"));
+        assert!(has_forbidden_env_prefix("gemini_token"));
+        assert!(has_forbidden_env_prefix("google_project"));
+        assert!(has_forbidden_env_prefix("claude_home"));
+        assert!(has_forbidden_env_prefix("codex_token"));
+        assert!(has_forbidden_env_prefix("agy_secret"));
+        assert!(!has_forbidden_env_prefix("ANTHROPIC"));
+        assert!(!has_forbidden_env_prefix("TMPDIR"));
+        assert!(!has_forbidden_env_prefix("AWS_SECRET_ACCESS_KEY"));
+
+        let parent_env: Vec<(String, String)> = [
+            ("TMPDIR", "/tmp/bench"),
+            ("LANG", "en_US.UTF-8"),
+            ("LC_ALL", "C.UTF-8"),
+            ("ANTHROPIC_API_KEY", "sk-ant-bench"),
+            ("OPENAI_API_KEY", "sk-openai-bench"),
+            ("GEMINI_API_KEY", "gem-bench"),
+            ("GOOGLE_API_KEY", "goo-bench"),
+            ("CLAUDE_CODE_TOKEN", "tok-claude"),
+            ("CODEX_API_KEY", "cdx-bench"),
+            ("AGY_SECRET", "agy-bench"),
+            ("anthropic_secret", "low-bench"),
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/Users/bench"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-bench"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let extra_env: Vec<(String, String)> = [
+            ("LC_ALL", "C"),
+            ("OPENAI_BASE_URL", "http://example.invalid"),
+            ("HOME", "/host/extra-home"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        let map =
+            build_sanitized_server_env(parent_env, &extra_env, Path::new("/tmp/af-bench-sandbox"));
+
+        assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/bench"));
+        assert_eq!(map.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(map.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(
+            map.get("HOME").map(String::as_str),
+            Some("/tmp/af-bench-sandbox/home")
+        );
+        assert_eq!(
+            map.get("PATH").map(String::as_str),
+            Some("/tmp/af-bench-sandbox/bin")
+        );
+        assert!(!map.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!map.contains_key("OPENAI_BASE_URL"));
+        assert!(!map.contains_key("anthropic_secret"));
+
+        let canonical = serde_json::to_string(&map).expect("canonical json");
+        let expected = concat!(
+            r#"{"AFDESK_DATA_DIR":"/tmp/af-bench-sandbox/data","#,
+            r#""AFDESK_DISABLE_LIVE_MODEL_DISCOVERY":"1","#,
+            r#""AFDESK_DISABLE_ROUTINE_SCHEDULER":"1","#,
+            r#""AFDESK_DISABLE_STORAGE_MAINTENANCE":"1","#,
+            r#""AFDESK_ISOLATED_BIN_DIR":"/tmp/af-bench-sandbox/bin","#,
+            r#""AFDESK_TEST":"1","#,
+            r#""ALL_PROXY":"http://127.0.0.1:1","#,
+            r#""GIT_CONFIG_GLOBAL":"/dev/null","#,
+            r#""GIT_CONFIG_NOSYSTEM":"1","#,
+            r#""GIT_CONFIG_SYSTEM":"/dev/null","#,
+            r#""GIT_TERMINAL_PROMPT":"0","#,
+            r#""HOME":"/tmp/af-bench-sandbox/home","#,
+            r#""HTTPS_PROXY":"http://127.0.0.1:1","#,
+            r#""HTTP_PROXY":"http://127.0.0.1:1","#,
+            r#""LANG":"en_US.UTF-8","#,
+            r#""LC_ALL":"C","#,
+            r#""NO_PROXY":"127.0.0.1,localhost,::1","#,
+            r#""PATH":"/tmp/af-bench-sandbox/bin","#,
+            r#""TMPDIR":"/tmp/bench","#,
+            r#""XDG_CACHE_HOME":"/tmp/af-bench-sandbox/home/.cache","#,
+            r#""XDG_CONFIG_HOME":"/tmp/af-bench-sandbox/home/.config","#,
+            r#""XDG_DATA_HOME":"/tmp/af-bench-sandbox/home/.local/share","#,
+            r#""all_proxy":"http://127.0.0.1:1","#,
+            r#""http_proxy":"http://127.0.0.1:1","#,
+            r#""https_proxy":"http://127.0.0.1:1","#,
+            r#""no_proxy":"127.0.0.1,localhost,::1"}"#,
+        );
+        assert_eq!(canonical, expected);
     }
 }

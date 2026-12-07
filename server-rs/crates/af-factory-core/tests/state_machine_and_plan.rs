@@ -1649,8 +1649,16 @@ fn head_moved_from_ready_preserves_original_run_done_sha() {
 fn model_conformance_retry_and_kill_switch_guard_table() {
     fn model_allows_retry(stage: ItemStage, has_live_run: bool) -> bool {
         match stage {
-            ItemStage::Failed => !has_live_run,
-            ItemStage::Held => !has_live_run,
+            ItemStage::Failed | ItemStage::Held | ItemStage::Verifying | ItemStage::Ready => {
+                !has_live_run
+            }
+            _ => false,
+        }
+    }
+
+    fn model_allows_rereview(stage: ItemStage, has_pr: bool, has_live_run: bool) -> bool {
+        match stage {
+            ItemStage::Verifying | ItemStage::Ready | ItemStage::Held => has_pr && !has_live_run,
             _ => false,
         }
     }
@@ -1915,6 +1923,24 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
             core_retry_ok,
             model_allows_retry(row.item.stage(), has_live_run),
             "retry conformance mismatch on {}",
+            row.label
+        );
+
+        let core_rereview_ok = next(
+            row.item,
+            ItemEvent::Rereview {
+                board_check: row.obs.board_run_check(),
+            },
+        )
+        .is_ok();
+        assert_eq!(
+            core_rereview_ok,
+            model_allows_rereview(
+                row.item.stage(),
+                row.item.attached_pr().is_some(),
+                has_live_run
+            ),
+            "rereview conformance mismatch on {}",
             row.label
         );
 
@@ -2349,5 +2375,228 @@ fn held_comment_policy_and_gate_holds_recover_on_head_moved_without_failure_coun
             },
         ),
         Err(Rejected::InvalidTransition { .. })
+    ));
+}
+
+#[test]
+fn retry_rebuild_and_rereview_semantics_across_stages() {
+    let queued = admit_issue(
+        "item-retry-modes",
+        sample_issue(91, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-91".to_string()),
+    )
+    .expect("queued");
+    assert_eq!(
+        next(
+            &queued,
+            ItemEvent::Rereview {
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::NoPrAttached)
+    );
+    assert!(matches!(
+        next(
+            &queued,
+            ItemEvent::Retry {
+                new_request_id: "req-91-q".to_string(),
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::InvalidTransition { .. })
+    ));
+
+    let building = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-91".to_string(),
+        },
+    )
+    .expect("building");
+    assert_eq!(
+        next(
+            &building,
+            ItemEvent::Retry {
+                new_request_id: "req-91-b".to_string(),
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::LiveRunActive {
+            run: "run-91".to_string(),
+        })
+    );
+    assert_eq!(
+        next(
+            &building,
+            ItemEvent::Rereview {
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::LiveRunActive {
+            run: "run-91".to_string(),
+        })
+    );
+
+    let verifying_pub = next(
+        &building,
+        ItemEvent::RunDone {
+            sha: "sha-91".to_string(),
+        },
+    )
+    .expect("verifying publish");
+    assert_eq!(
+        next(
+            &verifying_pub,
+            ItemEvent::Rereview {
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::NoPrAttached)
+    );
+    let rebuilt_from_pub = next(
+        &verifying_pub,
+        ItemEvent::Retry {
+            new_request_id: "req-91-pub-rebuild".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("rebuild from verifying publish");
+    assert_eq!(rebuilt_from_pub.stage(), ItemStage::Queued);
+    assert_eq!(rebuilt_from_pub.retry_count, 1);
+
+    let verifying_gates = next(
+        &verifying_pub,
+        ItemEvent::Published {
+            pr: PrRef {
+                number: 91,
+                url: "https://example.invalid/pr/91".to_string(),
+                head_sha: "sha-91".to_string(),
+            },
+        },
+    )
+    .expect("verifying gates");
+    let verifying_ci = next(
+        &verifying_gates,
+        ItemEvent::GatesEvaluated {
+            report: passing_gate_report("sha-91"),
+            at: 2000,
+        },
+    )
+    .expect("verifying ci");
+    let rereview_from_ci = next(
+        &verifying_ci,
+        ItemEvent::Rereview {
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("rereview from verifying ci");
+    assert!(matches!(
+        &rereview_from_ci.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            gates: None,
+            ci_wait_since: None,
+            pr: Some(pr),
+            ..
+        } if pr.number == 91 && pr.head_sha == "sha-91"
+    ));
+    assert_eq!(rereview_from_ci.retry_count, 1);
+
+    let ready = next(
+        &verifying_ci,
+        ItemEvent::CiObserved {
+            status: CiStatus::Green,
+        },
+    )
+    .expect("ready");
+    let rereview_from_ready = next(
+        &ready,
+        ItemEvent::Rereview {
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("rereview from ready");
+    assert!(matches!(
+        &rereview_from_ready.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            gates: None,
+            ci_wait_since: None,
+            pr: Some(pr),
+            ..
+        } if pr.number == 91
+    ));
+    let rebuilt_from_ready = next(
+        &ready,
+        ItemEvent::Retry {
+            new_request_id: "req-91-ready-rebuild".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("rebuild from ready");
+    assert_eq!(rebuilt_from_ready.stage(), ItemStage::Queued);
+    assert_eq!(rebuilt_from_ready.retry_count, 1);
+
+    let held_ci_red = next(
+        &verifying_ci,
+        ItemEvent::CiObserved {
+            status: CiStatus::Red,
+        },
+    )
+    .expect("held ci_red");
+    let rereview_from_held = next(
+        &held_ci_red,
+        ItemEvent::Rereview {
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("rereview from held with pr");
+    assert!(matches!(
+        &rereview_from_held.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            gates: None,
+            pr: Some(pr),
+            ..
+        } if pr.number == 91
+    ));
+
+    let failed = next(
+        &building,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: Some("review_limit".to_string()),
+        },
+    )
+    .expect("failed");
+    assert_eq!(
+        next(
+            &failed,
+            ItemEvent::Rereview {
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::NoPrAttached)
+    );
+
+    let merged = next(
+        &ready,
+        ItemEvent::MergedObserved {
+            sha: "merge-91".to_string(),
+            watch_main_ci: false,
+            at: 3000,
+        },
+    )
+    .expect("merged");
+    assert!(matches!(
+        next(
+            &merged,
+            ItemEvent::Rereview {
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::TerminalState { .. })
     ));
 }

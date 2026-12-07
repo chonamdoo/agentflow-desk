@@ -15,7 +15,7 @@ use af_desk_db::factory::{FactoryRevertScan, normalize_factory_autonomy_mode};
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
-    BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError,
+    BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError, Rejected,
     RevertCommit, Timestamp, WorkType, admit_issue, classify_by_labels,
     merge_protected_paths_into_limits, next as next_factory_item_state,
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
@@ -996,6 +996,59 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryMode {
+    Rereview,
+    Rebuild,
+}
+
+impl RetryMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rereview => "rereview",
+            Self::Rebuild => "rebuild",
+        }
+    }
+}
+
+fn parse_optional_retry_mode(
+    body: &Value,
+) -> Result<Option<RetryMode>, (&'static str, &'static str)> {
+    match body.get("mode") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "rereview" => Ok(Some(RetryMode::Rereview)),
+            "rebuild" => Ok(Some(RetryMode::Rebuild)),
+            _ => Err((
+                "invalid_retry_mode",
+                "Field 'mode' must be 'rereview' or 'rebuild'",
+            )),
+        },
+        Some(_) => Err((
+            "invalid_retry_mode",
+            "Field 'mode' must be 'rereview' or 'rebuild'",
+        )),
+    }
+}
+
+fn map_retry_rejected_to_db_error(item_id: &str, rejected: Rejected) -> DbError {
+    let code = match &rejected {
+        Rejected::TerminalState { .. } => "terminal_factory_item",
+        Rejected::NoPrAttached => "no_open_pr",
+        Rejected::LiveRunActive { .. } => "live_run_active",
+        Rejected::UnconfirmedBuildRun => "unconfirmed_build_run",
+        Rejected::ResumeRequired => "resume_required",
+        _ => "invalid_factory_transition",
+    };
+    let message = match &rejected {
+        Rejected::NoPrAttached => {
+            format!("Item {item_id} has no open pull request to re-review")
+        }
+        _ => rejected.to_string(),
+    };
+    DbError::Conflict { code, message }
+}
+
 async fn handle_factory_item_action(
     project_id: String,
     item_id: String,
@@ -1009,29 +1062,79 @@ async fn handle_factory_item_action(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let mode = body
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("rereview")
-                .to_string();
+            if !body.is_object() {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Expected a JSON object body",
+                ));
+            }
+            let requested_mode = match parse_optional_retry_mode(&body) {
+                Ok(mode) => mode,
+                Err((code, message)) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, code, message));
+                }
+            };
             let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
                 if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
-                    let event = ItemEvent::Retry {
-                        new_request_id: new_uuid(),
-                        board_check: BoardRunCheck::Unchecked,
+                    let resolved_mode = requested_mode.unwrap_or_else(|| {
+                        if row.state.attached_pr().is_some() {
+                            RetryMode::Rereview
+                        } else {
+                            RetryMode::Rebuild
+                        }
+                    });
+                    let event = match resolved_mode {
+                        RetryMode::Rereview => ItemEvent::Rereview {
+                            board_check: BoardRunCheck::Unchecked,
+                        },
+                        RetryMode::Rebuild => ItemEvent::Retry {
+                            new_request_id: new_uuid(),
+                            board_check: BoardRunCheck::Unchecked,
+                        },
                     };
+                    if let Err(rejected) = next_factory_item_state(&row.state, event.clone()) {
+                        return Err(map_retry_rejected_to_db_error(&item_id, rejected));
+                    }
                     let updated =
                         db.apply_item_event(&project_id, &row.id, row.rev, &event, &now_iso())?;
                     return updated.to_api_json();
                 }
                 let existing = db.get_factory_item(&project_id, &item_id)?;
+                let existing_stage = existing
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(existing_stage.as_str(), "merged" | "rejected" | "reverted") {
+                    return Err(DbError::Conflict {
+                        code: "terminal_factory_item",
+                        message: format!("terminal stage '{existing_stage}' rejects 'retry'"),
+                    });
+                }
+                let has_pr = existing.get("item").is_some_and(|item| {
+                    item.get("pr").is_some_and(|v| !v.is_null())
+                        || item.get("ownedPr").is_some_and(|v| !v.is_null())
+                });
+                let resolved_mode = requested_mode.unwrap_or(if has_pr {
+                    RetryMode::Rereview
+                } else {
+                    RetryMode::Rebuild
+                });
+                if resolved_mode == RetryMode::Rereview && !has_pr {
+                    return Err(DbError::Conflict {
+                        code: "no_open_pr",
+                        message: format!("Item {item_id} has no open pull request to re-review"),
+                    });
+                }
                 let prev_attempts = existing
                     .get("item")
                     .and_then(|i| i.get("attempts"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let next_stage = if mode == "rebuild" {
+                let next_stage = if resolved_mode == RetryMode::Rebuild {
                     "queued"
                 } else {
                     "reviewing"
@@ -1042,7 +1145,7 @@ async fn handle_factory_item_action(
                     next_stage,
                     &json!({
                         "attempts": prev_attempts + 1,
-                        "retryMode": mode
+                        "retryMode": resolved_mode.as_str()
                     }),
                 )
             })

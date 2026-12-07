@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
@@ -5905,14 +5906,31 @@ fn build_binding_hash_for_cli(
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BotTurnOutcome {
+    Completed(String),
+    Deferred { reason: PowerGateDeferReason },
+}
+
+enum BotPassesOutcome {
+    Completed(BotTurnPassResult),
+    Deferred(PowerGateDeferReason),
+}
+
 async fn run_bot_passes(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     pass1: &mut Option<String>,
     tool_events: &mut Vec<Value>,
-) -> Result<BotTurnPassResult, CliTurnError> {
+    before_delivery: Option<&BeforeDeliveryGate>,
+) -> Result<BotPassesOutcome, CliTurnError> {
     check_bot_active(runtime, turn).await?;
+    if let Some(gate) = before_delivery
+        && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
+    {
+        return Ok(BotPassesOutcome::Deferred(reason));
+    }
     let (delegation_context, delegation_events) =
         resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
     merge_activity_events(tool_events, &delegation_events);
@@ -6104,6 +6122,12 @@ async fn run_bot_passes(
         }
     }
 
+    if let Some(gate) = before_delivery
+        && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
+    {
+        return Ok(BotPassesOutcome::Deferred(reason));
+    }
+
     if !turn.is_deep_drill() {
         let base_instructions = single_base_instructions.expect("single pass instructions");
         let single_label = bot_progress_label(&display_name, "single");
@@ -6219,10 +6243,10 @@ async fn run_bot_passes(
                 tool_events,
             ))
             .await?;
-            return Ok(BotTurnPassResult {
+            return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
                 text,
                 resume_rotation: None,
-            });
+            }));
         }
         let text = direct_pass_answer(&first_out, &pool.slots, tool_events, &display_name)?;
         let active_supports_resume = SupportedProvider::from_id(&active_cli.provider)
@@ -6254,10 +6278,10 @@ async fn run_bot_passes(
             }
             _ => None,
         };
-        return Ok(BotTurnPassResult {
+        return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
             text,
             resume_rotation,
-        });
+        }));
     }
 
     publish_phase(
@@ -6374,16 +6398,16 @@ async fn run_bot_passes(
             tool_events,
         ))
         .await?;
-        return Ok(BotTurnPassResult {
+        return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
             text: combine_passes(analysis, &synthesized),
             resume_rotation: None,
-        });
+        }));
     }
     let answer = direct_pass_answer(&pass2_out, &pool.slots, tool_events, &display_name)?;
-    Ok(BotTurnPassResult {
+    Ok(BotPassesOutcome::Completed(BotTurnPassResult {
         text: combine_passes(analysis, &answer),
         resume_rotation: None,
-    })
+    }))
 }
 
 fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
@@ -6421,23 +6445,80 @@ fn sanitize_cli_failure(message: &str) -> String {
     redact_sensitive_text_untruncated(message)
 }
 
+fn take_if_cancelled(cancel: Option<&mut oneshot::Receiver<()>>) -> Result<(), CliTurnError> {
+    let Some(rx) = cancel else {
+        return Ok(());
+    };
+    match rx.try_recv() {
+        Ok(()) | Err(oneshot::error::TryRecvError::Closed) => Err(CliTurnError::new(
+            "turn_cancelled",
+            "봇 실행이 취소되었습니다.",
+        )),
+        Err(oneshot::error::TryRecvError::Empty) => Ok(()),
+    }
+}
+
+async fn await_cancel(cancel: Option<&mut oneshot::Receiver<()>>) {
+    if let Some(receiver) = cancel {
+        let _ = receiver.await;
+    } else {
+        pending::<()>().await;
+    }
+}
+
+async fn revalidate_before_delivery(
+    gate: &BeforeDeliveryGate,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<Option<PowerGateDeferReason>, CliTurnError> {
+    take_if_cancelled(cancel.as_deref_mut())?;
+    tokio::select! {
+        biased;
+        _ = await_cancel(cancel) => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        decision = gate.revalidate() => Ok(decision.err()),
+    }
+}
+
+async fn retract_deferred_turn(runtime: &BotChatRuntime, turn: &BotChatTurn) {
+    let conv_id = turn.conversation_id.clone();
+    let user_seq = turn.user_seq;
+    let assistant_id = turn.message_id.clone();
+    for attempt in 1..=TERMINAL_FAILURE_PERSIST_MAX_ATTEMPTS {
+        let cid = conv_id.clone();
+        let aid = assistant_id.clone();
+        match run_db(&runtime.db, move |db| {
+            db.retract_pending_bot_chat_turn(&cid, user_seq, &aid)
+        })
+        .await
+        {
+            Ok(retracted) => {
+                if retracted {
+                    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                }
+                return;
+            }
+            Err(err) => {
+                if attempt < TERMINAL_FAILURE_PERSIST_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(25 * attempt as u64)).await;
+                } else {
+                    eprintln!("Failed to retract deferred bot chat turn {assistant_id}: {err}");
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn acquire_bot_turn_permit(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    cancel: Option<&mut oneshot::Receiver<()>>,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
     semaphore: &Arc<Semaphore>,
 ) -> Result<OwnedSemaphorePermit, CliTurnError> {
+    take_if_cancelled(cancel.as_deref_mut())?;
     check_bot_active(runtime, turn).await?;
-    let cancelled = async {
-        if let Some(receiver) = cancel {
-            let _ = receiver.await;
-        } else {
-            pending::<()>().await;
-        }
-    };
     tokio::select! {
         biased;
-        _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        _ = await_cancel(cancel) => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
         error = wait_for_bot_stop(runtime, turn) => Err(error),
         permit = Arc::clone(semaphore).acquire_owned() => permit.map_err(|_| {
             CliTurnError::new("bot_concurrency_closed", "봇 실행 대기열이 닫혔습니다.")
@@ -6448,21 +6529,15 @@ async fn acquire_bot_turn_permit(
 async fn wait_for_turn_order(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    cancel: Option<&mut oneshot::Receiver<()>>,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
 ) -> Result<(), CliTurnError> {
+    take_if_cancelled(cancel.as_deref_mut())?;
     let Some(ticket) = turn.ticket.as_ref() else {
         return Ok(());
     };
-    let cancelled = async {
-        if let Some(receiver) = cancel {
-            let _ = receiver.await;
-        } else {
-            pending::<()>().await;
-        }
-    };
     tokio::select! {
         biased;
-        _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        _ = await_cancel(cancel) => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
         error = wait_for_bot_stop(runtime, turn) => Err(error),
         _ = ticket.wait_until_head() => Ok(()),
     }
@@ -6529,9 +6604,14 @@ pub async fn run_bot_turn_with_semaphore(
     cancel: Option<&mut oneshot::Receiver<()>>,
     semaphore: Arc<Semaphore>,
 ) -> Result<String, (String, String)> {
-    execute_bot_turn_with_semaphore(runtime, turn, cancel, semaphore)
-        .await
-        .map_err(|err| (err.code.to_string(), err.message))
+    match execute_bot_turn_with_semaphore(runtime, turn, cancel, semaphore, None).await {
+        Ok(BotTurnOutcome::Completed(text)) => Ok(text),
+        Ok(BotTurnOutcome::Deferred { reason }) => Err((
+            "power_gate_deferred".to_string(),
+            format!("power_gate_deferred:{reason}"),
+        )),
+        Err(err) => Err((err.code.to_string(), err.message)),
+    }
 }
 
 pub(crate) async fn execute_bot_turn_with_semaphore(
@@ -6539,24 +6619,37 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     turn: &BotChatTurn,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     semaphore: Arc<Semaphore>,
-) -> Result<String, CliTurnError> {
+    before_delivery: Option<&BeforeDeliveryGate>,
+) -> Result<BotTurnOutcome, CliTurnError> {
     if let Some(ticket) = turn.ticket.as_ref() {
         ticket.attach_realtime(Arc::clone(&runtime.realtime));
     }
     let mut pass1 = None;
     let mut tool_events = Vec::new();
-    let mut result: Result<_, CliTurnError> = async {
+    let mut result: Result<BotTurnOutcome, CliTurnError> = async {
         wait_for_turn_order(runtime, turn, cancel.as_deref_mut()).await?;
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
-        let pass_result = Box::pin(run_bot_passes(
+        if let Some(gate) = before_delivery
+            && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
+        {
+            return Ok(BotTurnOutcome::Deferred { reason });
+        }
+        let pass_outcome = Box::pin(run_bot_passes(
             runtime,
             turn,
             cancel,
             &mut pass1,
             &mut tool_events,
+            before_delivery,
         ))
         .await?;
+        let pass_result = match pass_outcome {
+            BotPassesOutcome::Completed(res) => res,
+            BotPassesOutcome::Deferred(reason) => {
+                return Ok(BotTurnOutcome::Deferred { reason });
+            }
+        };
         check_bot_active(runtime, turn).await?;
         publish_done_and_rotate_resume(
             runtime,
@@ -6569,10 +6662,15 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         if let Some(ticket) = turn.ticket.as_ref() {
             ticket.mark_terminal_committed();
         }
-        Ok(pass_result.text)
+        Ok(BotTurnOutcome::Completed(pass_result.text))
     }
     .await;
-    if let Err(error) = &mut result {
+    if let Ok(BotTurnOutcome::Deferred { .. }) = &result {
+        retract_deferred_turn(runtime, turn).await;
+        if let Some(ticket) = turn.ticket.as_ref() {
+            ticket.mark_terminal_committed();
+        }
+    } else if let Err(error) = &mut result {
         error.message = sanitize_cli_failure(&error.message);
         let message = &error.message;
         let content = pass1.as_deref().map_or_else(
@@ -6606,12 +6704,34 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     result
 }
 
+pub(crate) async fn execute_bot_turn_with_gate(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+    before_delivery: Option<&BeforeDeliveryGate>,
+) -> Result<BotTurnOutcome, CliTurnError> {
+    execute_bot_turn_with_semaphore(
+        runtime,
+        turn,
+        cancel,
+        shared_bot_turn_semaphore(),
+        before_delivery,
+    )
+    .await
+}
+
 pub(crate) async fn execute_bot_turn(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
 ) -> Result<String, CliTurnError> {
-    execute_bot_turn_with_semaphore(runtime, turn, cancel, shared_bot_turn_semaphore()).await
+    match execute_bot_turn_with_gate(runtime, turn, cancel, None).await? {
+        BotTurnOutcome::Completed(text) => Ok(text),
+        BotTurnOutcome::Deferred { reason } => Err(CliTurnError::new(
+            "power_gate_deferred",
+            format!("power_gate_deferred:{reason}"),
+        )),
+    }
 }
 
 type BotConversationCancelMap = std::collections::HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
@@ -6670,7 +6790,8 @@ pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
             token_id,
         };
         let _ =
-            execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore).await;
+            execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore, None)
+                .await;
     });
 }
 
@@ -7353,13 +7474,13 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             };
             let sem = Arc::clone(&semaphore);
             handles.push(tokio::spawn(async move {
-                execute_bot_turn_with_semaphore(&runtime, &turn, None, sem).await
+                execute_bot_turn_with_semaphore(&runtime, &turn, None, sem, None).await
             }));
         }
 
         for handle in handles {
             let reply = handle.await.expect("join").expect("bot turn ok");
-            assert_eq!(reply, "sem ok");
+            assert_eq!(reply, BotTurnOutcome::Completed("sem ok".to_string()));
         }
         let observed: Vec<usize> = fs::read_to_string(&peak_file)
             .expect("peak file")
@@ -8896,6 +9017,7 @@ done
             &direct_turn,
             Some(&mut direct_cancel_rx),
             Arc::clone(&semaphore),
+            None,
         )
         .await
         .expect_err("direct cancel must error");
@@ -8925,7 +9047,7 @@ done
         )
         .expect("prepare sub");
         let sub_turn = sub_turn.expect("sub turn");
-        let _ = execute_bot_turn_with_semaphore(&runtime, &sub_turn, None, semaphore).await;
+        let _ = execute_bot_turn_with_semaphore(&runtime, &sub_turn, None, semaphore, None).await;
 
         let logged = fs::read_to_string(&rpc_log).expect("rpc log");
         let saw_direct_cancel = logged.lines().any(|line| {
@@ -9053,6 +9175,7 @@ done
             &turn,
             Some(&mut sem_rx),
             Arc::new(Semaphore::new(2)),
+            None,
         )
         .await
         .expect_err("pre-cancelled semaphore turn must fail closed");
@@ -9093,6 +9216,7 @@ done
             &turn,
             Some(&mut missing_sem_rx),
             Arc::new(Semaphore::new(2)),
+            None,
         )
         .await
         .expect_err(
@@ -9692,5 +9816,473 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn power_gate_revalidates_after_queue_wait_and_permit_acquisition_without_false_failure()
+    {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
+
+        let dir = std::env::temp_dir().join(format!("pg-queue-permit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let started_flag = dir.join("head-started.flag");
+        let release_flag = dir.join("head-release.flag");
+        let calls_log = dir.join("provider-calls.log");
+        let cli = dir.join("fake-codex.sh");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 last=\"\"\n\
+                 for a in \"$@\"; do last=\"$a\"; done\n\
+                 case \"$last\" in\n\
+                   *\"BLOCK_HEAD\"*)\n\
+                     printf 'call:BLOCK_HEAD\\n' >> \"{}\"\n\
+                     touch \"{}\"\n\
+                     while [ ! -f \"{}\" ]; do sleep 0.01; done\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-head\",\"last_agent_message\":\"head ok\"}}'\n\
+                     ;;\n\
+                   *\"QUEUED_ROUTINE\"*)\n\
+                     printf 'call:QUEUED_ROUTINE\\n' >> \"{}\"\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-q\",\"last_agent_message\":\"unexpected\"}}'\n\
+                     ;;\n\
+                   *\"PERMIT_ROUTINE\"*)\n\
+                     printf 'call:PERMIT_ROUTINE\\n' >> \"{}\"\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-p\",\"last_agent_message\":\"unexpected\"}}'\n\
+                     ;;\n\
+                   *)\n\
+                     printf 'call:FOLLOW_UP\\n' >> \"{}\"\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-next\",\"last_agent_message\":\"next ok\"}}'\n\
+                     ;;\n\
+                 esac\n",
+                calls_log.display(),
+                started_flag.display(),
+                release_flag.display(),
+                calls_log.display(),
+                calls_log.display(),
+                calls_log.display(),
+            ),
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        db.create_bot(&json!({
+            "botId": "bot-pg-queue",
+            "slug": "bot-pg-queue",
+            "displayName": "PG Queue Bot",
+            "role": "assistant",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let registry = Arc::new(TurnOrderRegistry::new());
+        let semaphore = Arc::new(Semaphore::new(1));
+
+        let (_, head_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-pg-queue",
+            &json!({ "conversationId": "conv-q", "content": "BLOCK_HEAD" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare head");
+        let head_turn = head_turn.expect("head turn");
+
+        let (_, queued_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-pg-queue",
+            &json!({ "conversationId": "conv-q", "content": "QUEUED_ROUTINE" }),
+            BotChatOrigin::Routine,
+            Arc::clone(&registry),
+        )
+        .expect("prepare queued");
+        let queued_turn = queued_turn.expect("queued turn");
+
+        let fake = FakePowerStateProvider::new(false, true, 1);
+        let pg = Arc::new(PowerGate::from_provider(
+            Arc::clone(&fake) as Arc<dyn PowerStateProvider>
+        ));
+        let queue_lease = pg.power().begin_run("queued-routine").expect("queue lease");
+        let queue_gate = BeforeDeliveryGate::new(Arc::clone(&pg), queue_lease);
+
+        let rt1 = runtime.clone();
+        let sem1 = Arc::clone(&semaphore);
+        let h_head = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt1, &head_turn, None, sem1, None).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_flag.exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let rt2 = runtime.clone();
+        let sem2 = Arc::clone(&semaphore);
+        let h_queued = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt2, &queued_turn, None, sem2, Some(&queue_gate)).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        fake.set_dark_wake(true);
+        fs::write(&release_flag, b"go").expect("release head");
+
+        assert_eq!(
+            h_head.await.expect("join head").expect("head ok"),
+            BotTurnOutcome::Completed("head ok".to_string())
+        );
+        assert_eq!(
+            h_queued.await.expect("join queued").expect("queued ok"),
+            BotTurnOutcome::Deferred {
+                reason: PowerGateDeferReason::DarkWake,
+            }
+        );
+        assert_eq!(fake.stats().active_holds, 0);
+        assert!(registry.queue_snapshot("conv-q").is_empty());
+        let conv_q_msgs = db
+            .list_bot_chat_messages("bot-pg-queue", Some("conv-q"))
+            .expect("list conv-q");
+        assert_eq!(
+            conv_q_msgs.len(),
+            2,
+            "deferred turn must be retracted: {conv_q_msgs:?}"
+        );
+        assert!(
+            !conv_q_msgs.iter().any(|m| {
+                m["phase"] == "failed"
+                    || m["phase"] == "pending"
+                    || m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("실행 실패") || c.contains("QUEUED_ROUTINE"))
+            }),
+            "deferred turn must leave zero failed/pending/user rows: {conv_q_msgs:?}"
+        );
+
+        fs::remove_file(&started_flag).expect("rm started");
+        fs::remove_file(&release_flag).expect("rm release");
+        fake.set_dark_wake(false);
+
+        let (_, permit_blocker) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-pg-queue",
+            &json!({ "conversationId": "conv-blocker", "content": "BLOCK_HEAD" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare blocker");
+        let permit_blocker = permit_blocker.expect("blocker");
+        let (_, permit_routine) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-pg-queue",
+            &json!({ "conversationId": "conv-permit", "content": "PERMIT_ROUTINE" }),
+            BotChatOrigin::Routine,
+            Arc::clone(&registry),
+        )
+        .expect("prepare permit routine");
+        let permit_routine = permit_routine.expect("permit routine");
+        let permit_lease = pg
+            .power()
+            .begin_run("permit-routine")
+            .expect("permit lease");
+        let permit_gate = BeforeDeliveryGate::new(Arc::clone(&pg), permit_lease);
+
+        let rt3 = runtime.clone();
+        let sem3 = Arc::clone(&semaphore);
+        let h_block = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt3, &permit_blocker, None, sem3, None).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_flag.exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let rt4 = runtime.clone();
+        let sem4 = Arc::clone(&semaphore);
+        let h_permit = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt4, &permit_routine, None, sem4, Some(&permit_gate))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        fake.bump_epoch();
+        fs::write(&release_flag, b"go").expect("release blocker");
+
+        assert_eq!(
+            h_block.await.expect("join block").expect("block ok"),
+            BotTurnOutcome::Completed("head ok".to_string())
+        );
+        assert_eq!(
+            h_permit.await.expect("join permit").expect("permit ok"),
+            BotTurnOutcome::Deferred {
+                reason: PowerGateDeferReason::PowerEpochChanged,
+            }
+        );
+        assert_eq!(fake.stats().active_holds, 0);
+        assert!(registry.queue_snapshot("conv-permit").is_empty());
+        assert!(
+            db.list_bot_chat_messages("bot-pg-queue", Some("conv-permit"))
+                .expect("list conv-permit")
+                .is_empty()
+        );
+
+        let (_, follow_up) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-pg-queue",
+            &json!({ "conversationId": "conv-permit", "content": "FOLLOW_UP" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare follow up");
+        let follow_up = follow_up.expect("follow up");
+        let follow_res = execute_bot_turn_with_semaphore(
+            &runtime,
+            &follow_up,
+            None,
+            Arc::clone(&semaphore),
+            None,
+        )
+        .await
+        .expect("follow up succeeds");
+        assert_eq!(follow_res, BotTurnOutcome::Completed("next ok".to_string()));
+        assert_eq!(
+            fs::read_to_string(&calls_log)
+                .expect("read calls")
+                .lines()
+                .count(),
+            3,
+            "expected only head + blocker + follow-up invocations, zero deferred spawns"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_cancellation_during_turn_order_and_permit_wait_unblocks_queue() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("queued-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let started_flag = dir.join("started.flag");
+        let release_flag = dir.join("release.flag");
+        let calls_log = dir.join("calls.log");
+        let cli = dir.join("fake-codex.sh");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 last=\"\"\n\
+                 for a in \"$@\"; do last=\"$a\"; done\n\
+                 case \"$last\" in\n\
+                   *\"NEXT_OK\"*)\n\
+                     printf 'call:NEXT\\n' >> \"{}\"\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-ok\",\"last_agent_message\":\"after cancel\"}}'\n\
+                     ;;\n\
+                   *\"CANCEL_\"*)\n\
+                     printf 'call:CANCELLED_UNEXPECTED\\n' >> \"{}\"\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-bad\",\"last_agent_message\":\"unexpected\"}}'\n\
+                     ;;\n\
+                   *\"HOLD\"*)\n\
+                     printf 'call:HOLD\\n' >> \"{}\"\n\
+                     touch \"{}\"\n\
+                     while [ ! -f \"{}\" ]; do sleep 0.01; done\n\
+                     printf '%s\\n' '{{\"thread_id\":\"th-hold\",\"last_agent_message\":\"held\"}}'\n\
+                     ;;\n\
+                 esac\n",
+                calls_log.display(),
+                calls_log.display(),
+                calls_log.display(),
+                started_flag.display(),
+                release_flag.display(),
+            ),
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        db.create_bot(&json!({
+            "botId": "bot-q-cancel",
+            "slug": "bot-q-cancel",
+            "displayName": "Q Cancel Bot",
+            "role": "assistant",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let registry = Arc::new(TurnOrderRegistry::new());
+        let semaphore = Arc::new(Semaphore::new(1));
+
+        let (_, hold_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-q-cancel",
+            &json!({ "conversationId": "conv-qc", "content": "HOLD_QUEUE" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare hold");
+        let hold_turn = hold_turn.expect("hold turn");
+        let (_, cancel_q_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-q-cancel",
+            &json!({ "conversationId": "conv-qc", "content": "CANCEL_IN_QUEUE" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare cancel queue");
+        let cancel_q_turn = cancel_q_turn.expect("cancel queue turn");
+
+        let rt1 = runtime.clone();
+        let sem1 = Arc::clone(&semaphore);
+        let h_hold = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt1, &hold_turn, None, sem1, None).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_flag.exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (tx_q, mut rx_q) = oneshot::channel();
+        let rt2 = runtime.clone();
+        let sem2 = Arc::clone(&semaphore);
+        let h_cancel_q = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt2, &cancel_q_turn, Some(&mut rx_q), sem2, None).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tx_q.send(());
+        let cancel_q_err = h_cancel_q
+            .await
+            .expect("join cancel q")
+            .expect_err("must cancel while queued");
+        assert_eq!(cancel_q_err.code, "turn_cancelled");
+
+        fs::write(&release_flag, b"go").expect("release hold");
+        assert_eq!(
+            h_hold.await.expect("join hold").expect("hold ok"),
+            BotTurnOutcome::Completed("held".to_string())
+        );
+        assert!(registry.queue_snapshot("conv-qc").is_empty());
+
+        fs::remove_file(&started_flag).expect("rm started");
+        fs::remove_file(&release_flag).expect("rm release");
+
+        let (_, hold_sem_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-q-cancel",
+            &json!({ "conversationId": "conv-other", "content": "HOLD_SEM" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare hold sem");
+        let hold_sem_turn = hold_sem_turn.expect("hold sem");
+        let (_, cancel_perm_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-q-cancel",
+            &json!({ "conversationId": "conv-qc", "content": "CANCEL_IN_PERMIT" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare cancel permit");
+        let cancel_perm_turn = cancel_perm_turn.expect("cancel permit");
+
+        let rt3 = runtime.clone();
+        let sem3 = Arc::clone(&semaphore);
+        let h_hold_sem = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt3, &hold_sem_turn, None, sem3, None).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_flag.exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (tx_p, mut rx_p) = oneshot::channel();
+        let rt4 = runtime.clone();
+        let sem4 = Arc::clone(&semaphore);
+        let h_cancel_perm = tokio::spawn(async move {
+            execute_bot_turn_with_semaphore(&rt4, &cancel_perm_turn, Some(&mut rx_p), sem4, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tx_p.send(());
+        let cancel_perm_err = h_cancel_perm
+            .await
+            .expect("join cancel perm")
+            .expect_err("must cancel while waiting for permit");
+        assert_eq!(cancel_perm_err.code, "turn_cancelled");
+        assert!(registry.queue_snapshot("conv-qc").is_empty());
+
+        fs::write(&release_flag, b"go").expect("release hold sem");
+        assert_eq!(
+            h_hold_sem
+                .await
+                .expect("join hold sem")
+                .expect("hold sem ok"),
+            BotTurnOutcome::Completed("held".to_string())
+        );
+
+        let (_, next_turn) = prepare_bot_chat_turn_with_registry(
+            &db,
+            "bot-q-cancel",
+            &json!({ "conversationId": "conv-qc", "content": "NEXT_OK" }),
+            BotChatOrigin::Direct,
+            Arc::clone(&registry),
+        )
+        .expect("prepare next");
+        let next_turn = next_turn.expect("next");
+        let next_res = execute_bot_turn_with_semaphore(
+            &runtime,
+            &next_turn,
+            None,
+            Arc::clone(&semaphore),
+            None,
+        )
+        .await
+        .expect("next succeeds");
+        assert_eq!(
+            next_res,
+            BotTurnOutcome::Completed("after cancel".to_string())
+        );
+        assert_eq!(
+            fs::read_to_string(&calls_log)
+                .expect("read calls")
+                .lines()
+                .count(),
+            3
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4344,3 +4344,409 @@ async fn safety_partial_or_error_cost_run_preserves_known_lower_bound_hold() {
     }
     env.finish().await;
 }
+
+#[tokio::test]
+async fn safety_idle_and_paused_ticks_refresh_spend_today_and_update_daily_budget_pause() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-idle-paused-daily-budget",
+        json!({
+            "dailyBudgetUsd": 10.0,
+            "maxConcurrentBuilds": 1,
+            "maxOpenPrs": 2
+        }),
+    )
+    .await;
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            12.5,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_idle_exceeded = env
+        .srv
+        .factory_supervisor()
+        .expect("sup")
+        .run_pass(&env.pid, PassTrigger::Scheduled)
+        .await
+        .expect("scheduled idle pass");
+    assert_eq!(p_idle_exceeded.phase, LoopPhase::Paused);
+    assert_eq!(p_idle_exceeded.builds_started, 0);
+    let st_idle = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_idle");
+    assert_eq!(st_idle["loop"]["state"], "paused");
+    assert_eq!(st_idle["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_idle["loop"]["loop"]["spendToday"], 12.5);
+
+    env.seed(
+        861,
+        StageData::Queued {
+            request_id: "req-861".to_string(),
+            resume_required: false,
+        },
+        "req-861",
+    );
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            14.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_paused_refresh = env.pass().await;
+    assert_eq!(p_paused_refresh.phase, LoopPhase::Paused);
+    assert_eq!(p_paused_refresh.builds_started, 0);
+    assert_eq!(env.item(861).state.stage(), ItemStage::Queued);
+    let st_paused = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_paused");
+    assert_eq!(st_paused["loop"]["state"], "paused");
+    assert_eq!(st_paused["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_paused["loop"]["loop"]["spendToday"], 14.0);
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::unknown(1_764_892_800, "usd_missing")),
+    );
+    let p_unknown = env.pass().await;
+    assert_eq!(p_unknown.phase, LoopPhase::Paused);
+    assert_eq!(p_unknown.builds_started, 0);
+    let st_unknown = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_unknown");
+    assert_eq!(st_unknown["loop"]["state"], "paused");
+    assert_eq!(st_unknown["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_unknown["loop"]["loop"]["spendToday"], 14.0);
+    assert_eq!(
+        st_unknown["loop"]["loop"]["lastError"],
+        "cost_unknown: usd_missing"
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Err(PortError::CommandFailed {
+            code: Some(2),
+            message: "cost failed".to_string(),
+        }),
+    );
+    let p_err = env.pass().await;
+    assert_eq!(p_err.phase, LoopPhase::Paused);
+    assert_eq!(p_err.builds_started, 0);
+    let st_err = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_err");
+    assert_eq!(st_err["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_err["loop"]["loop"]["spendToday"], 14.0);
+
+    let (st_put, _) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": { "dailyBudgetUsd": 25.0, "maxConcurrentBuilds": 1, "maxOpenPrs": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            14.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_cleared = env.pass().await;
+    assert_eq!(p_cleared.phase, LoopPhase::Building);
+    assert_eq!(p_cleared.builds_started, 1);
+    assert_eq!(env.item(861).state.stage(), ItemStage::Building);
+    let st_cleared = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_cleared");
+    assert_eq!(st_cleared["loop"]["state"], "building");
+    assert_eq!(st_cleared["loop"]["loop"]["pausedReason"], Value::Null);
+    assert_eq!(st_cleared["loop"]["loop"]["spendToday"], 14.0);
+    assert_eq!(st_cleared["loop"]["loop"]["lastError"], Value::Null);
+
+    env.db()
+        .upsert_factory_loop_state(
+            &env.pid,
+            "paused",
+            &json!({
+                "pausedReason": "failures",
+                "consecutiveFailures": 3,
+                "spendToday": 14.0,
+                "currentDay": "2025-12-05"
+            }),
+        )
+        .expect("seed failures pause");
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            15.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_failures_kept = env.pass().await;
+    assert_eq!(p_failures_kept.phase, LoopPhase::Paused);
+    assert_eq!(p_failures_kept.builds_started, 0);
+    let st_failures = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_failures");
+    assert_eq!(st_failures["loop"]["loop"]["pausedReason"], "failures");
+    assert_eq!(st_failures["loop"]["loop"]["spendToday"], 15.0);
+
+    env.db()
+        .set_project_factory_mode_at(
+            &env.pid,
+            "software_factory",
+            Some(&json!({})),
+            1_764_892_800,
+        )
+        .expect("clear daily budget");
+    env.af.clear_calls();
+    let p_no_budget = env.pass().await;
+    assert_eq!(p_no_budget.phase, LoopPhase::Paused);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::CostSince { .. })),
+        "unconfigured dailyBudgetUsd without itemBudgetUsd must not spawn cost_since"
+    );
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn retry_mode_semantics_and_structured_409_conflicts() {
+    let env = BuildEnv::new("retry-modes-409", json!({ "dailyBudgetUsd": 25.0 })).await;
+
+    let pr_ready = pr_ref(901, "sha-901");
+    env.seed(
+        901,
+        StageData::Ready {
+            run: "run-901".to_string(),
+            done_sha: "sha-901".to_string(),
+            pr: pr_ready.clone(),
+            head_sha: "sha-901".to_string(),
+        },
+        "req-901",
+    );
+    let ready_row = env.item(901);
+
+    let (st, bad_mode) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "bogus" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_mode["error"]["code"], "invalid_retry_mode");
+
+    let (st, rereviewed_ready) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "rereview" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rereviewed_ready}");
+    assert_eq!(rereviewed_ready["stage"], "verifying");
+    assert_eq!(rereviewed_ready["item"]["data"]["substage"], "gates");
+    assert_eq!(rereviewed_ready["item"]["data"]["pr"]["number"], 901);
+    assert_eq!(rereviewed_ready["item"]["retry_count"], 1);
+
+    let (st, rebuilt_verifying) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rebuilt_verifying}");
+    assert_eq!(rebuilt_verifying["stage"], "queued");
+    assert_eq!(rebuilt_verifying["item"]["retry_count"], 2);
+    assert_ne!(rebuilt_verifying["item"]["last_request_id"], "req-901");
+
+    let (st, queued_conflict) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        queued_conflict["error"]["code"],
+        "invalid_factory_transition"
+    );
+
+    env.seed(
+        902,
+        StageData::Held {
+            reason: HeldReason::CiRed,
+            previous: Box::new(HeldPreviousStage::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-902".to_string(),
+                done_sha: "sha-902".to_string(),
+                pr: Some(pr_ref(902, "sha-902")),
+                gates: None,
+                ci_wait_since: Some(1_764_892_800),
+            }),
+        },
+        "req-902",
+    );
+    let held_pr_row = env.item(902);
+    let (st, omitted_default_rereview) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, held_pr_row.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{omitted_default_rereview}");
+    assert_eq!(omitted_default_rereview["stage"], "verifying");
+    assert_eq!(
+        omitted_default_rereview["item"]["data"]["substage"],
+        "gates"
+    );
+
+    env.seed(
+        903,
+        StageData::Failed {
+            code: "review_limit".to_string(),
+            aborted_by_human: false,
+        },
+        "req-903",
+    );
+    let failed_row = env.item(903);
+    let (st, no_pr_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, failed_row.id
+        ),
+        Some(json!({ "mode": "rereview" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(no_pr_err["error"]["code"], "no_open_pr");
+
+    let (st, failed_default_rebuild) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, failed_row.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{failed_default_rebuild}");
+    assert_eq!(failed_default_rebuild["stage"], "queued");
+
+    env.seed_build(904, "req-904", Some("run-904"));
+    let building_row = env.item(904);
+    let (st, live_run_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, building_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(live_run_err["error"]["code"], "live_run_active");
+
+    env.seed(
+        905,
+        StageData::Held {
+            reason: HeldReason::IssueClosed,
+            previous: Box::new(HeldPreviousStage::Building {
+                request_id: "req-905".to_string(),
+                run: None,
+                run_confirmed_absent: false,
+            }),
+        },
+        "req-905",
+    );
+    let unconfirmed_row = env.item(905);
+    let (st, unconfirmed_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, unconfirmed_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(unconfirmed_err["error"]["code"], "unconfirmed_build_run");
+
+    env.seed(
+        906,
+        StageData::Merged {
+            merge_sha: "merge-906".to_string(),
+        },
+        "req-906",
+    );
+    let merged_row = env.item(906);
+    let (st, terminal_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, merged_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(terminal_err["error"]["code"], "terminal_factory_item");
+
+    env.finish().await;
+}

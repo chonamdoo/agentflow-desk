@@ -17,6 +17,9 @@ fn is_hidden_char(ch: char) -> bool {
 
 /// Returns true when text holds bidi controls, zero-width characters, a BOM, DEL, or any control character other than `\n`.
 pub fn contains_forbidden_unicode(text: &str) -> bool {
+    if text.is_ascii() {
+        return text.bytes().any(|b| (b < 0x20 && b != b'\n') || b == 0x7f);
+    }
     text.chars()
         .any(|ch| is_hidden_char(ch) || (ch.is_control() && ch != '\n'))
 }

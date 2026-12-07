@@ -20,7 +20,7 @@ use super::browser_frame::{BrowserFrame, map_canvas_point_to_viewport};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
-    primary_action_style, radius, status_pill, type_scale,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::render_block_scroll_viewport;
 
@@ -32,6 +32,11 @@ const PRESETS: [(QaBrowserPreset, &str); 4] = [
     (QaBrowserPreset::Android, "Android"),
     (QaBrowserPreset::Tablet, "태블릿"),
 ];
+const DEFAULT_IOS_TOUCH_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+const DEFAULT_DEVICE_TOUCH_BLOCKED_REASON: &str =
+    "이 기기는 현재 화면 보기만 지원하며 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+const DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON: &str =
+    "기기 상태를 다시 확인할 때까지 터치와 텍스트 입력이 비활성화되었습니다.";
 
 pub type BrowserRequestHandler = Arc<dyn Fn(u64, BrowserCommand) + Send + Sync>;
 
@@ -84,6 +89,7 @@ pub struct QaBrowserPanel {
     error_details_open: bool,
     error_scroll: ScrollHandle,
     action_error: Option<String>,
+    pub status: Option<String>,
     discovery_error: Option<String>,
     devices_error: Option<String>,
     frame_error: Option<String>,
@@ -144,6 +150,7 @@ impl QaBrowserPanel {
             error_details_open: false,
             error_scroll: ScrollHandle::new(),
             action_error: None,
+            status: None,
             discovery_error: None,
             devices_error: None,
             frame_error: None,
@@ -301,6 +308,9 @@ impl QaBrowserPanel {
                             && item.device_id == device.device_id
                             && is_device_running(item)
                     }) {
+                        if current.can_touch {
+                            self.status = None;
+                        }
                         *device = current.clone();
                     } else {
                         self.select_device(None, cx);
@@ -493,6 +503,7 @@ impl QaBrowserPanel {
         }
         self.preview_generation += 1;
         self.action_error = None;
+        self.status = None;
         self.pending_action = Some((self.send(command), edit));
         cx.notify();
     }
@@ -644,6 +655,7 @@ impl QaBrowserPanel {
         }
         self.device = device;
         self.action_error = None;
+        self.status = None;
         self.reset_preview(cx);
     }
 
@@ -682,6 +694,44 @@ impl QaBrowserPanel {
         );
     }
 
+    fn blocked_device_touch_reason(&self) -> Option<String> {
+        self.device
+            .as_ref()
+            .filter(|device| !device.can_touch)
+            .map(|device| device_touch_blocked_reason(device, self.devices_error.is_some()))
+    }
+
+    fn surface_touch_blocked_status(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(reason) = self.blocked_device_touch_reason() else {
+            return false;
+        };
+        self.status = Some(reason);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn handle_canvas_mouse_down(
+        &mut self,
+        position: Point<Pixels>,
+        bounds: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface_touch_blocked_status(cx) {
+            return;
+        }
+        let Some(point) = bounds.and_then(|bounds| self.frame_point(position, bounds)) else {
+            return;
+        };
+        if !self.can_input() {
+            return;
+        }
+        self.canvas_focus.focus(window);
+        let mut input = QaBrowserInput::new(QaBrowserInputKind::Click);
+        (input.x, input.y) = (Some(point.0), Some(point.1));
+        self.send_input(input, PendingEdit::None, cx);
+    }
+
     fn can_input(&self) -> bool {
         self.pending_action.is_none()
             && self
@@ -691,6 +741,9 @@ impl QaBrowserPanel {
     }
 
     fn send_input(&mut self, input: QaBrowserInput, edit: PendingEdit, cx: &mut Context<Self>) {
+        if self.surface_touch_blocked_status(cx) {
+            return;
+        }
         if !self.can_input() {
             return;
         }
@@ -716,7 +769,10 @@ impl QaBrowserPanel {
         }
     }
 
-    fn submit_text(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_text(&mut self, cx: &mut Context<Self>) {
+        if self.surface_touch_blocked_status(cx) {
+            return;
+        }
         let text = self.text.read(cx).text().to_string();
         if text.trim().is_empty() {
             return;
@@ -842,26 +898,22 @@ impl QaBrowserPanel {
                                     shutdown_enabled,
                                     palette,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.shutdown_device(shutdown_device.clone(), cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.shutdown_device(shutdown_device.clone(), cx);
+                                    },
+                                )),
                             )
                         })
                         .child(
-                            control(
-                                "qa-browser-web-mode",
-                                "웹 보기",
-                                ready,
-                                false,
-                                palette,
-                            )
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.pending_action.is_none() {
-                                    this.enter_web_mode(cx);
-                                    cx.notify();
-                                }
-                            })),
+                            control("qa-browser-web-mode", "웹 보기", ready, false, palette)
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.pending_action.is_none() {
+                                        this.enter_web_mode(cx);
+                                        cx.notify();
+                                    }
+                                })),
                         ),
                 );
         }
@@ -934,7 +986,11 @@ impl QaBrowserPanel {
         )
     }
 
-    fn render_presets(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_presets(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         if self.device.is_some() {
             return None;
         }
@@ -1004,9 +1060,11 @@ impl QaBrowserPanel {
                                 shutdown_enabled,
                                 palette,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.shutdown_device(shutdown_target.clone(), cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.shutdown_device(shutdown_target.clone(), cx);
+                                },
+                            )),
                         )
                     });
             }
@@ -1209,6 +1267,14 @@ impl QaBrowserPanel {
             } else {
                 "브라우저를 시작하거나 기기를 선택하세요."
             };
+            if self.device.as_ref().is_some_and(|device| !device.can_touch) {
+                canvas = canvas.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.surface_touch_blocked_status(cx);
+                    }),
+                );
+            }
             return canvas.child(
                 div()
                     .size_full()
@@ -1233,19 +1299,7 @@ impl QaBrowserPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    let Some(point) = click_bounds
-                        .get()
-                        .and_then(|bounds| this.frame_point(event.position, bounds))
-                    else {
-                        return;
-                    };
-                    if !this.can_input() {
-                        return;
-                    }
-                    this.canvas_focus.focus(window);
-                    let mut input = QaBrowserInput::new(QaBrowserInputKind::Click);
-                    (input.x, input.y) = (Some(point.0), Some(point.1));
-                    this.send_input(input, PendingEdit::None, cx);
+                    this.handle_canvas_mouse_down(event.position, click_bounds.get(), window, cx);
                 }),
             )
             .on_scroll_wheel(
@@ -1270,6 +1324,60 @@ impl QaBrowserPanel {
                 }),
             )
             .child(frame.render(move |bounds| measured.set(Some(bounds))))
+    }
+
+    fn render_touch_blocked_notice(
+        &self,
+        device: &QaMobileDevice,
+        palette: &'static ThemePalette,
+    ) -> Stateful<Div> {
+        let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+        let reason = self
+            .status
+            .clone()
+            .unwrap_or_else(|| device_touch_blocked_reason(device, self.devices_error.is_some()));
+        let pill_label = if self.status.is_some() {
+            "입력 차단됨"
+        } else {
+            "화면 보기 전용"
+        };
+        div()
+            .id("qa-browser-touch-blocked-banner")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .flex_shrink_0()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::SM))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(status_pill(palette, "!", pill_label, StatusTone::Needs))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child("터치 · 텍스트 입력 비활성화"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(reason),
+            )
     }
 
     fn render_request_status(
@@ -1523,9 +1631,14 @@ impl Render for QaBrowserPanel {
             .bg(rgb(palette.s1))
             .child(top)
             .child(self.render_canvas(palette, cx))
+            .when_some(
+                self.device.as_ref().filter(|device| !device.can_touch),
+                |panel, device| panel.child(self.render_touch_blocked_notice(device, palette)),
+            )
             .when(
-                self.session.is_some()
-                    || self.device.as_ref().is_some_and(|device| device.can_touch),
+                self.device
+                    .as_ref()
+                    .map_or(self.session.is_some(), |device| device.can_touch),
                 |panel| {
                     let enabled = self.can_input();
                     panel.child(
@@ -1648,11 +1761,8 @@ fn resolve_inventory_mobile_selection(
         return None;
     }
     if let Some((target_platform, target_id)) = pending_mobile_target.as_ref() {
-        let matched = pick_running_mobile_device(
-            devices,
-            target_platform.as_deref(),
-            target_id.as_deref(),
-        );
+        let matched =
+            pick_running_mobile_device(devices, target_platform.as_deref(), target_id.as_deref());
         if matched.is_some() {
             *pending_mobile_target = None;
         }
@@ -1679,6 +1789,24 @@ fn device_capability_label(device: &QaMobileDevice, devices_ok: bool) -> &'stati
         "터치 가능"
     } else {
         "화면 보기 전용"
+    }
+}
+
+fn device_touch_blocked_reason(device: &QaMobileDevice, devices_error: bool) -> String {
+    if let Some(reason) = device
+        .touch_blocked_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        return reason.to_string();
+    }
+    if devices_error {
+        return DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON.to_string();
+    }
+    match device.platform {
+        desk_protocol::QaPlatform::Ios => DEFAULT_IOS_TOUCH_BLOCKED_REASON.to_string(),
+        desk_protocol::QaPlatform::Android => DEFAULT_DEVICE_TOUCH_BLOCKED_REASON.to_string(),
     }
 }
 
@@ -1821,6 +1949,7 @@ mod tests {
                 name: "Medium_Phone".to_string(),
                 state: "stopped".to_string(),
                 can_touch: false,
+                touch_blocked_reason: None,
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -1828,6 +1957,7 @@ mod tests {
                 name: "AF-Chat-QA".to_string(),
                 state: "Shutdown".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(DEFAULT_IOS_TOUCH_BLOCKED_REASON.to_string()),
             },
             QaMobileDevice {
                 platform: QaPlatform::Android,
@@ -1835,6 +1965,7 @@ mod tests {
                 name: "Medium_Phone".to_string(),
                 state: "device".to_string(),
                 can_touch: true,
+                touch_blocked_reason: None,
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -1842,6 +1973,7 @@ mod tests {
                 name: "iPhone 18 Pro".to_string(),
                 state: "Booted".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(DEFAULT_IOS_TOUCH_BLOCKED_REASON.to_string()),
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -1849,6 +1981,7 @@ mod tests {
                 name: "iPhone 17".to_string(),
                 state: "Booting".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(DEFAULT_IOS_TOUCH_BLOCKED_REASON.to_string()),
             },
         ];
         sort_mobile_devices(&mut devices);
@@ -1876,8 +2009,7 @@ mod tests {
         assert_eq!(device_state_badge(&devices[4]).1, "종료됨");
 
         assert_eq!(
-            pick_running_mobile_device(&devices, Some("ios"), None)
-                .map(|d| d.device_id),
+            pick_running_mobile_device(&devices, Some("ios"), None).map(|d| d.device_id),
             Some("19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string())
         );
         assert_eq!(
@@ -1899,6 +2031,7 @@ mod tests {
             name: "Physical Galaxy".to_string(),
             state: "device".to_string(),
             can_touch: true,
+            touch_blocked_reason: None,
         }));
     }
 
@@ -1912,6 +2045,7 @@ mod tests {
             name: "iPhone 18 Pro".to_string(),
             state: "Booted".to_string(),
             can_touch: false,
+            touch_blocked_reason: Some(DEFAULT_IOS_TOUCH_BLOCKED_REASON.to_string()),
         };
         let stopped_android = QaMobileDevice {
             platform: QaPlatform::Android,
@@ -1919,6 +2053,7 @@ mod tests {
             name: "Medium_Phone".to_string(),
             state: "stopped".to_string(),
             can_touch: false,
+            touch_blocked_reason: None,
         };
         let devices = vec![running_ios.clone(), stopped_android];
 
@@ -1947,6 +2082,7 @@ mod tests {
             name: "Medium_Phone".to_string(),
             state: "booting".to_string(),
             can_touch: false,
+            touch_blocked_reason: None,
         }];
         assert!(
             resolve_inventory_mobile_selection(
@@ -1963,7 +2099,14 @@ mod tests {
 
         let mut no_target = None;
         assert_eq!(
-            resolve_inventory_mobile_selection(&devices, false, &mut no_target, false, false, false),
+            resolve_inventory_mobile_selection(
+                &devices,
+                false,
+                &mut no_target,
+                false,
+                false,
+                false
+            ),
             Some(running_ios)
         );
         assert!(
@@ -1994,6 +2137,50 @@ mod tests {
                 Some(rgb(palette.fg4).into())
             );
         }
+    }
+
+    #[test]
+    fn touch_blocked_reason_prefers_server_reason_and_falls_back_cleanly() {
+        use desk_protocol::QaPlatform;
+
+        let ios_with_reason = QaMobileDevice {
+            platform: QaPlatform::Ios,
+            device_id: "ios-1".to_string(),
+            name: "iPhone 18".to_string(),
+            state: "Booted".to_string(),
+            can_touch: false,
+            touch_blocked_reason: Some("custom server blocked reason".to_string()),
+        };
+        assert_eq!(
+            device_touch_blocked_reason(&ios_with_reason, false),
+            "custom server blocked reason"
+        );
+
+        let ios_without_reason = QaMobileDevice {
+            touch_blocked_reason: Some("   ".to_string()),
+            ..ios_with_reason.clone()
+        };
+        assert_eq!(
+            device_touch_blocked_reason(&ios_without_reason, false),
+            DEFAULT_IOS_TOUCH_BLOCKED_REASON
+        );
+
+        let android_unavailable = QaMobileDevice {
+            platform: QaPlatform::Android,
+            device_id: "emulator-5554".to_string(),
+            name: "Pixel 8".to_string(),
+            state: "device".to_string(),
+            can_touch: false,
+            touch_blocked_reason: None,
+        };
+        assert_eq!(
+            device_touch_blocked_reason(&android_unavailable, true),
+            DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON
+        );
+        assert_eq!(
+            device_touch_blocked_reason(&android_unavailable, false),
+            DEFAULT_DEVICE_TOUCH_BLOCKED_REASON
+        );
     }
 
     #[test]

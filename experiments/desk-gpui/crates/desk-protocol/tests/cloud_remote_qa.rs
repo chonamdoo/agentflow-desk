@@ -13,7 +13,11 @@ async fn spawn_one_shot_http(
     status_line: &'static str,
     extra_headers: &'static str,
     body: &'static str,
-) -> (String, Arc<AtomicUsize>, tokio::sync::oneshot::Receiver<String>) {
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    tokio::sync::oneshot::Receiver<String>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -67,7 +71,10 @@ async fn auth_device_exchange_sends_origin_no_bearer_and_returns_cookie_config()
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(res.scope, SessionScope::DesktopAttach);
     assert!(cfg.is_remote_attach());
-    assert_eq!(cfg.cookie_header(), Some("codeden_attach_4327=tok_mem_only"));
+    assert_eq!(
+        cfg.cookie_header(),
+        Some("codeden_attach_4327=tok_mem_only")
+    );
     assert_eq!(cfg.origin(), Some(base_url.as_str()));
 
     let raw_req = req_rx.await.expect("captured request");
@@ -91,10 +98,22 @@ async fn session_gate_blocks_all_http_bots_genui_qa_and_ws_after_revoke() {
 
     gate.revoke();
 
-    assert!(matches!(client.get_snapshot().await, Err(DeskError::SessionRevoked)));
-    assert!(matches!(client.get_host_status().await, Err(DeskError::SessionRevoked)));
-    assert!(matches!(client.list_bots().await, Err(DeskError::SessionRevoked)));
-    assert!(matches!(client.list_bot_genui("bot-1").await, Err(DeskError::SessionRevoked)));
+    assert!(matches!(
+        client.get_snapshot().await,
+        Err(DeskError::SessionRevoked)
+    ));
+    assert!(matches!(
+        client.get_host_status().await,
+        Err(DeskError::SessionRevoked)
+    ));
+    assert!(matches!(
+        client.list_bots().await,
+        Err(DeskError::SessionRevoked)
+    ));
+    assert!(matches!(
+        client.list_bot_genui("bot-1").await,
+        Err(DeskError::SessionRevoked)
+    ));
     assert!(matches!(
         client.list_qa_requests(None, None).await,
         Err(DeskError::SessionRevoked)
@@ -108,7 +127,10 @@ async fn session_gate_blocks_all_http_bots_genui_qa_and_ws_after_revoke() {
             .await,
         Err(DeskError::SessionRevoked)
     ));
-    assert!(matches!(client.build_ws_request("/ws"), Err(DeskError::SessionRevoked)));
+    assert!(matches!(
+        client.build_ws_request("/ws"),
+        Err(DeskError::SessionRevoked)
+    ));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
@@ -170,6 +192,7 @@ async fn qa_client_create_and_approve_hit_contract_routes() {
             request_id: "req-qa-1".to_string(),
             project_id: "proj-1".to_string(),
             af_run: "run-1".to_string(),
+            commit_sha: "deadbeef".to_string(),
             suite_id: "smoke".to_string(),
             required_platforms: vec![QaPlatform::Android, QaPlatform::Ios],
         })
@@ -183,6 +206,7 @@ async fn qa_client_create_and_approve_hit_contract_routes() {
     let raw_req = req_rx.await.expect("captured request");
     assert!(raw_req.starts_with("POST /api/qa/requests "));
     assert!(raw_req.contains("\"afRun\":\"run-1\""));
+    assert!(raw_req.contains("\"commitSha\":\"deadbeef\""));
 }
 
 #[test]
@@ -217,9 +241,15 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
     }"#;
     let (base_url, _, req_rx) = spawn_one_shot_http("HTTP/1.1 200 OK", "", discard_body).await;
     let client = DeskClient::new(DeskConfig::new(&base_url, "local-tok").unwrap()).unwrap();
-    let discarded = client.discard_qa_request("req-qa-discard").await.expect("discard");
+    let discarded = client
+        .discard_qa_request("req-qa-discard")
+        .await
+        .expect("discard");
     assert_eq!(discarded.state, QaRequestState::Closed);
-    assert_eq!(discarded.discarded_at.as_deref(), Some("2026-11-29T01:00:00Z"));
+    assert_eq!(
+        discarded.discarded_at.as_deref(),
+        Some("2026-11-29T01:00:00Z")
+    );
     let raw = req_rx.await.unwrap();
     assert!(raw.starts_with("POST /api/qa/requests/req-qa-discard/discard "));
 

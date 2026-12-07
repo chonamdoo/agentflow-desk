@@ -967,6 +967,23 @@ async fn handle_automations(
             Err(err) => db_error_response(err, &b1),
         });
     }
+    if path == "/automations/power-gate" && matches!(*method, Method::GET | Method::HEAD) {
+        let snapshot = if let Some(ref server_state) = ctx.server_state {
+            server_state.power_gate.refresh().await;
+            server_state.power_gate.power().snapshot()
+        } else if let Some(pg) = ctx.state.power_gate() {
+            pg.refresh().await;
+            pg.power().snapshot()
+        } else {
+            crate::power_gate::BackgroundRunPower::fail_closed().snapshot()
+        };
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &snapshot,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     if path == "/automations/runs" && *method == Method::GET {
         let q = parse_query_map(ctx.raw_query);
         let limit = q

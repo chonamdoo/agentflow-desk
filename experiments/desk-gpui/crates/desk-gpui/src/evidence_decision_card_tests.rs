@@ -185,7 +185,9 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
     );
 
     let inline_form = r#"{"kind":"form","title":"입력","fields":[{"id":"n","label":"이름"}],"impact":[{"text":"변경","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}]}"#;
-    assert!(parse_inline_a2ui_block("blk-f", inline_form).is_none());
+    let parsed_form = parse_inline_a2ui_block("blk-f", inline_form).expect("inline form");
+    assert_eq!(parsed_form.kind, desk_protocol::GenUiKind::Form);
+    assert_eq!(parsed_form.block_claims().impact.len(), 1);
 
     let form_block: GenUiBlock = de(
         r#"{"blockId":"blk-fe","kind":"form","title":"환경 입력","content":{"fields":[{"id":"b","label":"브랜치","required":true}],"impact":[{"text":"설정","evidence":[{"kind":"link","url":"https://example.com/g","title":"가이드"}]}],"unverified":[{"text":"권한 미점검","origin":"agent"}]}}"#,

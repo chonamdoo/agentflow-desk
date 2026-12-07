@@ -158,17 +158,21 @@ use desk_protocol::qa_browser::{
     QaBrowserConsoleEntry, QaBrowserDiagnostics, QaBrowserSessionSummary,
     QaBrowserSessionsResponse, QaMobileDevice, QaMobileDevicesResponse,
 };
+use desk_protocol::types::{
+    SessionFileListResponse, SessionGitStatusFile, SessionGitStatusResponse,
+};
 use desk_protocol::{
     AbortTarget, AccountAuthState, AccountQuotaSnapshot, ActiveComputerSessionDto,
-    AutoFailoverScopes, ComputerHelperSigning, ComputerStatusDto, FailoverModelRef,
-    HostCompatibility, HostDeploymentKind, McpCatalogEntry, McpMarketplaceCatalogResponse,
-    McpMarketplaceCategory, McpMarketplaceHostCompat, McpMarketplaceHostKind,
-    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTransport,
-    McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation, ProviderAccount,
-    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus, ProviderInfo,
-    QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, RoomDetail, RoomMemberRef,
-    RoomMessage, RoomProgressEvent, RoomSummary, ScheduleCalendarResponse, ScheduleOccurrenceItem,
-    ScheduleRoutineItem, ScheduleUpcomingItem, SessionWorkItem,
+    ComputerHelperSigning, ComputerStatusDto, DiffChange, DiffFile, DiffResult, DiffScope,
+    DiffTurn, HostCompatibility, HostDeploymentKind, McpCatalogEntry,
+    McpMarketplaceCatalogResponse, McpMarketplaceCategory, McpMarketplaceHostCompat,
+    McpMarketplaceHostKind, McpMarketplaceInstallView, McpMarketplaceRiskTier,
+    McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation,
+    ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus,
+    ProviderInfo, QaArtifact, QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState,
+    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
+    ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
+    SessionWorkItem,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
@@ -190,7 +194,9 @@ use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTa
 use crate::factory_incidents_pane::{FactoryIncidentsPane, FactoryIncidentsTab};
 use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::qa::browser_panel::DiagnosticsTab;
-use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
+use crate::features::qa::pane::{
+    QaArtifactPreviewState, QaArtifactTarget, QaPane, QaPaneCallbacks,
+};
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane, HealthStudioTab};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_marketplace_pane::{McpMarketplaceCallbacks, McpMarketplacePane};
@@ -486,6 +492,153 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
     }]
 }
 
+type DiffReloadLog = Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>>;
+
+fn measure_diff_workbench_git_sync_and_turns(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let diff_probe = new_probe();
+    let wb_probe: crate::ui_components::ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    let reloads: DiffReloadLog = Arc::new(Mutex::new(Vec::new()));
+    let reloads_cap = Arc::clone(&reloads);
+    let diff_pane = cx.new(|cx| {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let mut pane = DiffPane::new(
+            cx,
+            DiffScopeChoice::Uncommitted,
+            rt,
+            DiffPaneCallbacks {
+                on_reload: Arc::new(move |scope, turn_id| {
+                    if let Ok(mut guard) = reloads_cap.lock() {
+                        guard.push((scope, turn_id));
+                    }
+                }),
+                on_refresh_all: Arc::new(|_, _| {}),
+                on_read_file: Arc::new(|_, _| {}),
+                on_browser_request: Arc::new(|_, _| {}),
+            },
+        );
+        pane.theme_mode = ThemeMode::Dark;
+        pane.layout_probe = Some(Arc::clone(&diff_probe));
+        pane.workbench_git.update(cx, |wb, _| {
+            wb.layout_probe = Some(Rc::clone(&wb_probe));
+        });
+        pane.begin_session_load("sess-g36-g37");
+        pane.set_tab(InspectorTab::Workbench, cx);
+        pane.set_inspector_context(true, Some("proj-1"), cx);
+        pane
+    });
+
+    let _ = prepaint_entity_in_window(diff_pane.clone(), DIFF_W, 640.0, window, cx);
+    let initial_hdr_h = wb_probe
+        .borrow()
+        .iter()
+        .find(|(tag, _)| tag == "wb-git-hdr[0]")
+        .map(|(_, b)| px_f(b.size.height))
+        .unwrap_or(0.0);
+
+    wb_probe.borrow_mut().clear();
+    diff_pane.update(cx, |pane, cx| {
+        pane.apply_git_status(SessionGitStatusResponse {
+            branch: Some(
+                "agy/very-long-branch-name-to-verify-workbench-git-sync-wraps".to_string(),
+            ),
+            base_branch: Some("main".to_string()),
+            ahead: 3,
+            behind: 2,
+            files: vec![SessionGitStatusFile {
+                path: "src/lib.rs".to_string(),
+                status: "M ".to_string(),
+            }],
+        });
+        cx.notify();
+    });
+    let _ = prepaint_entity_in_window(diff_pane.clone(), DIFF_W, 640.0, window, cx);
+    let synced_hdr_h = wb_probe
+        .borrow()
+        .iter()
+        .find(|(tag, _)| tag == "wb-git-hdr[0]")
+        .map(|(_, b)| px_f(b.size.height))
+        .unwrap_or(0.0);
+    if synced_hdr_h <= initial_hdr_h + 6.0 {
+        failures.push(format!(
+            "diff_pane sync_workbench_git did not refresh WorkbenchGitPane header after apply_git_status (initial_h={initial_hdr_h:.1}, synced_h={synced_hdr_h:.1})"
+        ));
+    }
+
+    diff_pane.update(cx, |pane, cx| {
+        pane.set_tab(InspectorTab::Changes, cx);
+        let list: SessionFileListResponse = serde_json::from_value(serde_json::json!({
+            "root": "/repo",
+            "entries": [{"path": "src/lib.rs", "kind": "file", "sizeBytes": 120}]
+        }))
+        .unwrap();
+        pane.apply_file_list(list);
+        pane.apply_result(
+            "sess-g36-g37".to_string(),
+            DiffResult {
+                scope: DiffScope::Uncommitted,
+                files: vec![DiffFile {
+                    path: "src/lib.rs".to_string(),
+                    previous_path: None,
+                    change: DiffChange::Modify,
+                    additions: 2,
+                    deletions: 1,
+                    binary: false,
+                    patch: "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n".to_string(),
+                }],
+                turns: vec![
+                    DiffTurn {
+                        id: "turn-1".to_string(),
+                        index: 1,
+                        label: "1턴".to_string(),
+                        at: "2026-12-07T00:00:00Z".to_string(),
+                    },
+                    DiffTurn {
+                        id: "turn-2".to_string(),
+                        index: 2,
+                        label: "2턴".to_string(),
+                        at: "2026-12-07T00:01:00Z".to_string(),
+                    },
+                ],
+                against: None,
+            },
+        );
+        pane.switch_scope(DiffScopeChoice::Turn, Some("turn-2".to_string()), cx);
+    });
+    let _ = prepaint_entity_in_window(diff_pane.clone(), DIFF_W, 640.0, window, cx);
+    let pmap = diff_probe.lock().expect("probe").clone();
+    let pill0 = pmap
+        .get("diff-turn-bar-pill-0")
+        .copied()
+        .unwrap_or_default();
+    let pill_last = pmap
+        .get("diff-turn-bar-pill-last")
+        .copied()
+        .unwrap_or_default();
+    if px_f(pill0.size.width) <= 0.0 || px_f(pill_last.size.width) <= 0.0 {
+        failures.push("diff_pane turns selector bar pills were not rendered".to_string());
+    }
+    if px_f(pill_last.origin.x) <= px_f(pill0.origin.x) {
+        failures.push(format!(
+            "diff_pane turns selector bar should render 2 distinct turn pills (p0={pill0:?}, plast={pill_last:?})"
+        ));
+    }
+    let recorded_reloads = reloads.lock().expect("reloads").clone();
+    if recorded_reloads.last() != Some(&(DiffScopeChoice::Turn, Some("turn-2".to_string()))) {
+        failures.push(format!(
+            "diff_pane switch_scope did not fire Turn reload: {recorded_reloads:?}"
+        ));
+    }
+}
+
 fn measure_qa_browser_and_diff(
     window: &mut Window,
     cx: &mut App,
@@ -556,6 +709,7 @@ fn measure_qa_browser_and_diff(
             name: format!("Pixel / iPhone Device Long Name #{i}"),
             state: "booted".to_string(),
             can_touch: true,
+            touch_blocked_reason: None,
         })
         .collect();
     let sessions: Vec<QaBrowserSessionSummary> = (1..=6)
@@ -720,6 +874,7 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "Medium_Phone".to_string(),
                 state: "device".to_string(),
                 can_touch: true,
+                touch_blocked_reason: None,
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -727,6 +882,10 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "iPhone 18 Pro".to_string(),
                 state: "Booted".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .to_string(),
+                ),
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -734,6 +893,10 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "iPhone 17".to_string(),
                 state: "Booting".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .to_string(),
+                ),
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -741,6 +904,10 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "AF-Chat-QA".to_string(),
                 state: "Shutdown".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .to_string(),
+                ),
             },
         ];
         panel.update(cx, |p, cx| {
@@ -888,6 +1055,198 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                         px_f(l.size.height),
                     ));
                 }
+            }
+        }
+    }
+}
+
+fn measure_qa_ios_touch_blocked_banner(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let panel_w = DIFF_W;
+    let panel_h = 756.0;
+    let ios_reason = "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+    let mut banner_bounds: Vec<(ThemeMode, Bounds<Pixels>, Bounds<Pixels>)> = Vec::new();
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let probe = new_probe();
+        let req_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let req_capture = Arc::clone(&req_id);
+        let device_input_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device_input_capture = Arc::clone(&device_input_count);
+        let panel = cx.new(|cx| {
+            let mut p = crate::features::qa::browser_panel::QaBrowserPanel::new(
+                Arc::new(move |id, cmd| {
+                    if let Ok(mut guard) = req_capture.lock() {
+                        *guard = Some(id);
+                    }
+                    if matches!(
+                        cmd,
+                        crate::features::qa::browser_backend::BrowserCommand::DeviceInput(..)
+                    ) {
+                        device_input_capture.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }),
+                cx,
+            );
+            p.layout_probe = Some(Arc::clone(&probe));
+            p.set_context(true, theme, Some("proj-1"), cx);
+            p
+        });
+        let captured_id = req_id.lock().ok().and_then(|g| *g).unwrap_or(1);
+        let devices = vec![
+            QaMobileDevice {
+                platform: QaPlatform::Android,
+                device_id: "emulator-5554".to_string(),
+                name: "Medium_Phone".to_string(),
+                state: "device".to_string(),
+                can_touch: true,
+                touch_blocked_reason: None,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "ios-booted-1".to_string(),
+                name: "iPhone 18 Pro".to_string(),
+                state: "Booted".to_string(),
+                can_touch: false,
+                touch_blocked_reason: Some(ios_reason.to_string()),
+            },
+        ];
+        panel.update(cx, |p, cx| {
+            p.apply_update(
+                captured_id,
+                Ok(BrowserUpdate::Inventory {
+                    browsers: Ok(QaBrowserSessionsResponse {
+                        browser_available: true,
+                        browser_path: None,
+                        sessions: Vec::new(),
+                    }),
+                    devices: Ok(QaMobileDevicesResponse { devices }),
+                }),
+                cx,
+            );
+            p.focus_mobile_device(
+                Some("ios".to_string()),
+                Some("ios-booted-1".to_string()),
+                cx,
+            );
+            if p.status.is_some() {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): expected empty status before input attempt"
+                ));
+            }
+        });
+
+        let outer = prepaint_entity_in_window(panel.clone(), panel_w, panel_h, window, cx);
+        let bmap = probe.lock().expect("probe").clone();
+        let canvas_b = bmap.get("qa-browser-canvas").copied().unwrap_or_default();
+        let banner_b = bmap
+            .get("qa-browser-input-row")
+            .copied()
+            .unwrap_or_default();
+        if px_f(banner_b.size.width) <= 100.0 || px_f(banner_b.size.height) < 24.0 {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): notice banner too small ({:.1}x{:.1})",
+                px_f(banner_b.size.width),
+                px_f(banner_b.size.height),
+            ));
+        }
+        if right_of(banner_b) > right_of(outer) + EPS
+            || bottom_of(banner_b) > bottom_of(outer) + EPS
+        {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): notice banner overflows outer"
+            ));
+        }
+        if rects_overlap(canvas_b, banner_b) {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): notice banner overlaps canvas"
+            ));
+        }
+        if px_f(canvas_b.size.height) < 60.0 {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): canvas crushed to {:.1}px",
+                px_f(canvas_b.size.height)
+            ));
+        }
+
+        panel.update(cx, |p, cx| {
+            p.submit_text(cx);
+            if p.status.as_deref() != Some(ios_reason) {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): submit_text did not surface blocked reason: {:?}",
+                    p.status
+                ));
+            }
+            p.status = None;
+            p.handle_canvas_mouse_down(point(px(12.0), px(12.0)), None, window, cx);
+            if p.status.as_deref() != Some(ios_reason) {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): canvas click did not surface blocked reason after reset: {:?}",
+                    p.status
+                ));
+            }
+        });
+        if device_input_count.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): unexpected DeviceInput command dispatched for iOS"
+            ));
+        }
+
+        let outer_after = prepaint_entity_in_window(panel.clone(), panel_w, panel_h, window, cx);
+        let bmap_after = probe.lock().expect("probe").clone();
+        let banner_after = bmap_after
+            .get("qa-browser-input-row")
+            .copied()
+            .unwrap_or_default();
+        let canvas_after = bmap_after
+            .get("qa-browser-canvas")
+            .copied()
+            .unwrap_or_default();
+        if right_of(banner_after) > right_of(outer_after) + EPS
+            || bottom_of(banner_after) > bottom_of(outer_after) + EPS
+            || rects_overlap(canvas_after, banner_after)
+            || px_f(canvas_after.size.height) < 60.0
+        {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): layout regressed after blocked input status"
+            ));
+        }
+        banner_bounds.push((theme, banner_b, banner_after));
+
+        panel.update(cx, |p, cx| {
+            p.focus_mobile_device(
+                Some("android".to_string()),
+                Some("emulator-5554".to_string()),
+                cx,
+            );
+            if p.status.is_some() {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): switching to Android did not clear status"
+                ));
+            }
+        });
+    }
+
+    if banner_bounds.len() == 2 {
+        let (_, d_before, d_after) = banner_bounds[0];
+        let (_, l_before, l_after) = banner_bounds[1];
+        for (tag, d, l) in [
+            ("initial", d_before, l_before),
+            ("after_status", d_after, l_after),
+        ] {
+            let dw = (px_f(d.size.width) - px_f(l.size.width)).abs();
+            let dh = (px_f(d.size.height) - px_f(l.size.height)).abs();
+            if dw > 1.5 || dh > 1.5 {
+                failures.push(format!(
+                    "qa_ios_touch_blocked symmetry ({tag}): dark=({:.1}x{:.1}) light=({:.1}x{:.1}) exceeds 1.5px",
+                    px_f(d.size.width),
+                    px_f(d.size.height),
+                    px_f(l.size.width),
+                    px_f(l.size.height),
+                ));
             }
         }
     }
@@ -3869,7 +4228,28 @@ fn measure_qa_marketplace_media_accounts_banners(
                     reason_code: None,
                     binding_chain: None,
                     result: None,
-                    artifacts: vec![],
+                    artifacts: vec![
+                        QaArtifact {
+                            artifact_id: "summary.json".to_string(),
+                            kind: "summary_json".to_string(),
+                            rel_path: "requests/qa-req-1/android/1/summary.json".to_string(),
+                            sha256: "abcdef012345".to_string(),
+                            bytes: 512,
+                            request_id: Some("qa-req-1".to_string()),
+                            platform: Some(QaPlatform::Android),
+                            attempt: Some(1),
+                        },
+                        QaArtifact {
+                            artifact_id: "launch-screen.png".to_string(),
+                            kind: "screenshot".to_string(),
+                            rel_path: "requests/qa-req-1/android/1/launch-screen.png".to_string(),
+                            sha256: "fedcba543210".to_string(),
+                            bytes: 4096,
+                            request_id: Some("qa-req-1".to_string()),
+                            platform: Some(QaPlatform::Android),
+                            attempt: Some(1),
+                        },
+                    ],
                 }],
                 is_af_run_done: false,
             }],
@@ -3877,7 +4257,7 @@ fn measure_qa_marketplace_media_accounts_banners(
         );
         pane
     });
-    let qa_outer = prepaint_entity_in_window(qa_pane, narrow_w, pane_h, window, cx);
+    let qa_outer = prepaint_entity_in_window(qa_pane.clone(), narrow_w, pane_h, window, cx);
     let qmap = qa_probe.lock().expect("qprobe").clone();
     let qa_card = qmap.get("qa-platform-card-0").copied().unwrap_or_default();
     println!(
@@ -3890,6 +4270,39 @@ fn measure_qa_marketplace_media_accounts_banners(
             "qa_pane {win_w}x{win_h}: platform card right {:.1} > outer right {:.1}",
             right_of(qa_card),
             right_of(qa_outer)
+        ));
+    }
+
+    qa_pane.update(cx, |pane, cx| {
+        pane.selected_artifact = Some(QaArtifactTarget {
+            request_id: "qa-req-1".to_string(),
+            platform: QaPlatform::Android,
+            attempt: 1,
+            artifact: QaArtifact {
+                artifact_id: "summary.json".to_string(),
+                kind: "summary_json".to_string(),
+                rel_path: "requests/qa-req-1/android/1/summary.json".to_string(),
+                sha256: "abcdef012345".to_string(),
+                bytes: 512,
+                request_id: Some("qa-req-1".to_string()),
+                platform: Some(QaPlatform::Android),
+                attempt: Some(1),
+            },
+        });
+        pane.artifact_preview = Some(QaArtifactPreviewState::Text {
+            content_type: "application/octet-stream".to_string(),
+            text: "{\n  \"status\": \"PASS\"\n}".to_string(),
+            bytes: 24,
+            truncated: false,
+        });
+        cx.notify();
+    });
+    let qa_preview_outer = prepaint_entity_in_window(qa_pane, narrow_w, pane_h, window, cx);
+    if right_of(qa_preview_outer) > narrow_w + EPS {
+        failures.push(format!(
+            "qa_pane {win_w}x{win_h}: artifact preview right {:.1} > outer {:.1}",
+            right_of(qa_preview_outer),
+            narrow_w
         ));
     }
 
@@ -4028,20 +4441,12 @@ fn measure_qa_marketplace_media_accounts_banners(
         host_kind: HostDeploymentKind::LocalMac,
         is_b_off: false,
         windows: vec![],
-        auto_switch_on_limit: true,
-        return_on_reset: true,
-        scopes: AutoFailoverScopes::default(),
-        failover_chain: vec![FailoverModelRef {
-            provider: "anthropic".to_string(),
-            model: "claude-sonnet-4-5".to_string(),
-            effort: None,
-            account_id: Some("acct-custom-1".to_string()),
-        }],
         busy: false,
         error_message: None,
         probing_account_id: None,
         login_command: None,
         login_command_notice: None,
+        ..Default::default()
     };
     let acct_el = render_provider_accounts_settings_observed(
         &acct_state,
@@ -6443,6 +6848,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
         return failures;
     }
+    measure_diff_workbench_git_sync_and_turns(window, cx, &mut failures);
+    if std::env::args().skip(1).any(|arg| arg == "diff_workbench") {
+        return failures;
+    }
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
     }
@@ -6461,6 +6870,7 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
 
     if !thread_only {
         measure_qa_mobile_device_rows(window, cx, &mut failures);
+        measure_qa_ios_touch_blocked_banner(window, cx, &mut failures);
     }
     for theme in themes {
         if !thread_only {

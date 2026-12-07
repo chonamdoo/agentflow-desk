@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use af_skill_bundle::store::frontmatter::parse_skill_frontmatter;
+use af_skill_bundle::store::frontmatter::{parse_manifest_mapping, parse_skill_frontmatter};
 use af_skill_bundle::store::intake::AddOutcome;
 use af_skill_bundle::store::paths::{
     validate_channel_name, validate_rel_path, validate_skill_name, validate_version,
@@ -1230,4 +1230,18 @@ fn channel_set_records_the_digest_of_the_same_manifest_load_it_verified() {
         state.retained[0].manifest_sha256,
         sha256_lower_hex(&on_disk)
     );
+}
+
+#[test]
+fn manifest_mapping_rejects_bare_cr_and_allows_crlf() {
+    for bad in [
+        "name: demo\ncost_hint: low\rspoof\n",
+        "name: demo\r",
+        "name: demo\r\r\n",
+    ] {
+        let err = parse_manifest_mapping(bad).expect_err("bare CR must fail");
+        assert_eq!(err.code(), "invalid_manifest");
+    }
+    let ok = parse_manifest_mapping("name: demo\r\ncost_hint: low\r\n").expect("CRLF allowed");
+    assert_eq!(ok["name"], "demo");
 }

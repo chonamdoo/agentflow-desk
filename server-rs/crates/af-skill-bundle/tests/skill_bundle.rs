@@ -275,6 +275,18 @@ fn verify_rejects_symlinks_and_extra_files_and_bad_frontmatter() {
         "dynamic_skill_syntax"
     );
 
+    for ws in ["\u{00A0}", "\u{2003}", "\u{3000}"] {
+        let with_unicode_ws_hooks = format!(
+            "---\nname: qa-summary\ndescription: test\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n---\n\n# Body\n{ws}hooks:\n  - pre\n"
+        );
+        assert_eq!(
+            parse_desk_skill_md(with_unicode_ws_hooks.as_bytes())
+                .unwrap_err()
+                .code(),
+            "dynamic_skill_syntax"
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&extra_dir);
 }

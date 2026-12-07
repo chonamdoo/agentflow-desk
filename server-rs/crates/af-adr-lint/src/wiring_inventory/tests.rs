@@ -1,0 +1,658 @@
+use std::path::PathBuf;
+
+use super::{
+    collect_all_repo_calls, collect_rust_repo_calls, collect_web_repo_calls, extract_rust_calls,
+    extract_web_calls, is_skipped_rust_path, is_skipped_web_path, normalize_api_path,
+};
+
+#[test]
+fn rust_extractor_tracks_format_vars_and_path_segments_mut() {
+    let src = r#"
+impl DeskClient {
+    pub async fn get_si(&self, project_id: &str) -> Result<(), DeskError> {
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("x".into()))?
+            .push(project_id)
+            .push("self-improvement")
+            .push("refresh");
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+
+    pub async fn bot_op(&self, bot_id: &str, routine_id: &str) -> Result<(), DeskError> {
+        let tail = format!("routines/{routine_id}/run");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let _ = self.bots_send_json(Method::POST, url, Some(&body)).await;
+        Ok(())
+    }
+
+    pub async fn room_op(&self, room_id: &str) -> Result<(), DeskError> {
+        self.send_room_request(Method::GET, Some(room_id), &["messages"], None, None).await
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn test_only() {
+        let url = self.config.http_url("api/test-only-ignored").unwrap();
+        let _ = self.authorized_request(Method::GET, url);
+    }
+}
+"#;
+    let calls = extract_rust_calls(src, "test.rs").expect("parse");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("POST", "/api/projects/{param}/self-improvement/refresh")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("POST", "/api/bots/{param}/routines/{param}/run")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("GET", "/api/rooms/{param}/messages")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("GET", "/api/bots/rooms/{param}/messages")),
+        "{pairs:?}"
+    );
+    assert!(!pairs.iter().any(|(_, p)| p.contains("test-only-ignored")));
+}
+
+#[test]
+fn rust_extractor_expands_match_and_matches_action_literals() {
+    let src = r#"
+impl DeskClient {
+    pub async fn ctrl(&self, pid: &str, action: &str) -> Result<(), DeskError> {
+        let clean_action = match action {
+            "kill-switch" | "factory/resume" => action,
+            _ => return Ok(()),
+        };
+        let url = self.config().http_url(&format!("api/projects/{pid}/{clean_action}"))?;
+        let _ = self.bots_send_json(Method::POST, url, None::<&()>).await;
+        Ok(())
+    }
+
+    pub async fn incident(&self, action: &str) -> Result<(), DeskError> {
+        let valid = matches!(action, "report" | "tracking");
+        let url = self.config().http_url(&format!("api/af/incidents/{action}"))?;
+        let _ = self.bots_send_json(Method::POST, url, None::<&()>).await;
+        Ok(())
+    }
+}
+"#;
+    let calls = extract_rust_calls(src, "ops.rs").expect("parse");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("POST", "/api/projects/{param}/kill-switch")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("POST", "/api/projects/{param}/factory/resume")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("POST", "/api/af/incidents/report")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("POST", "/api/af/incidents/tracking")),
+        "{pairs:?}"
+    );
+}
+
+#[test]
+fn rust_extractor_recovers_r1_blocked_routes_and_skips_tests() {
+    let rust_src = r#"
+const SESSIONS: &str = "api/qa/browser/sessions";
+impl DeskClient {
+    pub async fn list_qa(&self) -> Result<(), DeskError> {
+        let _ = self.get_json(SESSIONS).await;
+        let _ = self.network_send_json(Method::GET, self.config.http_url("api/network")?, None::<&()>).await;
+        let url = self.session_url("s1", "work-items")?;
+        let _ = self.get_url_json(url).await;
+        let url2 = self.account_url("a1", Some("refresh"))?;
+        let _ = self.bots_send_json(Method::POST, url2, None::<&()>).await;
+        let url3 = self.browser_url("b1", &["navigate"])?;
+        let _ = self.post_url_json(url3, &()).await;
+        let _ = self.get_bytes(self.browser_url("b1", &["screenshot"])?.path()).await;
+        let _ = self.get_bytes(self.mobile_url(QaPlatform::Ios, "d1", "screenshot")?.path()).await;
+        let _ = self.authorized_stream_request(Method::GET, self.config.http_url("api/bots/b1/computer/stream")?);
+        let h_url = self.config.http_url("api/health")?;
+        let _ = get_unauthenticated_json(&self.http, h_url, "127.0.0.1").await;
+        let ex_url = base.join("api/auth/device/exchange")?;
+        let _ = self.http.post(ex_url).send().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fake_test_route() {
+        let _ = self.get_json("api/fake-test-route").await;
+    }
+}
+"#;
+    let rust_calls = extract_rust_calls(rust_src, "client.rs").expect("parse");
+    let rust_pairs: Vec<_> = rust_calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/qa/browser/sessions"),
+        ("GET", "/api/network"),
+        ("GET", "/api/sessions/{param}/work-items"),
+        ("POST", "/api/provider-accounts/{param}/refresh"),
+        ("POST", "/api/qa/browser/sessions/{param}/navigate"),
+        ("GET", "/api/qa/browser/sessions/{param}/screenshot"),
+        ("GET", "/api/qa/mobile/devices/{param}/{param}/screenshot"),
+        ("GET", "/api/bots/b1/computer/stream"),
+        ("GET", "/api/health"),
+        ("POST", "/api/auth/device/exchange"),
+    ] {
+        assert!(
+            rust_pairs.contains(&expected),
+            "missing {expected:?} in {rust_pairs:?}"
+        );
+    }
+    assert!(
+        !rust_pairs
+            .iter()
+            .any(|(_, p)| p.contains("fake-test-route"))
+    );
+    assert!(is_skipped_rust_path(
+        "experiments/desk-gpui/crates/desk-gpui/src/chat_transport_tests.rs"
+    ));
+    assert_eq!(
+        normalize_api_path("api/sessions/${id}/browser?tab=1"),
+        Some("/api/sessions/{param}/browser".to_string())
+    );
+}
+
+#[test]
+fn rust_extractor_recovers_preview_room_fallback_and_respects_cfg_and_receiver_bounds() {
+    let src = r#"
+impl DeskClient {
+    #[cfg(not(test))]
+    pub async fn prod_paths(&self, room_id: &str) -> Result<(), DeskError> {
+        let u1 = self.config().http_url("api/bots/templates/link/preview")?;
+        let _ = self.bots_send_import_preview(u1, &req).await;
+        for (ix, prefix) in ["api/bots/rooms", "api/rooms"].into_iter().enumerate() {
+            let url = self.build_room_url(prefix, Some(room_id), &["messages"])?;
+            let _ = self.authorized_request(Method::GET, url)?.send().await;
+        }
+        let cached = cache.get("/api/cache-not-http");
+        let _ = self.http.post(self.config().http_url("api/real-http")?).send().await;
+
+        let mut u2 = self.config().http_url("api/items")?;
+        {
+            let mut segs = u2.path_segments_mut().unwrap();
+            segs.extend(&[room_id, "archive"]);
+        }
+        let _ = self.authorized_request(Method::POST, u2)?.send().await;
+
+        let scoped = "outer";
+        let u_before = self.config().http_url(&format!("api/scoped/{scoped}"))?;
+        let _ = self.authorized_request(Method::GET, u_before)?.send().await;
+        {
+            let scoped = unknown_dynamic();
+            let u3 = self.config().http_url(&format!("api/scoped/{scoped}/sub"))?;
+            let _ = self.authorized_request(Method::GET, u3)?.send().await;
+        }
+        let u4 = self.config().http_url(&format!("api/after/{scoped}"))?;
+        let _ = self.authorized_request(Method::GET, u4)?.send().await;
+
+        #[cfg(test)]
+        {
+            let _ = self.get_json("api/nested-cfg-test-block").await;
+        }
+        #[cfg(test)]
+        fn nested_test_fn(&self) {
+            let _ = self.get_json("api/nested-test-fn").await;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, unix))]
+    pub async fn non_test_any_cfg(&self) {
+        let _ = self.get_json("api/cfg-any-unix").await;
+    }
+}
+"#;
+    let calls = extract_rust_calls(src, "r2.rs").expect("parse");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("POST", "/api/bots/templates/link/preview"),
+        ("GET", "/api/bots/rooms/{param}/messages"),
+        ("GET", "/api/rooms/{param}/messages"),
+        ("POST", "/api/real-http"),
+        ("POST", "/api/items/{param}/archive"),
+        ("GET", "/api/scoped/outer"),
+        ("GET", "/api/scoped/{param}/sub"),
+        ("GET", "/api/after/outer"),
+        ("GET", "/api/cfg-any-unix"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing {expected:?} in {pairs:?}"
+        );
+    }
+    for forbidden in [
+        "/api/cache-not-http",
+        "/api/scoped/outer/sub",
+        "/api/after/{param}",
+        "/api/nested-cfg-test-block",
+        "/api/nested-test-fn",
+    ] {
+        assert!(
+            !pairs.iter().any(|(_, p)| *p == forbidden),
+            "unexpected {forbidden} in {pairs:?}"
+        );
+    }
+
+    assert_eq!(
+        normalize_api_path("api/sessions?redirect=/api/other"),
+        Some("/api/sessions".to_string())
+    );
+    assert_eq!(normalize_api_path("/login?next=/api/health"), None);
+    let missing_err = collect_rust_repo_calls(&PathBuf::from("/nonexistent/g1-pr1-missing-root"))
+        .expect_err("missing root should error");
+    assert!(missing_err.contains("missing scan root"), "{missing_err}");
+}
+
+#[test]
+fn collect_rust_repo_calls_scans_desk_gpui() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("repo root");
+    let calls = collect_rust_repo_calls(repo_root).expect("scan desk-gpui");
+    assert!(!calls.is_empty(), "expected non-empty GPUI HTTP calls");
+    assert!(calls.iter().all(|c| c.client == "gpui"));
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("POST", "/api/bots/templates/link/preview"),
+        ("POST", "/api/bots/import/bundle/preview"),
+        ("GET", "/api/rooms"),
+        ("GET", "/api/bots/rooms"),
+        ("POST", "/api/rooms"),
+        ("POST", "/api/bots/rooms"),
+        ("GET", "/api/rooms/{param}"),
+        ("GET", "/api/bots/rooms/{param}"),
+        ("GET", "/api/bots/rooms/{param}/messages"),
+        ("GET", "/api/rooms/{param}/messages"),
+        ("POST", "/api/rooms/{param}/messages"),
+        ("POST", "/api/bots/rooms/{param}/messages"),
+        ("POST", "/api/rooms/{param}/advance"),
+        ("POST", "/api/bots/rooms/{param}/advance"),
+        ("PATCH", "/api/rooms/{param}"),
+        ("PATCH", "/api/bots/rooms/{param}"),
+        ("POST", "/api/rooms/{param}/stop"),
+        ("POST", "/api/bots/rooms/{param}/stop"),
+        ("POST", "/api/rooms/{param}/halt"),
+        ("POST", "/api/bots/rooms/{param}/halt"),
+        ("POST", "/api/rooms/{param}/cards/{param}/commit"),
+        ("POST", "/api/bots/rooms/{param}/cards/{param}/commit"),
+        ("POST", "/api/rooms/{param}/cards/{param}/triangulate"),
+        ("POST", "/api/bots/rooms/{param}/cards/{param}/triangulate"),
+        ("POST", "/api/rooms/{param}/archive"),
+        ("POST", "/api/bots/rooms/{param}/archive"),
+    ] {
+        assert!(pairs.contains(&expected), "missing live call {expected:?}");
+    }
+}
+
+#[test]
+fn web_extractor_handles_fetcher_wrappers_ternaries_and_negatives() {
+    let src = r#"
+interface IgnoredInterface {
+  get(path: string): Promise<void>;
+}
+
+const ORIGIN_HELPER_SKIP = () => fetch("/api/ignored-if-not-called-no");
+
+function artifactApiPath(requestId: string, platform: string, attempt: number): string {
+  return `/qa/requests/${encodeURIComponent(requestId)}/jobs/${encodeURIComponent(platform)}/${attempt}`;
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${serverOrigin}/api/channels${path}`, {
+    credentials: "include",
+    ...init,
+  });
+  return res.json() as Promise<T>;
+}
+
+export function createApis(origin: string, http: Fetcher, alt: ReturnType<typeof createFetcher>) {
+  const local = createFetcher(origin, () => {});
+  const { get, post, call, raw } = local;
+  const enc = encodeURIComponent;
+  const qPath = (sessionId: string, messageId?: string) =>
+    `/sessions/${enc(sessionId)}/queue${messageId ? `/${enc(messageId)}` : ""}`;
+  const rolePath = (role: string, projectId: string | null) =>
+    role === "orchestrator"
+      ? "/orchestration/orchestrator"
+      : `/orchestration/projects/${enc(projectId ?? "")}/pm`;
+  const authBase = `${origin}/api/auth`;
+  const qs = "?limit=10";
+
+  void http.get("/health");
+  void alt.post("/alt/check", {});
+  void get(`/qa/requests${qs}`);
+  void call("PATCH", qPath("s1", "m1"));
+  void get(qPath("s1"));
+  void call(true ? "POST" : "PUT", "/agent-config/file");
+  void post(`${rolePath("pm", "p1")}/messages`);
+  void raw("GET", artifactApiPath("r1", "ios", 1));
+  void requestJson<{ ok: true }>("/connectors");
+  void requestJson<{ ok: true }>(`/pairings/${enc("id")}`, { method: "DELETE" });
+  void fetch(`${authBase}/status`, { credentials: "include" });
+  void fetch(`${authBase}/sign-out`, { method: "POST" });
+  void fetch("/api/bot-enabled/" + (true ? "enable" : "disable"), { method: "POST" });
+
+  if (authBase === "x") {
+    void fetch(`${authBase}/eq-preserved`);
+  }
+  {
+    const authBase = "https://external.example.com/api/v1";
+    void fetch(authBase);
+    const map = new Map<string, string>();
+    void map.get("/api/not-http");
+    // fetch("/api/commented-out");
+  }
+  const baseUrl = "https://external-shadow.example.com/api/v2";
+  void fetch(`${baseUrl}/ignored-external`);
+  void fetch(`${authBase}/after-block`);
+
+  const mentionsFrom = async (path: string, query: string) => {
+    return await get(path);
+  };
+  void mentionsFrom(`/projects/${enc("p1")}/files`, "q");
+  const exprArrow = (c: Fetcher) => c.get("/expr-arrow");
+  void exprArrow;
+  void new EventSource(`${origin}/api/bots/${enc("b1")}/computer/stream`, { withCredentials: true });
+  void fetch(`/api/items/${enc("i1")}?tab=${enc("t1")}&kind=${enc("k1")}`);
+  void fetch("/api/concat-dyn/" + enc("x") + "/tail");
+  void fetch(true ? ("/api/as-true" as const) : "/api/as-false");
+  const maybePath = (local: string | null) => local ?? "/api/nullish-path";
+  void maybePath;
+  const initOpts: RequestInit = { credentials: "include" };
+  void fetch("/api/init-ident", initOpts);
+  void fetch("/api/shorthand-dyn", { method });
+}
+
+export async function jsxAndReturnTypeComponent(
+  id: string,
+  http: Fetcher,
+): Promise<{ ok: boolean }> {
+  const jsxEl = <div><span>The test didn't run</span><div></div></div>;
+  const child = <Child http={http} authBase="/other" />;
+  await http.post(`/tsx-after-jsx/${encodeURIComponent(id)}`);
+  return { ok: Boolean(jsxEl && child) };
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/sample.tsx").expect("extract");
+    assert!(calls.iter().all(|c| c.client == "web"));
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/health"),
+        ("POST", "/api/alt/check"),
+        ("GET", "/api/qa/requests"),
+        ("PATCH", "/api/sessions/{param}/queue/{param}"),
+        ("GET", "/api/sessions/{param}/queue"),
+        ("POST", "/api/agent-config/file"),
+        ("PUT", "/api/agent-config/file"),
+        ("POST", "/api/orchestration/orchestrator/messages"),
+        ("POST", "/api/orchestration/projects/{param}/pm/messages"),
+        ("GET", "/api/qa/requests/{param}/jobs/{param}/{param}"),
+        ("GET", "/api/channels/connectors"),
+        ("DELETE", "/api/channels/pairings/{param}"),
+        ("GET", "/api/auth/status"),
+        ("POST", "/api/auth/sign-out"),
+        ("POST", "/api/bot-enabled/enable"),
+        ("POST", "/api/bot-enabled/disable"),
+        ("GET", "/api/auth/eq-preserved"),
+        ("GET", "/api/auth/after-block"),
+        ("GET", "/api/projects/{param}/files"),
+        ("GET", "/api/expr-arrow"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+        ("GET", "/api/items/{param}"),
+        ("GET", "/api/concat-dyn/{param}/tail"),
+        ("GET", "/api/as-true"),
+        ("GET", "/api/as-false"),
+        ("GET", "/api/init-ident"),
+        ("POST", "/api/tsx-after-jsx/{param}"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing {expected:?} in {pairs:?}"
+        );
+    }
+    for (bad_method, bad_path) in [
+        ("PATCH", "/api/sessions/{param}/queue"),
+        ("GET", "/api/channels/{param}"),
+        ("GET", "/api/{param}"),
+        ("GET", "/api/v1"),
+        ("GET", "/api/v2/ignored-external"),
+        ("GET", "/api/items/{param}{param}"),
+        ("GET", "/api/shorthand-dyn"),
+        ("GET", "/api/not-http"),
+        ("GET", "/api/commented-out"),
+    ] {
+        assert!(
+            !pairs.contains(&(bad_method, bad_path)),
+            "unexpected ({bad_method}, {bad_path}) in {pairs:?}"
+        );
+    }
+
+    assert!(is_skipped_web_path(
+        "app/apps/web/src/lib/api/mock/index.ts"
+    ));
+    assert!(is_skipped_web_path("app/apps/web/src/routes/bots.test.tsx"));
+    assert!(!is_skipped_web_path(
+        "app/apps/web/src/lib/api/http-client.ts"
+    ));
+
+    let missing_err = collect_web_repo_calls(&PathBuf::from("/nonexistent/g1-pr2-missing-root"))
+        .expect_err("missing root should error");
+    assert!(missing_err.contains("missing scan root"), "{missing_err}");
+}
+
+#[test]
+fn collect_web_repo_calls_scans_web_app() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("repo root");
+    let calls = collect_web_repo_calls(repo_root).expect("scan web app");
+    assert!(!calls.is_empty(), "expected non-empty web HTTP calls");
+    assert!(calls.iter().all(|c| c.client == "web"));
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/snapshot"),
+        ("POST", "/api/sessions"),
+        ("GET", "/api/projects/{param}/files"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+        ("POST", "/api/sessions/{param}/queue/{param}/send-now"),
+        ("POST", "/api/sessions/{param}/messages"),
+        ("PATCH", "/api/sessions/{param}"),
+        ("DELETE", "/api/sessions/{param}/queue/{param}"),
+        ("GET", "/api/sessions/{param}/queue"),
+        ("POST", "/api/agent-config/file"),
+        ("PUT", "/api/agent-config/file"),
+        ("POST", "/api/agent-config/diff"),
+        ("POST", "/api/automations/{param}/enable"),
+        ("POST", "/api/automations/{param}/disable"),
+        ("POST", "/api/orchestration/orchestrator"),
+        ("POST", "/api/orchestration/projects/{param}/pm"),
+        ("GET", "/api/qa/requests"),
+        (
+            "GET",
+            "/api/qa/requests/{param}/jobs/{param}/{param}/artifacts/{param}",
+        ),
+        ("GET", "/api/auth/status"),
+        ("POST", "/api/auth/sign-out"),
+        ("PUT", "/api/network"),
+        ("GET", "/api/health"),
+        ("GET", "/api/usage/report"),
+        ("PUT", "/api/usage/settings"),
+        ("GET", "/api/bots/status"),
+        ("POST", "/api/bots/templates/link/preview"),
+        ("GET", "/api/bots/workflows"),
+        ("GET", "/api/channels/connectors"),
+        ("PUT", "/api/channels/connectors/{param}"),
+        ("GET", "/api/connectors"),
+        ("POST", "/api/connectors"),
+        ("DELETE", "/api/connectors/{param}"),
+        ("GET", "/api/bots/health-summary"),
+        ("GET", "/api/network/tailscale/probe"),
+        ("PATCH", "/api/bots/{param}"),
+        ("GET", "/api/bots/{param}/skills"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing live web call {expected:?}"
+        );
+    }
+    for forbidden_exact in [
+        ("PATCH", "/api/sessions/{param}/queue"),
+        ("GET", "/api/channels/{param}"),
+        ("GET", "/api/connectors/{param}"),
+        ("GET", "/api/cart/price"),
+        ("GET", "/api/v1"),
+    ] {
+        assert!(
+            !pairs.contains(&forbidden_exact),
+            "unexpected live web call {forbidden_exact:?}"
+        );
+    }
+    for c in &calls {
+        assert!(
+            !c.path.contains("requests{param}") && !c.path.contains("workflows{param}"),
+            "malformed query param concatenation in {c:?}"
+        );
+        for seg in c.path.split('/').filter(|s| !s.is_empty()) {
+            if seg.contains("{param}") {
+                assert_eq!(seg, "{param}", "non-standalone param segment in {c:?}");
+            }
+        }
+    }
+
+    let all_calls = collect_all_repo_calls(repo_root).expect("scan all repo calls");
+    assert!(all_calls.iter().any(|c| c.client == "gpui"));
+    assert!(all_calls.iter().any(|c| c.client == "web"));
+}
+
+#[test]
+fn r3_p2_named_options_unknown_init_and_wrapper_extra_calls() {
+    let src = r#"
+async function request(path: string) {
+  await fetch(`/api/items${path}`);
+  await fetch("/api/health-inside-wrapper");
+}
+
+async function multiWrapper(path: string, suffix: string) {
+  await fetch(`/api/multi-a${path}`);
+  await fetch(`/api/multi-b${path}?q=${encodeURIComponent(suffix)}`);
+  await fetch("/api/wrapper-ping", { method: "POST" });
+}
+
+export async function callers(unknownOpts: RequestInit, buildOpts: () => RequestInit) {
+  const deleteOpts: RequestInit = { method: "DELETE" };
+  const noMethodOpts: RequestInit = { credentials: "include" };
+  let reassignedOpts: RequestInit = { method: "DELETE" };
+  reassignedOpts = unknownOpts;
+
+  await fetch("/api/items/del-one", deleteOpts);
+  await fetch("/api/items/spread", { ...deleteOpts, credentials: "include" });
+  await fetch("/api/items/spread-override", { ...deleteOpts, method: "PATCH" });
+  await fetch("/api/items/reassigned-unknown", reassignedOpts);
+  await fetch("/api/unknown-param", unknownOpts);
+  await fetch("/api/unknown-call", buildOpts());
+  await fetch("/api/unknown-spread", { ...unknownOpts });
+  await fetch("/api/omitted-opts");
+  await fetch("/api/named-no-method", noMethodOpts);
+
+  await request("/one");
+  await request("/two");
+  await multiWrapper("/x", "s");
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/r3-p2.ts").expect("extract");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    let count_of = |m: &str, p: &str| pairs.iter().filter(|&&x| x == (m, p)).count();
+
+    assert_eq!(
+        count_of("DELETE", "/api/items/del-one"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/items/del-one"), 0, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("DELETE", "/api/items/spread"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(
+        count_of("PATCH", "/api/items/spread-override"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/omitted-opts"), 1, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("GET", "/api/named-no-method"),
+        1,
+        "pairs={pairs:?}"
+    );
+    for (bad_m, bad_p) in [
+        ("DELETE", "/api/items/reassigned-unknown"),
+        ("GET", "/api/items/reassigned-unknown"),
+        ("GET", "/api/unknown-param"),
+        ("GET", "/api/unknown-call"),
+        ("GET", "/api/unknown-spread"),
+        ("GET", "/api/items/{param}"),
+        ("GET", "/api/multi-a/{param}"),
+        ("GET", "/api/multi-b/{param}"),
+    ] {
+        assert_eq!(
+            count_of(bad_m, bad_p),
+            0,
+            "unexpected ({bad_m}, {bad_p}) in {pairs:?}"
+        );
+    }
+
+    assert_eq!(count_of("GET", "/api/items/one"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("GET", "/api/items/two"), 1, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("GET", "/api/health-inside-wrapper"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/multi-a/x"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("GET", "/api/multi-b/x"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("POST", "/api/wrapper-ping"), 1, "pairs={pairs:?}");
+}
