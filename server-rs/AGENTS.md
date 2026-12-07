@@ -8,7 +8,7 @@
 - **금지 규칙·중단·설계 변경**: [`../design/SPEC/IMPLEMENTER-GUIDE.md`](../design/SPEC/IMPLEMENTER-GUIDE.md) `§3`, `§5`, `§8`
 - **아키텍처·게이트**: [`../docs/adr/0014-declarative-architecture-ci-and-self-improvement-rules.md`](../docs/adr/0014-declarative-architecture-ci-and-self-improvement-rules.md)(`.agent-flow/arch-rules.toml`), [`../docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`](../docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md), [`../docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md`](../docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md), [`../docs/adr/0029-end-to-end-wiring-gates.md`](../docs/adr/0029-end-to-end-wiring-gates.md)
 
-## 수락 명령 (루트 또는 `server-rs/` 기준)
+## 수락 명령 (저장소 루트 기준)
 
 | 검증 대상 | 명령 |
 |---|---|

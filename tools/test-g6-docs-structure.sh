@@ -10,16 +10,49 @@ run_checks() {
 const fs = require("node:fs");
 const path = require("node:path");
 
-const root = path.resolve(process.argv[1]);
+const rootArg = path.resolve(process.argv[1]);
+if (!fs.existsSync(rootArg)) {
+  console.error("g6-docs-check FAIL: missing root: " + rootArg);
+  process.exit(1);
+}
+const root = fs.realpathSync(rootArg);
 const fail = (msg) => {
   console.error("g6-docs-check FAIL: " + msg);
   process.exit(1);
 };
 
+const assertContainedRealPath = (relOrAbs, label) => {
+  if (!fs.existsSync(relOrAbs)) fail(label + " target does not exist: " + relOrAbs);
+  const real = fs.realpathSync(relOrAbs);
+  if (real !== root && !real.startsWith(root + path.sep)) {
+    fail(label + " escapes repo via symlink or path traversal: " + relOrAbs);
+  }
+  return real;
+};
+
 const read = (rel) => {
-  const full = path.join(root, rel);
-  if (!fs.existsSync(full)) fail("missing file: " + rel);
-  return fs.readFileSync(full, "utf8");
+  const full = path.resolve(root, rel);
+  const real = assertContainedRealPath(full, "file " + rel);
+  return fs.readFileSync(real, "utf8");
+};
+
+const checkLinks = (rel, txt) => {
+  const withoutInlineCode = txt.replace(/`[^`\r\n]*`/g, "");
+  const mdLinkRe = /\]\(([^)\r\n]+)\)/g;
+  let m;
+  while ((m = mdLinkRe.exec(withoutInlineCode)) !== null) {
+    let rawTarget = m[1].trim();
+    if (rawTarget.startsWith("<")) {
+      const endAngle = rawTarget.indexOf(">");
+      if (endAngle > 0) rawTarget = rawTarget.slice(1, endAngle).trim();
+    } else {
+      rawTarget = rawTarget.split(/\s+/)[0];
+    }
+    rawTarget = rawTarget.split("#")[0];
+    if (!rawTarget || rawTarget.startsWith("http://") || rawTarget.startsWith("https://")) continue;
+    const resolved = path.resolve(path.dirname(path.join(root, rel)), rawTarget);
+    assertContainedRealPath(resolved, rel + " link " + rawTarget);
+  }
 };
 
 const rootAgents = read("AGENTS.md");
@@ -30,6 +63,8 @@ const requiredAnchors = [
   "0023-large-codebase-context-scoping-and-harness-boundaries.md",
   "0029-end-to-end-wiring-gates.md",
   "REVIEW.md",
+  "MAX_REVIEW_ROUNDS = 3",
+  "IMPLEMENTER-GUIDE §5",
   "run.done",
   "sh tools/lint-diff.sh --staged",
   "design/model/Cargo.toml",
@@ -42,6 +77,7 @@ const requiredAnchors = [
   "mobile/AGENTS.md",
   "design/SPEC/IMPLEMENTER-GUIDE.md",
   "design/SPEC/CONTRACTS.md",
+  "M<n>.md",
   "design/DESIGN.md",
 ];
 for (const token of requiredAnchors) {
@@ -49,6 +85,7 @@ for (const token of requiredAnchors) {
     fail("root AGENTS.md missing mandatory anchor: " + token);
   }
 }
+checkLinks("AGENTS.md", rootAgents);
 
 const claudeFiles = [
   "CLAUDE.md",
@@ -77,33 +114,11 @@ for (const spec of subdirAgents) {
       fail(spec.rel + " missing expected pointer/command: " + tok);
     }
   }
-  const mdLinkRe = /\]\(([^)]+)\)/g;
-  let m;
-  while ((m = mdLinkRe.exec(txt)) !== null) {
-    const rawTarget = m[1].split("#")[0];
-    if (!rawTarget || rawTarget.startsWith("http://") || rawTarget.startsWith("https://")) continue;
-    const resolved = path.resolve(path.dirname(path.join(root, spec.rel)), rawTarget);
-    if (!resolved.startsWith(root + path.sep) && resolved !== root) {
-      fail(spec.rel + " link escapes repo: " + rawTarget);
-    }
-    if (!fs.existsSync(resolved)) {
-      fail(spec.rel + " broken link target: " + rawTarget);
-    }
-  }
+  checkLinks(spec.rel, txt);
 }
 
-const mdLinkReRoot = /\]\(([^)]+)\)/g;
-let rm;
-while ((rm = mdLinkReRoot.exec(rootAgents)) !== null) {
-  const rawTarget = rm[1].split("#")[0];
-  if (!rawTarget || rawTarget.startsWith("http://") || rawTarget.startsWith("https://")) continue;
-  const resolved = path.resolve(root, rawTarget);
-  if (!resolved.startsWith(root + path.sep) && resolved !== root) {
-    fail("AGENTS.md link escapes repo: " + rawTarget);
-  }
-  if (!fs.existsSync(resolved)) {
-    fail("AGENTS.md broken link target: " + rawTarget);
-  }
+for (const n of ["0", "1", "2", "3", "4", "5", "6"]) {
+  read("design/SPEC/M" + n + ".md");
 }
 
 const headingNumbers = (rel) => {
@@ -146,6 +161,7 @@ for f in \
   experiments/desk-gpui/AGENTS.md experiments/desk-gpui/CLAUDE.md \
   mobile/AGENTS.md mobile/CLAUDE.md \
   design/SPEC/IMPLEMENTER-GUIDE.md design/SPEC/CONTRACTS.md design/DESIGN.md \
+  design/SPEC/M0.md design/SPEC/M1.md design/SPEC/M2.md design/SPEC/M3.md design/SPEC/M4.md design/SPEC/M5.md design/SPEC/M6.md \
   design/model/Cargo.toml tools/check-adr-ci.sh tools/gallery-gate.sh \
   docs/qa/regression-scenarios.md \
   docs/adr/0001-coding-and-design-principles.md \
@@ -193,4 +209,12 @@ if run_checks "$TMP_DIR/repo" >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "g6-docs-smoke PASS (positive + 3 disable-to-fail cases)"
+printf 'outside\n' > "$TMP_DIR/outside.md"
+rm "$TMP_DIR/repo/design/SPEC/M0.md"
+ln -s "$TMP_DIR/outside.md" "$TMP_DIR/repo/design/SPEC/M0.md"
+if run_checks "$TMP_DIR/repo" >/dev/null 2>&1; then
+  echo "FAIL: symlink escaping repo passed unexpectedly" >&2
+  exit 1
+fi
+
+echo "g6-docs-smoke PASS (positive + 4 disable-to-fail cases)"
