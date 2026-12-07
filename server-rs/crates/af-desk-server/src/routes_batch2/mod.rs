@@ -5,6 +5,7 @@ pub mod network_mobile_config;
 pub mod projects_settings;
 pub mod providers_secrets;
 pub mod smalls;
+pub mod smalls_history;
 
 use std::collections::HashMap;
 use std::fs;
@@ -1104,6 +1105,9 @@ pub async fn try_handle_batch2(
         return af_cli::handle(method, trimmed, ctx).await;
     }
     if let Some(resp) = smalls::handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
+    if let Some(resp) = smalls_history::handle(method, trimmed, ctx).await {
         return Some(resp);
     }
     if trimmed.starts_with("/skills/sync/") {

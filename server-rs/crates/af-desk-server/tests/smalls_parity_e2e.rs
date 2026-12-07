@@ -485,3 +485,130 @@ exit 0
     );
     h_fail.shutdown().await;
 }
+#[tokio::test]
+async fn providers_history_e2e_covers_preview_hide_and_guards() {
+    let h = Harness::start("prov-hist").await;
+
+    let (status_unknown, body_unknown) =
+        send_req(h.port(), TOKEN, "GET", "/api/providers/bogus/history", None).await;
+    assert_eq!(status_unknown, StatusCode::BAD_REQUEST);
+    assert_eq!(body_unknown["error"]["code"], "unknown_provider");
+
+    let (status_unsup, body_unsup) = send_req(
+        h.port(),
+        TOKEN,
+        "GET",
+        "/api/providers/claude/history",
+        None,
+    )
+    .await;
+    assert_eq!(status_unsup, StatusCode::CONFLICT);
+    assert_eq!(body_unsup["error"]["code"], "unsupported");
+
+    let proj_dir = h.root.join("repo");
+    fs::create_dir_all(&proj_dir).expect("proj");
+    let proj_path = proj_dir.to_string_lossy().to_string();
+    let db = h.server.state().db.clone().expect("db");
+    let (proj_rec, _) = db
+        .create_project(&json!({
+            "name": "hist-proj",
+            "path": proj_path,
+        }))
+        .expect("proj");
+
+    let (sess_idle, _) = db
+        .create_session(&json!({
+            "projectId": proj_rec.id,
+            "role": "agent",
+            "provider": "codex",
+            "title": "Idle Codex Session",
+        }))
+        .expect("idle sess");
+    db.set_session_resume_token_if_identity_matches(&sess_idle.id, "th-owned-idle", "codex", None)
+        .expect("resume idle");
+
+    let (sess_running, _) = db
+        .create_session(&json!({
+            "projectId": proj_rec.id,
+            "role": "agent",
+            "provider": "codex",
+            "title": "Running Codex Session",
+        }))
+        .expect("running sess");
+    db.set_session_resume_token_if_identity_matches(
+        &sess_running.id,
+        "th-owned-running",
+        "codex",
+        None,
+    )
+    .expect("resume running");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'running' WHERE id = ?1",
+            [&sess_running.id],
+        )?;
+        Ok(())
+    })
+    .expect("mark running");
+
+    let archive_log = h.root.join("archived.log");
+    let codex_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":1,"result":{{}}}}\n'
+        ;;
+      *'"method":"thread/list"'*)
+        printf '{{"jsonrpc":"2.0","id":2,"result":{{"data":[{{"id":"th-owned-idle","preview":"Owned idle thread","updatedAt":1760000100}},{{"id":"th-owned-running","preview":"Owned running thread","updatedAt":1760000200}},{{"id":"th-user-private","preview":"Private user thread","updatedAt":1760000300}}],"nextCursor":null}}}}\n'
+        ;;
+      *'"method":"thread/archive"'*)
+        printf '%s\n' "$line" >> "{}"
+        printf '{{"jsonrpc":"2.0","id":2,"result":{{}}}}\n'
+        ;;
+    esac
+  done
+fi
+"#,
+        archive_log.display()
+    );
+    write_executable(&h.discovery_bin.join("codex"), &codex_script);
+
+    let (status_prev, body_prev) =
+        send_req(h.port(), TOKEN, "GET", "/api/providers/codex/history", None).await;
+    assert_eq!(status_prev, StatusCode::OK, "preview={body_prev}");
+    assert_eq!(body_prev["providerId"], "codex");
+    assert_eq!(body_prev["recorded"], 2);
+    let entries = body_prev["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["resumeToken"], "th-owned-idle");
+    assert_eq!(entries[0]["sessionId"], sess_idle.id);
+
+    let (status_unconfirmed, body_unconfirmed) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/providers/codex/history/hide",
+        Some(r#"{"confirm":false}"#),
+    )
+    .await;
+    assert_eq!(status_unconfirmed, StatusCode::BAD_REQUEST);
+    assert_eq!(body_unconfirmed["error"]["code"], "confirmation_required");
+    assert!(!archive_log.exists());
+
+    let (status_hide, body_hide) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/providers/codex/history/hide",
+        Some(r#"{"confirm":true}"#),
+    )
+    .await;
+    assert_eq!(status_hide, StatusCode::OK, "hide={body_hide}");
+    assert_eq!(body_hide["hidden"], json!(["th-owned-idle"]));
+    let logged = fs::read_to_string(&archive_log).expect("archive log");
+    assert!(logged.contains("th-owned-idle"));
+    assert!(!logged.contains("th-user-private"));
+    assert!(!logged.contains("th-owned-running"));
+}

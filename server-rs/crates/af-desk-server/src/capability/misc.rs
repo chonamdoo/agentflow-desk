@@ -106,7 +106,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/providers/*/history"),
             route(Verb::Post, "/api/providers/*/history/hide"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::QaHeadlessBrowser,
