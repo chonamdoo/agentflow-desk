@@ -305,10 +305,46 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
     assert_eq!(unicode_case.hits.len(), 1);
     assert!(unicode_case.hits[0].snippet.contains("Café"));
 
-    let sqli = db
-        .search_transcripts("'; DROP TABLE items; --", None, None, 20, None)
-        .expect("sqli search");
-    assert!(sqli.hits.is_empty());
+    for query in [
+        "cafe",
+        "CAFE",
+        "Cafe\u{0301}",
+        "lait cafe",
+        "lait café",
+        "LAIT   CAFÉ",
+        "Café au lait",
+    ] {
+        let res = db
+            .search_transcripts(query, None, Some(&s1.id), 20, None)
+            .expect("accent and multi-term search");
+        assert_eq!(res.hits.len(), 1, "expected 1 hit for query `{query}`");
+        assert!(
+            res.hits[0].snippet.contains("Café au lait"),
+            "unexpected snippet for `{query}`: {}",
+            res.hits[0].snippet
+        );
+    }
+
+    for miss_query in [
+        "lait espresso",
+        "cafe OR espresso",
+        "cafe NOT espresso",
+        "cafe*",
+        "NEAR(cafe lait)",
+        "\"unterminated cafe",
+        "text:cafe",
+        "'; DROP TABLE items; --",
+        "' OR '1'='1",
+        "\u{0301}",
+    ] {
+        let miss = db
+            .search_transcripts(miss_query, None, None, 20, None)
+            .expect("literal/security search must not error");
+        assert!(
+            miss.hits.is_empty(),
+            "expected 0 hits for security/non-matching query `{miss_query}`"
+        );
+    }
 
     let empty = db
         .search_transcripts("   ", None, None, 20, None)
@@ -320,4 +356,53 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
         .search_transcripts("discount", None, None, 20, None)
         .expect("post-sqli search");
     assert_eq!(still_exists.hits.len(), 2);
+}
+
+#[test]
+fn search_transcripts_paginates_diacritic_and_reversed_multi_term_across_mixed_rows() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open_in_memory(Some(&mig_dir)).expect("open in-memory db");
+    let (s1, _) = db
+        .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+        .expect("create s1");
+
+    let mut ids = Vec::new();
+    for idx in 0..5 {
+        let text = if idx % 2 == 0 {
+            format!("Batch {idx}: Café au lait order")
+        } else {
+            format!("Batch {idx}: Cafe\u{0301} au lait order")
+        };
+        let item = db
+            .append_session_turn_message(&s1.id, "messages", &json!({ "text": text }))
+            .expect("append accented item");
+        let item_id = item["itemId"].as_str().expect("item id").to_string();
+        ids.push(item_id);
+    }
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM item_search WHERE session_id = ?1 AND item_id IN (?2, ?3)",
+            rusqlite::params![&s1.id, &ids[1], &ids[3]],
+        )?;
+        Ok(())
+    })
+    .expect("drop two indexed rows for mixed pagination");
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<i64> = None;
+    loop {
+        let page = db
+            .search_transcripts("lait cafe", None, Some(&s1.id), 2, cursor)
+            .expect("paginated reversed diacritic search");
+        for hit in &page.hits {
+            seen.push(hit.item_id.clone());
+        }
+        match page.next_cursor {
+            Some(raw) => cursor = Some(raw.parse::<i64>().expect("numeric cursor")),
+            None => break,
+        }
+    }
+    let expected: Vec<String> = ids.into_iter().rev().collect();
+    assert_eq!(seen, expected);
 }

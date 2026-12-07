@@ -1206,34 +1206,18 @@ impl DeskDb {
     ) -> Result<TranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
         let clamped = crate::validation::clamp_page_limit(limit);
-        if q.is_empty() {
+        let matcher = crate::validation::SearchQueryMatcher::new(&q);
+        if matcher.is_empty() {
             return Ok(TranscriptSearchResponse {
                 query: q,
                 hits: Vec::new(),
                 next_cursor: None,
             });
         }
-        let lower_q = q.to_lowercase();
-        let can_sqlite_like = !lower_q.contains('\0')
-            && q.chars()
-                .all(|c| c.is_ascii() || (c.to_lowercase().eq([c]) && c.to_uppercase().eq([c])));
-        let needle_escaped = format!(
-            "%{}%",
-            lower_q
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
 
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
-            if can_sqlite_like {
-                args.push(SqlValue::Text(needle_escaped));
-                clauses.push(
-                    "(isrc.text IS NULL OR LOWER(isrc.text) LIKE ?1 ESCAPE '\\')".to_string(),
-                );
-            }
             if let Some(pid) = project_id {
                 args.push(SqlValue::Text(pid.to_string()));
                 clauses.push(format!("s.project_id = ?{}", args.len()));
@@ -1286,7 +1270,7 @@ impl DeskDb {
                     Some(t) => t,
                     None => extract_item_search_text_from_raw(&kind, &raw_data),
                 };
-                if text.is_empty() || !text.to_lowercase().contains(&lower_q) {
+                if !matcher.matches(&text) {
                     continue;
                 }
                 if hits.len() >= clamped {

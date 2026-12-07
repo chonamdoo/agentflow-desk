@@ -59,7 +59,194 @@ pub fn truncate_preview_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Builds a case-insensitive search snippet around `query` without panicking on Unicode case-folding.
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn fold_lowercase_char_for_search(c: char) -> Option<&'static str> {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ' | 'ạ'
+        | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
+            Some("a")
+        }
+        'æ' | 'ǽ' => Some("ae"),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'ḉ' => Some("c"),
+        'ð' | 'ď' | 'đ' | 'ḋ' | 'ḍ' | 'ḏ' | 'ḑ' | 'ḓ' => Some("d"),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ȩ' | 'ḕ' | 'ḗ' | 'ḙ'
+        | 'ḛ' | 'ḝ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => {
+            Some("e")
+        }
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' | 'ḡ' => Some("g"),
+        'ĥ' | 'ħ' | 'ȟ' | 'ḣ' | 'ḥ' | 'ḧ' | 'ḩ' | 'ḫ' | 'ẖ' => Some("h"),
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ḭ' | 'ḯ' | 'ỉ'
+        | 'ị' => Some("i"),
+        'ĳ' => Some("ij"),
+        'ĵ' | 'ǰ' => Some("j"),
+        'ķ' | 'ĸ' | 'ǩ' | 'ḱ' | 'ḳ' | 'ḵ' => Some("k"),
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'ḷ' | 'ḹ' | 'ḻ' | 'ḽ' => Some("l"),
+        'ḿ' | 'ṁ' | 'ṃ' => Some("m"),
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' | 'ǹ' | 'ṅ' | 'ṇ' | 'ṉ' | 'ṋ' => Some("n"),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' | 'ǫ' | 'ǭ' | 'ǿ' | 'ȍ'
+        | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' | 'ṍ' | 'ṏ' | 'ṑ' | 'ṓ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ'
+        | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => Some("o"),
+        'œ' => Some("oe"),
+        'ṕ' | 'ṗ' => Some("p"),
+        'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' | 'ṙ' | 'ṛ' | 'ṝ' | 'ṟ' => Some("r"),
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' | 'ș' | 'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' => {
+            Some("s")
+        }
+        'ß' => Some("ss"),
+        'þ' => Some("th"),
+        'ţ' | 'ť' | 'ŧ' | 'ț' | 'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' | 'ẗ' => Some("t"),
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ'
+        | 'ǜ' | 'ȕ' | 'ȗ' | 'ṳ' | 'ṵ' | 'ṷ' | 'ṹ' | 'ṻ' | 'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ'
+        | 'ự' => Some("u"),
+        'ṽ' | 'ṿ' => Some("v"),
+        'ŵ' | 'ẁ' | 'ẃ' | 'ẅ' | 'ẇ' | 'ẉ' | 'ẘ' => Some("w"),
+        'ẋ' | 'ẍ' => Some("x"),
+        'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ẏ' | 'ẙ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => Some("y"),
+        'ź' | 'ż' | 'ž' | 'ẑ' | 'ẓ' | 'ẕ' => Some("z"),
+        'ά'
+        | 'ἀ'
+        | 'ἁ'
+        | 'ἂ'
+        | 'ἃ'
+        | 'ἄ'
+        | 'ἅ'
+        | 'ἆ'
+        | 'ἇ'
+        | 'ὰ'
+        | 'ᾀ'..='ᾇ'
+        | 'ᾰ'
+        | 'ᾱ'
+        | 'ᾲ'
+        | 'ᾳ'
+        | 'ᾴ'
+        | 'ᾶ'
+        | 'ᾷ' => Some("α"),
+        'έ' | 'ἐ' | 'ἑ' | 'ἒ' | 'ἓ' | 'ἔ' | 'ἕ' | 'ὲ' => Some("ε"),
+        'ή'
+        | 'ἠ'
+        | 'ἡ'
+        | 'ἢ'
+        | 'ἣ'
+        | 'ἤ'
+        | 'ἥ'
+        | 'ἦ'
+        | 'ἧ'
+        | 'ὴ'
+        | 'ᾐ'..='ᾗ'
+        | 'ῂ'
+        | 'ῃ'
+        | 'ῄ'
+        | 'ῆ'
+        | 'ῇ' => Some("η"),
+        'ί' | 'ΐ' | 'ϊ' | 'ἰ' | 'ἱ' | 'ἲ' | 'ἳ' | 'ἴ' | 'ἵ' | 'ἶ' | 'ἷ' | 'ὶ' | 'ῐ' | 'ῑ' | 'ῒ'
+        | 'ῖ' | 'ῗ' => Some("ι"),
+        'ό' | 'ὀ' | 'ὁ' | 'ὂ' | 'ὃ' | 'ὄ' | 'ὅ' | 'ὸ' => Some("ο"),
+        'ύ' | 'ΰ' | 'ϋ' | 'ὐ' | 'ὑ' | 'ὒ' | 'ὓ' | 'ὔ' | 'ὕ' | 'ὖ' | 'ὗ' | 'ὺ' | 'ῠ' | 'ῡ' | 'ῢ'
+        | 'ῦ' | 'ῧ' => Some("υ"),
+        'ώ'
+        | 'ὠ'
+        | 'ὡ'
+        | 'ὢ'
+        | 'ὣ'
+        | 'ὤ'
+        | 'ὥ'
+        | 'ὦ'
+        | 'ὧ'
+        | 'ὼ'
+        | 'ᾠ'..='ᾧ'
+        | 'ῲ'
+        | 'ῳ'
+        | 'ῴ'
+        | 'ῶ'
+        | 'ῷ' => Some("ω"),
+        'ё' => Some("е"),
+        'й' => Some("и"),
+        'ї' => Some("і"),
+        _ => None,
+    }
+}
+
+/// Folds Unicode text to lowercase without diacritical marks while preserving literal punctuation and non-Latin scripts.
+pub fn fold_text_for_search(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        for lower in ch.to_lowercase() {
+            if is_combining_diacritic(lower) {
+                continue;
+            }
+            if let Some(folded) = fold_lowercase_char_for_search(lower) {
+                out.push_str(folded);
+            } else {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+/// Case- and diacritic-insensitive order-independent literal multi-term matcher for transcript search.
+pub struct SearchQueryMatcher {
+    terms: Vec<String>,
+    literal_fallback: Option<String>,
+}
+
+impl SearchQueryMatcher {
+    /// Builds a matcher by splitting `query` on whitespace and folding each literal term independently.
+    pub fn new(query: &str) -> Self {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Self {
+                terms: Vec::new(),
+                literal_fallback: None,
+            };
+        }
+        let mut terms = Vec::new();
+        for raw_term in trimmed.split_whitespace() {
+            let folded = fold_text_for_search(raw_term);
+            if !folded.is_empty() {
+                terms.push(folded);
+            }
+        }
+        let literal_fallback = if terms.is_empty() {
+            Some(trimmed.to_lowercase())
+        } else {
+            None
+        };
+        Self {
+            terms,
+            literal_fallback,
+        }
+    }
+
+    /// Returns `true` when the query contained no searchable characters.
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.literal_fallback.is_none()
+    }
+
+    /// Returns `true` when `text` contains every folded literal query term in any order.
+    pub fn matches(&self, text: &str) -> bool {
+        if text.is_empty() || self.is_empty() {
+            return false;
+        }
+        if let Some(ref fallback) = self.literal_fallback {
+            return text.to_lowercase().contains(fallback);
+        }
+        let folded_text = fold_text_for_search(text);
+        self.terms.iter().all(|term| folded_text.contains(term))
+    }
+}
+
+/// Builds a case- and diacritic-insensitive search snippet around `query` without panicking on Unicode case-folding.
 pub fn build_utf8_safe_snippet(text: &str, query: &str, max_chars: usize) -> String {
     if text.is_empty() || max_chars == 0 {
         return String::new();
@@ -68,7 +255,7 @@ pub fn build_utf8_safe_snippet(text: &str, query: &str, max_chars: usize) -> Str
     let match_orig_char = if trimmed_q.is_empty() {
         0
     } else {
-        find_case_insensitive_char_index(text, trimmed_q).unwrap_or(0)
+        find_folded_char_index(text, trimmed_q).unwrap_or(0)
     };
     let char_start = match_orig_char.saturating_sub(max_chars / 3);
     let start_byte = text
@@ -81,6 +268,53 @@ pub fn build_utf8_safe_snippet(text: &str, query: &str, max_chars: usize) -> Str
     } else {
         snippet.to_string()
     }
+}
+
+fn find_folded_char_index(haystack: &str, query: &str) -> Option<usize> {
+    let mut folded_haystack = String::with_capacity(haystack.len());
+    let mut byte_to_char_idx = Vec::with_capacity(haystack.len());
+    for (orig_char_idx, (_, ch)) in haystack.char_indices().enumerate() {
+        for lower in ch.to_lowercase() {
+            if is_combining_diacritic(lower) {
+                continue;
+            }
+            if let Some(folded) = fold_lowercase_char_for_search(lower) {
+                folded_haystack.push_str(folded);
+                byte_to_char_idx.extend(std::iter::repeat_n(orig_char_idx, folded.len()));
+            } else {
+                let mut buf = [0u8; 4];
+                let encoded = lower.encode_utf8(&mut buf);
+                folded_haystack.push_str(encoded);
+                byte_to_char_idx.extend(std::iter::repeat_n(orig_char_idx, encoded.len()));
+            }
+        }
+    }
+    let folded_full = fold_text_for_search(query);
+    if !folded_full.is_empty()
+        && let Some(pos) = folded_haystack.find(&folded_full)
+        && let Some(&idx) = byte_to_char_idx.get(pos)
+    {
+        return Some(idx);
+    }
+    let mut earliest: Option<usize> = None;
+    for raw_term in query.split_whitespace() {
+        let folded_term = fold_text_for_search(raw_term);
+        if folded_term.is_empty() {
+            continue;
+        }
+        if let Some(pos) = folded_haystack.find(&folded_term)
+            && let Some(&idx) = byte_to_char_idx.get(pos)
+        {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(idx),
+                None => idx,
+            });
+        }
+    }
+    if earliest.is_some() {
+        return earliest;
+    }
+    find_case_insensitive_char_index(haystack, query)
 }
 
 fn find_case_insensitive_char_index(haystack: &str, needle: &str) -> Option<usize> {
@@ -133,10 +367,7 @@ pub fn validate_calendar_date(raw: &str) -> Result<(i32, u32, u32), DbError> {
     if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
         return Err(invalid_datetime(format!("Invalid calendar date: {raw}")));
     }
-    if !parts
-        .iter()
-        .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
         return Err(invalid_datetime(format!("Invalid calendar date: {raw}")));
     }
     let year: i32 = parts[0]
@@ -168,7 +399,9 @@ pub fn validate_clock_time(raw: &str) -> Result<(u32, u32, u32), DbError> {
     let core_no_frac = match core.split_once('.') {
         Some((main, frac)) => {
             if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(invalid_datetime(format!("Invalid fractional seconds: {raw}")));
+                return Err(invalid_datetime(format!(
+                    "Invalid fractional seconds: {raw}"
+                )));
             }
             main
         }
@@ -197,7 +430,9 @@ pub fn validate_clock_time(raw: &str) -> Result<(u32, u32, u32), DbError> {
         0
     };
     if hour > 23 {
-        return Err(invalid_datetime(format!("Hour {hour} out of range 00..=23: {raw}")));
+        return Err(invalid_datetime(format!(
+            "Hour {hour} out of range 00..=23: {raw}"
+        )));
     }
     if minute > 59 {
         return Err(invalid_datetime(format!(
@@ -235,7 +470,9 @@ fn strip_tz_suffix(s: &str) -> Result<&str, DbError> {
             .parse()
             .map_err(|_| invalid_datetime(format!("Invalid timezone minute in: {s}")))?;
         if h > 23 || m > 59 {
-            return Err(invalid_datetime(format!("Timezone offset out of range in: {s}")));
+            return Err(invalid_datetime(format!(
+                "Timezone offset out of range in: {s}"
+            )));
         }
         return Ok(&s[..pos]);
     }
@@ -284,19 +521,31 @@ pub fn validate_schedule_payload_dates(payload: &Value) -> Result<(), DbError> {
             && !val.is_null()
         {
             let Some(s) = val.as_str() else {
-                return Err(invalid_datetime(format!("Field '{key}' must be a valid date/time string")));
+                return Err(invalid_datetime(format!(
+                    "Field '{key}' must be a valid date/time string"
+                )));
             };
             if !s.trim().is_empty() {
                 validate_strict_datetime(s)?;
             }
         }
     }
-    for key in ["time", "at", "runTime", "quietStart", "quietEnd", "start", "end"] {
+    for key in [
+        "time",
+        "at",
+        "runTime",
+        "quietStart",
+        "quietEnd",
+        "start",
+        "end",
+    ] {
         if let Some(val) = obj.get(key)
             && !val.is_null()
         {
             let Some(s) = val.as_str() else {
-                return Err(invalid_datetime(format!("Field '{key}' must be a valid time string")));
+                return Err(invalid_datetime(format!(
+                    "Field '{key}' must be a valid time string"
+                )));
             };
             if !s.trim().is_empty() {
                 validate_clock_time(s)?;
@@ -396,7 +645,10 @@ mod tests {
         assert_eq!(truncate_utf8_chars(s, 5), "  안녕🚀");
         assert_eq!(truncate_utf8_chars(s, 100), s);
         assert_eq!(truncate_utf8_bytes("한글", 4), "한");
-        assert_eq!(truncate_preview_ellipsis("  코드\n  들여쓰기\n", 5), "  코드\n...");
+        assert_eq!(
+            truncate_preview_ellipsis("  코드\n  들여쓰기\n", 5),
+            "  코드\n..."
+        );
     }
 
     #[test]
@@ -408,6 +660,42 @@ mod tests {
         let leading = "    let x = 1;\n";
         let lead_snip = build_utf8_safe_snippet(leading, "let", 40);
         assert_eq!(lead_snip, "    let x = 1;\n");
+    }
+
+    #[test]
+    fn search_matcher_folds_diacritics_and_matches_reversed_terms_literally() {
+        assert_eq!(fold_text_for_search("Café au lait"), "cafe au lait");
+        assert_eq!(fold_text_for_search("Cafe\u{0301} au lait"), "cafe au lait");
+        assert_eq!(fold_text_for_search("Straße İstanbul"), "strasse istanbul");
+        assert_eq!(
+            fold_text_for_search("한글 100% foo_bar"),
+            "한글 100% foo_bar"
+        );
+
+        for q in [
+            "cafe",
+            "CAFÉ",
+            "Cafe\u{0301}",
+            "lait cafe",
+            "lait café",
+            "Café au lait",
+        ] {
+            assert!(
+                SearchQueryMatcher::new(q).matches("Café au lait"),
+                "expected query `{q}` to match"
+            );
+        }
+        assert!(!SearchQueryMatcher::new("lait espresso").matches("Café au lait"));
+        assert!(!SearchQueryMatcher::new("cafe OR espresso").matches("Café au lait"));
+        assert!(!SearchQueryMatcher::new("cafe*").matches("Café au lait"));
+        assert!(!SearchQueryMatcher::new("\u{0301}").matches("plain ascii text"));
+        assert!(SearchQueryMatcher::new("\u{0301}").matches("Cafe\u{0301}"));
+
+        let long_text = format!("{} Café au lait", "x".repeat(260));
+        let unaccented_snip = build_utf8_safe_snippet(&long_text, "cafe", 80);
+        assert!(unaccented_snip.contains("Café au lait"));
+        let reversed_snip = build_utf8_safe_snippet(&long_text, "lait cafe", 80);
+        assert!(reversed_snip.contains("Café au lait"));
     }
 
     #[test]
@@ -430,7 +718,13 @@ mod tests {
         ] {
             let err = validate_strict_datetime(bad).expect_err("must reject invalid datetime");
             assert!(
-                matches!(err, DbError::InvalidInput { code: "invalid_datetime", .. }),
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_datetime",
+                        ..
+                    }
+                ),
                 "expected invalid_datetime for {bad}, got {err:?}"
             );
         }
@@ -439,8 +733,14 @@ mod tests {
     #[test]
     fn schedule_payload_rejects_invalid_numeric_fields_and_caps_bounds() {
         assert!(validate_schedule_payload_dates(&json!({ "month": 2, "day": 30 })).is_err());
-        assert!(validate_schedule_payload_dates(&json!({ "year": 2025, "month": 2, "day": 29 })).is_err());
-        assert!(validate_schedule_payload_dates(&json!({ "year": 2024, "month": 2, "day": 29 })).is_ok());
+        assert!(
+            validate_schedule_payload_dates(&json!({ "year": 2025, "month": 2, "day": 29 }))
+                .is_err()
+        );
+        assert!(
+            validate_schedule_payload_dates(&json!({ "year": 2024, "month": 2, "day": 29 }))
+                .is_ok()
+        );
         assert!(validate_schedule_payload_dates(&json!({ "hour": 25, "minute": 0 })).is_err());
         assert_eq!(clamp_page_limit(0), 1);
         assert_eq!(clamp_page_limit(500), 200);
