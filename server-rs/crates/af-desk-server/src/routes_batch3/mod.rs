@@ -1,3 +1,4 @@
+pub mod bot_approvals;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
@@ -863,6 +864,9 @@ pub async fn try_handle_batch3_with_headers(
         && let Some(resp) =
             crate::features::browser_live::workbench_routes::handle(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {
         return Some(resp);
     }
     if (trimmed == "/sessions"
