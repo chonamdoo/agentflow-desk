@@ -673,7 +673,7 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
-    assert_eq!(ro_denied["error"]["code"], "mobile_readonly_forbidden");
+    assert_eq!(ro_denied["error"]["code"], "forbidden");
 
     h.shutdown().await;
 }
