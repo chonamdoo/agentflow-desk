@@ -82,6 +82,25 @@ export const AfCardSchema = z.object({
 });
 export type AfCard = z.infer<typeof AfCardSchema>;
 
+export const AfBoardRunReviewSlotSchema = z.object({
+  reviewer: z.string(),
+  model_requested: z.string().nullable().optional(),
+  model_observed: z.string().nullable().optional(),
+  effort: z.string().nullable().optional(),
+  verdict: z.string().nullable().optional(),
+  seq: z.number().optional(),
+});
+export type AfBoardRunReviewSlot = z.infer<typeof AfBoardRunReviewSlotSchema>;
+
+export const AfBoardRunReviewSchema = z.object({
+  floor: z.string().nullable().optional(),
+  required: z.number().optional(),
+  max_parallel: z.number().optional(),
+  independence: z.string().nullable().optional(),
+  slots: z.array(AfBoardRunReviewSlotSchema).default([]),
+});
+export type AfBoardRunReview = z.infer<typeof AfBoardRunReviewSchema>;
+
 export const AfRunSchema = z.object({
   run: z.string(),
   project: z.string().optional(),
@@ -128,6 +147,7 @@ export const AfRunSchema = z.object({
       argv: z.array(z.string()).nullable().optional(),
     })
     .optional(),
+  review: AfBoardRunReviewSchema.nullable().optional(),
 });
 export type AfRun = z.infer<typeof AfRunSchema>;
 
