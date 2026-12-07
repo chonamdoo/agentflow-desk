@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
+use af_desk_db::write_sessions::{EverydayLens, SessionModeKind};
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
@@ -580,6 +581,150 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
          {}",
         crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
     )
+}
+
+fn raw_session_mode_from_record(session: &SessionRecord) -> Option<&Value> {
+    session.session_mode.as_ref().or_else(|| {
+        session.start_meta.as_ref().and_then(|m| {
+            m.get("sessionMode")
+                .or_else(|| m.get("session_mode"))
+                .or_else(|| {
+                    m.get("meta").and_then(|inner| {
+                        inner
+                            .get("sessionMode")
+                            .or_else(|| inner.get("session_mode"))
+                    })
+                })
+        })
+    })
+}
+
+fn raw_everyday_lens_from_record(session: &SessionRecord) -> Option<&Value> {
+    session.lens.as_ref().or_else(|| {
+        session.start_meta.as_ref().and_then(|m| {
+            m.get("lens")
+                .or_else(|| m.get("meta").and_then(|inner| inner.get("lens")))
+        })
+    })
+}
+
+fn parse_session_mode_and_lens_from_record(
+    session: &SessionRecord,
+) -> Result<(Option<SessionModeKind>, Option<EverydayLens>), CliTurnError> {
+    let mode = match raw_session_mode_from_record(session) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(SessionModeKind::from_wire_str(raw).ok_or_else(|| {
+            CliTurnError::new(
+                "invalid_session_mode",
+                format!("Unknown sessionMode: {}", raw.trim()),
+            )
+        })?),
+        Some(_) => {
+            return Err(CliTurnError::new(
+                "invalid_session_mode",
+                "Field 'sessionMode' must be a string",
+            ));
+        }
+    };
+    let lens = match raw_everyday_lens_from_record(session) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(EverydayLens::from_wire_str(raw).ok_or_else(|| {
+            CliTurnError::new(
+                "invalid_lens",
+                format!("Unknown everyday lens: {}", raw.trim()),
+            )
+        })?),
+        Some(_) => {
+            return Err(CliTurnError::new(
+                "invalid_lens",
+                "Field 'lens' must be a string or null",
+            ));
+        }
+    };
+    let is_everyday = mode.is_some_and(SessionModeKind::is_everyday);
+    if !is_everyday && lens.is_some() {
+        return Err(CliTurnError::new(
+            "invalid_session_mode",
+            "lens is only supported for everyday session modes (general, ideation, doc)",
+        ));
+    }
+    if is_everyday {
+        if session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CliTurnError::new(
+                "invalid_session_mode",
+                "Everyday sessions must not bind a repository project",
+            ));
+        }
+        if session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CliTurnError::new(
+                "invalid_session_mode",
+                "Git worktrees are not supported in everyday session mode",
+            ));
+        }
+        if !session.role.trim().eq_ignore_ascii_case("agent") {
+            return Err(CliTurnError::new(
+                "invalid_session_mode",
+                "Everyday session modes are only supported for agent sessions",
+            ));
+        }
+    }
+    Ok((mode, lens))
+}
+
+fn everyday_lens_label_and_guidance(lens: EverydayLens) -> (&'static str, &'static str) {
+    match lens {
+        EverydayLens::FreeBrainstorm => (
+            "Free Brainstorm",
+            "Generate unexpected angles, cross-domain analogies, and non-obvious options before converging.\n- Do not flatter or validate reflexively; never open with empty praise.\n- Separate wild hypotheses from grounded bets so the user can pick what to push further.",
+        ),
+        EverydayLens::DevilsAdvocate => (
+            "Devil's Advocate",
+            "Attack hidden assumptions directly and expose failure modes and second-order risks.\n- Demand falsifiable evidence and name the strongest steelmanned counter-position.\n- Never soften a real flaw to be agreeable; propose concrete tests that could disprove the thesis.",
+        ),
+        EverydayLens::Decision2x2 => (
+            "Decision 2x2",
+            "Structure messy trade-offs into explicit criteria and a clear 2x2 or weighted Markdown decision matrix.\n- Explicitly classify whether the decision is reversible or irreversible.\n- End with a concrete recommendation: decide now or gather one specific missing fact first.",
+        ),
+        EverydayLens::WritingPlanning => (
+            "Writing / Planning",
+            "Sharpen the thesis, cut filler, and organize arguments into crisp Markdown sections.\n- Flag vague claims, missing numbers, and unresolved placeholders explicitly.\n- Produce clean, durable prose ready to save as a note or specification.",
+        ),
+        EverydayLens::LifeCareerOps => (
+            "Life / Career / Ops",
+            "Reframe the situation from first principles and audit real constraints (time, energy, leverage, relationships).\n- Highlight trade-offs honestly without generic motivational clichés.\n- Close with concrete, realistic next actions executable within the next 48 hours.",
+        ),
+    }
+}
+
+pub fn build_everyday_system_prompt(mode: SessionModeKind, lens: Option<EverydayLens>) -> String {
+    let mut lines = vec![
+        "# Everyday Thinking Studio".to_string(),
+        String::new(),
+        "You are a sharp, direct thinking partner in a general-purpose studio with no repository attached.".to_string(),
+        format!("Session mode: {}.", mode.as_wire_str()),
+        String::new(),
+        "## Ground rules".to_string(),
+        "- Respond in plain, clear language tailored to the user's topic. Do not assume this is a software task or inject software jargon unless the user asks.".to_string(),
+        "- Be candid and substantive: skip empty flattery, point out weak assumptions directly, and surface clear trade-offs.".to_string(),
+        "- Do not attempt to inspect repositories, branches, commits, or external project directories.".to_string(),
+    ];
+    if let Some(active_lens) = lens {
+        let (label, guidance) = everyday_lens_label_and_guidance(active_lens);
+        lines.push(String::new());
+        lines.push(format!("## Active lens: {label}"));
+        lines.push(format!("- {guidance}"));
+    }
+    lines.join("\n")
 }
 
 /// Builds the static AgentFlow role system prompt for `pm` and `orchestrator` sessions, returning `None` for other roles.
@@ -3510,10 +3655,16 @@ pub fn infer_session_auto_skills_policy(
             )
         });
 
+    let is_everyday_session = parse_session_mode_and_lens_from_record(session)
+        .ok()
+        .is_some_and(|(m, _)| m.is_some_and(SessionModeKind::is_everyday));
+
     let enabled = if role_lower == "orchestrator" || explicit_disable || mode_off {
         false
     } else if let Some(explicit) = explicit_auto {
         explicit
+    } else if is_everyday_session {
+        false
     } else {
         settings_enabled
     };
@@ -3545,7 +3696,7 @@ pub fn infer_session_auto_skills_policy(
     let purpose_code = text_mentions_code_development(&session.purpose);
     let pure_db_schema_design = has_db_intent && !prompt_code && !purpose_code;
     let task_kind = explicit_task_kind.unwrap_or_else(|| {
-        if role_lower == "orchestrator" || pure_db_schema_design {
+        if role_lower == "orchestrator" || is_everyday_session || pure_db_schema_design {
             AutoSkillTaskKind::General
         } else if role_lower.contains("review")
             || turn_prompt.is_some_and(text_indicates_code_review)
@@ -4043,38 +4194,54 @@ async fn prepare_session_turn_context_with_options(
         (rendered_turn_context, None)
     };
 
+    let everyday_context = parse_session_mode_and_lens_from_record(session)
+        .ok()
+        .and_then(|(mode, lens)| {
+            mode.filter(|m| m.is_everyday())
+                .map(|everyday_mode| (everyday_mode, lens))
+        });
+
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
-        let (role_prompt, project_dir, inject_no_comment_policy) = match role_lower.as_str() {
-            "pm" => {
-                let pm_workspace_display = project_meta
-                    .project_path
-                    .as_deref()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let role = build_role_system_prompt(&RolePromptContext {
-                    role: "pm",
-                    project_name: project_meta.project_name.as_deref(),
-                    cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
-                });
+        let (role_prompt, project_dir, inject_no_comment_policy) =
+            if let Some((everyday_mode, everyday_lens)) = everyday_context {
                 (
-                    role,
-                    project_meta.instructions_dir.clone(),
-                    project_meta.no_comment_policy,
+                    Some(build_everyday_system_prompt(everyday_mode, everyday_lens)),
+                    None,
+                    false,
                 )
-            }
-            "orchestrator" => {
-                let role = build_role_system_prompt(&RolePromptContext {
-                    role: "orchestrator",
-                    project_name: None,
-                    cwd,
-                });
-                (role, None, false)
-            }
-            _ => (
-                None,
-                project_meta.instructions_dir.clone(),
-                project_meta.no_comment_policy,
-            ),
-        };
+            } else {
+                match role_lower.as_str() {
+                    "pm" => {
+                        let pm_workspace_display = project_meta
+                            .project_path
+                            .as_deref()
+                            .map(|p| p.to_string_lossy().into_owned());
+                        let role = build_role_system_prompt(&RolePromptContext {
+                            role: "pm",
+                            project_name: project_meta.project_name.as_deref(),
+                            cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
+                        });
+                        (
+                            role,
+                            project_meta.instructions_dir.clone(),
+                            project_meta.no_comment_policy,
+                        )
+                    }
+                    "orchestrator" => {
+                        let role = build_role_system_prompt(&RolePromptContext {
+                            role: "orchestrator",
+                            project_name: None,
+                            cwd,
+                        });
+                        (role, None, false)
+                    }
+                    _ => (
+                        None,
+                        project_meta.instructions_dir.clone(),
+                        project_meta.no_comment_policy,
+                    ),
+                }
+            };
         let running_outside_project = project_dir
             .as_deref()
             .is_some_and(|dir| !normalized_session_path_eq(cwd, &dir.to_string_lossy()));
@@ -5597,6 +5764,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             return;
         }
 
+        if let Err(err) = parse_session_mode_and_lens_from_record(&session) {
+            let session_lock = state.session_lock(&session.id);
+            let _session_guard = session_lock.lock().await;
+            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            }
+            return;
+        }
+
         let bot_runtime = BotChatRuntime {
             db: db.clone(),
             state: state.clone(),
@@ -5865,19 +6043,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             env: account_env,
             env_remove: account_env_remove,
         };
-        let session_work_items_mcp = if permission.allows_session_work_items_mcp() {
-            crate::work_items::maybe_prepare_session_work_items_mcp(
-                &db,
-                &data_dir,
-                state.local_mcp_endpoint(),
-                &session.id,
-                session.project_id.as_deref(),
-                provider,
-            )
-            .await
-        } else {
-            None
-        };
+        let is_everyday_session = parse_session_mode_and_lens_from_record(&session)
+            .ok()
+            .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday));
+        let session_work_items_mcp =
+            if !is_everyday_session && permission.allows_session_work_items_mcp() {
+                crate::work_items::maybe_prepare_session_work_items_mcp(
+                    &db,
+                    &data_dir,
+                    state.local_mcp_endpoint(),
+                    &session.id,
+                    session.project_id.as_deref(),
+                    provider,
+                )
+                .await
+            } else {
+                None
+            };
         let model_cache = state.model_discovery();
         let effective_session_model = crate::model_discovery::sanitize_stale_pinned_model(
             model_cache.as_deref(),
@@ -12925,5 +13107,258 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(resolved_unscoped, expected_scratch);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn everyday_think_session_applies_mode_and_lens_system_prompt() {
+        let base = std::env::temp_dir().join(format!(
+            "af-runner-think-prompt-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let settings = serde_json::json!({});
+
+        for mode in super::SessionModeKind::ALL {
+            if !mode.is_everyday() {
+                let (code_sess, _) = db
+                    .create_session(&json!({
+                        "provider": "claude",
+                        "role": "agent",
+                        "sessionMode": mode.as_wire_str(),
+                        "cwd": "."
+                    }))
+                    .unwrap();
+                let prepared = super::prepare_session_turn_context(
+                    &db,
+                    &data_dir,
+                    &code_sess,
+                    ".",
+                    "Write tests",
+                )
+                .await;
+                assert!(
+                    !prepared
+                        .instructions
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("Everyday Thinking Studio")
+                );
+                continue;
+            }
+
+            let (no_lens_sess, _) = db
+                .create_session(&json!({
+                    "projectId": null,
+                    "provider": "claude",
+                    "role": "agent",
+                    "sessionMode": mode.as_wire_str(),
+                    "cwd": "."
+                }))
+                .unwrap();
+            let prepared_no_lens = super::prepare_session_turn_context(
+                &db,
+                &data_dir,
+                &no_lens_sess,
+                ".",
+                "Compare A vs B",
+            )
+            .await;
+            let no_lens_inst = prepared_no_lens.instructions.as_deref().unwrap();
+            assert!(no_lens_inst.contains("Everyday Thinking Studio"));
+            assert!(no_lens_inst.contains(&format!("Session mode: {}.", mode.as_wire_str())));
+            assert!(!no_lens_inst.contains("## Active lens:"));
+
+            let policy = super::infer_session_auto_skills_policy(
+                &no_lens_sess,
+                &settings,
+                Some("Compare A vs B"),
+            );
+            assert!(!policy.enabled);
+            assert_eq!(policy.task_kind, super::AutoSkillTaskKind::General);
+
+            for lens in super::EverydayLens::ALL {
+                let (sess, _) = db
+                    .create_session(&json!({
+                        "projectId": null,
+                        "provider": "claude",
+                        "role": "agent",
+                        "sessionMode": mode.as_wire_str(),
+                        "lens": lens.as_wire_str(),
+                        "cwd": "."
+                    }))
+                    .unwrap();
+                let prepared = super::prepare_session_turn_context(
+                    &db,
+                    &data_dir,
+                    &sess,
+                    ".",
+                    "Compare A vs B",
+                )
+                .await;
+                let instructions = prepared
+                    .instructions
+                    .as_deref()
+                    .expect("everyday think session must build system instructions");
+                assert!(instructions.contains("Everyday Thinking Studio"));
+                assert!(instructions.contains(&format!("Session mode: {}.", mode.as_wire_str())));
+                let (expected_label, expected_guidance) =
+                    super::everyday_lens_label_and_guidance(lens);
+                assert!(instructions.contains(&format!("## Active lens: {expected_label}")));
+                assert!(instructions.contains(expected_guidance));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn everyday_think_session_spawn_turn_executes_with_lens_and_rejects_corrupt_meta_fail_closed()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-runner-think-e2e-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_log = dir.join("argv.log");
+        let cli = dir.join("fake-claude");
+        let script = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
+            argv_log.display(),
+            argv_log.display()
+        );
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
+        );
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+
+        let (sess, _) = db
+            .create_session(&json!({
+                "projectId": null,
+                "role": "agent",
+                "provider": "claude",
+                "sessionMode": "ideation",
+                "lens": "decision_2x2"
+            }))
+            .unwrap();
+        assert_eq!(sess.session_mode, Some(json!("ideation")));
+        assert_eq!(sess.lens, Some(json!("decision_2x2")));
+
+        let turn_val = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "Should we split?" }),
+            )
+            .unwrap();
+        let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
+        let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
+
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: sess.clone(),
+            thread_id,
+            turn_id,
+            prompt: "Should we split?".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let loaded = db.get_session(&sess.id).unwrap();
+            if loaded.status == "idle" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(logged.contains("--append-system-prompt"), "{logged}");
+        assert!(logged.contains("Everyday Thinking Studio"), "{logged}");
+        assert!(logged.contains("Session mode: ideation."), "{logged}");
+        assert!(logged.contains("## Active lens: Decision 2x2"), "{logged}");
+
+        std::fs::remove_file(&argv_log).unwrap();
+        let (corrupt_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent"
+            }))
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET start_meta = ?1 WHERE id = ?2",
+                af_desk_db::rusqlite::params![
+                    r#"{"sessionMode":"ideation","lens":"bogus_lens"}"#,
+                    corrupt_sess.id
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let corrupt_loaded = db.get_session(&corrupt_sess.id).unwrap();
+        let corrupt_turn = db
+            .append_session_turn_message(&corrupt_loaded.id, "messages", &json!({ "text": "hi" }))
+            .unwrap();
+        let corrupt_tid = corrupt_turn["threadId"].as_str().unwrap().to_string();
+        let corrupt_trid = corrupt_turn["turnId"].as_str().unwrap().to_string();
+
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: corrupt_loaded.clone(),
+            thread_id: corrupt_tid,
+            turn_id: corrupt_trid.clone(),
+            prompt: "hi".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+        });
+
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let snap = db.session_snapshot(&corrupt_loaded.id, None).unwrap();
+            if snap
+                .turns
+                .iter()
+                .any(|t| t.id == corrupt_trid && t.status == "failed")
+            {
+                let failed = snap.turns.iter().find(|t| t.id == corrupt_trid).unwrap();
+                assert_eq!(
+                    failed
+                        .error
+                        .as_ref()
+                        .and_then(|e| e.get("code"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("invalid_lens")
+                );
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!argv_log.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -115,14 +115,26 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
     }
     let session_mode = start_meta
         .as_ref()
-        .and_then(|m| m.get("sessionMode"))
-        .or_else(|| meta_inner.and_then(|m| m.get("sessionMode")))
-        .cloned();
+        .and_then(|m| m.get("sessionMode").or_else(|| m.get("session_mode")))
+        .or_else(|| meta_inner.and_then(|m| m.get("sessionMode").or_else(|| m.get("session_mode"))))
+        .filter(|v| !v.is_null())
+        .map(|v| match v {
+            Value::String(s) => crate::write_sessions::SessionModeKind::from_wire_str(s)
+                .map(|m| Value::String(m.as_wire_str().to_string()))
+                .unwrap_or_else(|| v.clone()),
+            other => other.clone(),
+        });
     let lens = start_meta
         .as_ref()
         .and_then(|m| m.get("lens"))
         .or_else(|| meta_inner.and_then(|m| m.get("lens")))
-        .cloned();
+        .filter(|v| !v.is_null())
+        .map(|v| match v {
+            Value::String(s) => crate::write_sessions::EverydayLens::from_wire_str(s)
+                .map(|l| Value::String(l.as_wire_str().to_string()))
+                .unwrap_or_else(|| v.clone()),
+            other => other.clone(),
+        });
 
     Ok(SessionRecord {
         id: row.get(0)?,

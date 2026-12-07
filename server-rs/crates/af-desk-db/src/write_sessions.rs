@@ -10,6 +10,157 @@ use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionModeKind {
+    Code,
+    General,
+    Ideation,
+    Doc,
+}
+
+impl SessionModeKind {
+    pub const ALL: [Self; 4] = [Self::Code, Self::General, Self::Ideation, Self::Doc];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code" => Some(Self::Code),
+            "general" => Some(Self::General),
+            "ideation" => Some(Self::Ideation),
+            "doc" => Some(Self::Doc),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::General => "general",
+            Self::Ideation => "ideation",
+            Self::Doc => "doc",
+        }
+    }
+
+    pub const fn is_everyday(self) -> bool {
+        matches!(self, Self::General | Self::Ideation | Self::Doc)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EverydayLens {
+    FreeBrainstorm,
+    DevilsAdvocate,
+    Decision2x2,
+    WritingPlanning,
+    LifeCareerOps,
+}
+
+impl EverydayLens {
+    pub const ALL: [Self; 5] = [
+        Self::FreeBrainstorm,
+        Self::DevilsAdvocate,
+        Self::Decision2x2,
+        Self::WritingPlanning,
+        Self::LifeCareerOps,
+    ];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "free_brainstorm" => Some(Self::FreeBrainstorm),
+            "devils_advocate" => Some(Self::DevilsAdvocate),
+            "decision_2x2" => Some(Self::Decision2x2),
+            "writing_planning" => Some(Self::WritingPlanning),
+            "life_career_ops" => Some(Self::LifeCareerOps),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::FreeBrainstorm => "free_brainstorm",
+            Self::DevilsAdvocate => "devils_advocate",
+            Self::Decision2x2 => "decision_2x2",
+            Self::WritingPlanning => "writing_planning",
+            Self::LifeCareerOps => "life_career_ops",
+        }
+    }
+}
+
+fn raw_session_mode_value<'a>(
+    input: &'a Value,
+    raw_start_meta: Option<&'a Value>,
+) -> Option<&'a Value> {
+    input
+        .get("sessionMode")
+        .or_else(|| input.get("session_mode"))
+        .or_else(|| {
+            raw_start_meta.and_then(|m| {
+                m.get("sessionMode")
+                    .or_else(|| m.get("session_mode"))
+                    .or_else(|| {
+                        m.get("meta").and_then(|inner| {
+                            inner
+                                .get("sessionMode")
+                                .or_else(|| inner.get("session_mode"))
+                        })
+                    })
+            })
+        })
+}
+
+fn raw_everyday_lens_value<'a>(
+    input: &'a Value,
+    raw_start_meta: Option<&'a Value>,
+) -> Option<&'a Value> {
+    input.get("lens").or_else(|| {
+        raw_start_meta.and_then(|m| {
+            m.get("lens")
+                .or_else(|| m.get("meta").and_then(|inner| inner.get("lens")))
+        })
+    })
+}
+
+fn parse_create_session_mode(
+    input: &Value,
+    raw_start_meta: Option<&Value>,
+) -> Result<Option<SessionModeKind>, DbError> {
+    match raw_session_mode_value(input, raw_start_meta) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            SessionModeKind::from_wire_str(raw)
+                .map(Some)
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_session_mode",
+                    message: format!("Unknown sessionMode: {}", raw.trim()),
+                })
+        }
+        Some(_) => Err(DbError::InvalidInput {
+            code: "invalid_session_mode",
+            message: "Field 'sessionMode' must be a string".to_string(),
+        }),
+    }
+}
+
+fn parse_create_everyday_lens(
+    input: &Value,
+    raw_start_meta: Option<&Value>,
+) -> Result<Option<EverydayLens>, DbError> {
+    match raw_everyday_lens_value(input, raw_start_meta) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            EverydayLens::from_wire_str(raw)
+                .map(Some)
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_lens",
+                    message: format!("Unknown everyday lens: {}", raw.trim()),
+                })
+        }
+        Some(_) => Err(DbError::InvalidInput {
+            code: "invalid_lens",
+            message: "Field 'lens' must be a string or null".to_string(),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhenBusyMode {
     Queue,
     Reject,
@@ -869,20 +1020,64 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(new_uuid);
+    let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
+    let parsed_session_mode = parse_create_session_mode(input, raw_start_meta)?;
+    let parsed_lens = parse_create_everyday_lens(input, raw_start_meta)?;
+    let is_everyday = parsed_session_mode.is_some_and(SessionModeKind::is_everyday);
+    if !is_everyday && parsed_lens.is_some() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_session_mode",
+            message: "lens is only supported for everyday session modes (general, ideation, doc)"
+                .to_string(),
+        });
+    }
+
     let project_id = input
         .get("projectId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let default_role = if project_id.is_some() { "pm" } else { "worker" };
-    let role = input
-        .get("role")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_role)
-        .to_string();
+    if is_everyday && project_id.is_some() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_session_mode",
+            message: "Everyday sessions must not bind a repository project (set projectId to null)"
+                .to_string(),
+        });
+    }
+    let default_role = if is_everyday {
+        "agent"
+    } else if project_id.is_some() {
+        "pm"
+    } else {
+        "worker"
+    };
+    let role = match input.get("role") {
+        None | Some(Value::Null) => default_role.to_string(),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                default_role.to_string()
+            } else if is_everyday && !trimmed.eq_ignore_ascii_case("agent") {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_session_mode",
+                    message: "Everyday session modes are only supported for agent sessions"
+                        .to_string(),
+                });
+            } else if is_everyday {
+                "agent".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(_) if is_everyday => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_mode",
+                message: "Everyday session modes are only supported for agent sessions".to_string(),
+            });
+        }
+        Some(_) => default_role.to_string(),
+    };
     let parent_session_id = input
         .get("parentSessionId")
         .and_then(Value::as_str)
@@ -949,11 +1144,10 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         "auto"
     };
     let autonomy = explicit_autonomy.unwrap_or(fallback_autonomy).to_string();
-    let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
     let incoming_explicit = raw_start_meta
         .and_then(|m| m.get("autonomyExplicit"))
         .and_then(Value::as_bool);
-    let start_meta_val = if incoming_explicit.is_none() && explicit_autonomy.is_some() {
+    let mut start_meta_val = if incoming_explicit.is_none() && explicit_autonomy.is_some() {
         Some(crate::settings::with_autonomy_explicit_meta(
             raw_start_meta,
             true,
@@ -961,6 +1155,26 @@ pub(crate) fn create_session_on_conn_with_data_dir(
     } else {
         raw_start_meta.filter(|v| !v.is_null()).cloned()
     };
+    if parsed_session_mode.is_some() || parsed_lens.is_some() {
+        let mut map = start_meta_val
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(mode) = parsed_session_mode {
+            map.insert(
+                "sessionMode".to_string(),
+                Value::String(mode.as_wire_str().to_string()),
+            );
+        }
+        if let Some(lens) = parsed_lens {
+            map.insert(
+                "lens".to_string(),
+                Value::String(lens.as_wire_str().to_string()),
+            );
+        } else if matches!(input.get("lens"), Some(Value::Null)) {
+            map.remove("lens");
+        }
+        start_meta_val = Some(Value::Object(map));
+    }
     let start_meta_json = start_meta_val
         .as_ref()
         .map(serde_json::to_string)
@@ -981,6 +1195,35 @@ pub(crate) fn create_session_on_conn_with_data_dir(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
     };
+    if is_everyday {
+        if requested_worktree.is_some() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_mode",
+                message: "Git worktrees are not supported in everyday session mode".to_string(),
+            });
+        }
+        if let Some(ws) = input.get("workspace").and_then(Value::as_object) {
+            let ws_mode_invalid = ws
+                .get("mode")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| v.as_str().map(str::trim) != Some("none"));
+            let ws_path_present = ws.get("path").is_some_and(|v| !v.is_null());
+            if ws_mode_invalid || ws_path_present {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_session_mode",
+                    message:
+                        "Custom workspace paths or modes are not supported in everyday session mode"
+                            .to_string(),
+                });
+            }
+        }
+        if input.get("untilChecksPass") == Some(&Value::Bool(true)) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_mode",
+                message: "Project checks are not supported in everyday session mode".to_string(),
+            });
+        }
+    }
     let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
     let needs_project_path_lookup =
         requested_worktree.is_none() && (is_placeholder_session_cwd(requested_cwd) || is_pm_role);
@@ -2967,8 +3210,20 @@ impl DeskDb {
                     false,
                 )
             };
-        let start_meta =
+        let mut start_meta =
             crate::settings::with_autonomy_explicit_meta(raw_body_meta, autonomy_explicit);
+        if let Some(meta_obj) = start_meta.as_object_mut() {
+            if !meta_obj.contains_key("sessionMode")
+                && let Some(mode) = source.session_mode.as_ref()
+            {
+                meta_obj.insert("sessionMode".to_string(), mode.clone());
+            }
+            if !meta_obj.contains_key("lens")
+                && let Some(lens) = source.lens.as_ref()
+            {
+                meta_obj.insert("lens".to_string(), lens.clone());
+            }
+        }
         let propagated_worktree = if source.worktree_removed_at.is_none() {
             source
                 .worktree_path
@@ -5007,6 +5262,157 @@ mod tests {
         let (forked_rebased, _) = db.fork_session(&rebased_sess.id, &json!({})).unwrap();
         assert_eq!(forked_rebased.cwd, proj_s);
         assert_eq!(forked_rebased.worktree_path, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_session_persists_and_round_trips_everyday_session_mode_and_lens() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        for mode in super::SessionModeKind::ALL {
+            if !mode.is_everyday() {
+                let (code_sess, _) = db
+                    .create_session(&json!({
+                        "provider": "claude",
+                        "role": "agent",
+                        "sessionMode": mode.as_wire_str(),
+                    }))
+                    .unwrap();
+                assert_eq!(code_sess.session_mode, Some(json!("code")));
+                assert_eq!(code_sess.lens, None);
+                continue;
+            }
+            for lens in super::EverydayLens::ALL {
+                let (created, _) = db
+                    .create_session(&json!({
+                        "projectId": null,
+                        "role": "agent",
+                        "provider": "claude",
+                        "sessionMode": mode.as_wire_str(),
+                        "lens": lens.as_wire_str(),
+                        "input": { "text": "Compare options" }
+                    }))
+                    .unwrap();
+                assert_eq!(created.session_mode, Some(json!(mode.as_wire_str())));
+                assert_eq!(created.lens, Some(json!(lens.as_wire_str())));
+
+                let fetched = db.get_session(&created.id).unwrap();
+                assert_eq!(fetched.session_mode, Some(json!(mode.as_wire_str())));
+                assert_eq!(fetched.lens, Some(json!(lens.as_wire_str())));
+
+                let snap = db.session_snapshot(&created.id, None).unwrap();
+                assert_eq!(snap.session.session_mode, Some(json!(mode.as_wire_str())));
+                assert_eq!(snap.session.lens, Some(json!(lens.as_wire_str())));
+            }
+        }
+
+        let listed = db.list_sessions(None, None, None, false).unwrap();
+        assert!(listed.iter().any(|s| {
+            s.session_mode == Some(json!("ideation")) && s.lens == Some(json!("decision_2x2"))
+        }));
+        let snap_sessions = db.snapshot_sessions().unwrap();
+        assert!(snap_sessions.iter().any(|s| {
+            s.session_mode == Some(json!("doc")) && s.lens == Some(json!("writing_planning"))
+        }));
+    }
+
+    #[test]
+    fn create_session_rejects_invalid_session_mode_lens_and_project_bindings_fail_closed() {
+        let base = std::env::temp_dir().join(format!("af-db-think-val-{}", super::new_uuid()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({ "name": "p1", "path": base.to_string_lossy() }))
+            .unwrap();
+
+        for (payload, expected_code) in [
+            (
+                json!({ "provider": "claude", "sessionMode": "bogus" }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({ "provider": "claude", "sessionMode": "   " }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({ "provider": "claude", "sessionMode": 42 }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({ "provider": "claude", "sessionMode": "code", "lens": "decision_2x2" }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({ "provider": "claude", "lens": "decision_2x2" }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({ "provider": "claude", "sessionMode": "ideation", "lens": "bogus_lens" }),
+                "invalid_lens",
+            ),
+            (
+                json!({ "provider": "claude", "sessionMode": "ideation", "lens": 99 }),
+                "invalid_lens",
+            ),
+            (
+                json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "sessionMode": "ideation",
+                    "lens": "free_brainstorm"
+                }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({
+                    "projectId": null,
+                    "role": "pm",
+                    "provider": "claude",
+                    "sessionMode": "ideation",
+                    "lens": "free_brainstorm"
+                }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({
+                    "projectId": null,
+                    "role": "agent",
+                    "provider": "claude",
+                    "sessionMode": "doc",
+                    "worktreePath": base.to_string_lossy()
+                }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({
+                    "projectId": null,
+                    "role": "agent",
+                    "provider": "claude",
+                    "sessionMode": "general",
+                    "workspace": { "mode": "worktree" }
+                }),
+                "invalid_session_mode",
+            ),
+            (
+                json!({
+                    "projectId": null,
+                    "role": "agent",
+                    "provider": "claude",
+                    "sessionMode": "general",
+                    "untilChecksPass": true
+                }),
+                "invalid_session_mode",
+            ),
+        ] {
+            let err = db
+                .create_session(&payload)
+                .expect_err("invalid everyday payload must fail closed");
+            match err {
+                crate::DbError::InvalidInput { code, .. } => assert_eq!(code, expected_code),
+                other => panic!("expected InvalidInput({expected_code}), got {other:?}"),
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
