@@ -41,6 +41,7 @@ mod provider_accounts_view;
 mod features {
     pub mod qa;
     pub mod workflows {
+        pub mod review_slots_panel;
         pub mod workflow_progress;
     }
 }
@@ -52,6 +53,8 @@ mod schedule_pane;
 mod selectable_text;
 #[path = "../src/settings_pane.rs"]
 mod settings_pane;
+#[path = "../src/slash_commands.rs"]
+mod slash_commands;
 #[path = "../src/surface_state.rs"]
 mod surface_state;
 #[path = "../src/task_pane.rs"]
@@ -542,6 +545,7 @@ fn measure_approval_reason_callouts(window: &mut Window, cx: &mut App, failures:
             name: "코딩".to_string(),
             role: "코딩".to_string(),
             avatar_seed: None,
+            exec_host_id: None,
             origin_template_id: None,
             conversation_id: Some("conv-bot-1".to_string()),
             state: "waiting".to_string(),
@@ -1900,6 +1904,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             origin_template_id: None,
             conversation_id: Some("conv-bot-10k".to_string()),
             avatar_seed: None,
+            exec_host_id: None,
             state: "idle".to_string(),
             autonomy_level: 1,
             approval_mode: None,
@@ -2205,6 +2210,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             origin_template_id: None,
             conversation_id: Some("conv-bot-10k-v2".to_string()),
             avatar_seed: None,
+            exec_host_id: None,
             state: "idle".to_string(),
             autonomy_level: 1,
             approval_mode: None,

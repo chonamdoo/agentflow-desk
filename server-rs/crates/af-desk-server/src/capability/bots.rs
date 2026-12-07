@@ -23,7 +23,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/bots/*/workflows/*"),
             route(Verb::Any, "/api/bots/*/workflows/*/**"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsTemplates,
@@ -36,7 +36,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/bots/import/*/preview"),
             route(Verb::Post, "/api/bots/draft"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsActionTickets,
@@ -56,7 +56,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::BotsLibraryIndex,
         routes: &[route(Verb::Get, "/api/bots/library")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsOnboarding,

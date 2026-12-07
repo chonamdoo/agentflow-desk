@@ -4,6 +4,7 @@ pub mod automations_github_qa;
 pub mod network_mobile_config;
 pub mod projects_settings;
 pub mod providers_secrets;
+pub mod smalls;
 
 use std::collections::HashMap;
 use std::fs;
@@ -153,6 +154,10 @@ pub struct Batch2State {
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
+    pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
+    pub claude_sdk: Mutex<smalls::ClaudeSdkRuntimeState>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub image_test_overrides: Mutex<smalls::ImageTestOverrides>,
 }
 
 impl Batch2State {
@@ -197,6 +202,18 @@ impl Batch2State {
     pub fn set_test_remote_image_grant_ttl(&self, ttl: Option<Duration>) {
         if let Ok(mut guard) = self.remote_image_grant_ttl.lock() {
             *guard = ttl;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_image_api_bases(
+        &self,
+        openai_base_url: Option<String>,
+        gemini_base_url: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.image_test_overrides.lock() {
+            guard.openai_base_url = openai_base_url;
+            guard.gemini_base_url = gemini_base_url;
         }
     }
 
@@ -637,6 +654,15 @@ impl Batch2State {
         } else {
             None
         }
+    }
+
+    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+        let now = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return std::collections::HashSet::new();
+        };
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions.keys().cloned().collect()
     }
 
     pub fn revoke_device(&self, device_id: &str) -> bool {
@@ -1083,8 +1109,22 @@ pub async fn try_handle_batch2(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if trimmed == "/af/review" || trimmed.starts_with("/af/review/") {
+        return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
+    }
+    if trimmed == "/af/start" && *method == Method::POST {
+        let preflight = crate::features::af_cli::review::collect_start_preflight_for_ctx(ctx).await;
+        let mut resp = af_cli::handle(method, trimmed, ctx).await?;
+        if let Some(pf) = preflight {
+            crate::features::af_cli::review::attach_start_preflight_value(pf, &mut resp).await;
+        }
+        return Some(resp);
+    }
     if trimmed.starts_with("/af/") || trimmed == "/af" {
         return af_cli::handle(method, trimmed, ctx).await;
+    }
+    if let Some(resp) = smalls::handle(method, trimmed, ctx).await {
+        return Some(resp);
     }
     if trimmed.starts_with("/skills/sync/") {
         return handle_skills_sync_route(method, trimmed, ctx).await;

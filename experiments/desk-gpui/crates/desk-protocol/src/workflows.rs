@@ -310,20 +310,29 @@ pub struct WorkflowRunRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowStepExecutionRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub workflow_run_id: String,
     pub step_index: usize,
+    #[serde(default)]
+    pub attempt: u32,
     #[serde(default, deserialize_with = "null_as_default")]
     pub step_name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub step_kind: String,
+    #[serde(default, alias = "stepKind", deserialize_with = "null_as_default")]
+    pub kind: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub status: String,
     #[serde(default)]
     pub output_key: Option<String>,
     #[serde(default)]
-    pub started_at: Option<i64>,
+    pub output: Option<Value>,
     #[serde(default)]
-    pub finished_at: Option<i64>,
+    pub output_json: Option<String>,
+    #[serde(default)]
+    pub llm_calls: u32,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default, alias = "finishedAt")]
+    pub ended_at: Option<i64>,
 }
 
 /// Parked human/review/af handoff attached to a workflow run.
@@ -340,9 +349,15 @@ pub struct WorkflowHandoffRecord {
     #[serde(default)]
     pub state: String,
     #[serde(default)]
+    pub goal: Option<Value>,
+    #[serde(default)]
     pub goal_json: Option<String>,
     #[serde(default)]
+    pub deadline_at: Option<i64>,
+    #[serde(default)]
     pub escalation_card_id: Option<String>,
+    #[serde(default)]
+    pub result: Option<Value>,
 }
 
 /// Response returned by `GET /api/bots/workflows/:runId/steps`.
@@ -510,9 +525,9 @@ impl DeskClient {
         let envelope: WorkflowRunSingleEnvelope = self
             .bots_send_json(Method::POST, url, Option::<&()>::None)
             .await?;
-        envelope
-            .workflow_run
-            .ok_or_else(|| DeskError::Protocol("workflowRun missing from cancel response".to_string()))
+        envelope.workflow_run.ok_or_else(|| {
+            DeskError::Protocol("workflowRun missing from cancel response".to_string())
+        })
     }
 
     /// Completes a parked workflow handoff (`승인/거절` or external completion payload) and resumes.
@@ -530,9 +545,9 @@ impl DeskClient {
         let body = json!({ "output": output });
         let envelope: WorkflowRunSingleEnvelope =
             self.bots_send_json(Method::POST, url, Some(&body)).await?;
-        envelope
-            .workflow_run
-            .ok_or_else(|| DeskError::Protocol("workflowRun missing from handoff response".to_string()))
+        envelope.workflow_run.ok_or_else(|| {
+            DeskError::Protocol("workflowRun missing from handoff response".to_string())
+        })
     }
 }
 
@@ -544,6 +559,56 @@ fn encode_workflow_segment(segment: &str, label: &str) -> Result<String, DeskErr
         )));
     }
     Ok(percent_encode_path_segment(trimmed))
+}
+
+pub fn is_workflow_run_active(status: &str) -> bool {
+    !matches!(
+        status,
+        "SUCCEEDED" | "FAILED" | "CANCELLED" | "completed" | "failed" | "cancelled"
+    )
+}
+
+pub fn is_handoff_pending(state: &str) -> bool {
+    matches!(state, "dispatched" | "queued" | "pending")
+}
+
+pub fn format_step_trace_line(step: &WorkflowStepExecutionRecord) -> String {
+    let label = Some(step.step_name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(step.kind.as_str());
+    let dur = match (step.started_at, step.ended_at) {
+        (Some(s), Some(e)) if e >= s => {
+            let ms = e.saturating_sub(s);
+            if ms >= 1_000 {
+                format!(" ({:.1}s)", ms as f64 / 1_000.0)
+            } else {
+                format!(" ({ms}ms)")
+            }
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{}. {} [{}] -> {}{}",
+        step.step_index + 1,
+        label,
+        step.kind,
+        step.status,
+        dur
+    )
+}
+
+pub fn format_handoff_goal_summary(handoff: &WorkflowHandoffRecord) -> Option<String> {
+    let fallback = handoff
+        .goal_json
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<Value>(r).ok());
+    let goal = handoff.goal.as_ref().or(fallback.as_ref())?;
+    ["question", "goalPrompt", "taskSummary", "stepName"]
+        .into_iter()
+        .find_map(|k| goal.get(k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 #[cfg(test)]

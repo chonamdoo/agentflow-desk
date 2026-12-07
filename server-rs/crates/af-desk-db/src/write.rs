@@ -3,7 +3,8 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use chrono::Utc;
+use af_redact::redact_sensitive_text_untruncated;
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,16 @@ use crate::write_bots::{
 pub enum GlobalFactoryCommand {
     Stop,
     Resume { expected_revision: u64 },
+}
+
+pub struct AutomationRunSpec<'a> {
+    pub automation_id: &'a str,
+    pub project_id: Option<&'a str>,
+    pub triggered_by: &'a str,
+    pub status: &'a str,
+    pub session_id: Option<&'a str>,
+    pub skip_reason: Option<&'a str>,
+    pub work_key_override: Option<&'a str>,
 }
 
 #[derive(serde::Serialize)]
@@ -218,6 +229,51 @@ fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbE
     Ok(format!("{base_slug}-{}", &new_uuid()[..8]))
 }
 
+pub fn strip_remote_url_credentials(url: &str) -> String {
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = url.strip_prefix(scheme)
+            && let Some((authority, tail)) = rest.split_once('/')
+            && let Some((_, host)) = authority.rsplit_once('@')
+        {
+            return format!("{scheme}{host}/{tail}");
+        }
+    }
+    if let Some(rest) = url.strip_prefix("ssh://")
+        && let Some((authority, tail)) = rest.split_once('/')
+        && let Some((userinfo, host)) = authority.rsplit_once('@')
+        && let Some((user, _pass)) = userinfo.split_once(':')
+    {
+        return format!("ssh://{user}@{host}/{tail}");
+    }
+    url.to_string()
+}
+
+pub fn sanitize_project_github_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let next = match v {
+                    Value::String(s)
+                        if matches!(k.as_str(), "remoteUrl" | "remote_url" | "url") =>
+                    {
+                        let stripped = strip_remote_url_credentials(s.trim());
+                        Value::String(redact_sensitive_text_untruncated(&stripped))
+                    }
+                    _ => sanitize_project_github_value(v),
+                };
+                out.insert(k.clone(), next);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(sanitize_project_github_value).collect())
+        }
+        Value::String(s) => Value::String(redact_sensitive_text_untruncated(s)),
+        other => other.clone(),
+    }
+}
+
 fn parse_optional_bool_field(
     obj: &Value,
     field: &str,
@@ -338,7 +394,8 @@ impl DeskDb {
                 let github_json = input
                     .get("github")
                     .filter(|v| !v.is_null())
-                    .map(serde_json::to_string)
+                    .map(sanitize_project_github_value)
+                    .map(|v| serde_json::to_string(&v))
                     .transpose()?;
                 tx.execute(
                     "INSERT INTO projects (
@@ -1543,59 +1600,217 @@ impl DeskDb {
         automation_id: &str,
         project_id: Option<&str>,
     ) -> Result<AutomationRunRecord, DbError> {
-        let auto = self.get_automation(automation_id)?;
-        let run_id = new_uuid();
-        let now = now_iso();
-        let rid = run_id.clone();
-        let pid = project_id.map(ToString::to_string);
+        self.create_automation_run_with_details(AutomationRunSpec {
+            automation_id,
+            project_id,
+            triggered_by: "manual",
+            status: "queued",
+            session_id: None,
+            skip_reason: None,
+            work_key_override: None,
+        })
+    }
+
+    pub fn create_automation_run_with_details(
+        &self,
+        spec: AutomationRunSpec<'_>,
+    ) -> Result<AutomationRunRecord, DbError> {
+        let auto = self.get_automation(spec.automation_id)?;
+        let (run_id, now) = (new_uuid(), now_iso());
+        let finished_at = matches!(
+            spec.status,
+            "completed" | "failed" | "cancelled" | "skipped"
+        )
+        .then(|| now.clone());
+        let started_by = if spec.triggered_by == "manual" {
+            r#"{"kind":"user"}"#
+        } else {
+            r#"{"kind":"automation"}"#
+        };
+        let pid = spec.project_id.map(ToString::to_string);
+        let scope_json = json!({ "projectId": pid }).to_string();
+        let work_key = spec
+            .work_key_override
+            .map(ToString::to_string)
+            .or(auto.work_key)
+            .unwrap_or_else(|| format!("automation:{}", auto.id));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute(
-                    "INSERT INTO automation_runs (
-                        id, automation_id, project_id, status, triggered_by, started_by,
-                        purpose, work_key, scope, started_at
-                    ) VALUES (?1, ?2, ?3, 'queued', 'manual', '{\"kind\":\"human\"}', ?4, ?5, '{\"kind\":\"repo\"}', ?6)",
-                    params![
-                        rid,
-                        auto.id,
-                        pid,
-                        auto.name,
-                        auto.work_key.unwrap_or_else(|| format!("auto-{}", auto.id)),
-                        now,
-                    ],
+                    "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, skip_reason, session_id, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![run_id, auto.id, pid, spec.status, spec.triggered_by, started_by, auto.name, work_key, scope_json, spec.skip_reason, spec.session_id, now, finished_at],
                 )?;
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "automation.run.started",
-                    &json!({ "runId": rid, "automationId": auto.id }),
-                )?;
+                let _ = append_event_on_conn(tx, spec.session_id, "automation.run.started", &json!({ "runId": run_id, "automationId": auto.id, "status": spec.status, "triggeredBy": spec.triggered_by, "sessionId": spec.session_id }))?;
                 Ok(())
             })
         })?;
         self.get_automation_run(&run_id)
     }
 
-    pub fn cancel_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
+    pub fn update_automation_run_state(
+        &self,
+        run_id: &str,
+        status: &str,
+        session_id: Option<&str>,
+        error: Option<&Value>,
+        finished: bool,
+    ) -> Result<AutomationRunRecord, DbError> {
         let _ = self.get_automation_run(run_id)?;
-        let now = now_iso();
-        let rid = run_id.to_string();
+        let finished_at = finished.then(now_iso);
+        let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute(
-                    "UPDATE automation_runs SET status = 'cancelled', finished_at = ?1 WHERE id = ?2",
-                    params![now, rid],
+                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
+                    params![status, session_id, err_json, finished_at, run_id],
                 )?;
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "automation.run.cancelled",
-                    &json!({ "runId": rid }),
-                )?;
+                let ev = match status {
+                    "completed" => "automation.run.completed",
+                    "failed" => "automation.run.failed",
+                    "cancelled" => "automation.run.cancelled",
+                    _ => "automation.run.updated",
+                };
+                let _ = append_event_on_conn(tx, session_id, ev, &json!({ "runId": run_id, "status": status, "sessionId": session_id }))?;
                 Ok(())
             })
         })?;
         self.get_automation_run(run_id)
+    }
+
+    pub fn is_automation_paused(
+        &self,
+        automation_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            if let Some(project) = project_id {
+                let pe: Option<i64> = conn.query_row("SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1", [project], |r| r.get(0)).optional()?;
+                if pe == Some(0) {
+                    return Ok(true);
+                }
+                let sp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, project], |r| r.get(0)).optional()?;
+                if sp.unwrap_or(0) != 0 {
+                    return Ok(true);
+                }
+            }
+            let gp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = '_global' LIMIT 1", [automation_id], |r| r.get(0)).optional()?;
+            Ok(gp.unwrap_or(0) != 0)
+        })
+    }
+
+    pub fn consume_automation_skip_next(
+        &self,
+        automation_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut candidates = project_id.map(ToString::to_string).into_iter().collect::<Vec<_>>();
+                candidates.push("_global".to_string());
+                for scope in candidates {
+                    let skip_at: Option<Option<String>> = tx.query_row("SELECT skip_at FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, scope], |r| r.get(0)).optional()?;
+                    if skip_at.flatten().is_some() {
+                        tx.execute("UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1 WHERE automation_id = ?2 AND project_id = ?3", params![now, automation_id, scope])?;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+        })
+    }
+
+    pub fn has_automation_run_for_work_key(
+        &self,
+        automation_id: &str,
+        work_key: &str,
+    ) -> Result<bool, DbError> {
+        let aid = automation_id.to_string();
+        let wk = work_key.to_string();
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM automation_runs
+                 WHERE automation_id = ?1 AND work_key = ?2",
+                params![aid, wk],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn find_active_automation_runs(
+        &self,
+        automation_id: &str,
+        work_key: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<AutomationRunRecord>, DbError> {
+        Ok(self
+            .list_scheduled_runs(200)?
+            .into_iter()
+            .filter(|r| {
+                matches!(r.status.as_str(), "queued" | "running")
+                    && (r.automation_id == automation_id || r.work_key == work_key)
+                    && match (project_id, r.project_id.as_deref()) {
+                        (Some(want), Some(actual)) => want == actual,
+                        _ => true,
+                    }
+            })
+            .collect())
+    }
+
+    pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {
+        let sid = session_id.to_string();
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM automation_runs WHERE session_id = ?1 LIMIT 1",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    pub fn import_automations(&self, items: &[Value]) -> Result<Vec<AutomationRecord>, DbError> {
+        if items.is_empty() || items.len() > 200 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Import requires 1 to 200 automation items".to_string(),
+            });
+        }
+        let now = now_iso();
+        let mut created_ids = Vec::with_capacity(items.len());
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for (idx, item) in items.iter().enumerate() {
+                    let name = item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| DbError::InvalidInput { code: "invalid_request", message: format!("Automation item #{idx} is missing a non-empty name") })?;
+                    let trigger = item.get("trigger").cloned().unwrap_or_else(|| json!({ "type": "manual" }));
+                    crate::validation::validate_schedule_payload_dates(&trigger)?;
+                    crate::validation::validate_schedule_payload_dates(item)?;
+                    let id = new_uuid();
+                    let desc = item.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let work_key = item.get("workKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let empty = json!({});
+                    tx.execute(
+                        "INSERT INTO automations (id, name, description, enabled, source, trigger, action, target, guards, work_key, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'imported', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![id, name, desc, i64::from(enabled), serde_json::to_string(&trigger)?, serde_json::to_string(item.get("action").unwrap_or(&empty))?, serde_json::to_string(item.get("target").unwrap_or(&empty))?, serde_json::to_string(item.get("guards").unwrap_or(&empty))?, work_key, now, now],
+                    )?;
+                    created_ids.push(id);
+                }
+                let _ = append_event_on_conn(tx, None, "automation.imported", &json!({ "count": created_ids.len(), "ids": created_ids }))?;
+                Ok(())
+            })
+        })?;
+        created_ids
+            .iter()
+            .map(|id| self.get_automation(id))
+            .collect()
+    }
+
+    pub fn cancel_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
+        self.update_automation_run_state(run_id, "cancelled", None, None, true)
     }
 
     pub fn get_project_automation_settings(&self, project_id: &str) -> Result<Value, DbError> {
@@ -1634,128 +1849,487 @@ impl DeskDb {
         })?;
         self.get_project_automation_settings(project_id)
     }
+}
 
+const GITHUB_SYNC_INTERVAL_MS: i64 = 60_000;
+const GITHUB_PR_SELECT: &str = "SELECT project_id, number, title, state, url, head_branch, base_branch, head_sha, checks, review_decision, reviews, mergeable, linked_issues, requested_reviewers, commits, session_id, created_at, updated_at, merged_at, closed_at, author, synced_at FROM github_prs";
+
+fn str_f<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn lc_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn lc_match(raw: Option<&str>, allowed: &[&'static str]) -> Option<&'static str> {
+    let lc = lc_trimmed(raw)?;
+    allowed.iter().copied().find(|&v| v == lc)
+}
+
+/// Normalizes a GitHub issue `state_reason` to the lowercase contract enum.
+pub fn normalize_github_issue_state_reason(raw: Option<&str>) -> Option<&'static str> {
+    lc_match(raw, &["completed", "not_planned", "duplicate"])
+}
+
+/// Normalizes a GitHub PR `review_decision` to the contract `ReviewDecision` enum.
+pub fn normalize_github_review_decision(raw: Option<&str>) -> &'static str {
+    lc_match(raw, &["approved", "changes_requested", "review_required"]).unwrap_or("none")
+}
+
+/// Normalizes a GitHub PR `mergeable` string to the contract `Mergeable` enum.
+pub fn normalize_github_mergeable(raw: Option<&str>) -> &'static str {
+    lc_match(raw, &["mergeable", "conflicting"]).unwrap_or("unknown")
+}
+
+/// Normalizes a GitHub PR `state` (`draft`, `open`, `closed`, `merged`).
+pub fn normalize_github_pr_state(raw: Option<&str>, is_draft: bool) -> &'static str {
+    let st = lc_match(raw, &["draft", "closed", "merged", "open"]);
+    if is_draft && matches!(st, None | Some("open" | "draft")) {
+        return "draft";
+    }
+    st.unwrap_or("open")
+}
+
+fn normalize_github_labels(raw: Option<&Value>) -> Vec<String> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|i| i.as_str().or_else(|| str_f(i, "name")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Normalizes a raw `statusCheckRollup` array or existing summary into `GithubChecksSummary`.
+pub fn normalize_github_checks_summary(raw: Option<&Value>) -> Value {
+    let items: &[Value] = match raw {
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(Value::Object(obj)) => obj
+            .get("checks")
+            .or_else(|| obj.get("check_runs"))
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice),
+        _ => &[],
+    };
+    let mut checks = Vec::new();
+    let (mut failed, mut pending) = (0usize, 0usize);
+    for obj in items.iter().filter_map(Value::as_object) {
+        let g = |k| obj.get(k).and_then(Value::as_str);
+        let name = g("name")
+            .or_else(|| g("context"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("check");
+        let raw_state = lc_trimmed(g("state"));
+        let conclusion = lc_trimmed(g("conclusion")).or_else(|| match raw_state.as_deref() {
+            Some("success") => Some("success".into()),
+            Some("failure" | "error") => Some("failure".into()),
+            _ => None,
+        });
+        let status = lc_trimmed(g("status")).unwrap_or_else(|| {
+            if conclusion.is_some() {
+                "completed"
+            } else if raw_state.as_deref() == Some("queued") {
+                "queued"
+            } else {
+                "in_progress"
+            }
+            .into()
+        });
+        let url = ["url", "detailsUrl", "targetUrl"]
+            .into_iter()
+            .find_map(g)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if matches!(
+            conclusion.as_deref(),
+            Some(
+                "failure"
+                    | "timed_out"
+                    | "cancelled"
+                    | "canceled"
+                    | "action_required"
+                    | "startup_failure"
+                    | "error"
+            )
+        ) {
+            failed += 1;
+        } else if conclusion.is_none() {
+            pending += 1;
+        }
+        checks
+            .push(json!({ "name": name, "status": status, "conclusion": conclusion, "url": url }));
+    }
+    let total = checks.len();
+    let passed = total.saturating_sub(failed + pending);
+    let state = if total == 0 {
+        "none"
+    } else if failed > 0 {
+        "failure"
+    } else if pending > 0 {
+        "pending"
+    } else {
+        "success"
+    };
+    json!({ "state": state, "total": total, "passed": passed, "failed": failed, "pending": pending, "checks": checks })
+}
+
+fn parse_json_array(raw: Option<String>) -> Vec<Value> {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn row_to_github_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let (pid, number): (String, i64) = (r.get(0)?, r.get(1)?);
+    let checks_raw = r
+        .get::<_, Option<String>>(8)?
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let linked: Vec<i64> = parse_json_array(r.get(12)?)
+        .into_iter()
+        .filter_map(|v| v.as_i64().filter(|&n| n > 0))
+        .collect();
+    let reviewers = r
+        .get::<_, Option<String>>(13)?
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
+    let mut pr = json!({
+        "id": format!("{pid}:{number}"), "projectId": pid, "number": number,
+        "title": r.get::<_, String>(2)?, "state": normalize_github_pr_state(Some(&r.get::<_, String>(3)?), false),
+        "url": r.get::<_, String>(4)?, "author": r.get::<_, Option<String>>(20)?,
+        "headBranch": r.get::<_, String>(5)?, "baseBranch": r.get::<_, String>(6)?, "headSha": r.get::<_, Option<String>>(7)?,
+        "checks": normalize_github_checks_summary(checks_raw.as_ref()),
+        "reviewDecision": normalize_github_review_decision(Some(&r.get::<_, String>(9)?)),
+        "reviews": parse_json_array(r.get(10)?), "mergeable": normalize_github_mergeable(Some(&r.get::<_, String>(11)?)),
+        "linkedIssues": linked, "commits": parse_json_array(r.get(14)?), "sessionId": r.get::<_, Option<String>>(15)?,
+        "createdAt": r.get::<_, Option<String>>(16)?, "updatedAt": r.get::<_, String>(17)?,
+        "mergedAt": r.get::<_, Option<String>>(18)?, "closedAt": r.get::<_, Option<String>>(19)?, "syncedAt": r.get::<_, String>(21)?,
+    });
+    if let (Some(rr), Some(obj)) = (reviewers, pr.as_object_mut()) {
+        obj.insert("requestedReviewers".into(), json!(rr));
+    }
+    Ok(pr)
+}
+
+fn upsert_github_issue_tx(
+    conn: &rusqlite::Connection,
+    pid: &str,
+    number: i64,
+    title: &str,
+    url: &str,
+    input: &Value,
+    now: &str,
+) -> Result<(), DbError> {
+    let state = lc_trimmed(str_f(input, "state"))
+        .filter(|s| s == "closed")
+        .unwrap_or_else(|| "open".into());
+    let labels = serde_json::to_string(&normalize_github_labels(input.get("labels")))?;
+    let comments = input["comments"].as_i64().unwrap_or(0).max(0);
+    let reason = normalize_github_issue_state_reason(str_f(input, "stateReason"));
+    conn.execute(
+        "INSERT INTO github_issues (project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+         ON CONFLICT(project_id, number) DO UPDATE SET title=excluded.title, state=excluded.state, url=excluded.url, labels=excluded.labels,
+         author=excluded.author, body=excluded.body, comments=excluded.comments, updated_at=excluded.updated_at, closed_at=excluded.closed_at,
+         state_reason=excluded.state_reason, synced_at=excluded.synced_at",
+        params![
+            pid, number, title, state, url, labels, input["author"].as_str(), input["body"].as_str(), comments,
+            input["createdAt"].as_str().unwrap_or(now), input["updatedAt"].as_str().unwrap_or(now), input["closedAt"].as_str(), reason, now
+        ],
+    )?;
+    Ok(())
+}
+
+impl DeskDb {
     pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT project_id, number, title, state, url, labels, author, body, comments,
-                        created_at, updated_at, closed_at, state_reason, synced_at
+                "SELECT project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at
                  FROM github_issues WHERE project_id = ?1 ORDER BY number DESC",
             )?;
             let rows = stmt.query_map([project_id], |r| {
-                let labels: Value =
-                    serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(json!([]));
+                let raw_labels: Option<Value> = serde_json::from_str(&r.get::<_, String>(5)?).ok();
+                let state = if r.get::<_, String>(3)?.trim().eq_ignore_ascii_case("closed") { "closed" } else { "open" };
                 Ok(json!({
-                    "projectId": r.get::<_, String>(0)?,
-                    "number": r.get::<_, i64>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "state": r.get::<_, String>(3)?,
-                    "url": r.get::<_, String>(4)?,
-                    "labels": labels,
-                    "author": r.get::<_, Option<String>>(6)?,
-                    "body": r.get::<_, Option<String>>(7)?,
-                    "comments": r.get::<_, i64>(8)?,
-                    "createdAt": r.get::<_, Option<String>>(9)?,
-                    "updatedAt": r.get::<_, String>(10)?,
-                    "closedAt": r.get::<_, Option<String>>(11)?,
-                    "stateReason": r.get::<_, Option<String>>(12)?,
-                    "syncedAt": r.get::<_, String>(13)?,
+                    "projectId": r.get::<_, String>(0)?, "number": r.get::<_, i64>(1)?, "title": r.get::<_, String>(2)?,
+                    "state": state, "url": r.get::<_, String>(4)?, "labels": normalize_github_labels(raw_labels.as_ref()),
+                    "author": r.get::<_, Option<String>>(6)?, "body": r.get::<_, Option<String>>(7)?,
+                    "comments": r.get::<_, i64>(8)?.max(0), "createdAt": r.get::<_, Option<String>>(9)?,
+                    "updatedAt": r.get::<_, String>(10)?, "closedAt": r.get::<_, Option<String>>(11)?,
+                    "stateReason": normalize_github_issue_state_reason(r.get::<_, Option<String>>(12)?.as_deref()),
+                    "sessionIds": [], "syncedAt": r.get::<_, String>(13)?,
                 }))
             })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
     }
 
-    pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
-        let now = now_iso();
-        let pid = project_id.to_string();
-        let title = input
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_request",
-                message: "Issue title is required".to_string(),
-            })?
-            .to_string();
-        let body = input
-            .get("body")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let labels = serde_json::to_string(input.get("labels").unwrap_or(&json!([])))?;
-
-        let number: i64 = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let next_num: i64 = match input.get("number").and_then(Value::as_i64) {
-                    Some(n) => n,
-                    None => tx.query_row(
-                        "SELECT COALESCE(MAX(number), 0) + 1 FROM github_issues WHERE project_id = ?1",
-                        [&pid],
-                        |r| r.get(0),
-                    )?,
-                };
-                let url = input
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("https://github.com/local/{pid}/issues/{next_num}"));
-                tx.execute(
-                    "INSERT INTO github_issues (
-                        project_id, number, title, state, url, labels, body, comments, created_at, updated_at, synced_at
-                    ) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, 0, ?7, ?7, ?7)
-                    ON CONFLICT(project_id, number) DO UPDATE SET
-                        title = excluded.title,
-                        labels = excluded.labels,
-                        body = excluded.body,
-                        updated_at = excluded.updated_at",
-                    params![pid, next_num, title, url, labels, body, now],
-                )?;
-                Ok(next_num)
-            })
-        })?;
+    pub fn get_github_issue(&self, project_id: &str, number: i64) -> Result<Value, DbError> {
         self.list_github_issues(project_id)?
             .into_iter()
-            .find(|v| v.get("number").and_then(Value::as_i64) == Some(number))
+            .find(|v| v["number"].as_i64() == Some(number))
             .ok_or_else(|| DbError::NotFound {
                 code: "issue_not_found",
                 message: format!("No issue {number}"),
             })
     }
 
+    pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
+        let now = now_iso();
+        let bad = |m: &str| DbError::InvalidInput {
+            code: "invalid_request",
+            message: m.into(),
+        };
+        let title = str_f(input, "title").ok_or_else(|| bad("Issue title is required"))?;
+        let number = input["number"]
+            .as_i64()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| bad("GitHub issue number is required"))?;
+        let url = str_f(input, "url")
+            .filter(|s| {
+                (s.starts_with("https://") || s.starts_with("http://"))
+                    && !s.contains("github.com/local/")
+            })
+            .ok_or_else(|| bad("Valid GitHub issue URL is required"))?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                upsert_github_issue_tx(tx, project_id, number, title, url, input, &now)
+            })
+        })?;
+        self.get_github_issue(project_id, number)
+    }
+
+    pub fn get_github_sync_status(&self, project_id: &str) -> Result<Option<Value>, DbError> {
+        self.with_conn(|conn| {
+            let Some((last_sync_at, last_error)): Option<(Option<String>, Option<String>)> = conn
+                .query_row("SELECT last_sync_at, last_error FROM github_sync_state WHERE project_id = ?1 LIMIT 1", [project_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let next_sync_at = last_sync_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (dt.with_timezone(&Utc) + Duration::milliseconds(GITHUB_SYNC_INTERVAL_MS)).to_rfc3339());
+            Ok(Some(json!({ "projectId": project_id, "lastSyncAt": last_sync_at, "lastError": last_error, "intervalMs": GITHUB_SYNC_INTERVAL_MS, "nextSyncAt": next_sync_at })))
+        })
+    }
+
+    pub fn record_github_sync_error(&self, project_id: &str, error: &str) -> Result<(), DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| with_write_tx(conn, |tx| {
+            tx.execute(
+                "INSERT INTO github_sync_state (project_id, last_error, updated_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(project_id) DO UPDATE SET last_error=excluded.last_error, updated_at=excluded.updated_at",
+                params![project_id, error, now],
+            )?;
+            Ok(())
+        }))
+    }
+
+    pub fn sync_github_cache(
+        &self,
+        project_id: &str,
+        issues: &[Value],
+        prs: &[Value],
+    ) -> Result<(Vec<Value>, Vec<Value>), DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| with_write_tx(conn, |tx| {
+            for issue in issues {
+                let (Some(n), Some(t), Some(u)) = (issue["number"].as_i64().filter(|&n| n > 0), str_f(issue, "title"), str_f(issue, "url")) else { continue; };
+                upsert_github_issue_tx(tx, project_id, n, t, u, issue, &now)?;
+            }
+            for pr in prs {
+                let (Some(n), Some(t), Some(u)) = (pr["number"].as_i64().filter(|&n| n > 0), str_f(pr, "title"), str_f(pr, "url")) else { continue; };
+                let state = normalize_github_pr_state(str_f(pr, "state"), pr["isDraft"].as_bool().unwrap_or(false));
+                let head_sha = str_f(pr, "headSha").or_else(|| str_f(pr, "headRefOid"));
+                let checks = serde_json::to_string(&normalize_github_checks_summary(pr.get("checks")))?;
+                let reviewers = pr.get("requestedReviewers").filter(|v| !v.is_null()).map(serde_json::to_string).transpose()?;
+                tx.execute(
+                    "INSERT INTO github_prs (project_id, number, title, state, url, head_branch, base_branch, head_sha, checks, session_id, author, review_decision, reviews, mergeable, linked_issues, requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                     ON CONFLICT(project_id, number) DO UPDATE SET title=excluded.title, state=excluded.state, url=excluded.url, head_branch=excluded.head_branch, base_branch=excluded.base_branch,
+                     head_sha=COALESCE(excluded.head_sha, github_prs.head_sha), checks=excluded.checks, session_id=COALESCE(excluded.session_id, github_prs.session_id),
+                     author=excluded.author, review_decision=excluded.review_decision, reviews=excluded.reviews, mergeable=excluded.mergeable, linked_issues=excluded.linked_issues,
+                     requested_reviewers=COALESCE(excluded.requested_reviewers, github_prs.requested_reviewers), commits=excluded.commits, created_at=COALESCE(excluded.created_at, github_prs.created_at),
+                     updated_at=excluded.updated_at, merged_at=excluded.merged_at, closed_at=excluded.closed_at, synced_at=excluded.synced_at",
+                    params![
+                        project_id, n, t, state, u, pr["headBranch"].as_str().unwrap_or(""), pr["baseBranch"].as_str().unwrap_or(""),
+                        head_sha, checks, pr["sessionId"].as_str(), pr["author"].as_str(),
+                        normalize_github_review_decision(str_f(pr, "reviewDecision")),
+                        serde_json::to_string(pr.get("reviews").unwrap_or(&json!([])))?,
+                        normalize_github_mergeable(str_f(pr, "mergeable")),
+                        serde_json::to_string(pr.get("linkedIssues").unwrap_or(&json!([])))?, reviewers,
+                        serde_json::to_string(pr.get("commits").unwrap_or(&json!([])))?,
+                        pr["createdAt"].as_str(), pr["updatedAt"].as_str().unwrap_or(&now), pr["mergedAt"].as_str(), pr["closedAt"].as_str(), now
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
+                 ON CONFLICT(project_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
+                params![project_id, now],
+            )?;
+            Ok(())
+        }))?;
+        Ok((
+            self.list_github_issues(project_id)?,
+            self.list_github_prs(project_id)?,
+        ))
+    }
+
+    pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
+        let trimmed = pr_ref.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Pull request identifier is required".into(),
+            });
+        }
+        let not_found = || DbError::NotFound {
+            code: "pr_not_found",
+            message: format!("No pull request '{trimmed}'"),
+        };
+        let pos = |s: &str| {
+            s.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(not_found)
+        };
+        let (number, ref_pid, repo_prefix): (i64, Option<&str>, Option<String>) =
+            if let Some((pid, ns)) = trimmed.split_once(':') {
+                let pid = pid.trim();
+                if pid.is_empty()
+                    || trimmed.contains('/')
+                    || ns.contains(':')
+                    || project_id.is_some_and(|p| p != pid)
+                {
+                    return Err(not_found());
+                }
+                (pos(ns)?, Some(pid), None)
+            } else if let Some((owner, rest)) = trimmed.split_once('/') {
+                let (repo, ns) = rest.split_once('/').ok_or_else(not_found)?;
+                let (o, r) = (owner.trim(), repo.trim());
+                if o.is_empty() || r.is_empty() || ns.contains('/') {
+                    return Err(not_found());
+                }
+                (
+                    pos(ns)?,
+                    None,
+                    Some(format!(
+                        "{}/{}",
+                        o.to_ascii_lowercase(),
+                        r.to_ascii_lowercase()
+                    )),
+                )
+            } else {
+                (pos(trimmed)?, None, None)
+            };
+        let eff_pid = ref_pid.or(project_id);
+        let suffix = repo_prefix.map(|slug| format!("/{slug}/pull/{number}"));
+        self.with_conn(|conn| {
+            let sql = format!("{GITHUB_PR_SELECT} WHERE number = ?1 ORDER BY updated_at DESC");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut matches: Vec<Value> = stmt
+                .query_map([number], row_to_github_pr)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|pr| {
+                    eff_pid.is_none_or(|pid| pr["projectId"].as_str() == Some(pid))
+                        && suffix.as_deref().is_none_or(|sfx| {
+                            pr["url"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim_end_matches('/')
+                                .to_ascii_lowercase()
+                                .ends_with(sfx)
+                        })
+                })
+                .collect();
+            if matches.is_empty() {
+                return Err(DbError::NotFound {
+                    code: "pr_not_found",
+                    message: format!("No pull request #{number}"),
+                });
+            }
+            if matches.len() > 1 {
+                return Err(DbError::Conflict {
+                    code: "ambiguous_pr_number",
+                    message: format!(
+                        "Pull request #{number} matches multiple projects; specify projectId"
+                    ),
+                });
+            }
+            Ok(matches.remove(0))
+        })
+    }
+
+    pub fn mark_github_pr_merged(&self, project_id: &str, number: i64) -> Result<Value, DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let n = tx.execute(
+                    "UPDATE github_prs SET state = 'merged', merged_at = COALESCE(merged_at, ?3), updated_at = ?3, synced_at = ?3 WHERE project_id = ?1 AND number = ?2",
+                    params![project_id, number, now],
+                )?;
+                if n == 0 {
+                    return Err(DbError::NotFound { code: "pr_not_found", message: format!("No pull request #{number}") });
+                }
+                Ok(())
+            })
+        })?;
+        self.find_github_pr(&number.to_string(), Some(project_id))
+    }
+
+    pub fn list_session_github(&self, session_id: &str) -> Result<Value, DbError> {
+        let s = self.get_session(session_id)?;
+        let Some(pid) = s.project_id.clone() else {
+            return Ok(json!({ "issue": Value::Null, "pr": Value::Null }));
+        };
+        let issue = s.issue.as_ref().and_then(|raw| {
+            let num = raw
+                .get("number")
+                .and_then(Value::as_i64)
+                .filter(|&n| n > 0)?;
+            let url = str_f(raw, "url").map(ToString::to_string).or_else(|| {
+                self.get_github_issue(&pid, num)
+                    .ok()
+                    .and_then(|i| str_f(&i, "url").map(ToString::to_string))
+            })?;
+            let mut out = json!({ "number": num, "url": url });
+            if let Some(title) = raw.get("title").and_then(Value::as_str) {
+                out["title"] = json!(title);
+            }
+            Some(out)
+        });
+        let prs = self.list_github_prs(&pid)?;
+        let pr_num =
+            s.pr.as_ref()
+                .and_then(|p| p.get("number").and_then(Value::as_i64));
+        let matched = prs
+            .iter()
+            .find(|p| p["sessionId"].as_str() == Some(session_id))
+            .or_else(|| pr_num.and_then(|n| prs.iter().find(|p| p["number"].as_i64() == Some(n))))
+            .or_else(|| {
+                s.branch
+                    .as_deref()
+                    .and_then(|b| prs.iter().find(|p| p["headBranch"].as_str() == Some(b)))
+            })
+            .cloned();
+        Ok(json!({ "issue": issue, "pr": matched }))
+    }
+
     pub fn list_github_prs(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT project_id, number, title, state, url, head_branch, base_branch,
-                        checks, session_id, author, review_decision, mergeable, updated_at, synced_at
-                 FROM github_prs WHERE project_id = ?1 ORDER BY number DESC",
-            )?;
-            let rows = stmt.query_map([project_id], |r| {
-                Ok(json!({
-                    "projectId": r.get::<_, String>(0)?,
-                    "number": r.get::<_, i64>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "state": r.get::<_, String>(3)?,
-                    "url": r.get::<_, String>(4)?,
-                    "headBranch": r.get::<_, String>(5)?,
-                    "baseBranch": r.get::<_, String>(6)?,
-                    "checks": r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-                    "sessionId": r.get::<_, Option<String>>(8)?,
-                    "author": r.get::<_, Option<String>>(9)?,
-                    "reviewDecision": r.get::<_, String>(10)?,
-                    "mergeable": r.get::<_, String>(11)?,
-                    "updatedAt": r.get::<_, String>(12)?,
-                    "syncedAt": r.get::<_, String>(13)?,
-                }))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            let sql = format!("{GITHUB_PR_SELECT} WHERE project_id = ?1 ORDER BY number DESC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([project_id], row_to_github_pr)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
     }
 

@@ -1,8 +1,16 @@
+pub mod bot_approvals;
+pub mod bot_skills_tone;
+pub mod bot_templates;
+pub mod bot_workflows;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
+pub mod derived_sessions;
+pub mod mobile_crypto;
+pub mod mobile_parity;
 pub mod qa_summary_turn;
+pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
 
@@ -37,6 +45,7 @@ pub struct ActiveTurnHandle {
 pub struct ActiveRoomRunHandle {
     pub run_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub activity_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 #[derive(Default)]
@@ -50,12 +59,15 @@ pub struct Batch3State {
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub workspace_write_lease_timeout: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
@@ -75,6 +87,7 @@ pub struct Batch3State {
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
+    pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
 }
 
 impl Batch3State {
@@ -89,6 +102,26 @@ impl Batch3State {
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.
+    pub fn bump_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
+        let mut guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(session_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns the current auto-retry generation for `session_id`.
+    pub fn current_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
+        let guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(session_id).copied().unwrap_or(0)
     }
 
     /// Returns the per-room async mutex used to serialize multi-bot chain execution and cancellation.
@@ -316,6 +349,7 @@ pub struct Batch3Context<'a> {
     pub port: u16,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
+    pub bearer_token: Option<&'a str>,
     pub raw_query: Option<&'a str>,
     pub body: &'a [u8],
 }
@@ -333,7 +367,7 @@ impl<'a> Batch3Context<'a> {
             actor: self.actor,
             origin: None,
             peer_ip: None,
-            bearer_token: None,
+            bearer_token: self.bearer_token,
             tailscale_ingress_host: None,
             tailscale_authenticated: false,
             data_dir: self.data_dir,
@@ -865,6 +899,14 @@ pub async fn try_handle_batch3_with_headers(
     {
         return Some(resp);
     }
+    if trimmed.starts_with("/sessions/")
+        && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
     if (trimmed == "/sessions"
         || trimmed.starts_with("/sessions/")
         || trimmed == "/inbox"
@@ -873,6 +915,22 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/conflicts"
         || trimmed.starts_with("/conflicts/"))
         && let Some(resp) = sessions_inbox_orch::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if (trimmed == "/mobile/devices"
+        || trimmed == "/mobile/push-token"
+        || trimmed == "/bots/estop"
+        || trimmed == "/bots/estop/release-challenge"
+        || trimmed == "/bots/tickets/biometric-challenge"
+        || trimmed == "/bots/tickets/issue"
+        || trimmed == "/bots/tickets/dispatch")
+        && let Some(resp) = mobile_parity::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed.starts_with("/bots/")
+        && let Some(resp) = bot_skills_tone::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }

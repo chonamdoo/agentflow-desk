@@ -33,6 +33,7 @@ mod model_picker;
 mod features {
     pub mod qa;
     pub mod workflows {
+        pub mod review_slots_panel;
         pub mod workflow_progress;
     }
 }
@@ -40,6 +41,8 @@ mod features {
 mod remote_attach;
 #[path = "../src/selectable_text.rs"]
 mod selectable_text;
+#[path = "../src/slash_commands.rs"]
+mod slash_commands;
 #[path = "../src/surface_state.rs"]
 mod surface_state;
 #[path = "../src/task_pane.rs"]

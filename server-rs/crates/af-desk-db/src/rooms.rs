@@ -192,6 +192,7 @@ pub enum RoomSendMode {
     Default,
     Steer,
     StopAndSend,
+    Queue,
 }
 
 /// Parameters for atomically committing a single executed bot turn to a room.
@@ -301,32 +302,32 @@ pub struct RoomBotTurnOutcome {
     pub next_bot_id: Option<String>,
 }
 
-struct RoomRow {
-    room_id: String,
-    name: String,
-    mode: String,
-    coordinator_bot_id: Option<String>,
-    state: String,
-    turn_owner: Option<String>,
-    turn_seq: i64,
-    turn_deadline: Option<i64>,
-    policy_epoch: i64,
-    max_hops: i64,
-    chain_token_budget: i64,
-    active_chain_id: Option<String>,
-    pending_pipeline_index: i64,
-    standup_next_index: i64,
-    interrupt_requested: bool,
-    hops: i64,
-    archived_at: Option<i64>,
-    preset_id: Option<String>,
+pub(crate) struct RoomRow {
+    pub(crate) room_id: String,
+    pub(crate) name: String,
+    pub(crate) mode: String,
+    pub(crate) coordinator_bot_id: Option<String>,
+    pub(crate) state: String,
+    pub(crate) turn_owner: Option<String>,
+    pub(crate) turn_seq: i64,
+    pub(crate) turn_deadline: Option<i64>,
+    pub(crate) policy_epoch: i64,
+    pub(crate) max_hops: i64,
+    pub(crate) chain_token_budget: i64,
+    pub(crate) active_chain_id: Option<String>,
+    pub(crate) pending_pipeline_index: i64,
+    pub(crate) standup_next_index: i64,
+    pub(crate) interrupt_requested: bool,
+    pub(crate) hops: i64,
+    pub(crate) archived_at: Option<i64>,
+    pub(crate) preset_id: Option<String>,
 }
 
 fn room_meta_key(room_id: &str, suffix: &str) -> String {
     format!("room:{room_id}:{suffix}")
 }
 
-fn load_room_meta(
+pub(crate) fn load_room_meta(
     conn: &Connection,
     room_id: &str,
     suffix: &str,
@@ -341,7 +342,7 @@ fn load_room_meta(
     .map_err(DbError::from)
 }
 
-fn set_room_meta_tx(
+pub(crate) fn set_room_meta_tx(
     tx: &Connection,
     room_id: &str,
     suffix: &str,
@@ -363,7 +364,7 @@ fn set_room_meta_tx(
     Ok(())
 }
 
-fn load_room_row(conn: &Connection, room_id: &str) -> Result<RoomRow, DbError> {
+pub(crate) fn load_room_row(conn: &Connection, room_id: &str) -> Result<RoomRow, DbError> {
     conn.query_row(
         "SELECT room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq,
                 turn_deadline, policy_epoch, max_hops, chain_token_budget, active_chain_id,
@@ -401,7 +402,7 @@ fn load_room_row(conn: &Connection, room_id: &str) -> Result<RoomRow, DbError> {
     })
 }
 
-fn load_room_members(conn: &Connection, room_id: &str) -> Result<Vec<String>, DbError> {
+pub(crate) fn load_room_members(conn: &Connection, room_id: &str) -> Result<Vec<String>, DbError> {
     let mut stmt =
         conn.prepare("SELECT bot_id FROM p4_room_members WHERE room_id = ?1 ORDER BY ordinal ASC")?;
     let rows = stmt
@@ -637,7 +638,7 @@ fn is_room_tainted_on_conn(conn: &Connection, room_id: &str) -> Result<bool, DbE
     .map_err(DbError::from)
 }
 
-fn serialize_room_summary(
+pub(crate) fn serialize_room_summary(
     conn: &Connection,
     row: &RoomRow,
     include_details: bool,
@@ -657,6 +658,9 @@ fn serialize_room_summary(
     let in_room_handoff = row.mode == "pipeline" && (row.hops > 0 || !handoffs.is_empty());
     let qa_requests = list_qa_requests_for_room_on_conn(conn, &row.room_id)?;
     let qa_count = qa_requests.len();
+    let queued_messages = crate::room_summary::load_room_queue_on_conn(conn, &row.room_id)?;
+    let (total_messages, pass_count) =
+        crate::room_summary::count_room_messages_and_passes(conn, &row.room_id)?;
     let member_details: Vec<Value> = members
         .iter()
         .enumerate()
@@ -695,6 +699,10 @@ fn serialize_room_summary(
         "presetId": row.preset_id,
         "archivedAt": row.archived_at,
         "qaCount": qa_count,
+        "queuedMessages": queued_messages,
+        "queuedCount": queued_messages.len(),
+        "isEmpty": total_messages == 0,
+        "passCount": pass_count,
     });
 
     if include_details && let Some(map) = obj.as_object_mut() {
@@ -812,7 +820,7 @@ fn load_owner_card_by_id(
     })
 }
 
-fn emit_room_message_event_tx(
+pub(crate) fn emit_room_message_event_tx(
     tx: &Connection,
     room_id: &str,
     chain_id: Option<&str>,
@@ -835,7 +843,7 @@ fn emit_room_message_event_tx(
     Ok(())
 }
 
-fn emit_room_updated_event_tx(tx: &Connection, room_id: &str) -> Result<(), DbError> {
+pub(crate) fn emit_room_updated_event_tx(tx: &Connection, room_id: &str) -> Result<(), DbError> {
     let row = load_room_row(tx, room_id)?;
     let members = load_room_members(tx, room_id)?;
     let halt_reason = load_effective_halt_reason(tx, &row)?;
@@ -939,7 +947,7 @@ fn parse_members_array(arr: &[Value]) -> Vec<String> {
     members
 }
 
-fn open_fresh_chain_tx(
+pub(crate) fn open_fresh_chain_tx(
     tx: &Connection,
     room: &mut RoomRow,
     now_ms: i64,
@@ -1011,7 +1019,7 @@ fn ensure_active_chain_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_room_message_tx(
+pub(crate) fn insert_room_message_tx(
     tx: &Connection,
     room_id: &str,
     chain_id: Option<&str>,
@@ -3017,11 +3025,12 @@ impl DeskDb {
                 "" => RoomSendMode::Default,
                 "steer" => RoomSendMode::Steer,
                 "stop_and_send" => RoomSendMode::StopAndSend,
+                "queue" => RoomSendMode::Queue,
                 other => {
                     return Err(DbError::InvalidInput {
                         code: "invalid_send_mode",
                         message: format!(
-                            "Invalid sendMode '{other}': expected 'steer' or 'stop_and_send'"
+                            "Invalid sendMode '{other}': expected 'steer', 'stop_and_send', or 'queue'"
                         ),
                     });
                 }
@@ -3118,10 +3127,34 @@ impl DeskDb {
         let now = now_millis();
 
         self.with_conn(|conn| {
+            let mut queued_item_opt: Option<Value> = None;
             let (msg, steered_in_flight) = with_write_tx(conn, |tx| {
                 let mut room = load_room_row(tx, room_id)?;
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
+                if origin_class == "owner" && send_mode == RoomSendMode::Queue && in_flight {
+                    let content = raw_content.as_deref().ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: "content is required".to_string(),
+                    })?;
+                    let persisted_rt = body.get("replyTarget").filter(|v| v.is_object());
+                    let deep_drill = body
+                        .get("deepDrill")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let (q_item, _) = crate::room_summary::push_room_queue_tx(
+                        tx,
+                        room_id,
+                        content,
+                        to_bot_req.as_deref(),
+                        persisted_rt,
+                        deep_drill,
+                        now,
+                    )?;
+                    emit_room_updated_event_tx(tx, room_id)?;
+                    queued_item_opt = Some(q_item);
+                    return Ok((Value::Null, false));
+                }
                 let reactivate_completed = origin_class == "owner" && room.state == "COMPLETED";
                 let reactivate_halted = origin_class == "owner"
                     && resume_flag
@@ -3371,6 +3404,12 @@ impl DeskDb {
             let row = load_room_row(conn, room_id)?;
             let mut out = serialize_room_summary(conn, &row, true)?;
             if let Some(map) = out.as_object_mut() {
+                if let Some(q_item) = queued_item_opt {
+                    map.insert("queued".to_string(), Value::Bool(true));
+                    map.insert("queueItem".to_string(), q_item);
+                } else {
+                    map.insert("queued".to_string(), Value::Bool(false));
+                }
                 map.insert("message".to_string(), msg);
                 map.insert("steered".to_string(), Value::Bool(steered_in_flight));
             }

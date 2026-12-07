@@ -176,6 +176,41 @@ enum AutomationRunsWire {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum RunAutomationOutcome {
+    Started {
+        run: AutomationRunRecord,
+        #[serde(rename = "sessionId", default)]
+        session_id: Option<String>,
+    },
+    Queued {
+        run: AutomationRunRecord,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        behind: Vec<String>,
+    },
+    Skipped {
+        run: AutomationRunRecord,
+    },
+    Joined {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    Conflict {
+        #[serde(default)]
+        existing: Vec<Value>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TriggerAutomationRunWire {
+    Envelope(RunAutomationOutcome),
+    Bare(AutomationRunRecord),
+}
+
 /// Canonical project-level Dark Factory autonomy modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -948,6 +983,8 @@ pub struct GithubIssueRecord {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GithubPrRecord {
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub project_id: String,
     #[serde(default)]
@@ -962,6 +999,8 @@ pub struct GithubPrRecord {
     pub head_branch: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub base_branch: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
     #[serde(default)]
     pub checks: Option<Value>,
     #[serde(default)]
@@ -996,19 +1035,65 @@ pub struct GithubConnectionStatus {
     #[serde(default)]
     pub connected: bool,
     #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
     pub account: Option<Value>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct GithubIssuesEnvelope {
+/// Sync state metadata returned by `POST /api/projects/:id/github/sync` and list endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubSyncStatusRecord {
     #[serde(default, deserialize_with = "null_as_default")]
-    issues: Vec<GithubIssueRecord>,
+    pub project_id: String,
+    #[serde(default)]
+    pub last_sync_at: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub interval_ms: i64,
+    #[serde(default)]
+    pub next_sync_at: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct GithubPrsEnvelope {
+/// Response returned by `POST /api/prs/:id/merge`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeGithubPrResponse {
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub pr: Option<GithubPrRecord>,
+}
+
+/// Project GitHub issues envelope returned by `GET /api/projects/:id/github/issues`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubIssuesResponse {
+    #[serde(default)]
+    pub connection: Option<GithubConnectionStatus>,
+    #[serde(default)]
+    pub sync: Option<GithubSyncStatusRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
-    prs: Vec<GithubPrRecord>,
+    pub issues: Vec<GithubIssueRecord>,
+}
+
+/// Project GitHub PRs envelope returned by `GET /api/projects/:id/github/prs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubPrsResponse {
+    #[serde(default)]
+    pub connection: Option<GithubConnectionStatus>,
+    #[serde(default)]
+    pub sync: Option<GithubSyncStatusRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub prs: Vec<GithubPrRecord>,
 }
 
 impl DeskClient {
@@ -1115,7 +1200,7 @@ impl DeskClient {
         &self,
         automation_id: &str,
         project_id: Option<&str>,
-    ) -> Result<AutomationRunRecord, DeskError> {
+    ) -> Result<RunAutomationOutcome, DeskError> {
         let encoded = validate_segment(automation_id, "automation_id")?;
         let url = self
             .config()
@@ -1124,7 +1209,15 @@ impl DeskClient {
             Some(pid) => json!({ "projectId": pid }),
             None => json!({}),
         };
-        self.bots_send_json(Method::POST, url, Some(&body)).await
+        let wire: TriggerAutomationRunWire =
+            self.bots_send_json(Method::POST, url, Some(&body)).await?;
+        Ok(match wire {
+            TriggerAutomationRunWire::Envelope(outcome) => outcome,
+            TriggerAutomationRunWire::Bare(run) => {
+                let session_id = run.session_id.clone();
+                RunAutomationOutcome::Started { run, session_id }
+            }
+        })
     }
 
     /// Lists automation run history via `GET /api/automations/runs`.
@@ -1646,14 +1739,23 @@ impl DeskClient {
         &self,
         project_id: &str,
     ) -> Result<Vec<GithubIssueRecord>, DeskError> {
+        Ok(self
+            .list_project_github_issues_response(project_id)
+            .await?
+            .issues)
+    }
+
+    /// Lists GitHub issues with `connection` and `sync` metadata via `GET /api/projects/:id/github/issues`.
+    pub async fn list_project_github_issues_response(
+        &self,
+        project_id: &str,
+    ) -> Result<GithubIssuesResponse, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let url = self
             .config()
             .http_url(&format!("api/projects/{pid}/github/issues"))?;
-        let env: GithubIssuesEnvelope = self
-            .bots_send_json(Method::GET, url, Option::<&()>::None)
-            .await?;
-        Ok(env.issues)
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
     }
 
     /// Creates or updates a project GitHub issue via `POST /api/projects/:id/github/issues`.
@@ -1674,18 +1776,27 @@ impl DeskClient {
         &self,
         project_id: &str,
     ) -> Result<Vec<GithubPrRecord>, DeskError> {
+        Ok(self.list_project_github_prs_response(project_id).await?.prs)
+    }
+
+    /// Lists GitHub PRs with `connection` and `sync` metadata via `GET /api/projects/:id/github/prs`.
+    pub async fn list_project_github_prs_response(
+        &self,
+        project_id: &str,
+    ) -> Result<GithubPrsResponse, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let url = self
             .config()
             .http_url(&format!("api/projects/{pid}/github/prs"))?;
-        let env: GithubPrsEnvelope = self
-            .bots_send_json(Method::GET, url, Option::<&()>::None)
-            .await?;
-        Ok(env.prs)
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
     }
 
     /// Synchronizes project GitHub issues & PRs via `POST /api/projects/:id/github/sync`.
-    pub async fn sync_project_github(&self, project_id: &str) -> Result<Value, DeskError> {
+    pub async fn sync_project_github(
+        &self,
+        project_id: &str,
+    ) -> Result<GithubSyncStatusRecord, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let url = self
             .config()
@@ -1696,11 +1807,45 @@ impl DeskClient {
 
     /// Merges a pull request via `POST /api/prs/:id/merge`.
     pub async fn merge_github_pr(&self, pr_id: &str) -> Result<Value, DeskError> {
+        self.merge_github_pr_for_project(pr_id, None, None).await
+    }
+
+    /// Merges a pull request scoped by optional `projectId` and `method`.
+    pub async fn merge_github_pr_for_project(
+        &self,
+        pr_id: &str,
+        project_id: Option<&str>,
+        method: Option<&str>,
+    ) -> Result<Value, DeskError> {
+        let body = build_merge_pr_body(project_id, method, None);
         let id = validate_segment(pr_id, "pr_id")?;
         let url = self.config().http_url(&format!("api/prs/{id}/merge"))?;
-        let body = json!({});
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
+
+    /// Merges a pull request with optimistic `sha` head guard and structured response decoding.
+    pub async fn merge_github_pr_with_sha(
+        &self,
+        pr_id: &str,
+        project_id: Option<&str>,
+        method: Option<&str>,
+        sha: Option<&str>,
+    ) -> Result<MergeGithubPrResponse, DeskError> {
+        let body = build_merge_pr_body(project_id, method, sha);
+        let id = validate_segment(pr_id, "pr_id")?;
+        let url = self.config().http_url(&format!("api/prs/{id}/merge"))?;
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+}
+
+fn build_merge_pr_body(project_id: Option<&str>, method: Option<&str>, sha: Option<&str>) -> Value {
+    let mut body = serde_json::Map::new();
+    for (k, val) in [("projectId", project_id), ("method", method), ("sha", sha)] {
+        if let Some(trimmed) = val.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(k.to_string(), Value::String(trimmed.to_string()));
+        }
+    }
+    Value::Object(body)
 }
 
 #[cfg(test)]
@@ -1888,6 +2033,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.sha, "abc1234");
+
+        let sync_url = serve_once(
+            "POST /api/projects/p1/github/sync HTTP/1.1",
+            "200 OK",
+            json!({
+                "ok": true,
+                "projectId": "p1",
+                "lastSyncAt": "2026-12-07T00:00:00Z",
+                "lastError": null,
+                "intervalMs": 60000,
+                "nextSyncAt": "2026-12-07T00:01:00Z"
+            })
+            .to_string(),
+        )
+        .await;
+        let sync_client = DeskClient::new(DeskConfig::new(sync_url, "tok").unwrap()).unwrap();
+        let sync_res = sync_client.sync_project_github("p1").await.unwrap();
+        assert_eq!(sync_res.project_id, "p1");
+        assert_eq!(sync_res.interval_ms, 60000);
+        assert_eq!(sync_res.last_error, None);
+
+        let prs_url = serve_once(
+            "GET /api/projects/p1/github/prs HTTP/1.1",
+            "200 OK",
+            json!({
+                "connection": { "connected": true, "source": "gh", "login": "octocat" },
+                "sync": { "projectId": "p1", "intervalMs": 60000 },
+                "prs": [{
+                    "id": "p1:7",
+                    "projectId": "p1",
+                    "number": 7,
+                    "title": "Fix PR",
+                    "state": "open",
+                    "url": "https://github.com/acme/demo/pull/7",
+                    "headBranch": "feat/fix",
+                    "baseBranch": "main",
+                    "headSha": "deadbeef1234",
+                    "checks": { "state": "success", "total": 1, "passed": 1, "failed": 0, "pending": 0, "checks": [] },
+                    "reviewDecision": "approved",
+                    "mergeable": "mergeable",
+                    "updatedAt": "2026-12-07T00:00:00Z"
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        let prs_client = DeskClient::new(DeskConfig::new(prs_url, "tok").unwrap()).unwrap();
+        let prs_resp = prs_client
+            .list_project_github_prs_response("p1")
+            .await
+            .unwrap();
+        assert_eq!(
+            prs_resp
+                .connection
+                .as_ref()
+                .and_then(|c| c.login.as_deref()),
+            Some("octocat")
+        );
+        assert_eq!(prs_resp.sync.as_ref().map(|s| s.interval_ms), Some(60000));
+        assert_eq!(prs_resp.prs.len(), 1);
+        assert_eq!(prs_resp.prs[0].id.as_deref(), Some("p1:7"));
+        assert_eq!(prs_resp.prs[0].head_sha.as_deref(), Some("deadbeef1234"));
+
+        let merge_url = serve_once(
+            "POST /api/prs/p1%3A7/merge HTTP/1.1",
+            "200 OK",
+            json!({ "ok": true, "merged": true, "sha": null, "pr": null }).to_string(),
+        )
+        .await;
+        let merge_client = DeskClient::new(DeskConfig::new(merge_url, "tok").unwrap()).unwrap();
+        let merged = merge_client
+            .merge_github_pr_with_sha("p1:7", Some("p1"), Some("squash"), Some("deadbeef1234"))
+            .await
+            .unwrap();
+        assert!(merged.merged);
+        assert_eq!(merged.sha, None);
     }
 
     #[test]
@@ -2144,5 +2365,97 @@ mod tests {
             Some("Top-level summary preserved")
         );
         assert_eq!(updated[0].resolved_target(), Some("org/repo#12"));
+    }
+
+    #[test]
+    fn trigger_automation_run_wire_accepts_envelopes_and_bare_run() {
+        let run_json = json!({
+            "id": "run-1",
+            "automationId": "auto-1",
+            "projectId": "proj-1",
+            "status": "running",
+            "triggeredBy": "manual",
+            "startedBy": { "kind": "user" },
+            "purpose": "Daily check",
+            "workKey": "automation:daily",
+            "scope": { "projectId": "proj-1" },
+            "progress": null,
+            "skipReason": null,
+            "sessionId": "sess-1",
+            "issueNumber": null,
+            "startedAt": "2026-12-08T00:00:00Z",
+            "finishedAt": null,
+            "error": null
+        });
+
+        let started: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "started",
+            "run": run_json.clone(),
+            "sessionId": "sess-1"
+        }))
+        .expect("started envelope");
+        assert!(matches!(
+            started,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Started {
+                ref run,
+                session_id: Some(ref sid),
+            }) if run.id == "run-1" && sid == "sess-1"
+        ));
+
+        let queued: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "queued",
+            "run": run_json.clone(),
+            "sessionId": "sess-2",
+            "behind": ["run-0"]
+        }))
+        .expect("queued envelope");
+        assert!(matches!(
+            queued,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Queued {
+                ref session_id,
+                ref behind,
+                ..
+            }) if session_id == "sess-2" && behind == &vec!["run-0".to_string()]
+        ));
+
+        let skipped: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "skipped",
+            "run": { "id": "run-skip", "status": "skipped", "skipReason": "conflict_skip" }
+        }))
+        .expect("skipped envelope");
+        assert!(matches!(
+            skipped,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Skipped { ref run })
+                if run.id == "run-skip"
+        ));
+
+        let joined: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "joined",
+            "sessionId": "sess-1"
+        }))
+        .expect("joined envelope");
+        assert!(matches!(
+            joined,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Joined { ref session_id })
+                if session_id == "sess-1"
+        ));
+
+        let conflict: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "conflict",
+            "existing": [{ "id": "run-1" }]
+        }))
+        .expect("conflict envelope");
+        assert!(matches!(
+            conflict,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Conflict { ref existing })
+                if existing.len() == 1
+        ));
+
+        let bare: TriggerAutomationRunWire =
+            serde_json::from_value(run_json).expect("bare AutomationRunRecord");
+        assert!(matches!(
+            bare,
+            TriggerAutomationRunWire::Bare(ref run) if run.id == "run-1"
+        ));
     }
 }

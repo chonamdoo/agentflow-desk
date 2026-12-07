@@ -827,6 +827,7 @@ impl ProviderAdapter for ClaudeAdapter {
             af_coding_delegation: true,
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
+            read_only: true,
             usage_mode: UsageMode::PerTurnDelta,
         },
     };
@@ -1095,6 +1096,8 @@ impl ClaudeAdapter {
         }
         let has_attachments = !request.attachments.is_empty();
         let has_web_url = crate::chat_attachments::prompt_contains_http_url(request.prompt);
+        let has_extra_readable_dirs = !request.extra_readable_dirs.is_empty()
+            && request.permission.profile() != ToolProfile::NoTools;
         if request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
             let mut scoped_rules: Vec<String> = Vec::new();
             if let Some(cwd) = effective_cwd {
@@ -1140,7 +1143,7 @@ impl ClaudeAdapter {
                 }
             }
             append_claude_allowed_tools(&mut args, &ro_rules);
-        } else if (has_attachments || has_web_url)
+        } else if (has_attachments || has_web_url || has_extra_readable_dirs)
             && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
         {
             let mut unlocked_tools: Vec<String> = Vec::new();
@@ -1155,6 +1158,15 @@ impl ClaudeAdapter {
                     }
                 } else if request.permission.profile() != ToolProfile::NoTools {
                     allowed_rules.push("Read".to_string());
+                }
+            }
+            if has_extra_readable_dirs {
+                for dir in &rule_dirs {
+                    if let Some(rule) = claude_abs_dir_glob_rule("Read", dir)
+                        && !allowed_rules.iter().any(|existing| existing == &rule)
+                    {
+                        allowed_rules.push(rule);
+                    }
                 }
             }
             if has_web_url {
@@ -2487,6 +2499,112 @@ mod tests {
                 "ReadOnlyExplorer Session must never allow {forbidden}: {allowed}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_supervised_extra_readable_dirs_unlocks_read_glob_only_never_edit_or_write() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let root = std::env::temp_dir().join(format!(
+            "af-claude-staged-read-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let ws_dir = root.join("workspace");
+        let skills_dir = root.join("data/skills-readonly");
+        std::fs::create_dir_all(&ws_dir).expect("ws dir");
+        std::fs::create_dir_all(&skills_dir).expect("skills dir");
+        let canon_skills = std::fs::canonicalize(&skills_dir).expect("canon skills");
+        let expected_read_rule = format!("Read(/{}/**)", canon_skills.display());
+
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+
+        let supervised = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "implement helper",
+            resume_token: None,
+            model: Some("claude-opus-5-5"),
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: std::slice::from_ref(&canon_skills),
+            cwd: Some(ws_dir.as_path()),
+        });
+        let sup_args = &supervised.spawn_spec().args;
+        assert!(
+            sup_args
+                .windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == canon_skills.display().to_string()),
+            "Supervised must pass --add-dir skills-readonly: {sup_args:?}"
+        );
+        let allowed = sup_args
+            .windows(2)
+            .find(|w| w[0] == "--allowedTools")
+            .map(|w| w[1].as_str())
+            .expect("Supervised extra_readable_dirs must emit --allowedTools");
+        assert!(
+            allowed.split(',').any(|r| r == expected_read_rule),
+            "missing {expected_read_rule} in {allowed}"
+        );
+        assert!(
+            !allowed.contains("Edit") && !allowed.contains("Write"),
+            "Supervised skills-readonly must never allow Edit or Write: {allowed}"
+        );
+
+        for blocked_perm in [
+            ResolvedPermission::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                false,
+            ),
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            ),
+        ] {
+            let blocked = SupportedProvider::Claude.launch(&TurnRequest {
+                prompt: "implement helper",
+                resume_token: None,
+                model: Some("claude-opus-5-5"),
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: blocked_perm,
+                isolation: IsolationScope::Session,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                skill_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: std::slice::from_ref(&canon_skills),
+                cwd: Some(ws_dir.as_path()),
+            });
+            let blocked_args = &blocked.spawn_spec().args;
+            assert!(
+                !blocked_args.iter().any(|a| a.contains(&expected_read_rule)),
+                "blocked permission {blocked_perm:?} must not allow Read(skills-readonly): {blocked_args:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

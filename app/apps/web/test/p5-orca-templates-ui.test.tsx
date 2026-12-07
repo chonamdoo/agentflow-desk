@@ -1122,4 +1122,94 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       fetchSpy.mockRestore();
     }
   });
+
+  it("bot-template-gallery-draft: BotsPage exposes template gallery from page and New Bot modal, and BotCreateModal applies server draft without prompt-copy fallback", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/bots/templates")) {
+        return new Response(JSON.stringify(makeTemplatesData()), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/bots/draft")) {
+        return new Response(
+          JSON.stringify({
+            draft: {
+              displayName: "코드 리뷰 보조 봇",
+              role: "PR 변경점을 읽기 전용으로 점검합니다",
+              instructionsMd: "# 코드 리뷰 보조 봇\n\n안전하게 점검합니다.",
+              suggestedTriggers: [
+                { label: "예약 초안", scheduleMode: "weekly", cron: "0 9 * * 1-5" },
+              ],
+              suggestedTools: ["fs.read.inspect", "git_diff"],
+              suggestedPermission: 0,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/bots/status")) {
+        return new Response(
+          JSON.stringify({
+            estop: false,
+            estopEpoch: 1,
+            runDriverRunning: true,
+            classBEnabled: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/bots/board")) {
+        return new Response(
+          JSON.stringify({
+            kind: "snapshot",
+            epoch: 1,
+            seq: 1,
+            asOf: 1_700_000_000_000,
+            workingCount: 0,
+            needsYouCount: 0,
+            bots: [],
+            rows: [],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ bots: [], cards: [], packs: [], rooms: [], library: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      render(<BotsPage initialBots={[makeBot()]} />, { wrapper: clientWrapper });
+      expect(await screen.findByTestId("bot-pack-gallery")).toBeTruthy();
+      expect(screen.getByTestId("open-templates-gallery-btn")).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId("open-create-bot-btn"));
+      const createDialog = await screen.findByTestId("bot-create-modal");
+      fireEvent.change(within(createDialog).getByLabelText("한 문장 설명"), {
+        target: { value: "PR 리뷰를 도와줘" },
+      });
+      fireEvent.click(within(createDialog).getByTestId("bot-nl-draft-btn"));
+
+      await waitFor(() => {
+        expect(
+          (within(createDialog).getByLabelText("Bot display name") as HTMLInputElement).value,
+        ).toBe("코드 리뷰 보조 봇");
+      });
+      expect(within(createDialog).getByTestId("bot-nl-hint").textContent).toContain("예약 초안");
+      expect(within(createDialog).getByTestId("bot-nl-permission-chip").textContent).toContain(
+        "매번 확인",
+      );
+      expect(within(createDialog).getByText("fs.read.inspect")).toBeTruthy();
+      expect(within(createDialog).getByText("git_diff")).toBeTruthy();
+
+      fireEvent.click(within(createDialog).getByTestId("create-bot-from-templates-btn"));
+      expect(await screen.findByTestId("bot-templates-modal")).toBeTruthy();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

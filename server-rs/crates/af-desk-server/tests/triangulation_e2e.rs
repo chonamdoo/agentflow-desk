@@ -505,6 +505,7 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
         port: 0,
         csp_host: None,
         skip_csp: true,
+        bearer_token: None,
         raw_query: None,
         body: b"{}",
     };
