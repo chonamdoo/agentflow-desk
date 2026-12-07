@@ -1858,6 +1858,562 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_self_improvement_real_server_journey_verifies_modes_and_errors() {
+        use std::fs::{self, File};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        static SERVER_BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct ServerHandle {
+            port: u16,
+            child: Child,
+            _guard: TempDirGuard,
+        }
+        impl Drop for ServerHandle {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let (server_bin, migrations_dir) = SERVER_BIN
+            .get_or_init(|| {
+                let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let repo_root = manifest_dir
+                    .ancestors()
+                    .find(|p| {
+                        p.join("server-rs/Cargo.toml").is_file()
+                            && p.join("server-rs/crates/af-desk-db/migrations").is_dir()
+                    })
+                    .expect("locate repo root")
+                    .to_path_buf();
+                let migrations = repo_root.join("server-rs/crates/af-desk-db/migrations");
+                if let Ok(raw) = std::env::var("AFDESK_SERVER_BIN") {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed);
+                        let resolved = if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        };
+                        assert!(resolved.is_file(), "missing AFDESK_SERVER_BIN");
+                        return (resolved, migrations);
+                    }
+                }
+                let target_dir = std::env::var("CARGO_TARGET_DIR")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        let p = PathBuf::from(v);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        }
+                    })
+                    .unwrap_or_else(|| repo_root.join("server-rs/target"));
+                let manifest = repo_root.join("server-rs/Cargo.toml");
+                let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+                let status = Command::new(cargo)
+                    .current_dir(&repo_root)
+                    .args([
+                        "build",
+                        "--locked",
+                        "--quiet",
+                        "--manifest-path",
+                        &manifest.display().to_string(),
+                        "--target-dir",
+                        &target_dir.display().to_string(),
+                        "-p",
+                        "af-desk-server",
+                        "--bin",
+                        "af-desk-server",
+                    ])
+                    .status()
+                    .expect("build af-desk-server");
+                assert!(status.success(), "cargo build af-desk-server failed");
+                let bin = target_dir
+                    .join("debug")
+                    .join(format!("af-desk-server{}", std::env::consts::EXE_SUFFIX));
+                assert!(bin.is_file(), "built af-desk-server missing");
+                (bin, migrations)
+            })
+            .clone();
+
+        let spawn_srv = |label: &str, af_bin: Option<&Path>| -> (PathBuf, ServerHandle) {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "af-desk-proto-si-{label}-{}-{seq}-{nanos}",
+                std::process::id()
+            ));
+            for sub in ["home", "xdg-state", "afdesk-home", "data", "lock"] {
+                fs::create_dir_all(root.join(sub)).expect("create temp sub");
+            }
+            let guard = TempDirGuard(root.clone());
+
+            fs::write(
+                root.join("data/settings.json"),
+                serde_json::to_string(&json!({
+                    "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+                    "selfImprovement": {
+                        "enabled": true,
+                        "captureReviewLessons": true,
+                        "proposalMode": "draft_only"
+                    }
+                }))
+                .expect("serialize settings"),
+            )
+            .expect("write settings");
+
+            let token_file = root.join("install-token");
+            fs::write(&token_file, format!("{TEST_TOKEN}\n")).expect("write token");
+            fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600))
+                .expect("chmod token");
+            let stderr_file = File::create(root.join("server.stderr")).expect("create stderr");
+
+            let path_env =
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/opt/homebrew/bin".into());
+            let mut cmd = Command::new(&server_bin);
+            cmd.env_clear()
+                .env("PATH", path_env)
+                .env("HOME", root.join("home"))
+                .env("XDG_STATE_HOME", root.join("xdg-state"))
+                .env("AFDESK_HOME", root.join("afdesk-home"))
+                .env("AFDESK_TEST", "1")
+                .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+                .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+                .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+                .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                .env("no_proxy", "127.0.0.1,localhost,::1")
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--version",
+                    "0.1.0-desk-si-e2e",
+                ])
+                .arg("--token-file")
+                .arg(&token_file)
+                .arg("--lock-home")
+                .arg(root.join("lock"))
+                .arg("--data-dir")
+                .arg(root.join("data"))
+                .arg("--migrations-dir")
+                .arg(&migrations_dir)
+                .arg("--instance-id")
+                .arg(format!("desk-proto-si-{seq}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr_file));
+
+            for k in ["TMPDIR", "LANG", "LC_ALL"] {
+                if let Ok(v) = std::env::var(k) {
+                    cmd.env(k, v);
+                }
+            }
+            if let Some(af) = af_bin {
+                cmd.env("AF_BIN", af);
+            }
+
+            let mut child = cmd.spawn().expect("spawn af-desk-server");
+            let stdout = child.stdout.take().expect("capture stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read ready line");
+            assert!(n > 0, "af-desk-server exited before ready line");
+            let ready: serde_json::Value = serde_json::from_str(line.trim()).expect("parse ready");
+            let port = ready["port"].as_u64().expect("ready port") as u16;
+            assert!(port > 0, "ready port must be positive");
+            (
+                root,
+                ServerHandle {
+                    port,
+                    child,
+                    _guard: guard,
+                },
+            )
+        };
+
+        let init_git_repo = |repo: &Path| {
+            fs::create_dir_all(repo.join(".agent-flow")).expect("create .agent-flow");
+            let run_git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(args)
+                    .output()
+                    .expect("spawn git");
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run_git(&["init", "-b", "main"]);
+            run_git(&["config", "user.name", "Test"]);
+            run_git(&["config", "user.email", "test@example.com"]);
+            fs::write(
+                repo.join(".agent-flow/arch-rules.toml"),
+                "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-no-legacy-hack\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"LEGACY_HACK\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
+            )
+            .expect("write valid arch-rules.toml");
+            fs::write(repo.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
+            run_git(&["add", "."]);
+            run_git(&["commit", "-m", "feat: initial"]);
+            fs::write(repo.join("lib.rs"), "pub fn bad() -> i32 { LEGACY_HACK }\n").expect("write");
+            run_git(&["add", "."]);
+            run_git(&["commit", "-m", "feat: add hack"]);
+            fs::write(repo.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
+            run_git(&["add", "."]);
+            run_git(&["commit", "-m", "fix: remove hack"]);
+        };
+
+        let raw_http = Client::builder().no_proxy().build().expect("raw http");
+
+        let (no_af_root, no_af_srv) = spawn_srv("no-af", None);
+        let no_af_repo = no_af_root.join("git-repo");
+        init_git_repo(&no_af_repo);
+
+        let create_resp = raw_http
+            .post(format!("http://127.0.0.1:{}/api/projects", no_af_srv.port))
+            .bearer_auth(TEST_TOKEN)
+            .json(&json!({
+                "name": "No-AF Local Git",
+                "path": no_af_repo.display().to_string()
+            }))
+            .send()
+            .await
+            .expect("create project");
+        assert_eq!(create_resp.status().as_u16(), 201);
+        let created_json: serde_json::Value = create_resp.json().await.expect("project json");
+        let pid = created_json["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+
+        let cfg = DeskConfig::new(format!("http://127.0.0.1:{}", no_af_srv.port), TEST_TOKEN)
+            .expect("desk config");
+        let client = DeskClient::new(cfg).expect("desk client");
+        for _ in 0..40 {
+            if DeskClient::probe_health(&format!("http://127.0.0.1:{}", no_af_srv.port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let local_state = client
+            .refresh_self_improvement(&pid)
+            .await
+            .expect("auto fallback refresh");
+        assert_eq!(local_state.project_id, pid);
+        assert!(
+            !local_state.proposals.is_empty(),
+            "expected git fallback proposal when af is absent"
+        );
+        assert!(local_state.lessons.is_empty());
+
+        let retro_err = client
+            .refresh_self_improvement_with_mode(&pid, "retro")
+            .await
+            .expect_err("explicit retro without af must fail");
+        match retro_err {
+            DeskError::HttpStatus { status, message } => {
+                assert_eq!(status, 502);
+                assert!(
+                    message.contains("tools_lock_missing"),
+                    "unexpected retro error message: {message}"
+                );
+            }
+            other => panic!("unexpected retro error: {other:?}"),
+        }
+
+        let bad_mode_err = client
+            .refresh_self_improvement_with_mode(&pid, "bogus")
+            .await
+            .expect_err("invalid mode must fail");
+        match bad_mode_err {
+            DeskError::HttpStatus { status, message } => {
+                assert_eq!(status, 400);
+                assert!(
+                    message.contains("invalid_refresh_mode"),
+                    "unexpected invalid mode error: {message}"
+                );
+            }
+            other => panic!("unexpected invalid mode error: {other:?}"),
+        }
+
+        fs::write(
+            no_af_repo.join(".agent-flow/arch-rules.toml"),
+            "invalid = [toml",
+        )
+        .expect("write invalid arch-rules.toml");
+        let bad_toml_err = client
+            .refresh_self_improvement(&pid)
+            .await
+            .expect_err("invalid arch-rules.toml must fail even with persisted proposals");
+        match bad_toml_err {
+            DeskError::HttpStatus { status, message } => {
+                assert_eq!(status, 400);
+                assert!(
+                    message.contains("arch_backtest_failed"),
+                    "unexpected bad toml error: {message}"
+                );
+            }
+            other => panic!("unexpected bad toml error: {other:?}"),
+        }
+
+        fs::write(
+            no_af_repo.join(".agent-flow/arch-rules.toml"),
+            "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-empty\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"NEVER_MATCHES_ANYTHING_HERE\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
+        )
+        .expect("write valid empty arch-rules.toml");
+        let empty_local = client
+            .refresh_self_improvement(&pid)
+            .await
+            .expect("valid empty backtest must return 200");
+        assert_eq!(empty_local.proposals.len(), 1);
+
+        let empty_repo = no_af_root.join("git-repo-empty");
+        init_git_repo(&empty_repo);
+        fs::write(
+            empty_repo.join(".agent-flow/arch-rules.toml"),
+            "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-empty\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"NEVER_MATCHES_ANYTHING_HERE\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
+        )
+        .expect("write fresh empty arch-rules.toml");
+        let empty_resp = raw_http
+            .post(format!("http://127.0.0.1:{}/api/projects", no_af_srv.port))
+            .bearer_auth(TEST_TOKEN)
+            .json(&json!({
+                "name": "No-AF Empty Local Git",
+                "path": empty_repo.display().to_string()
+            }))
+            .send()
+            .await
+            .expect("create empty project");
+        assert_eq!(empty_resp.status().as_u16(), 201);
+        let empty_json: serde_json::Value = empty_resp.json().await.expect("empty project json");
+        let pid_empty = empty_json["project"]["id"]
+            .as_str()
+            .expect("empty project id")
+            .to_string();
+        let fresh_empty_local = client
+            .refresh_self_improvement(&pid_empty)
+            .await
+            .expect("fresh valid empty backtest must return 200");
+        assert!(fresh_empty_local.proposals.is_empty());
+
+        drop(no_af_srv);
+
+        let af_setup_seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let af_setup_root = std::env::temp_dir().join(format!(
+            "af-desk-proto-si-bin-{}-{af_setup_seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&af_setup_root).expect("create af setup root");
+        let _af_setup_guard = TempDirGuard(af_setup_root.clone());
+        let calls_log = af_setup_root.join("af-calls.log");
+        let retro_json_path = af_setup_root.join("retro.json");
+        let retro_payload = json!({
+            "format": "af-retro/1",
+            "read_only": true,
+            "run": null,
+            "runs_analyzed": 1,
+            "outcomes": {
+                "done": 1, "aborted": 0, "active": 0,
+                "blocked_events": 0, "task_failures": 0, "provider_errors": 0
+            },
+            "verify": {
+                "total": 2, "green": 2, "failed": 0, "error": 0, "unavailable": 0,
+                "incomplete": 0, "invalid": 0, "flaky": 0, "contract_broken": 0,
+                "test_first": 0, "failing_gates": {}
+            },
+            "cost": {
+                "calls": 4, "usd": 0.42, "known_usd": 0.42, "usd_missing": 0,
+                "effort_drift_calls": 0, "effort_unknown_calls": 0, "model_drift_calls": 0
+            },
+            "review": {
+                "total": 3, "approve": 1, "request_changes": 2, "unavailable": 0,
+                "rework_renders": 1, "ungrounded_findings": 1,
+                "partial_or_failed_coverage": 0, "limit_reached": 0,
+                "max_request_changes_per_run": 2
+            },
+            "skills": {
+                "renders": 2, "budget_over_renders": 0, "truncated_renders": 0,
+                "total_render_bytes": 512, "total_skill_bytes": 128, "skipped_skill_events": 0,
+                "skill_reads": 1, "full_reads": 1, "partial_reads": 0,
+                "duplicate_reads": 0, "top_read_files": []
+            },
+            "runs": [
+                {
+                    "run": "run-1", "composition": "default", "model_observed": "model-a",
+                    "status": "done", "verify_total": 1, "verify_failed": 0, "verify_error": 0,
+                    "verify_unavailable": 0, "verify_incomplete": 0, "verify_invalid": 0,
+                    "verify_flaky": 0, "review_request_changes": 2, "rework_renders": 1,
+                    "calls": 2, "known_usd": 0.21, "usd_missing": 0, "effort_drift_calls": 0,
+                    "skill_reads": 1, "duplicate_skill_reads": 0, "budget_over_renders": 0
+                }
+            ],
+            "recommendations": [
+                {
+                    "code": "auth_scope_leak",
+                    "severity": "high",
+                    "category": "security",
+                    "targetSurface": "auth",
+                    "evidence": "Token leaked in log",
+                    "action": "Harden non-review security boundary"
+                },
+                {
+                    "code": "review_contract_drift",
+                    "severity": "high",
+                    "category": "review",
+                    "targetSurface": "skills",
+                    "evidence": "Repeated review rework with Bearer clientSecret1234567890",
+                    "action": "Verify contract before review without api_key=sk-proj-9876543210client"
+                }
+            ]
+        });
+        fs::write(
+            &retro_json_path,
+            serde_json::to_string(&retro_payload).expect("retro json"),
+        )
+        .expect("write retro fixture");
+        let fake_af = af_setup_root.join("fake-af.sh");
+        fs::write(
+            &fake_af,
+            format!(
+                "#!/bin/sh\nset -eu\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+                calls_log.display(),
+                retro_json_path.display()
+            ),
+        )
+        .expect("write fake af");
+        fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+
+        let (af_root, af_srv) = spawn_srv("with-af", Some(&fake_af));
+        let af_repo_on = af_root.join("repo-on");
+        let af_repo_off = af_root.join("repo-off");
+        fs::create_dir_all(&af_repo_on).expect("repo on");
+        fs::create_dir_all(&af_repo_off).expect("repo off");
+
+        let mut pids = Vec::new();
+        for (name, path) in [("AF On", &af_repo_on), ("AF Off", &af_repo_off)] {
+            let resp = raw_http
+                .post(format!("http://127.0.0.1:{}/api/projects", af_srv.port))
+                .bearer_auth(TEST_TOKEN)
+                .json(&json!({
+                    "name": name,
+                    "path": path.display().to_string()
+                }))
+                .send()
+                .await
+                .expect("create af project");
+            assert_eq!(resp.status().as_u16(), 201);
+            let body: serde_json::Value = resp.json().await.expect("project body");
+            pids.push(body["project"]["id"].as_str().expect("pid").to_string());
+        }
+        let pid_on = &pids[0];
+        let pid_off = &pids[1];
+
+        let cfg_af = DeskConfig::new(format!("http://127.0.0.1:{}", af_srv.port), TEST_TOKEN)
+            .expect("desk config af");
+        let client_af = DeskClient::new(cfg_af).expect("desk client af");
+        for _ in 0..40 {
+            if DeskClient::probe_health(&format!("http://127.0.0.1:{}", af_srv.port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        client_af
+            .update_self_improvement_settings(Some(true), Some(true))
+            .await
+            .expect("enable captureReviewLessons");
+        let state_on = client_af
+            .refresh_self_improvement(pid_on)
+            .await
+            .expect("auto refresh with fake af");
+        assert!(
+            state_on
+                .proposals
+                .iter()
+                .any(|p| p.lesson.contains("Verify contract before review")),
+            "expected retro proposal from fake af"
+        );
+        assert!(
+            state_on
+                .lessons
+                .iter()
+                .any(|l| l.source_ref.as_deref() == Some("retro:review_contract_drift")),
+            "expected review lesson captured when enabled"
+        );
+        assert!(
+            state_on
+                .lessons
+                .iter()
+                .all(|l| l.source_ref.as_deref() != Some("retro:auth_scope_leak")),
+            "non-review recommendation must not become a review lesson"
+        );
+        assert!(
+            state_on.lessons.iter().all(|l| {
+                !l.text.contains("clientSecret1234567890")
+                    && !l.text.contains("sk-proj-9876543210client")
+            }),
+            "secrets in captured review lessons must be redacted"
+        );
+
+        let updated_settings = client_af
+            .update_self_improvement_settings(Some(true), Some(false))
+            .await
+            .expect("disable captureReviewLessons");
+        assert!(!updated_settings.capture_review_lessons);
+        let state_off = client_af
+            .refresh_self_improvement(pid_off)
+            .await
+            .expect("auto refresh with captureReviewLessons disabled");
+        assert!(
+            !state_off.proposals.is_empty(),
+            "expected retro proposals even when captureReviewLessons is false"
+        );
+        assert!(
+            state_off.lessons.is_empty(),
+            "lessons must remain empty when captureReviewLessons is false"
+        );
+
+        let calls = fs::read_to_string(&calls_log).expect("read af calls");
+        assert!(calls.contains("retro --json"));
+    }
+
     #[tokio::test]
     async fn archive_session_and_delete_project_wire_requests_match_contracts() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

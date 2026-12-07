@@ -1533,6 +1533,65 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
             .is_empty()
     );
 
+    fs::write(
+        fail_af_repo.join(".agent-flow/arch-rules.toml"),
+        "invalid = [toml",
+    )
+    .expect("write invalid arch-rules.toml");
+    let (st_bad_toml, bad_toml) = http_req(
+        fail_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid3}/self-improvement/refresh"),
+        Some(json!({ "mode": "local" })),
+    )
+    .await;
+    assert_eq!(st_bad_toml, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_toml["error"]["code"], "arch_backtest_failed");
+
+    fs::write(
+        fail_af_repo.join(".agent-flow/arch-rules.toml"),
+        "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-empty\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"NEVER_MATCHES_ANYTHING_HERE\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
+    )
+    .expect("write empty-match arch-rules.toml");
+    let (st_empty_local, empty_local) = http_req(
+        fail_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid3}/self-improvement/refresh"),
+        Some(json!({ "mode": "local" })),
+    )
+    .await;
+    assert_eq!(st_empty_local, StatusCode::OK);
+    assert_eq!(empty_local["projection"]["provenance"], "local");
+    assert_eq!(
+        empty_local["projection"]["proposals"]
+            .as_array()
+            .expect("projection proposals")
+            .len(),
+        0
+    );
+    assert_eq!(
+        empty_local["proposals"]
+            .as_array()
+            .expect("persisted proposals")
+            .len(),
+        1
+    );
+
+    fs::write(
+        fail_af_repo.join(".git/HEAD"),
+        "ref: refs/heads/missing-branch\n",
+    )
+    .expect("point HEAD to missing branch");
+    let (st_bad_backtest, bad_backtest) = http_req(
+        fail_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid3}/self-improvement/refresh"),
+        Some(json!({ "mode": "local" })),
+    )
+    .await;
+    assert_eq!(st_bad_backtest, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_backtest["error"]["code"], "arch_backtest_failed");
+
     drop(fail_af_srv);
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&no_af_root);

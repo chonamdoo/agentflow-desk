@@ -733,8 +733,8 @@ async fn run_local_refresh_fallback(
     let b1 = ctx.as_batch1();
     let repo_path = PathBuf::from(project_path);
     let local_proposals = if repo_path.join(".git").exists() {
-        tokio::task::spawn_blocking(move || {
-            let config = load_repo_arch_config(&repo_path, None).ok()?;
+        match tokio::task::spawn_blocking(move || {
+            let config = load_repo_arch_config(&repo_path, None)?;
             let backtest = run_backtest(
                 &repo_path,
                 &config,
@@ -746,14 +746,21 @@ async fn run_local_refresh_fallback(
                     provenance: "git_history",
                     dismissal_counts: BTreeMap::new(),
                 },
-            )
-            .ok()?;
-            Some(map_arch_proposals_to_values(&backtest.proposals))
+            )?;
+            Ok::<_, String>(map_arch_proposals_to_values(&backtest.proposals))
         })
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+        {
+            Ok(Ok(proposals)) => proposals,
+            Ok(Err(err)) => return ctx.err(StatusCode::BAD_REQUEST, "arch_backtest_failed", &err),
+            Err(err) => {
+                return ctx.err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "arch_backtest_task_failed",
+                    &format!("arch backtest worker failed: {err}"),
+                );
+            }
+        }
     } else {
         Vec::new()
     };
