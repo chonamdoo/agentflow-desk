@@ -2887,7 +2887,7 @@ impl AddBotModal {
             .min_w_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .rounded_xl()
+            .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(if is_active && is_focused {
@@ -3845,8 +3845,8 @@ impl AddBotModal {
             .id(("bot-quick-preset", idx))
             .flex_shrink_0()
             .rounded(px(radius::PILL))
-            .px_2()
-            .py_1()
+            .px(px(space::S2U))
+            .py(px(space::S1U))
             .bg(rgb(if selected { palette.s3 } else { palette.s2 }))
             .hover(|style| style.bg(rgb(palette.s3)))
             .border_1()
@@ -3855,7 +3855,7 @@ impl AddBotModal {
             } else {
                 rgba(palette.line)
             })
-            .text_xs()
+            .text_size(px(type_scale::legacy::T12))
             .text_color(rgb(palette.fg))
             .whitespace_nowrap()
             .cursor_pointer()
@@ -3918,20 +3918,20 @@ impl AddBotModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("상세 지침 · 프롬프트"),
@@ -3941,14 +3941,14 @@ impl AddBotModal {
                             div()
                                 .id("load-latest-template-instructions")
                                 .flex_shrink_0()
-                                .px_2p5()
-                                .py_1()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
                                 .rounded(px(radius::MD))
                                 .bg(palette.tint_bg(palette.ember))
                                 .hover(|style| style.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(palette.tint_border(palette.ember))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.ember))
                                 .whitespace_nowrap()
@@ -3965,23 +3965,28 @@ impl AddBotModal {
             )
             .child(self.render_instructions_input(caret_visible, palette, cx))
             .when_some(self.state.error_message.clone(), |dialog, error| {
-                dialog.child(div().text_xs().text_color(rgb(palette.failed)).child(error))
+                dialog.child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.failed))
+                        .child(error),
+                )
             })
             .child(
                 div()
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("cancel-bot-instructions")
                             .flex_shrink_0()
-                            .px_3()
-                            .py_1p5()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|style| style.bg(rgb(palette.s3)))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .when(!submitting, |button| {
@@ -3993,11 +3998,11 @@ impl AddBotModal {
                         div()
                             .id("save-bot-instructions")
                             .flex_shrink_0()
-                            .px_3()
-                            .py_1p5()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(action_fg)
                             .whitespace_nowrap()
                             .when(!submitting, |button| button.cursor_pointer())
@@ -4030,15 +4035,15 @@ impl AddBotModal {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .px_5()
-            .py_3p5()
+            .gap(px(space::S2U))
+            .px(px(space::S5U))
+            .py(px(space::S3_5U))
             .border_b_1()
             .border_color(rgba(palette.line))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_sm()
+                    .text_size(px(type_scale::BODY))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -4052,7 +4057,7 @@ impl AddBotModal {
                     .items_center()
                     .justify_end()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(self.render_quick_preset(0, &BOT_QUICK_PRESETS[0], palette, cx))
                     .child(self.render_quick_preset(
                         UI_DESIGN_PRESET_INDEX,
@@ -4072,15 +4077,15 @@ impl AddBotModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .gap(px(space::S1_5U))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
@@ -4096,15 +4101,15 @@ impl AddBotModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .gap(px(space::S1_5U))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
@@ -4125,15 +4130,15 @@ impl AddBotModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .gap(px(space::S1U))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
@@ -4152,15 +4157,15 @@ impl AddBotModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .gap(px(space::S1U))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
@@ -4177,14 +4182,14 @@ impl AddBotModal {
                         div()
                             .id("add-bot-close")
                             .flex_shrink_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -4198,17 +4203,17 @@ impl AddBotModal {
             .flex_shrink_0()
             .flex()
             .flex_wrap()
-            .gap_1p5()
-            .px_3()
-            .pt_2p5()
-            .pb_2();
+            .gap(px(space::S1_5U))
+            .px(px(space::S3U))
+            .pt(px(space::S2_5U))
+            .pb(px(space::S2U));
         for (idx, cat) in PickerCategory::ALL.iter().copied().enumerate() {
             let active = self.state.selected_category == cat;
             category_chips = category_chips.child(
                 div()
                     .id(("picker-cat-chip", idx))
-                    .px_2p5()
-                    .py_1()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s3)
@@ -4222,7 +4227,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -4247,7 +4252,7 @@ impl AddBotModal {
             .w_full()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(space::S1U))
             .px(px(space::S3U))
             .py(px(space::S2U));
 
@@ -4262,9 +4267,9 @@ impl AddBotModal {
             };
             left_items = left_items.child(
                 div()
-                    .pt_1p5()
-                    .pb_1()
-                    .text_size(px(10.5))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::S1U))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg4))
                     .child(my_header),
@@ -4272,13 +4277,13 @@ impl AddBotModal {
             if filtered_bots.is_empty() {
                 left_items = left_items.child(
                     div()
-                        .mx_1()
-                        .p_2p5()
+                        .mx(px(space::S1U))
+                        .p(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.fg3))
                         .child("아직 봇이 없습니다. 아래에서 고르거나 위의 빈 봇으로 시작하세요."),
                 );
@@ -4298,9 +4303,9 @@ impl AddBotModal {
                             .id(("picker-my-bot", ix))
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .px_2p5()
-                            .py_2()
+                            .gap(px(space::S2U))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S2U))
                             .rounded(px(radius::MD))
                             .bg(if selected {
                                 rgb(palette.s2)
@@ -4344,7 +4349,7 @@ impl AddBotModal {
                                     .overflow_hidden()
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(type_scale::legacy::T12))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
                                             .overflow_hidden()
@@ -4353,7 +4358,7 @@ impl AddBotModal {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(type_scale::legacy::T10_5))
                                             .text_color(rgb(palette.fg4))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
@@ -4377,9 +4382,9 @@ impl AddBotModal {
             }
             left_items = left_items.child(
                 div()
-                    .pt_2p5()
-                    .pb_1()
-                    .text_size(px(10.5))
+                    .pt(px(space::S2_5U))
+                    .pb(px(space::S1U))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg4))
                     .child(group.label()),
@@ -4391,20 +4396,20 @@ impl AddBotModal {
                     div()
                         .w_full()
                         .min_w_0()
-                        .mb_1()
-                        .p_2p5()
+                        .mb(px(space::S1U))
+                        .p(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg2))
                                 .child(hint.primary),
@@ -4413,28 +4418,28 @@ impl AddBotModal {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .child(hint.secondary),
                         )
                         .child(
                             div()
                                 .id("picker-coding-curated-cta")
-                                .mt_0p5()
+                                .mt(px(space::S0_5U))
                                 .w_full()
                                 .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_1p5()
-                                .px_2p5()
-                                .py_1p5()
+                                .gap(px(space::S1_5U))
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
@@ -4462,9 +4467,9 @@ impl AddBotModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_2p5()
-                    .py_1p5()
+                    .gap(px(space::S2U))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(if selected {
                         rgb(palette.s2)
@@ -4487,7 +4492,7 @@ impl AddBotModal {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
@@ -4498,7 +4503,7 @@ impl AddBotModal {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -4518,13 +4523,13 @@ impl AddBotModal {
                     row = row.child(
                         div()
                             .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::PILL))
                             .bg(palette.tint_bg(palette.ember))
                             .border_1()
                             .border_color(palette.tint_border(palette.ember))
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.ember))
                             .whitespace_nowrap()
@@ -4534,13 +4539,13 @@ impl AddBotModal {
                     row = row.child(
                         div()
                             .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::PILL))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .child("연결 필요"),
@@ -4553,14 +4558,14 @@ impl AddBotModal {
         if filtered_bots.is_empty() && filtered_templates.is_empty() {
             left_items = left_items.child(
                 div()
-                    .mx_1()
-                    .mt_2()
-                    .p_3()
+                    .mx(px(space::S1U))
+                    .mt(px(space::S2U))
+                    .p(px(space::S3U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("찾는 봇이나 템플릿이 없습니다. 위의 빈 봇으로 직접 만들어 보세요."),
             );
@@ -4581,47 +4586,51 @@ impl AddBotModal {
             .border_r_1()
             .border_color(rgba(palette.line))
             .child(
-                div().flex_shrink_0().px_3().pt_3().child(
-                    div()
-                        .id("add-bot-search-input")
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.sunk))
-                        .border_1()
-                        .border_color(if search_active {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line2)
-                        })
-                        .cursor_text()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_field(AddBotField::Search, window, cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::Search,
-                            13.0,
-                            Hsla::from(rgb(palette.fg4)),
-                        ))
-                        .child(div().flex_1().min_w_0().child(BotFieldInputHook {
-                            modal: cx.entity().clone(),
-                            field: AddBotField::Search,
-                            palette,
-                            placeholder: "내 봇과 템플릿 찾기",
-                            text: self.state.search_composer.text().to_string(),
-                            selected: self.state.search_composer.selected_range(),
-                            marked: self.state.search_composer.marked_range(),
-                            is_active: search_active,
-                            modal_focused: caret_visible,
-                            pad_x: 2.0,
-                            pad_y: 7.0,
-                        })),
-                ),
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::S3U))
+                    .pt(px(space::S3U))
+                    .child(
+                        div()
+                            .id("add-bot-search-input")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .px(px(space::S2_5U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if search_active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_field(AddBotField::Search, window, cx);
+                            }))
+                            .child(icon_svg(
+                                IconName::Search,
+                                13.0,
+                                Hsla::from(rgb(palette.fg4)),
+                            ))
+                            .child(div().flex_1().min_w_0().child(BotFieldInputHook {
+                                modal: cx.entity().clone(),
+                                field: AddBotField::Search,
+                                palette,
+                                placeholder: "내 봇과 템플릿 찾기",
+                                text: self.state.search_composer.text().to_string(),
+                                selected: self.state.search_composer.selected_range(),
+                                marked: self.state.search_composer.marked_range(),
+                                is_active: search_active,
+                                modal_focused: caret_visible,
+                                pad_x: 2.0,
+                                pad_y: 7.0,
+                            })),
+                    ),
             )
             .child(category_chips)
             .child(left_scroll);
@@ -4658,25 +4667,25 @@ impl AddBotModal {
             root = root.child(
                 div()
                     .flex_shrink_0()
-                    .px_5()
-                    .py_3()
+                    .px(px(space::S5U))
+                    .py(px(space::S3U))
                     .bg(rgb(palette.sunk))
                     .border_b_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("링크에서 봇 패키지 가져오기"),
@@ -4686,7 +4695,7 @@ impl AddBotModal {
                                     .min_w(px(140.0))
                                     .max_w_full()
                                     .flex_1()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg4))
                                     .child(
                                         "HTTPS 주소를 확인한 뒤 안전한 물어보는 상태로 불러옵니다",
@@ -4697,7 +4706,7 @@ impl AddBotModal {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("add-bot-link-input")
@@ -4734,11 +4743,11 @@ impl AddBotModal {
                                 div()
                                     .id("add-bot-link-apply")
                                     .flex_shrink_0()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S2U))
+                                    .rounded(px(radius::legacy::R8))
                                     .bg(link_bg)
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(link_fg)
                                     .whitespace_nowrap()
@@ -4758,13 +4767,13 @@ impl AddBotModal {
                     .when_some(self.state.error_message.as_ref(), |d, err| {
                         d.child(
                             div()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded_md()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R6))
                                 .bg(danger_bg)
                                 .border_1()
                                 .border_color(danger_border)
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(danger_fg)
                                 .child(err.clone()),
                         )
@@ -4794,11 +4803,11 @@ impl AddBotModal {
         let mut detail = div()
             .w_full()
             .min_w_0()
-            .px_5()
-            .py(px(20.0))
+            .px(px(space::S5U))
+            .py(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3p5();
+            .gap(px(space::S3_5U));
 
         match &self.state.picker_selection {
             PickerSelection::MyBot(bot_id) => {
@@ -4826,7 +4835,7 @@ impl AddBotModal {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_3()
+                                .gap(px(space::S3U))
                                 .child(render_resolved_bot_avatar(
                                     &resolved,
                                     palette,
@@ -4840,17 +4849,17 @@ impl AddBotModal {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap_0p5()
+                                        .gap(px(space::S0_5U))
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_size(px(type_scale::BODY))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
                                                 .child(bot.name.clone()),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .text_color(rgb(palette.fg4))
                                                 .child(format!("내 봇 · {}", bot.status_summary())),
                                         ),
@@ -4861,19 +4870,19 @@ impl AddBotModal {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .id("picker-open-my-bot")
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_lg()
+                                        .gap(px(space::S1U))
+                                        .px(px(space::S3U))
+                                        .py(px(space::S1_5U))
+                                        .rounded(px(radius::legacy::R8))
                                         .bg(open_bg)
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(open_fg)
                                         .whitespace_nowrap()
@@ -4892,14 +4901,14 @@ impl AddBotModal {
                                     div()
                                         .id("picker-clone-my-bot")
                                         .flex_shrink_0()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_lg()
+                                        .px(px(space::S3U))
+                                        .py(px(space::S1_5U))
+                                        .rounded(px(radius::legacy::R8))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg))
                                         .whitespace_nowrap()
@@ -4914,24 +4923,24 @@ impl AddBotModal {
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg4))
                                 .child("지금 하는 일"),
                         );
 
                     let mut doing_card = div()
-                        .p_3()
+                        .p(px(space::S3U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap_1p5();
+                        .gap(px(space::S1_5U));
                     if bot.active_runs.is_empty() {
                         doing_card = doing_card
-                            .child(div().text_xs().text_color(rgb(palette.fg3)).child(
+                            .child(div().text_size(px(type_scale::legacy::T12)).text_color(rgb(palette.fg3)).child(
                             "지금 진행 중인 작업이 없습니다. 열기로 들어가 바로 대화를 시작하세요.",
                         ));
                     } else {
@@ -4948,12 +4957,12 @@ impl AddBotModal {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap(px(space::S2U))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap(px(space::S2U))
                                             .flex_1()
                                             .min_w_0()
                                             .child(
@@ -4968,7 +4977,7 @@ impl AddBotModal {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_xs()
+                                                    .text_size(px(type_scale::legacy::T12))
                                                     .text_color(rgb(palette.fg))
                                                     .child(run.title.clone()),
                                             ),
@@ -4976,7 +4985,7 @@ impl AddBotModal {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(10.5))
+                                            .text_size(px(type_scale::legacy::T10_5))
                                             .text_color(rgb(palette.fg4))
                                             .whitespace_nowrap()
                                             .child(run.state_label.clone()),
@@ -4986,24 +4995,24 @@ impl AddBotModal {
                     }
                     detail = detail.child(doing_card).child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg4))
                             .child("마지막 대화"),
                     );
 
                     let last_msg_card = div()
-                        .p_3()
+                        .p(px(space::S3U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(px(space::S1U))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg3))
                                 .child(match &bot.last_message {
@@ -5011,12 +5020,15 @@ impl AddBotModal {
                                     None => format!("{} · 대화 기록", bot.name),
                                 }),
                         )
-                        .child(div().text_xs().text_color(rgb(palette.fg2)).child(
-                            match &bot.last_message {
-                                Some(msg) => msg.preview.clone(),
-                                None => "아직 주고받은 대화가 없습니다.".to_string(),
-                            },
-                        ));
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg2))
+                                .child(match &bot.last_message {
+                                    Some(msg) => msg.preview.clone(),
+                                    None => "아직 주고받은 대화가 없습니다.".to_string(),
+                                }),
+                        );
 
                     let host_display = if bot.exec_host_id.as_deref().unwrap_or("local") == "local"
                     {
@@ -5029,7 +5041,7 @@ impl AddBotModal {
                         .child(last_msg_card)
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg4))
                                 .child("켜져 있는 것"),
@@ -5061,7 +5073,7 @@ impl AddBotModal {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
                                 .child("여기서 바꾸지 않습니다. 고치려면 열기로 들어가야 하고, 이 창은 고르는 자리입니다."),
                         );
@@ -5086,7 +5098,7 @@ impl AddBotModal {
                         let existing_id = existing.bot_id.clone();
                         detail = detail.child(
                             div()
-                                .p_3()
+                                .p(px(space::S3U))
                                 .rounded(px(radius::LG))
                                 .bg(palette.tint_bg(palette.needs))
                                 .border_1()
@@ -5094,12 +5106,12 @@ impl AddBotModal {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg))
                                         .child(format!(
                                             "이미 {} 봇이 있습니다. 또 만들어도 되지만 같은 대상을 봅니다.",
@@ -5110,14 +5122,14 @@ impl AddBotModal {
                                     div()
                                         .id("picker-open-dup-bot")
                                         .flex_shrink_0()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::legacy::R6))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg))
                                         .whitespace_nowrap()
@@ -5137,7 +5149,7 @@ impl AddBotModal {
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap_2p5()
+                                .gap(px(space::S2_5U))
                                 .child(bot_character_avatar(
                                     avatar_idx,
                                     palette.agent_color(avatar_idx),
@@ -5151,17 +5163,17 @@ impl AddBotModal {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap_0p5()
+                                        .gap(px(space::S0_5U))
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_size(px(type_scale::BODY))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
                                                 .child(tpl.title),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(px(type_scale::XS2))
                                                 .text_color(rgb(palette.fg4))
                                                 .child(format!(
                                                     "{} · AgentFlow 제공",
@@ -5172,7 +5184,7 @@ impl AddBotModal {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg2))
                                 .child(tpl.summary),
                         )
@@ -5180,14 +5192,14 @@ impl AddBotModal {
                             div()
                                 .id("picker-use-template-btn")
                                 .w_full()
-                                .px_4()
-                                .py(px(9.0))
-                                .rounded_lg()
+                                .px(px(space::S4U))
+                                .py(px(space::legacy::PX9))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(use_bg)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(use_fg)
                                 .whitespace_nowrap()
@@ -5199,50 +5211,50 @@ impl AddBotModal {
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg4))
                                 .child("첫 메시지는 이렇게 옵니다"),
                         )
                         .child(
                             div()
-                                .p_3()
+                                .p(px(space::S3U))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .flex_col()
-                                .gap_1p5()
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg3))
                                         .child(format!("{} · 이 대화에서", tpl.title)),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg2))
                                         .child(tpl.sample_message),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg3))
                                         .child(tpl.sample_note),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg4))
                                 .child("실제 결과가 아니라 예시입니다. 무엇을 보게 될지 설치 전에 보여 줍니다."),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg4))
                                 .child("함께 설치됩니다"),
@@ -5274,7 +5286,7 @@ impl AddBotModal {
                         .child(comes_card)
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
                                 .child("자동화는 꺼진 채로 들어옵니다. 템플릿을 설치했다고 반복 작업이 조용히 돌기 시작하지 않습니다."),
                         );
@@ -5289,7 +5301,7 @@ impl AddBotModal {
 
         let detail = detail.child(
             div()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child("왼쪽에서 봇이나 템플릿을 선택하세요."),
         );
@@ -5321,7 +5333,7 @@ impl AddBotModal {
             self.state.approval_tier
         };
 
-        let mut host_list = div().flex().flex_col().gap_1();
+        let mut host_list = div().flex().flex_col().gap(px(space::S1U));
         for (idx, host) in self.state.hosts.iter().enumerate() {
             let selected = self.state.selected_host_id == host.host_id;
             let host_id = host.host_id.clone();
@@ -5331,9 +5343,9 @@ impl AddBotModal {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .px_3()
-                .py_2()
+                .gap(px(space::S2U))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(if selected {
                     rgb(palette.s2)
@@ -5358,7 +5370,7 @@ impl AddBotModal {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .flex_1()
                         .min_w_0()
                         .child(icon_svg(
@@ -5382,7 +5394,7 @@ impl AddBotModal {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if host.available {
                                             rgb(palette.fg)
@@ -5393,7 +5405,7 @@ impl AddBotModal {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .text_color(rgb(palette.fg4))
                                         .child(
                                             host.blocked_reason
@@ -5406,13 +5418,13 @@ impl AddBotModal {
             if host.is_default {
                 row = row.child(
                     div()
-                        .px_2()
-                        .py_0p5()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::PILL))
                         .bg(rgb(palette.s1))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.fg3))
                         .child("기본"),
                 );
@@ -5421,13 +5433,13 @@ impl AddBotModal {
                 row = row.child(
                     div()
                         .id(("resolve-host-btn", idx))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line2))
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg2))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -5445,13 +5457,13 @@ impl AddBotModal {
             if is_resolving && let Some(hint) = &host.resolve_hint {
                 host_list = host_list.child(
                     div()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.bg))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(hint.clone()),
                 );
@@ -5465,11 +5477,11 @@ impl AddBotModal {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1p5();
+            .gap(px(space::S1_5U));
         if descriptors.is_empty() {
             agent_row = agent_row.child(
                 div()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("연결된 프로바이더가 아직 없습니다."),
             );
@@ -5483,8 +5495,8 @@ impl AddBotModal {
                         .id(("add-bot-agent", idx))
                         .flex_1()
                         .min_w_0()
-                        .py_1p5()
-                        .px_2p5()
+                        .py(px(space::S1_5U))
+                        .px(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(if active {
                             rgb(palette.s2)
@@ -5499,7 +5511,7 @@ impl AddBotModal {
                             rgba(palette.line)
                         })
                         .text_center()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .font_weight(if active {
@@ -5538,8 +5550,8 @@ impl AddBotModal {
             .w_full()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_1()
+            .gap(px(space::S1U))
+            .p(px(space::S1U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -5551,8 +5563,8 @@ impl AddBotModal {
                 div()
                     .id(("add-bot-write-mode", idx))
                     .w_full()
-                    .px_2p5()
-                    .py_1p5()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -5567,7 +5579,7 @@ impl AddBotModal {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .when(!locked, |row| {
                         row.cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -5577,7 +5589,7 @@ impl AddBotModal {
                     })
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -5594,7 +5606,7 @@ impl AddBotModal {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(if locked && !active {
                                 rgb(palette.fg4)
                             } else {
@@ -5623,7 +5635,7 @@ impl AddBotModal {
             .w_full()
             .flex_shrink_0()
             .items_center()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
         for idx in 0..7usize {
             let active = self.state.custom_avatar_seed.is_none()
                 && (self.state.selected_avatar_preset % 7) == idx;
@@ -5671,7 +5683,7 @@ impl AddBotModal {
                 .id("add-bot-upload-avatar")
                 .h(px(34.0))
                 .flex_shrink_0()
-                .px_3()
+                .px(px(space::S3U))
                 .rounded_full()
                 .bg(if custom_avatar_active {
                     rgb(palette.s2)
@@ -5687,8 +5699,8 @@ impl AddBotModal {
                 })
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .text_xs()
+                .gap(px(space::S1_5U))
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(if custom_avatar_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -5715,24 +5727,29 @@ impl AddBotModal {
                 .child("+ 이미지 추가"),
         );
 
-        let mut quick_presets = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1();
+        let mut quick_presets = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1U));
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             quick_presets = quick_presets.child(self.render_quick_preset(idx, preset, palette, cx));
         }
 
         let mut form_body = div()
             .w_full()
-            .py(px(8.0))
+            .py(px(space::S2U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(quick_presets)
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_3p5()
+                    .gap(px(space::S3_5U))
                     .child(
                         div()
                             .id("add-bot-avatar-preview")
@@ -5769,10 +5786,10 @@ impl AddBotModal {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .child("이름"),
@@ -5817,10 +5834,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("캐릭터"),
@@ -5832,10 +5849,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("무엇을 하는 봇인가요"),
@@ -5844,7 +5861,7 @@ impl AddBotModal {
                         div()
                             .id("add-bot-role-input")
                             .w_full()
-                            .min_w_0()
+                            .min_w(px(0.0))
                             .overflow_hidden()
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
@@ -5874,7 +5891,7 @@ impl AddBotModal {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child("봇의 역할을 간단히 설명해 주세요."),
                     ),
@@ -5885,7 +5902,7 @@ impl AddBotModal {
                         .w_full()
                         .min_w_0()
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
                         .child(DEEP_DRILL_MENTION_HINT),
                 )
@@ -5897,10 +5914,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("상세 지침 · 프롬프트 (선택)"),
@@ -5908,7 +5925,7 @@ impl AddBotModal {
                     .child(self.render_instructions_input(caret_visible, palette, cx))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child("다른 봇과 협업하려면 지침에 @딥드릴 처럼 봇 이름을 적거나 대화 중 @멘션으로 호출할 수 있습니다."),
                     ),
@@ -5918,10 +5935,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("어디서 돌까요"),
@@ -5929,7 +5946,7 @@ impl AddBotModal {
                     .child(host_list)
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child("봇이 쓰는 파일과 터미널이 이 기기에 생깁니다."),
                     ),
@@ -5939,10 +5956,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("어느 에이전트로"),
@@ -5950,7 +5967,7 @@ impl AddBotModal {
                     .child(agent_row)
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child(selected_agent_hint),
                     ),
@@ -5960,10 +5977,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("권한 기준"),
@@ -5975,9 +5992,9 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
-                    .p_2p5()
-                    .rounded_lg()
+                    .gap(px(space::S1_5U))
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
@@ -5988,20 +6005,20 @@ impl AddBotModal {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .child("내장 브라우저"),
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py_0p5()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
                                     .rounded_full()
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg3))
                                     .child("로컬 · 클라우드 지원"),
                             ),
@@ -6009,18 +6026,18 @@ impl AddBotModal {
                     .child(
                         div()
                             .w_full()
-                            .min_w_0()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("add-bot-browser-read")
                                     .flex_1()
                                     .min_w_0()
-                                    .px_2p5()
-                                    .py_1p5()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::SM))
                                     .bg(if self.state.browser_enabled {
                                         rgb(palette.s2)
@@ -6033,7 +6050,7 @@ impl AddBotModal {
                                     } else {
                                         rgba(palette.line)
                                     })
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(if self.state.browser_enabled {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -6065,8 +6082,8 @@ impl AddBotModal {
                                     .id("add-bot-browser-interact")
                                     .flex_1()
                                     .min_w_0()
-                                    .px_2p5()
-                                    .py_1p5()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::SM))
                                     .bg(if self.state.browser_enabled && self.state.browser_interact {
                                         rgb(palette.s2)
@@ -6079,7 +6096,7 @@ impl AddBotModal {
                                     } else {
                                         rgba(palette.line)
                                     })
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(if self.state.browser_enabled && self.state.browser_interact {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -6121,13 +6138,13 @@ impl AddBotModal {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .max_w_full()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
                                 .child("기본 실행 계정"),
@@ -6136,13 +6153,13 @@ impl AddBotModal {
                             div()
                                 .id("add-bot-cycle-account")
                                 .flex_shrink_0()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_md()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::legacy::R6))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg))
                                 .whitespace_nowrap()
                                 .cursor_pointer()
@@ -6156,13 +6173,18 @@ impl AddBotModal {
             });
 
         if !self.state.selected_template_badge_chips.is_empty() {
-            let mut chips = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+            let mut chips = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S1_5U));
             for (label, tone) in &self.state.selected_template_badge_chips {
                 let color_hex = palette.tone_hex(*tone);
                 chips = chips.child(
                     div()
-                        .px_2p5()
-                        .py_0p5()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::PILL))
                         .bg(if *tone == StatusTone::Needs {
                             palette.tint_bg(color_hex)
@@ -6175,7 +6197,7 @@ impl AddBotModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if *tone == StatusTone::Needs {
                             rgb(color_hex)
                         } else {
@@ -6191,13 +6213,13 @@ impl AddBotModal {
             form_body = form_body.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -6228,20 +6250,20 @@ impl AddBotModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(if is_editing { "봇 수정" } else { "새 봇" }),
@@ -6250,19 +6272,19 @@ impl AddBotModal {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .px_2p5()
-                                    .py_0p5()
+                                    .gap(px(space::S1U))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S0_5U))
                                     .rounded(px(radius::PILL))
                                     .bg(rgb(palette.sunk))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
                                     .child(icon_svg(
                                         IconName::Shield,
@@ -6274,14 +6296,14 @@ impl AddBotModal {
                             .child(
                                 div()
                                     .id("add-bot-close")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::legacy::R6))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| on_close_header())
@@ -6298,23 +6320,23 @@ impl AddBotModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .pt_2()
+                .gap(px(space::S2U))
+                .pt(px(space::S2U))
                 .child(
                     div()
                         .id("add-bot-back-to-templates")
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_lg()
+                        .gap(px(space::S1_5U))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R8))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
                         .border_color(rgba(palette.line2))
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg2))
                         .whitespace_nowrap()
                         .cursor_pointer()
@@ -6331,13 +6353,13 @@ impl AddBotModal {
                         .flex()
                         .items_center()
                         .justify_end()
-                        .gap_2p5()
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .min_w(px(120.0))
                                 .max_w_full()
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg4))
                                 .child("바깥에 남기는 동작마다 물어보는 상태로 만들어집니다"),
                         )
@@ -6345,11 +6367,11 @@ impl AddBotModal {
                             div()
                                 .id("add-bot-submit")
                                 .flex_shrink_0()
-                                .px_3p5()
-                                .py_1p5()
-                                .rounded_lg()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(action_bg)
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .whitespace_nowrap()
@@ -6396,15 +6418,15 @@ impl AddBotModal {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1p5();
+            .gap(px(space::S1_5U));
         for (idx, choice) in SubagentModeChoice::ALL.iter().copied().enumerate() {
             let active = mode == choice;
             mode_row = mode_row.child(
                 div()
                     .id(("add-bot-subagent-mode", idx))
                     .flex_shrink_0()
-                    .px_2p5()
-                    .py_1()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s2)
@@ -6418,7 +6440,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -6450,9 +6472,9 @@ impl AddBotModal {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2p5()
-            .rounded_lg()
+            .gap(px(space::S2U))
+            .p(px(space::S2_5U))
+            .rounded(px(radius::legacy::R8))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
@@ -6464,12 +6486,12 @@ impl AddBotModal {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("서브 에이전트"),
@@ -6477,13 +6499,13 @@ impl AddBotModal {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
                             .rounded_full()
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .child(summary_badge),
@@ -6494,22 +6516,22 @@ impl AddBotModal {
         if mode == SubagentModeChoice::Off {
             return card.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
                     .child("서브 에이전트 위임 및 한도 도달 시 자동 전환을 사용하지 않습니다."),
             );
         }
 
         let failover = self.state.subagent_failover_on_limit;
-        let mut concurrency_pills = div().flex().items_center().gap_1();
+        let mut concurrency_pills = div().flex().items_center().gap(px(space::S1U));
         for count in 1u8..=3 {
             let active = self.state.subagent_max_concurrency == count;
             concurrency_pills = concurrency_pills.child(
                 div()
                     .id(("add-bot-subagent-conc", count as usize))
                     .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -6522,7 +6544,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -6551,13 +6573,13 @@ impl AddBotModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .id("add-bot-subagent-failover")
                         .flex_shrink_0()
-                        .px_2p5()
-                        .py_1()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
                         .rounded(px(radius::SM))
                         .bg(if failover {
                             rgb(palette.s2)
@@ -6570,7 +6592,7 @@ impl AddBotModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(if failover {
                             FontWeight::SEMIBOLD
                         } else {
@@ -6599,10 +6621,10 @@ impl AddBotModal {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .whitespace_nowrap()
                                 .child("동시 실행"),
@@ -6614,7 +6636,7 @@ impl AddBotModal {
         if mode == SubagentModeChoice::Auto && self.state.subagent_slots.is_empty() {
             card = card.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
                     .child("연결된 구독 계정이 2개 이상이면 작업 특성에 맞게 서브 에이전트를 자동 배정합니다."),
             );
@@ -6633,7 +6655,7 @@ impl AddBotModal {
         if self.state.effective_subagent_providers().is_empty() {
             card = card.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 프로바이더가 없습니다. 서버 연결 후 다시 확인해 주세요."),
             );
@@ -6646,15 +6668,15 @@ impl AddBotModal {
                 div()
                     .id("add-bot-subagent-add")
                     .w_full()
-                    .py_1p5()
-                    .px_2p5()
+                    .py(px(space::S1_5U))
+                    .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .text_center()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
@@ -6684,11 +6706,16 @@ impl AddBotModal {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let providers = self.state.effective_subagent_providers();
-        let mut provider_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        let mut provider_pills = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1U));
         if providers.is_empty() {
             provider_pills = provider_pills.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 프로바이더가 없습니다."),
             );
@@ -6701,8 +6728,8 @@ impl AddBotModal {
                 div()
                     .id(("add-bot-subagent-prov", slot_idx * 32 + p_ix))
                     .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -6715,7 +6742,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -6738,14 +6765,19 @@ impl AddBotModal {
         }
 
         let models = self.state.models_for_subagent_provider(&slot.harness);
-        let mut model_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        let mut model_pills = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1U));
         let default_model_active = slot.model.is_none();
         model_pills = model_pills.child(
             div()
                 .id(("add-bot-subagent-model-default", slot_idx))
                 .flex_shrink_0()
-                .px_2()
-                .py_0p5()
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::SM))
                 .bg(if default_model_active {
                     rgb(palette.s2)
@@ -6758,7 +6790,7 @@ impl AddBotModal {
                 } else {
                     rgba(palette.line)
                 })
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(if default_model_active {
                     rgb(palette.fg)
                 } else {
@@ -6779,8 +6811,8 @@ impl AddBotModal {
                 div()
                     .id(("add-bot-subagent-model", slot_idx * 32 + m_ix))
                     .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -6793,7 +6825,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -6818,7 +6850,12 @@ impl AddBotModal {
         let effort_choices = self
             .state
             .effort_choices_for_subagent_slot(&slot.harness, slot.model.as_deref());
-        let mut effort_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        let mut effort_pills = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1U));
         for (e_ix, (wire, label)) in effort_choices.iter().enumerate() {
             let active = slot.effort.as_deref() == wire.as_deref();
             let next_effort = wire.clone();
@@ -6826,8 +6863,8 @@ impl AddBotModal {
                 div()
                     .id(("add-bot-subagent-effort", slot_idx * 16 + e_ix))
                     .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -6840,7 +6877,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -6873,21 +6910,26 @@ impl AddBotModal {
 
         let role_field = AddBotField::subagent_role(slot_idx);
         let role_preset_row = {
-            let mut row = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+            let mut row = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S1U));
             for (r_ix, preset) in SUBAGENT_ROLE_PRESETS.iter().enumerate() {
                 let text = (*preset).to_string();
                 row = row.child(
                     div()
                         .id(("add-bot-subagent-role-preset", slot_idx * 16 + r_ix))
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::PILL))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
                         .cursor_pointer()
@@ -6908,14 +6950,14 @@ impl AddBotModal {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p_2p5()
+            .p(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(space::S2U))
             .child(
                 div()
                     .w_full()
@@ -6923,10 +6965,10 @@ impl AddBotModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(format!("서브 에이전트 #{}", slot_idx + 1)),
@@ -6935,14 +6977,14 @@ impl AddBotModal {
                         div()
                             .id(("add-bot-subagent-remove", slot_idx))
                             .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -6957,10 +6999,10 @@ impl AddBotModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child("프로바이더"),
                     )
@@ -6970,18 +7012,18 @@ impl AddBotModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg3))
                                     .child("모델"),
                             )
@@ -6992,14 +7034,14 @@ impl AddBotModal {
                                         .id(("add-bot-subagent-refresh-models", slot_idx))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px_2()
-                                        .py_0p5()
+                                        .px(px(space::S2U))
+                                        .py(px(space::S0_5U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
                                         .border_1()
                                         .border_color(rgba(palette.line))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.fg2))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -7022,7 +7064,7 @@ impl AddBotModal {
                         section.child(
                             div()
                                 .w_full()
-                                .text_size(px(10.0))
+                                .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg3))
                                 .child(msg),
                         )
@@ -7033,10 +7075,10 @@ impl AddBotModal {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(px(space::S1U))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .child("추론 강도"),
                         )
@@ -7051,17 +7093,17 @@ impl AddBotModal {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .child("구독 계정"),
                     )
                     .child(if matching_accounts.is_empty() {
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child("자동 선택")
                             .into_any_element()
@@ -7069,14 +7111,14 @@ impl AddBotModal {
                         div()
                             .id(("add-bot-subagent-account", slot_idx))
                             .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -7096,10 +7138,10 @@ impl AddBotModal {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child("역할 메모 (선택)"),
                     )
@@ -7148,38 +7190,43 @@ impl AddBotModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_sm()
+                    .text_size(px(type_scale::BODY))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child("서브 에이전트 설정"),
             )
             .child(scroll)
             .when_some(self.state.error_message.clone(), |dialog, error| {
-                dialog.child(div().text_xs().text_color(rgb(palette.failed)).child(error))
+                dialog.child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.failed))
+                        .child(error),
+                )
             })
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("cancel-bot-subagents")
                             .flex_shrink_0()
-                            .px_3()
-                            .py_1p5()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|style| style.bg(rgb(palette.s3)))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .when(!submitting, |button| {
@@ -7191,11 +7238,11 @@ impl AddBotModal {
                         div()
                             .id("save-bot-subagents")
                             .flex_shrink_0()
-                            .px_3()
-                            .py_1p5()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(action_fg)
                             .whitespace_nowrap()
                             .when(!submitting, |button| button.cursor_pointer())
@@ -7226,8 +7273,8 @@ impl AddBotModal {
         let mut tab_bar = div()
             .flex()
             .items_center()
-            .gap_1()
-            .p_1()
+            .gap(px(space::S1U))
+            .p(px(space::S1U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -7239,8 +7286,8 @@ impl AddBotModal {
                     .id(gpui::SharedString::from(format!("add-bot-tab-{tab:?}")))
                     .flex_1()
                     .min_w_0()
-                    .px_2()
-                    .py_1p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::SM))
                     .bg(if is_tab_active {
                         rgb(palette.s2)
@@ -7253,7 +7300,7 @@ impl AddBotModal {
                     } else {
                         crate::theme::transparent()
                     })
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(if is_tab_active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -7294,23 +7341,23 @@ impl AddBotModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("봇 가져오기 · 큐레이션 팩"),
@@ -7320,19 +7367,19 @@ impl AddBotModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("import-back-picker")
                                     .flex_shrink_0()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::legacy::R6))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
@@ -7346,14 +7393,14 @@ impl AddBotModal {
                                 div()
                                     .id("add-bot-import-close")
                                     .flex_shrink_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::legacy::R6))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg3))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
@@ -7390,13 +7437,13 @@ impl AddBotModal {
             import_scroll_body = import_scroll_body.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -7422,13 +7469,13 @@ impl AddBotModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .pt_2()
+                .gap(px(space::S2U))
+                .pt(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
                         .child(footer_hint),
                 )
@@ -7436,11 +7483,11 @@ impl AddBotModal {
                     div()
                         .id("add-bot-import-approve")
                         .flex_shrink_0()
-                        .px_3p5()
-                        .py_1p5()
-                        .rounded_lg()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R8))
                         .bg(action_bg)
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(action_fg)
                         .whitespace_nowrap()
@@ -7480,8 +7527,8 @@ impl AddBotModal {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_2()
-            .py_1()
+            .gap(px(space::S2U))
+            .py(px(space::S1U))
             .child(
                 div()
                     .flex_1()
@@ -7489,12 +7536,12 @@ impl AddBotModal {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(title),
@@ -7509,7 +7556,7 @@ impl AddBotModal {
                         div()
                             .min_w(px(120.0))
                             .flex_1()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(bot.role),
                     ),
@@ -7543,7 +7590,12 @@ impl AddBotModal {
             })
             .unwrap_or(0);
 
-        let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        let mut presets_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         for (ix, preset) in ROOM_PRESET_STARTERS.iter().enumerate() {
             let is_selected = self.state.selected_room_preset == Some(ix);
             presets_row = presets_row.child(
@@ -7551,8 +7603,8 @@ impl AddBotModal {
                     .id(("add-room-preset", ix))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px_2p5()
-                    .py_1()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if is_selected {
                         rgb(palette.s3)
@@ -7566,7 +7618,7 @@ impl AddBotModal {
                     } else {
                         rgba(palette.line2)
                     })
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(if is_selected {
                         FontWeight::SEMIBOLD
                     } else {
@@ -7593,7 +7645,7 @@ impl AddBotModal {
             .flex_shrink_0()
             .flex()
             .flex_wrap()
-            .gap_2();
+            .gap(px(space::S2U));
         for (ix, (mode, desc)) in [
             (
                 RoomMode::Pipeline,
@@ -7619,7 +7671,7 @@ impl AddBotModal {
                     .id(("add-room-mode", ix))
                     .flex_1()
                     .min_w(px(140.0))
-                    .p_2p5()
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::LG))
                     .bg(if active {
                         rgb(palette.s2)
@@ -7635,7 +7687,7 @@ impl AddBotModal {
                     })
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.room_mode = next_mode.clone();
@@ -7643,7 +7695,7 @@ impl AddBotModal {
                     }))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if active {
                                 rgb(palette.fg)
@@ -7654,14 +7706,19 @@ impl AddBotModal {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(desc),
                     ),
             );
         }
 
-        let mut members_box = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        let mut members_box = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         if let Some(preset) = active_team_preset {
             let total_bots = preset.helper_bots.len() + preset.member_bots.len();
             let existing_count = total_bots.saturating_sub(missing_preset_bots);
@@ -7675,21 +7732,21 @@ impl AddBotModal {
                 )
             };
 
-            let mut team_col = div().w_full().flex().flex_col().gap_2();
+            let mut team_col = div().w_full().flex().flex_col().gap(px(space::S2U));
             if !preset.helper_bots.is_empty() {
                 let mut helper_card = div()
                     .w_full()
-                    .p_2p5()
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("보조 봇 (자동 준비 · 대화 중 @멘션으로 호출)"),
@@ -7703,17 +7760,17 @@ impl AddBotModal {
 
             let mut members_card = div()
                 .w_full()
-                .p_2p5()
+                .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.sunk))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(summary_line),
                 );
@@ -7730,12 +7787,12 @@ impl AddBotModal {
             members_box = members_box.child(
                 div()
                     .w_full()
-                    .p_2p5()
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 봇이 없습니다. 위의 팀 프리셋 5종 중 하나를 고르면 필요한 봇과 그룹 대화를 한 번에 만들 수 있습니다."),
             );
@@ -7766,8 +7823,8 @@ impl AddBotModal {
                 );
                 let mut chip = div()
                     .id(("add-room-member", ix))
-                    .px_2p5()
-                    .py_1()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(rgb(chip_bg_hex))
                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -7779,7 +7836,7 @@ impl AddBotModal {
                     })
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.toggle_room_member(&bot_id);
@@ -7796,7 +7853,7 @@ impl AddBotModal {
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -7818,8 +7875,8 @@ impl AddBotModal {
                 members_box = members_box.child(
                     div()
                         .w_full()
-                        .pt(px(2.0))
-                        .text_size(px(11.0))
+                        .pt(px(space::S0_5U))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.needs))
                         .child("멀티 봇 협업은 서로 다른 봇 2개 이상 선택을 권장합니다."),
                 );
@@ -7836,10 +7893,10 @@ impl AddBotModal {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap(px(space::S1_5U))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child("빠른 프리셋"),
@@ -7848,7 +7905,7 @@ impl AddBotModal {
         if let Some(desc) = selected_preset_desc {
             presets_section = presets_section.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(desc),
             );
@@ -7859,12 +7916,12 @@ impl AddBotModal {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child(if active_team_preset.is_some() {
@@ -7879,14 +7936,14 @@ impl AddBotModal {
                     .id("room-switch-manual-members")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -7899,20 +7956,20 @@ impl AddBotModal {
 
         let mut form_body = div()
             .w_full()
-            .py(px(6.0))
+            .py(px(space::S1_5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(presets_section)
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("그룹 대화 이름"),
@@ -7931,10 +7988,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("진행 방식 (제한된 턴)"),
@@ -7946,7 +8003,7 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(members_header)
                     .child(members_box),
             )
@@ -7955,10 +8012,10 @@ impl AddBotModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("시작 안내 (선택)"),
@@ -7977,13 +8034,13 @@ impl AddBotModal {
             form_body = form_body.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -8024,23 +8081,23 @@ impl AddBotModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("그룹 대화 만들기"),
@@ -8050,19 +8107,19 @@ impl AddBotModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("room-back-picker")
                                     .flex_shrink_0()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::legacy::R6))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
@@ -8076,14 +8133,14 @@ impl AddBotModal {
                                 div()
                                     .id("add-room-close")
                                     .flex_shrink_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::legacy::R6))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg3))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
@@ -8100,13 +8157,13 @@ impl AddBotModal {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .pt_2()
+                    .gap(px(space::S2U))
+                    .pt(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(180.0))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child("순환 방지를 위해 최대 6홉 또는 1회 순회 후 자동 멈춥니다"),
                     )
@@ -8114,11 +8171,11 @@ impl AddBotModal {
                         div()
                             .id("add-room-submit")
                             .flex_shrink_0()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded_lg()
+                            .px(px(space::S3_5U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::legacy::R8))
                             .bg(action_bg)
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .whitespace_nowrap()
@@ -8142,15 +8199,15 @@ fn render_bundle_row(
     with_top_border: bool,
 ) -> gpui::Div {
     div()
-        .px_3()
-        .py_2()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
         .when(with_top_border, |d| {
             d.border_t_1().border_color(rgba(palette.line))
         })
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(space::S2U))
         .child(
             div()
                 .flex_1()
@@ -8159,14 +8216,14 @@ fn render_bundle_row(
                 .flex_col()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg2))
                         .child(title.to_string()),
                 )
                 .when(!detail.is_empty(), |d| {
                     d.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child(detail.to_string()),
                     )
@@ -8175,7 +8232,7 @@ fn render_bundle_row(
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(status_hex))
                 .whitespace_nowrap()
@@ -10164,7 +10221,11 @@ mod tests {
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
-            resolve_latest_template_instructions("custom-slug", Some("codebase_gardener"), "커스텀"),
+            resolve_latest_template_instructions(
+                "custom-slug",
+                Some("codebase_gardener"),
+                "커스텀"
+            ),
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
         assert_eq!(
