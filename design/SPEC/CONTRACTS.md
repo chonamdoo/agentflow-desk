@@ -1545,7 +1545,31 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 29. 로컬 음성 엔진(STT/TTS)과 음성 요약 (`G-55`)
+
+이 절은 `Capability::VoiceSpeech`(`voice.speech`)와 `Capability::VoiceLocalStt`(`voice.local_stt`)의 로컬 음성 처리 및 선택적 클라우드 위임 경계를 정한다. `af` 원장·중단 프로토콜과는 독립이며 유료 모델 호출이나 기본 외부 네트워크 전송 없이 로컬에서 닫힌 상태로 동작한다.
+
+- **기능 표지 승격.** `studio.rs`에서 `voice.speech`(`POST /api/stt`, `POST /api/tts`, `GET /api/voice/voices`, `POST /api/utility/speech-summary`)와 `voice.local_stt`(`GET /api/voice/local`, `POST /api/voice/local/models/:id/download`, `DELETE /api/voice/local/models/:id`)를 `Available`로 둔다.
+- **로컬 Whisper (`whisper-cli`) SHA-256 검증 및 Fail-Closed.**
+  - `whisper-cli` 실행 파일과 GGML 모델(`tiny`, `tiny.en`, `base`, `base.en`, `small`, `small.en`)은 바이트 크기와 64자리 **SHA-256** 다이제스트가 고정되어야 한다.
+  - 다운로드 완료 직후와 `POST /api/stt?engine=local` 실행 직전 모두 디스크 파일의 SHA-256을 검증한다. 핀이 없거나(`AFDESK_WHISPER_CLI_BIN` 단독 설정 포함) 해시·크기가 어긋나면 `.partial`·대상 실행을 즉시 중단하고 `failed` 상태와 `503` 오류(`local_unavailable`, `local_runtime_checksum_mismatch`, `local_model_checksum_mismatch`)로 거절하며 `whisper-cli`를 절대 실행하지 않는다.
+  - 허용 목록에 없는 `:id`와 경로 탈출 문자는 `400 unknown_model`로 거절한다.
+- **로컬 오디오 변환 및 음성 합성 (macOS `say` / `afconvert`).**
+  - `POST /api/stt?engine=local`은 최대 `25 MiB`의 원시 오디오 또는 `multipart/form-data` `file` 필드를 받아 16 kHz 모노 16-bit PCM WAV(`0.1s` 이상 `120s` 이하)로 검증한다. 비표준 오디오는 macOS `afconvert`(`-f WAVE -d LEI16@16000 -c 1`)로 변환한 뒤 다시 WAV 검증을 통과한 경우에만 `whisper-cli`를 실행한다.
+  - `GET /api/voice/voices`는 로컬 `say -v '?'` 음성 목록(또는 `elevenlabs.apiKey` 설정 시 해당 엔진 목록)을 반환하고, `POST /api/tts`는 `text`(`1..=5000`자)와 안전한 `voiceId`(선행 `-`·경로 구분자·제어문자 차단)를 검증해 로컬 `say` + `afconvert`(`audio/wav`) 또는 설정된 클라우드 엔진으로 음성을 생성한다.
+- **음성 요약 및 비밀 격리.**
+  - `POST /api/utility/speech-summary`는 최대 `200,000`자 마크다운 입력에서 코드 블록과 마크다운 표기를 제거하고 `220`자·최대 `2`문장 이내로 정리해 `{ text, source: "plain" }`을 반환한다(유료 모델 호출 0건).
+  - 모든 외부 자식 프로세스(`whisper-cli`, `say`, `afconvert`, `curl`)는 Vault 환경변수(`AFDESK_VAULT_KEY` 등)를 제거하고 제한된 시간 안에 실행하며, 클라우드 API 키(`elevenlabs.apiKey`, `openai.apiKey`)는 `ServerVault`에서만 읽어 프로세스 인자(`argv`)에 노출하지 않고 `curl --config -` 표준입력으로만 전달한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-08, 설계 결정 (§29 로컬 음성 STT/TTS 및 음성 요약 — `#403` `G-55` Option A)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§29`를 신설해 `VoiceSpeech`·`VoiceLocalStt` 기능 표지 승격, SHA-256 고정 `whisper-cli` 및 GGML 모델의 다운로드·실행 전 fail-closed 무결성 검증, macOS `say`·`afconvert` 로컬 TTS·오디오 변환, `speech-summary` `plain` 요약 및 `ServerVault`/`--config -` 비밀 격리를 계약으로 고정했다 | `G-55` 로컬 음성 STT/TTS를 `approved-as #1 Option A`대로 Rust 서버(`routes_batch3/voice.rs`)에 구현하면서 미검증 바이너리 실행과 API 키 프로세스 인자 노출을 차단하기 위함(`#403` `G-55`) | `af-desk-server` |
 
 ### 2026-12-07, 설계 결정 (§26.7 모델별 사용 한도 선택적 강등 1단계 및 요청/관측 모델 보존 — `#420` G4 Option A Phase 1, `#428`)
 

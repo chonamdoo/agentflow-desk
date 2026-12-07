@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, live_browser_available, not_built, route};
+use super::{Capability, Row, Verb, available, live_browser_available, not_built, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -18,7 +18,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/voice/voices"),
             route(Verb::Post, "/api/utility/speech-summary"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::VoiceLocalStt,
@@ -26,7 +26,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/voice/local"),
             route(Verb::Any, "/api/voice/local/**"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::StudiosBackupVerify,

@@ -108,6 +108,11 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
+    ("POST", "/api/stt", "voice.speech"),
+    ("POST", "/api/tts", "voice.speech"),
+    ("GET", "/api/voice/voices", "voice.speech"),
+    ("POST", "/api/utility/speech-summary", "voice.speech"),
+    ("GET", "/api/voice/local", "voice.local_stt"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -191,12 +196,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "GET",
         "/api/bots/library",
         "bots.library_index",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/utility/speech-summary",
-        "voice.speech",
         "not_built",
     ),
     ("POST", "/api/prs/merge", "github.pr_merge", "not_built"),
@@ -584,7 +583,6 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         ("PUT", "/api/bots/packs"),
         ("DELETE", "/api/bots/packs/p-1"),
         ("PATCH", "/api/bots/b-1/workflows/w-1"),
-        ("OPTIONS", "/api/stt"),
     ] {
         let row = rows()
             .find(|row| {
