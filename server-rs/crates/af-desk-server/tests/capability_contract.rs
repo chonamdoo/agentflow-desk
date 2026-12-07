@@ -133,6 +133,9 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/api/bots/packs/commit", "bots.templates"),
     ("POST", "/api/bots/draft", "bots.templates"),
+    ("POST", "/api/images/test", "images.connection_test"),
+    ("GET", "/api/setup/claude-sdk", "setup.claude_sdk"),
+    ("POST", "/api/setup/claude-sdk/install", "setup.claude_sdk"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[

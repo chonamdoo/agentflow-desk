@@ -23,7 +23,6 @@ gpui POST /api/bots/tickets/biometric-challenge | unguarded_capability:mobile.bi
 gpui POST /api/bots/{param}/workflows/{param}/run | unguarded_capability:bots.workflow_definitions
 gpui POST /api/computer/permissions/open | unguarded_capability:bots.computer_control
 gpui POST /api/computer/permissions/reset | unguarded_capability:bots.computer_control
-gpui POST /api/images/test | unguarded_capability:images.connection_test
 gpui POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
 gpui POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
 gpui POST /api/projects/{param}/github/sync | unguarded_capability:github.sync
@@ -54,7 +53,6 @@ web GET /api/providers/{param}/history | unguarded_capability:providers.history
 web GET /api/prs/{param} | unguarded_capability:github.sync
 web GET /api/prs/{param}/diff | unguarded_capability:github.sync
 web GET /api/sessions/{param}/github | unguarded_capability:github.sync
-web GET /api/setup/claude-sdk | unguarded_capability:setup.claude_sdk
 web GET /api/voice/local | unguarded_capability:voice.local_stt
 web GET /api/voice/voices | unguarded_capability:voice.speech
 web PATCH /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
@@ -73,7 +71,6 @@ web POST /api/bots/templates/link/preview | unguarded_capability:bots.templates
 web POST /api/bots/templates/{param}/preview | unguarded_capability:bots.templates
 web POST /api/bots/{param}/onboarding/first-chat/accept | unguarded_capability:bots.onboarding
 web POST /api/bots/{param}/workflows/{param}/run | unguarded_capability:bots.workflow_definitions
-web POST /api/images/test | unguarded_capability:images.connection_test
 web POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
 web POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
 web POST /api/projects/{param}/automations/starter | unguarded_capability:automations.starter
@@ -90,7 +87,6 @@ web POST /api/sessions/{param}/promote | unguarded_capability:sessions.promote
 web POST /api/sessions/{param}/restore | unguarded_capability:sessions.checkpoints
 web POST /api/sessions/{param}/review | unguarded_capability:sessions.review
 web POST /api/sessions/{param}/side-chat | unguarded_capability:sessions.side_chat
-web POST /api/setup/claude-sdk/install | unguarded_capability:setup.claude_sdk
 web POST /api/stt | unguarded_capability:voice.speech
 web POST /api/tts | unguarded_capability:voice.speech
 web POST /api/updates/install | unguarded_capability:app.self_update

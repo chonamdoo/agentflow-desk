@@ -1,0 +1,487 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener as StdTcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::chat_attachments::encode_base64;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "smalls-parity-token-0123456789abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+const ONE_BY_ONE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+struct Harness {
+    server: RunningServer,
+    data_dir: PathBuf,
+    discovery_bin: PathBuf,
+    discovery_home: PathBuf,
+    root: PathBuf,
+}
+
+impl Harness {
+    async fn start(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-smalls-{label}-{}-{}-{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let lock_home = root.join("home");
+        let data_dir = root.join("data");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
+        fs::create_dir_all(&lock_home).expect("lock home");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&discovery_home).expect("discovery home");
+        fs::create_dir_all(&discovery_bin).expect("discovery bin");
+
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
+            ),
+            version: "0.0.0-smalls".to_string(),
+            instance_id: "smalls-inst".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+
+        let server = spawn_server_with_isolated_discovery(
+            config,
+            discovery_home.clone(),
+            discovery_bin.clone(),
+            true,
+        )
+        .await
+        .expect("spawn server");
+
+        Self {
+            server,
+            data_dir,
+            discovery_bin,
+            discovery_home,
+            root,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn send_req(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method.parse::<Method>().expect("method"))
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {token}"));
+    let payload = if let Some(raw) = body {
+        builder = builder.header("content-type", "application/json");
+        raw.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let req = builder.body(Full::new(Bytes::from(payload))).expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let raw_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let json_val = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| json!({}));
+    (status, json_val)
+}
+
+async fn fetch_raw(port: u16, token: &str, path: &str) -> (StatusCode, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http headers");
+    let head = String::from_utf8_lossy(&buf[..sep]);
+    let code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        buf[sep + 4..].to_vec(),
+    )
+}
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod");
+    }
+}
+
+fn spawn_mock_image_http_server(expected_auth_header: &'static str) -> String {
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind mock http");
+    let addr = listener.local_addr().expect("addr");
+    let png_b64 = encode_base64(ONE_BY_ONE_PNG);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = [0u8; 8192];
+            let Ok(n) = s.read(&mut buf) else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let lower = req.to_ascii_lowercase();
+            let authorized = lower.contains(&expected_auth_header.to_ascii_lowercase());
+            let body = if !authorized {
+                json!({ "error": { "message": "missing key" } }).to_string()
+            } else if req.starts_with("POST /v1/images/generations") {
+                json!({ "data": [{ "b64_json": png_b64 }] }).to_string()
+            } else if req.contains("generateContent") {
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "inlineData": {
+                                    "mimeType": "image/png",
+                                    "data": png_b64
+                                }
+                            }]
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({ "error": "not found" }).to_string()
+            };
+            let status_line = if authorized {
+                "HTTP/1.1 200 OK"
+            } else {
+                "HTTP/1.1 401 Unauthorized"
+            };
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn images_connection_test_e2e_covers_engines_artifacts_and_negative_inputs() {
+    let h = Harness::start("img-test").await;
+    let openai_mock = spawn_mock_image_http_server("authorization: bearer sk-openai-test");
+    let gemini_mock = spawn_mock_image_http_server("x-goog-api-key: gem-key-test");
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{openai_mock}/v1")), Some(gemini_mock));
+
+    let (status_bad_eng, body_bad_eng) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"invalid-eng"}"#),
+    )
+    .await;
+    assert_eq!(status_bad_eng, StatusCode::BAD_REQUEST);
+    assert_eq!(body_bad_eng["error"]["code"], "invalid_image_engine");
+
+    let (status_bad_proj, body_bad_proj) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"projectId":"../escape"}"#),
+    )
+    .await;
+    assert_eq!(status_bad_proj, StatusCode::BAD_REQUEST);
+    assert_eq!(body_bad_proj["error"]["code"], "invalid_image_test_request");
+
+    let (status_no_eng, body_no_eng) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai"}"#),
+    )
+    .await;
+    assert_eq!(status_no_eng, StatusCode::OK);
+    assert_eq!(body_no_eng["ok"], false);
+    assert_eq!(body_no_eng["error"]["code"], "no_image_engine");
+
+    let _ = send_req(
+        h.port(),
+        TOKEN,
+        "PUT",
+        "/api/secrets/openai.apiKey",
+        Some(r#"{"value":"sk-openai-test"}"#),
+    )
+    .await;
+    let _ = send_req(
+        h.port(),
+        TOKEN,
+        "PUT",
+        "/api/secrets/gemini.apiKey",
+        Some(r#"{"value":"gem-key-test"}"#),
+    )
+    .await;
+
+    let (status_dry, body_dry) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"gemini","generate":false}"#),
+    )
+    .await;
+    assert_eq!(status_dry, StatusCode::OK);
+    assert_eq!(body_dry["ok"], true);
+    assert_eq!(body_dry["engine"], "gemini");
+    assert!(body_dry.get("artifact").is_none());
+
+    let (status_oai, body_oai) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai","generate":true}"#),
+    )
+    .await;
+    assert_eq!(status_oai, StatusCode::OK, "openai resp: {body_oai}");
+    assert_eq!(body_oai["ok"], true);
+    assert_eq!(body_oai["engine"], "openai");
+    let art_id = body_oai["artifact"]["id"].as_str().expect("artifact id");
+    let (art_status, art_bytes) =
+        fetch_raw(h.port(), TOKEN, &format!("/api/artifacts/{art_id}")).await;
+    assert_eq!(art_status, StatusCode::OK);
+    assert_eq!(art_bytes, ONE_BY_ONE_PNG);
+
+    let (status_gem, body_gem) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"gemini","generate":true}"#),
+    )
+    .await;
+    assert_eq!(status_gem, StatusCode::OK, "gemini resp: {body_gem}");
+    assert_eq!(body_gem["ok"], true);
+    assert_eq!(body_gem["engine"], "gemini");
+
+    let codex_png = h.root.join("codex-generated.png");
+    fs::write(&codex_png, ONE_BY_ONE_PNG).expect("write codex png");
+    let codex_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":1,"result":{{}}}}\n'
+        ;;
+      *'"method":"thread/start"'*)
+        printf '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"th-img-1"}}}}}}\n'
+        ;;
+      *'"method":"turn/start"'*)
+        printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"it-1","generatedImages":[{{"path":"{}"}}]}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{}}}}\n'
+        exit 0
+        ;;
+    esac
+  done
+fi
+"#,
+        codex_png.display()
+    );
+    write_executable(&h.discovery_bin.join("codex"), &codex_script);
+    fs::create_dir_all(h.discovery_home.join(".codex")).expect(".codex dir");
+
+    let (status_cdx, body_cdx) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"codex","generate":true}"#),
+    )
+    .await;
+    assert_eq!(status_cdx, StatusCode::OK, "codex resp: {body_cdx}");
+    assert_eq!(body_cdx["ok"], true);
+    assert_eq!(body_cdx["engine"], "codex");
+
+    fs::write(
+        h.data_dir.join("settings.json"),
+        json!({ "imageGeneration": { "dailyCap": 1 } }).to_string(),
+    )
+    .expect("settings");
+    let (status_cap, body_cap) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai","generate":true}"#),
+    )
+    .await;
+    assert_eq!(status_cap, StatusCode::OK);
+    assert_eq!(body_cap["ok"], false);
+    assert_eq!(body_cap["error"]["code"], "daily_cap_exceeded");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn setup_claude_sdk_e2e_covers_missing_install_ready_and_failure() {
+    let h = Harness::start("claude-sdk").await;
+
+    let (status_init, body_init) =
+        send_req(h.port(), TOKEN, "GET", "/api/setup/claude-sdk", None).await;
+    assert_eq!(status_init, StatusCode::OK);
+    assert_eq!(body_init["state"], "missing");
+    assert_eq!(body_init["version"], "0.3.330");
+    assert_eq!(body_init["source"], "deps");
+
+    let (status_bad, _) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/setup/claude-sdk/install",
+        Some(r#"[1,2]"#),
+    )
+    .await;
+    assert_eq!(status_bad, StatusCode::BAD_REQUEST);
+
+    let deps_dir = h.data_dir.join("deps");
+    let npm_ok = format!(
+        r#"#!/bin/sh
+echo "Downloading @anthropic-ai/claude-agent-sdk@0.3.330"
+/bin/mkdir -p "{}/node_modules/@anthropic-ai/claude-agent-sdk"
+printf '{{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.330"}}\n' > "{}/node_modules/@anthropic-ai/claude-agent-sdk/package.json"
+exit 0
+"#,
+        deps_dir.display(),
+        deps_dir.display()
+    );
+    write_executable(&h.discovery_bin.join("npm"), &npm_ok);
+
+    let (status_start, _) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/setup/claude-sdk/install",
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status_start, StatusCode::OK);
+
+    let mut ready = false;
+    for _ in 0..40 {
+        let (_, poll) = send_req(h.port(), TOKEN, "GET", "/api/setup/claude-sdk", None).await;
+        if poll["state"] == "ready" {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "claude sdk install should reach ready state");
+    h.shutdown().await;
+
+    let h_fail = Harness::start("claude-sdk-fail").await;
+    write_executable(
+        &h_fail.discovery_bin.join("npm"),
+        "#!/bin/sh\necho 'network registry unreachable' >&2\nexit 1\n",
+    );
+    let _ = send_req(
+        h_fail.port(),
+        TOKEN,
+        "POST",
+        "/api/setup/claude-sdk/install",
+        Some("{}"),
+    )
+    .await;
+    let mut failed = Value::Null;
+    for _ in 0..40 {
+        let (_, poll) = send_req(h_fail.port(), TOKEN, "GET", "/api/setup/claude-sdk", None).await;
+        if poll["state"] == "failed" {
+            failed = poll;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(failed["state"], "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("network registry unreachable")),
+        "failed payload={failed}"
+    );
+    h_fail.shutdown().await;
+}
