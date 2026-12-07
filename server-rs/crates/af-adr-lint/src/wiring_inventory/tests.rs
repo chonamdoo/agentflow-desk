@@ -373,10 +373,38 @@ export function createApis(origin: string, http: Fetcher, alt: ReturnType<typeof
     void map.get("/api/not-http");
     // fetch("/api/commented-out");
   }
+  const baseUrl = "https://external-shadow.example.com/api/v2";
+  void fetch(`${baseUrl}/ignored-external`);
   void fetch(`${authBase}/after-block`);
+
+  const mentionsFrom = async (path: string, query: string) => {
+    return await get(path);
+  };
+  void mentionsFrom(`/projects/${enc("p1")}/files`, "q");
+  const exprArrow = (c: Fetcher) => c.get("/expr-arrow");
+  void exprArrow;
+  void new EventSource(`${origin}/api/bots/${enc("b1")}/computer/stream`, { withCredentials: true });
+  void fetch(`/api/items/${enc("i1")}?tab=${enc("t1")}&kind=${enc("k1")}`);
+  void fetch("/api/concat-dyn/" + enc("x") + "/tail");
+  void fetch(true ? ("/api/as-true" as const) : "/api/as-false");
+  const maybePath = (local: string | null) => local ?? "/api/nullish-path";
+  void maybePath;
+  const initOpts: RequestInit = { credentials: "include" };
+  void fetch("/api/init-ident", initOpts);
+  void fetch("/api/shorthand-dyn", { method });
+}
+
+export async function jsxAndReturnTypeComponent(
+  id: string,
+  http: Fetcher,
+): Promise<{ ok: boolean }> {
+  const jsxEl = <div><span>The test didn't run</span><div></div></div>;
+  const child = <Child http={http} authBase="/other" />;
+  await http.post(`/tsx-after-jsx/${encodeURIComponent(id)}`);
+  return { ok: Boolean(jsxEl && child) };
 }
 "#;
-    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/sample.ts").expect("extract");
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/sample.tsx").expect("extract");
     assert!(calls.iter().all(|c| c.client == "web"));
     let pairs: Vec<_> = calls
         .iter()
@@ -401,6 +429,15 @@ export function createApis(origin: string, http: Fetcher, alt: ReturnType<typeof
         ("POST", "/api/bot-enabled/disable"),
         ("GET", "/api/auth/eq-preserved"),
         ("GET", "/api/auth/after-block"),
+        ("GET", "/api/projects/{param}/files"),
+        ("GET", "/api/expr-arrow"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+        ("GET", "/api/items/{param}"),
+        ("GET", "/api/concat-dyn/{param}/tail"),
+        ("GET", "/api/as-true"),
+        ("GET", "/api/as-false"),
+        ("GET", "/api/init-ident"),
+        ("POST", "/api/tsx-after-jsx/{param}"),
     ] {
         assert!(
             pairs.contains(&expected),
@@ -410,7 +447,11 @@ export function createApis(origin: string, http: Fetcher, alt: ReturnType<typeof
     for (bad_method, bad_path) in [
         ("PATCH", "/api/sessions/{param}/queue"),
         ("GET", "/api/channels/{param}"),
+        ("GET", "/api/{param}"),
         ("GET", "/api/v1"),
+        ("GET", "/api/v2/ignored-external"),
+        ("GET", "/api/items/{param}{param}"),
+        ("GET", "/api/shorthand-dyn"),
         ("GET", "/api/not-http"),
         ("GET", "/api/commented-out"),
     ] {
@@ -451,6 +492,8 @@ fn collect_web_repo_calls_scans_web_app() {
     for expected in [
         ("GET", "/api/snapshot"),
         ("POST", "/api/sessions"),
+        ("GET", "/api/projects/{param}/files"),
+        ("GET", "/api/bots/{param}/computer/stream"),
         ("POST", "/api/sessions/{param}/queue/{param}/send-now"),
         ("POST", "/api/sessions/{param}/messages"),
         ("PATCH", "/api/sessions/{param}"),

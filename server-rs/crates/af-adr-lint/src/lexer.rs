@@ -1313,8 +1313,7 @@ impl<'a> Scanner<'a> {
             let b = self.bytes[self.pos];
             self.push_string_byte(b);
         }
-        let is_triple =
-            self.peek(1) == Some(quote) && self.peek(2) == Some(quote);
+        let is_triple = self.peek(1) == Some(quote) && self.peek(2) == Some(quote);
         if is_triple {
             for _ in 0..3 {
                 let b = self.bytes[self.pos];
@@ -1331,7 +1330,9 @@ impl<'a> Scanner<'a> {
             let cur = self.bytes[self.pos];
             if cur == b'\\' {
                 self.push_string_byte(cur);
-                if self.pos < self.bytes.len() && (!is_raw || self.bytes[self.pos] == quote || self.bytes[self.pos] == b'\\') {
+                if self.pos < self.bytes.len()
+                    && (!is_raw || self.bytes[self.pos] == quote || self.bytes[self.pos] == b'\\')
+                {
                     let esc = self.bytes[self.pos];
                     self.push_string_byte(esc);
                 }

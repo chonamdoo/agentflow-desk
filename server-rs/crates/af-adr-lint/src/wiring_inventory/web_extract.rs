@@ -12,6 +12,7 @@ enum WebTokKind {
     Num,
     Regex,
     OptChain,
+    Nullish,
     Arrow,
     Punct(u8),
 }
@@ -32,6 +33,25 @@ impl WebTok {
     fn new(offset: usize, kind: WebTokKind) -> Self {
         Self { offset, kind }
     }
+    fn ident(&self) -> Option<&str> {
+        match &self.kind {
+            WebTokKind::Ident(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn is_ident(&self, s: &str) -> bool {
+        self.ident() == Some(s)
+    }
+    fn is_punct(&self, ch: u8) -> bool {
+        matches!(self.kind, WebTokKind::Punct(c) if c == ch)
+    }
+}
+
+fn tok_ident(toks: &[WebTok], idx: usize) -> Option<&str> {
+    toks.get(idx).and_then(WebTok::ident)
+}
+fn tok_punct(toks: &[WebTok], idx: usize, ch: u8) -> bool {
+    toks.get(idx).is_some_and(|t| t.is_punct(ch))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +87,7 @@ struct FetchWrapper {
     init_param_idx: Option<usize>,
     url_prefix: String,
     default_method: Option<String>,
+    needs_api_prefix: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,21 +115,13 @@ impl Delims {
     fn step(&mut self, t: &WebTok, track_angle: bool) -> bool {
         match t.kind {
             WebTokKind::Punct(b'(') => self.paren += 1,
-            WebTokKind::Punct(b')') => {
-                if self.paren == 0 {
-                    return false;
-                }
-                self.paren -= 1;
-            }
+            WebTokKind::Punct(b')') if self.paren == 0 => return false,
+            WebTokKind::Punct(b')') => self.paren -= 1,
             WebTokKind::Punct(b'[') => self.bracket += 1,
             WebTokKind::Punct(b']') => self.bracket = self.bracket.saturating_sub(1),
             WebTokKind::Punct(b'{') => self.brace += 1,
-            WebTokKind::Punct(b'}') => {
-                if self.brace == 0 {
-                    return false;
-                }
-                self.brace -= 1;
-            }
+            WebTokKind::Punct(b'}') if self.brace == 0 => return false,
+            WebTokKind::Punct(b'}') => self.brace -= 1,
             WebTokKind::Punct(b'<') if track_angle => self.angle += 1,
             WebTokKind::Punct(b'>') if track_angle => self.angle = self.angle.saturating_sub(1),
             _ => {}
@@ -117,38 +130,31 @@ impl Delims {
     }
 }
 
-struct Scope {
-    bindings: BTreeMap<String, Binding>,
-    skip_direct_fetch: bool,
-}
-
 struct Context {
-    scopes: Vec<Scope>,
+    scopes: Vec<(BTreeMap<String, Binding>, bool)>,
     pending_fetcher_params: Vec<String>,
-    pending_skip_direct_fetch: bool,
+    pending_skip_wrapper_body: bool,
 }
 
 impl Context {
     fn new() -> Self {
         Self {
-            scopes: vec![Scope {
-                bindings: BTreeMap::new(),
-                skip_direct_fetch: false,
-            }],
+            scopes: vec![(BTreeMap::new(), false)],
             pending_fetcher_params: Vec::new(),
-            pending_skip_direct_fetch: false,
+            pending_skip_wrapper_body: false,
         }
     }
 
     fn push_scope(&mut self) {
-        let mut bindings = BTreeMap::new();
-        for name in self.pending_fetcher_params.drain(..) {
-            bindings.insert(name, Binding::FetcherVar);
-        }
-        self.scopes.push(Scope {
+        let bindings = self
+            .pending_fetcher_params
+            .drain(..)
+            .map(|n| (n, Binding::FetcherVar))
+            .collect();
+        self.scopes.push((
             bindings,
-            skip_direct_fetch: std::mem::take(&mut self.pending_skip_direct_fetch),
-        });
+            std::mem::take(&mut self.pending_skip_wrapper_body),
+        ));
     }
 
     fn pop_scope(&mut self) {
@@ -156,35 +162,71 @@ impl Context {
             self.scopes.pop();
         }
     }
-
     fn bind(&mut self, name: String, b: Binding) {
-        self.scopes
-            .last_mut()
-            .expect("root scope")
-            .bindings
-            .insert(name, b);
+        self.scopes.last_mut().expect("root").0.insert(name, b);
     }
-
     fn lookup(&self, name: &str) -> Option<&Binding> {
-        self.scopes.iter().rev().find_map(|s| s.bindings.get(name))
+        self.scopes.iter().rev().find_map(|s| s.0.get(name))
     }
+    fn in_skip_wrapper_body(&self) -> bool {
+        self.scopes.iter().any(|s| s.1)
+    }
+}
 
-    fn in_skip_direct_fetch(&self) -> bool {
-        self.scopes.iter().any(|s| s.skip_direct_fetch)
+struct ScanOut<'a> {
+    lex: &'a LexedFile,
+    rel: &'a str,
+    calls: &'a mut Vec<ClientHttpCall>,
+}
+
+impl ScanOut<'_> {
+    fn emit_pairs(&mut self, methods: &[String], paths: &[String], offset: usize) {
+        let line = self.lex.line_of_offset(offset);
+        for m in methods {
+            for p in paths {
+                self.calls.push(ClientHttpCall {
+                    client: "web".into(),
+                    method: m.clone(),
+                    path: p.clone(),
+                    source_file: self.rel.into(),
+                    line,
+                });
+            }
+        }
     }
 }
 
 pub fn extract_web_calls(src: &str, rel_path: &str) -> Result<Vec<ClientHttpCall>, String> {
-    let is_jsx = rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx");
-    let lex = lex_source(Language::TsJs { is_jsx }, src);
-    let toks = tokenize_bytes(lex.code_only.as_bytes(), 0);
-    let mut ctx = Context::new();
-    let mut calls = Vec::new();
-    scan_tokens(&toks, &lex, rel_path, &mut ctx, &mut calls);
+    let lex = lex_source(
+        Language::TsJs {
+            is_jsx: rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx"),
+        },
+        src,
+    );
+    let mut masked = lex.code_only.as_bytes().to_vec();
+    for j in &lex.jsx_texts {
+        let end = j.end_byte.min(masked.len());
+        for b in &mut masked[j.start_byte.min(end)..end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    let toks = tokenize_bytes(&masked, 0, 0);
+    let (mut ctx, mut calls) = (Context::new(), Vec::new());
+    let mut out = ScanOut {
+        lex: &lex,
+        rel: rel_path,
+        calls: &mut calls,
+    };
+    scan_tokens(&toks, &mut ctx, &mut out);
     Ok(calls)
 }
 
-fn tokenize_bytes(bytes: &[u8], base_offset: usize) -> Vec<WebTok> {
+fn tokenize_bytes(bytes: &[u8], base_offset: usize, depth: usize) -> Vec<WebTok> {
+    if depth > 16 {
+        return Vec::new();
+    }
     let (mut out, mut i) = (Vec::new(), 0usize);
     while i < bytes.len() {
         let b = bytes[i];
@@ -193,20 +235,20 @@ fn tokenize_bytes(bytes: &[u8], base_offset: usize) -> Vec<WebTok> {
             continue;
         }
         let offset = base_offset + i;
-        if b == b'"' || b == b'\'' {
+        let kind = if b == b'"' || b == b'\'' {
             let (s, next) = scan_quoted(bytes, i, b);
-            out.push(WebTok::new(offset, WebTokKind::Str(s)));
             i = next;
+            WebTokKind::Str(s)
         } else if b == b'`' {
-            let (parts, next) = scan_template(bytes, i + 1, base_offset);
-            out.push(WebTok::new(offset, WebTokKind::Template(parts)));
+            let (parts, next) = scan_template(bytes, i + 1, base_offset, depth + 1);
             i = next;
+            WebTokKind::Template(parts)
         } else if b == b'/'
             && can_start_regex(out.last())
             && let Some(next) = scan_regex_end(bytes, i)
         {
-            out.push(WebTok::new(offset, WebTokKind::Regex));
             i = next;
+            WebTokKind::Regex
         } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
             let start = i;
             i += 1;
@@ -215,84 +257,89 @@ fn tokenize_bytes(bytes: &[u8], base_offset: usize) -> Vec<WebTok> {
             {
                 i += 1;
             }
-            let s = String::from_utf8_lossy(&bytes[start..i]).into_owned();
-            out.push(WebTok::new(offset, WebTokKind::Ident(s)));
+            WebTokKind::Ident(String::from_utf8_lossy(&bytes[start..i]).into_owned())
         } else if b.is_ascii_digit() {
             i += 1;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            out.push(WebTok::new(offset, WebTokKind::Num));
+            WebTokKind::Num
         } else if b == b'?'
             && bytes.get(i + 1) == Some(&b'.')
             && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
         {
-            out.push(WebTok::new(offset, WebTokKind::OptChain));
             i += 2;
+            WebTokKind::OptChain
+        } else if b == b'?' && bytes.get(i + 1) == Some(&b'?') {
+            i += 2;
+            WebTokKind::Nullish
         } else if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
-            out.push(WebTok::new(offset, WebTokKind::Arrow));
             i += 2;
+            WebTokKind::Arrow
         } else {
-            out.push(WebTok::new(offset, WebTokKind::Punct(b)));
             i += 1;
-        }
+            WebTokKind::Punct(b)
+        };
+        out.push(WebTok::new(offset, kind));
     }
     out
 }
 
+fn push_escaped_byte(bytes: &[u8], i: &mut usize, raw: &mut Vec<u8>) {
+    raw.push(b'\\');
+    if let Some(&esc) = bytes.get(*i + 1) {
+        raw.push(esc);
+    }
+    *i = (*i + 2).min(bytes.len());
+}
+
+fn decode_bytes(raw: &[u8]) -> String {
+    decode_quoted_escapes(&String::from_utf8_lossy(raw), false)
+}
+
 fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> (String, usize) {
     let (mut i, mut raw) = (start + 1, Vec::new());
-    while i < bytes.len() {
-        let cur = bytes[i];
-        if cur == b'\\' {
-            raw.push(cur);
-            if let Some(&esc) = bytes.get(i + 1) {
-                raw.push(esc);
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else if cur == quote {
+    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+        if bytes[i] == b'\\' {
+            push_escaped_byte(bytes, &mut i, &mut raw);
+        } else if bytes[i] == quote {
             i += 1;
             break;
         } else {
-            raw.push(cur);
+            raw.push(bytes[i]);
             i += 1;
         }
     }
-    (
-        decode_quoted_escapes(&String::from_utf8_lossy(&raw), false),
-        i,
-    )
+    (decode_bytes(&raw), i)
 }
 
-fn scan_template(bytes: &[u8], mut i: usize, base_offset: usize) -> (Vec<TemplatePart>, usize) {
+fn scan_template(
+    bytes: &[u8],
+    mut i: usize,
+    base: usize,
+    depth: usize,
+) -> (Vec<TemplatePart>, usize) {
+    if depth > 16 {
+        return (Vec::new(), bytes.len());
+    }
     let (mut parts, mut text) = (Vec::new(), Vec::new());
     while i < bytes.len() {
         let cur = bytes[i];
         if cur == b'\\' {
-            text.push(cur);
-            if let Some(&esc) = bytes.get(i + 1) {
-                text.push(esc);
-                i += 2;
-            } else {
-                i += 1;
-            }
+            push_escaped_byte(bytes, &mut i, &mut text);
         } else if cur == b'$' && bytes.get(i + 1) == Some(&b'{') {
             if !text.is_empty() {
-                parts.push(TemplatePart::Text(decode_quoted_escapes(
-                    &String::from_utf8_lossy(&text),
-                    false,
-                )));
+                parts.push(TemplatePart::Text(decode_bytes(&text)));
                 text.clear();
             }
-            let expr_start = i + 2;
-            let expr_end = find_template_expr_end(bytes, expr_start);
+            let es = i + 2;
+            let ee = find_template_expr_end(bytes, es, depth + 1);
             parts.push(TemplatePart::Expr(tokenize_bytes(
-                &bytes[expr_start..expr_end],
-                base_offset + expr_start,
+                &bytes[es..ee],
+                base + es,
+                depth + 1,
             )));
-            i = (expr_end + 1).min(bytes.len());
+            i = (ee + 1).min(bytes.len());
         } else if cur == b'`' {
             i += 1;
             break;
@@ -302,60 +349,68 @@ fn scan_template(bytes: &[u8], mut i: usize, base_offset: usize) -> (Vec<Templat
         }
     }
     if !text.is_empty() {
-        parts.push(TemplatePart::Text(decode_quoted_escapes(
-            &String::from_utf8_lossy(&text),
-            false,
-        )));
+        parts.push(TemplatePart::Text(decode_bytes(&text)));
     }
     (parts, i)
 }
 
-fn find_template_expr_end(bytes: &[u8], mut i: usize) -> usize {
-    let mut depth = 1usize;
+fn find_template_expr_end(bytes: &[u8], mut i: usize, depth: usize) -> usize {
+    if depth > 16 {
+        return bytes.len();
+    }
+    let (mut bd, mut prev) = (1usize, b'{');
     while i < bytes.len() {
         let cur = bytes[i];
         if cur == b'"' || cur == b'\'' {
             i = scan_quoted(bytes, i, cur).1;
-            continue;
-        }
-        if cur == b'`' {
-            i = scan_template(bytes, i + 1, 0).1;
-            continue;
-        }
-        if cur == b'{' {
-            depth += 1;
-        } else if cur == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return i;
+            prev = b'"';
+        } else if cur == b'`' {
+            i = scan_template(bytes, i + 1, 0, depth + 1).1;
+            prev = b'`';
+        } else if cur == b'/'
+            && matches!(prev, b'{' | b'(' | b'[' | b',' | b':' | b'=' | b'?' | b'!')
+            && let Some(next) = scan_regex_end(bytes, i)
+        {
+            i = next;
+            prev = b'/';
+        } else {
+            if cur == b'{' {
+                bd += 1;
+            } else if cur == b'}' {
+                bd -= 1;
+                if bd == 0 {
+                    return i;
+                }
             }
+            if !cur.is_ascii_whitespace() {
+                prev = cur;
+            }
+            i += 1;
         }
-        i += 1;
     }
     bytes.len()
 }
 
 fn can_start_regex(prev: Option<&WebTok>) -> bool {
-    let Some(t) = prev else { return true };
-    match &t.kind {
-        WebTokKind::Arrow | WebTokKind::Regex => true,
-        WebTokKind::Punct(p) => !matches!(p, b')' | b']' | b'}' | b'>'),
-        WebTokKind::Ident(s) => matches!(
-            s.as_str(),
-            "return"
-                | "throw"
-                | "case"
-                | "default"
-                | "typeof"
-                | "void"
-                | "delete"
-                | "await"
-                | "yield"
-                | "in"
-                | "instanceof"
-                | "new"
-                | "else"
-        ),
+    const KW: &[&str] = &[
+        "return",
+        "throw",
+        "case",
+        "default",
+        "typeof",
+        "void",
+        "delete",
+        "await",
+        "yield",
+        "in",
+        "instanceof",
+        "new",
+        "else",
+    ];
+    match prev.map(|t| &t.kind) {
+        None | Some(WebTokKind::Arrow | WebTokKind::Regex | WebTokKind::Nullish) => true,
+        Some(WebTokKind::Punct(p)) => !matches!(p, b')' | b']' | b'}' | b'>' | b'<'),
+        Some(WebTokKind::Ident(s)) => KW.contains(&s.as_str()),
         _ => false,
     }
 }
@@ -387,21 +442,15 @@ fn scan_regex_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn scan_tokens(
-    toks: &[WebTok],
-    lex: &LexedFile,
-    rel_path: &str,
-    ctx: &mut Context,
-    calls: &mut Vec<ClientHttpCall>,
-) {
+fn scan_tokens(toks: &[WebTok], ctx: &mut Context, out: &mut ScanOut<'_>) {
     let mut i = 0usize;
     while i < toks.len() {
-        if let Some(next) = try_skip_type_decl(toks, i) {
+        if let Some(next) = try_skip_type_decl(toks, i, out.lex) {
             i = next;
             continue;
         }
         if matches!(tok_ident(toks, i), Some("const" | "let" | "var"))
-            && let Some(step) = process_var_decl(toks, i, ctx)
+            && let Some(step) = process_var_decl(toks, i, ctx, out)
         {
             i = step;
             continue;
@@ -429,26 +478,30 @@ fn scan_tokens(
         }
         if let Some(name) = tok_ident(toks, i)
             && !is_prop_access(toks, i)
-            && !is_decl_keyword_before(toks, i)
+            && !(i > 0
+                && matches!(
+                    tok_ident(toks, i - 1),
+                    Some("const" | "let" | "var" | "function")
+                ))
+            && (i == 0
+                || matches!(toks[i - 1].kind, WebTokKind::Punct(b';' | b'{' | b'}'))
+                || out.lex.line_of_offset(toks[i].offset)
+                    != out.lex.line_of_offset(toks[i - 1].offset))
             && tok_punct(toks, i + 1, b'=')
             && !tok_punct(toks, i + 2, b'=')
             && !matches!(toks.get(i + 2).map(|t| &t.kind), Some(WebTokKind::Arrow))
+            && matches!(ctx.lookup(name), Some(Binding::Value(_)))
         {
-            let rhs_end = find_decl_end(toks, i + 2, true);
-            let vals = match ctx.lookup(name) {
-                Some(Binding::Value(_)) => {
-                    eval_expr(&toks[i + 2..rhs_end], ctx, &BTreeMap::new(), 0)
-                }
-                _ => Vec::new(),
-            };
+            let rhs_end = find_top_level_stop(toks, i + 2, b";,", false);
+            let vals = eval_expr(&toks[i + 2..rhs_end], ctx, &BTreeMap::new(), 0);
             ctx.bind(name.to_string(), Binding::Value(vals));
         }
-        try_extract_call_at(toks, i, lex, rel_path, ctx, calls);
+        try_extract_call_at(toks, i, ctx, out);
         i += 1;
     }
 }
 
-fn try_skip_type_decl(toks: &[WebTok], i: usize) -> Option<usize> {
+fn try_skip_type_decl(toks: &[WebTok], i: usize, lex: &LexedFile) -> Option<usize> {
     let id = tok_ident(toks, i)?;
     if !matches!(id, "interface" | "type") || tok_ident(toks, i + 1).is_none() {
         return None;
@@ -463,77 +516,146 @@ fn try_skip_type_decl(toks: &[WebTok], i: usize) -> Option<usize> {
         && (tok_punct(toks, j, b'{')
             || matches!(tok_ident(toks, j), Some("extends" | "implements")))
     {
-        while j < toks.len() && !tok_punct(toks, j, b'{') {
-            j += 1;
-        }
-        return matching_delim(toks, j, b'{', b'}').map(|c| c + 1);
+        let brace = find_top_level_stop(toks, j, b"{;", true);
+        return tok_punct(toks, brace, b'{')
+            .then(|| matching_delim(toks, brace, b'{', b'}').map(|c| c + 1))
+            .flatten();
     }
     if id == "type" && tok_punct(toks, j, b'=') {
-        return Some(
-            find_decl_end(toks, j + 1, false)
-                .saturating_add(1)
-                .min(toks.len()),
-        );
+        let mut d = Delims::default();
+        for (idx, t) in toks.iter().enumerate().skip(j + 1) {
+            if d.is_top(false) && t.is_punct(b';') {
+                return Some(idx + 1);
+            }
+            if d.is_top(false)
+                && t.is_punct(b'{')
+                && let Some(c) = matching_delim(toks, idx, b'{', b'}')
+            {
+                let next = c + 1;
+                if tok_punct(toks, next, b';') {
+                    return Some(next + 1);
+                }
+                let same_line = toks.get(next).is_some_and(|n| {
+                    lex.line_of_offset(n.offset) == lex.line_of_offset(toks[c].offset)
+                });
+                if next >= toks.len()
+                    || (!same_line && !matches!(toks[next].kind, WebTokKind::Punct(b'|' | b'&')))
+                {
+                    return Some(next);
+                }
+            }
+            if !d.step(t, false) {
+                return Some(idx);
+            }
+        }
+        return Some(toks.len());
     }
     None
 }
 
-fn process_var_decl(toks: &[WebTok], i: usize, ctx: &mut Context) -> Option<usize> {
+fn extract_param_names(param_toks: &[WebTok]) -> Vec<String> {
+    split_top_level(param_toks, b',', true)
+        .into_iter()
+        .filter_map(|p| tok_ident(p, 0).map(str::to_string))
+        .collect()
+}
+
+fn register_block_fn(
+    name: &str,
+    param_toks: &[WebTok],
+    body: &[WebTok],
+    ctx: &mut Context,
+) -> bool {
+    if name == "createFetcher" {
+        ctx.pending_skip_wrapper_body = true;
+        return false;
+    }
+    let mut trimmed = body;
+    while trimmed.last().is_some_and(|t| t.is_punct(b';')) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if tok_ident(trimmed, 0) == Some("return")
+        && let expr = &trimmed[1..]
+        && !expr
+            .iter()
+            .any(|t| t.is_punct(b';') || t.is_ident("return"))
+        && let Some(h) = try_make_path_helper(param_toks, expr, ctx)
+    {
+        ctx.bind(name.to_string(), Binding::PathHelper(h));
+        return true;
+    }
+    let pnames = extract_param_names(param_toks);
+    if let Some(w) = try_detect_fetch_wrapper(&pnames, body, ctx) {
+        ctx.bind(name.to_string(), Binding::FetchWrapper(w));
+        ctx.pending_skip_wrapper_body = true;
+    }
+    bind_fetcher_params_into_pending(param_toks, ctx);
+    false
+}
+
+fn process_var_decl(
+    toks: &[WebTok],
+    i: usize,
+    ctx: &mut Context,
+    out: &mut ScanOut<'_>,
+) -> Option<usize> {
     if tok_punct(toks, i + 1, b'{') {
         let close = matching_delim(toks, i + 1, b'{', b'}')?;
-        let eq = find_assign_after_pattern(toks, close + 1)?;
-        let rhs_end = find_decl_end(toks, eq + 1, false);
+        let after = if tok_punct(toks, close + 1, b':') {
+            find_top_level_stop(toks, close + 2, b"=;", true)
+        } else {
+            close + 1
+        };
+        let eq = tok_punct(toks, after, b'=').then_some(after)?;
+        let rhs_end = find_top_level_stop(toks, eq + 1, b";", false);
         let rhs = &toks[eq + 1..rhs_end];
         if rhs.len() == 1
-            && let Some(rhs_id) = tok_ident(rhs, 0)
-            && matches!(ctx.lookup(rhs_id), Some(Binding::FetcherVar))
+            && tok_ident(rhs, 0)
+                .is_some_and(|id| matches!(ctx.lookup(id), Some(Binding::FetcherVar)))
         {
             for item in split_top_level(&toks[i + 2..close], b',', true) {
-                let Some(orig) = tok_ident(item, 0) else {
-                    continue;
-                };
-                let method = match orig {
-                    "get" => FetcherMethod::Get,
-                    "post" => FetcherMethod::Post,
-                    "call" => FetcherMethod::Call,
-                    "raw" => FetcherMethod::Raw,
-                    _ => continue,
-                };
-                let local = if tok_punct(item, 1, b':') {
-                    tok_ident(item, 2).unwrap_or(orig)
-                } else {
-                    orig
-                };
-                ctx.bind(local.to_string(), Binding::FetcherMethod(method));
+                if let Some(orig) = tok_ident(item, 0)
+                    && let Some(m) = as_fetcher_method(orig)
+                {
+                    let local = tok_punct(item, 1, b':')
+                        .then(|| tok_ident(item, 2))
+                        .flatten()
+                        .unwrap_or(orig);
+                    ctx.bind(local.to_string(), Binding::FetcherMethod(m));
+                }
             }
             return Some(rhs_end);
         }
         return None;
     }
-
     let name = tok_ident(toks, i + 1)?;
-    let mut k = i + 2;
-    if tok_punct(toks, k, b':') {
-        k = find_assign_or_semi(toks, k + 1);
-    }
+    let k = if tok_punct(toks, i + 2, b':') {
+        find_top_level_stop(toks, i + 3, b"=;", true)
+    } else {
+        i + 2
+    };
     if !tok_punct(toks, k, b'=') {
         return None;
     }
-    let rhs_start = k + 1;
-    let stmt_end = find_decl_end(toks, rhs_start, true);
-    let rhs = &toks[rhs_start..stmt_end];
-
+    let stmt_end = find_top_level_stop(toks, k + 1, b";,", false);
+    let rhs = &toks[k + 1..stmt_end];
     if tok_ident(rhs, 0) == Some("createFetcher") && call_open_after_callee(rhs, 0).is_some() {
         ctx.bind(name.to_string(), Binding::FetcherVar);
         return Some(stmt_end);
     }
-    if let Some((params, body)) = parse_arrow_fn(rhs) {
-        bind_fetcher_params_into_pending(&params, ctx);
+    if let Some((params, body, is_block)) = parse_arrow_fn(rhs) {
+        if is_block {
+            return register_block_fn(name, &params, body, ctx).then_some(stmt_end);
+        }
         if let Some(helper) = try_make_path_helper(&params, body, ctx) {
             ctx.bind(name.to_string(), Binding::PathHelper(helper));
             return Some(stmt_end);
         }
-        return None;
+        bind_fetcher_params_into_pending(&params, ctx);
+        ctx.push_scope();
+        scan_tokens(body, ctx, out);
+        ctx.pop_scope();
+        return Some(stmt_end);
     }
     let vals = eval_expr(rhs, ctx, &BTreeMap::new(), 0);
     ctx.bind(name.to_string(), Binding::Value(vals));
@@ -542,14 +664,9 @@ fn process_var_decl(toks: &[WebTok], i: usize, ctx: &mut Context) -> Option<usiz
 
 fn try_process_fn_decl(toks: &[WebTok], mut k: usize, ctx: &mut Context) -> Option<usize> {
     if tok_ident(toks, k) == Some("export") {
-        k += 1;
-        if tok_ident(toks, k) == Some("default") {
-            k += 1;
-        }
+        k += usize::from(tok_ident(toks, k + 1) == Some("default")) + 1;
     }
-    if tok_ident(toks, k) == Some("async") {
-        k += 1;
-    }
+    k += usize::from(tok_ident(toks, k) == Some("async"));
     if tok_ident(toks, k) != Some("function") {
         return None;
     }
@@ -561,35 +678,50 @@ fn try_process_fn_decl(toks: &[WebTok], mut k: usize, ctx: &mut Context) -> Opti
         p = gt + 1;
     }
     let paren_close = matching_delim(toks, p, b'(', b')')?;
-    let param_toks = &toks[p + 1..paren_close];
-    let mut b = paren_close + 1;
-    while b < toks.len() && !tok_punct(toks, b, b'{') && !tok_punct(toks, b, b';') {
+    let b = find_fn_body_brace(toks, paren_close + 1)?;
+    let body_close = matching_delim(toks, b, b'{', b'}')?;
+    register_block_fn(
+        fn_name,
+        &toks[p + 1..paren_close],
+        &toks[b + 1..body_close],
+        ctx,
+    );
+    Some(b)
+}
+
+fn find_fn_body_brace(toks: &[WebTok], mut b: usize) -> Option<usize> {
+    let (mut d, mut saw_colon) = (Delims::default(), false);
+    while b < toks.len() {
+        let t = &toks[b];
+        if !matches!(t.kind, WebTokKind::Arrow) && d.is_top(true) {
+            if t.is_punct(b';') {
+                return None;
+            }
+            if t.is_punct(b':') {
+                saw_colon = true;
+            } else if t.is_punct(b'{') {
+                let c = matching_delim(toks, b, b'{', b'}');
+                let is_type = saw_colon
+                    && c.is_some_and(|x| {
+                        tok_punct(toks, x + 1, b'{')
+                            || tok_punct(toks, x + 1, b'>')
+                            || tok_ident(toks, b + 1) == Some("readonly")
+                    });
+                if !is_type {
+                    return Some(b);
+                }
+                if let Some(x) = c {
+                    b = x + 1;
+                    saw_colon = false;
+                    continue;
+                }
+                return Some(b);
+            }
+        }
+        d.step(t, true);
         b += 1;
     }
-    let body_close = matching_delim(toks, b, b'{', b'}')?;
-    let body = &toks[b + 1..body_close];
-
-    bind_fetcher_params_into_pending(param_toks, ctx);
-    let param_names: Vec<String> = split_top_level(param_toks, b',', true)
-        .into_iter()
-        .filter_map(|par| tok_ident(par, 0).map(str::to_string))
-        .collect();
-
-    if fn_name == "createFetcher" {
-        ctx.pending_skip_direct_fetch = true;
-        return Some(b);
-    }
-    if let Some(helper_expr) = single_return_expr(body)
-        && let Some(helper) = try_make_path_helper(param_toks, helper_expr, ctx)
-    {
-        ctx.bind(fn_name.to_string(), Binding::PathHelper(helper));
-        return Some(b);
-    }
-    if let Some(wrapper) = try_detect_fetch_wrapper(&param_names, body, ctx) {
-        ctx.bind(fn_name.to_string(), Binding::FetchWrapper(wrapper));
-        ctx.pending_skip_direct_fetch = true;
-    }
-    Some(b)
+    None
 }
 
 fn bind_fetcher_params_into_pending(param_toks: &[WebTok], ctx: &mut Context) {
@@ -597,36 +729,24 @@ fn bind_fetcher_params_into_pending(param_toks: &[WebTok], ctx: &mut Context) {
         let Some(name) = tok_ident(param, 0) else {
             continue;
         };
-        let Some(colon) = param.iter().position(|t| tok_punct_is(t, b':')) else {
+        let Some(colon) = param.iter().position(|t| t.is_punct(b':')) else {
             continue;
         };
         let ty = &param[colon + 1..];
-        let is_fetcher = tok_ident(ty, 0) == Some("Fetcher")
+        if tok_ident(ty, 0) == Some("Fetcher")
             || (tok_ident(ty, 0) == Some("ReturnType")
                 && tok_punct(ty, 1, b'<')
                 && tok_ident(ty, 2) == Some("typeof")
-                && tok_ident(ty, 3) == Some("createFetcher"));
-        if is_fetcher {
+                && tok_ident(ty, 3) == Some("createFetcher"))
+        {
             ctx.pending_fetcher_params.push(name.to_string());
         }
     }
 }
 
-fn single_return_expr(mut body: &[WebTok]) -> Option<&[WebTok]> {
-    while body.last().is_some_and(|t| tok_punct_is(t, b';')) {
-        body = &body[..body.len() - 1];
-    }
-    (tok_ident(body, 0) == Some("return"))
-        .then_some(&body[1..])
-        .filter(|e| {
-            !e.iter()
-                .any(|t| tok_punct_is(t, b';') || tok_ident_is(t, "return"))
-        })
-}
-
 fn find_arrow_after_params(toks: &[WebTok], mut a: usize) -> Option<usize> {
     while a < toks.len() && !matches!(toks[a].kind, WebTokKind::Arrow) {
-        if tok_punct_is(&toks[a], b';') || tok_punct_is(&toks[a], b'=') {
+        if toks[a].is_punct(b';') || toks[a].is_punct(b'=') {
             return None;
         }
         a += 1;
@@ -634,19 +754,31 @@ fn find_arrow_after_params(toks: &[WebTok], mut a: usize) -> Option<usize> {
     (a < toks.len()).then_some(a)
 }
 
-fn parse_arrow_fn(toks: &[WebTok]) -> Option<(Vec<WebTok>, &[WebTok])> {
+fn as_fetcher_method(name: &str) -> Option<FetcherMethod> {
+    Some(match name {
+        "get" => FetcherMethod::Get,
+        "post" => FetcherMethod::Post,
+        "call" => FetcherMethod::Call,
+        "raw" => FetcherMethod::Raw,
+        _ => return None,
+    })
+}
+
+fn parse_arrow_fn(toks: &[WebTok]) -> Option<(Vec<WebTok>, &[WebTok], bool)> {
     let k = usize::from(tok_ident(toks, 0) == Some("async"));
     let (params, arrow_idx) = if tok_punct(toks, k, b'(') {
         let close = matching_delim(toks, k, b'(', b')')?;
-        let a = find_arrow_after_params(toks, close + 1)?;
-        (toks[k + 1..close].to_vec(), a)
+        (
+            toks[k + 1..close].to_vec(),
+            find_arrow_after_params(toks, close + 1)?,
+        )
     } else if let Some(single) = tok_ident(toks, k)
         && matches!(toks.get(k + 1).map(|t| &t.kind), Some(WebTokKind::Arrow))
     {
         (
             vec![WebTok {
                 offset: toks[k].offset,
-                kind: WebTokKind::Ident(single.to_string()),
+                kind: WebTokKind::Ident(single.into()),
             }],
             k + 1,
         )
@@ -654,13 +786,12 @@ fn parse_arrow_fn(toks: &[WebTok]) -> Option<(Vec<WebTok>, &[WebTok])> {
         return None;
     };
     let rest = &toks[arrow_idx + 1..];
-    let body_end = find_decl_end(rest, 0, false);
-    let body = &rest[..body_end];
+    let body = &rest[..find_top_level_stop(rest, 0, b";", false)];
     if tok_punct(body, 0, b'{') {
         let close = matching_delim(body, 0, b'{', b'}')?;
-        return Some((params, single_return_expr(&body[1..close])?));
+        return Some((params, &body[1..close], true));
     }
-    Some((params, body))
+    Some((params, body, false))
 }
 
 fn try_make_path_helper(
@@ -668,32 +799,22 @@ fn try_make_path_helper(
     body: &[WebTok],
     ctx: &Context,
 ) -> Option<PathHelper> {
-    if body.iter().any(|t| tok_ident_is(t, "fetch")) {
+    if body.iter().any(|t| t.is_ident("fetch")) {
         return None;
     }
-    let params: Vec<String> = split_top_level(param_toks, b',', true)
-        .into_iter()
-        .filter_map(|p| tok_ident(p, 0).map(str::to_string))
-        .collect();
+    let params = extract_param_names(param_toks);
     if params.is_empty() {
         return None;
     }
-    let test_bindings: BTreeMap<_, _> = params
+    let pv = ArgBinding::Provided(vec![Val::Text("{param}".into())]);
+    let test_b: BTreeMap<_, _> = params.iter().map(|p| (p.clone(), pv.clone())).collect();
+    eval_expr(body, ctx, &test_b, 0)
         .iter()
-        .map(|p| {
-            (
-                p.clone(),
-                ArgBinding::Provided(vec![Val::Text("{param}".to_string())]),
-            )
+        .any(|v| matches!(v, Val::Text(s) if s.starts_with('/') || s.contains("/api")))
+        .then(|| PathHelper {
+            params,
+            body: body.to_vec(),
         })
-        .collect();
-    let looks_like_path = eval_expr(body, ctx, &test_bindings, 0)
-        .iter()
-        .any(|v| matches!(v, Val::Text(s) if s.starts_with('/') || s.contains("/api")));
-    looks_like_path.then(|| PathHelper {
-        params,
-        body: body.to_vec(),
-    })
 }
 
 fn try_detect_fetch_wrapper(
@@ -701,18 +822,13 @@ fn try_detect_fetch_wrapper(
     body: &[WebTok],
     ctx: &Context,
 ) -> Option<FetchWrapper> {
-    for (i, tok) in body.iter().enumerate() {
-        if !tok_ident_is(tok, "fetch") || is_prop_access(body, i) {
-            continue;
-        }
-        let Some(open) = call_open_after_callee(body, i) else {
+    for (i, _) in body.iter().enumerate() {
+        let Some((args, fixed_method, needs_api)) = match_wrapper_call(body, i, ctx) else {
             continue;
         };
-        let Some(close) = matching_delim(body, open, b'(', b')') else {
+        let Some(url_arg) = args.first() else {
             continue;
         };
-        let args = split_top_level(&body[open + 1..close], b',', false);
-        let url_arg = args.first()?;
         for (p_idx, p_name) in params.iter().enumerate() {
             if matches!(
                 p_name.as_str(),
@@ -720,33 +836,106 @@ fn try_detect_fetch_wrapper(
             ) {
                 continue;
             }
-            let mut bindings = BTreeMap::new();
-            bindings.insert(
+            let b = BTreeMap::from([(
                 p_name.clone(),
-                ArgBinding::Provided(vec![Val::Text("__PATH_ARG__".to_string())]),
-            );
+                ArgBinding::Provided(vec![Val::Text("__PATH_ARG__".into())]),
+            )]);
             if let Some(url_prefix) =
-                eval_expr(url_arg, ctx, &bindings, 0)
+                eval_expr(url_arg, ctx, &b, 0)
                     .into_iter()
                     .find_map(|v| match v {
                         Val::Text(s) => s.strip_suffix("__PATH_ARG__").map(str::to_string),
                         _ => None,
                     })
             {
-                let (init_param_idx, default_method) = match args.get(1) {
-                    None => (None, Some("GET".to_string())),
-                    Some(init_arg) => inspect_wrapper_init(init_arg, params, ctx),
+                let (init_param_idx, default_method) = match fixed_method {
+                    Some(fixed) => (None, Some(fixed.to_string())),
+                    None => args.get(1).map_or((None, Some("GET".into())), |ia| {
+                        inspect_wrapper_init(ia, params, ctx)
+                    }),
                 };
                 return Some(FetchWrapper {
                     path_param_idx: p_idx,
                     init_param_idx,
                     url_prefix,
                     default_method,
+                    needs_api_prefix: needs_api,
                 });
             }
         }
     }
     None
+}
+
+fn call_args(toks: &[WebTok], callee_idx: usize) -> Option<Vec<&[WebTok]>> {
+    let open = call_open_after_callee(toks, callee_idx)?;
+    let close = matching_delim(toks, open, b'(', b')')?;
+    Some(split_top_level(&toks[open + 1..close], b',', false))
+}
+
+fn lookup_fetcher_call<'a>(
+    toks: &'a [WebTok],
+    i: usize,
+    ctx: &Context,
+) -> Option<(FetcherMethod, Vec<&'a [WebTok]>)> {
+    if let Some(recv) = tok_ident(toks, i)
+        && matches!(ctx.lookup(recv), Some(Binding::FetcherVar))
+        && is_member_dot(toks, i + 1)
+        && let Some(fm) = tok_ident(toks, i + 2).and_then(as_fetcher_method)
+        && let Some(args) = call_args(toks, i + 2)
+    {
+        return Some((fm, args));
+    }
+    let name = tok_ident(toks, i).filter(|_| !is_prop_access(toks, i))?;
+    if let Some(Binding::FetcherMethod(fm)) = ctx.lookup(name) {
+        return call_args(toks, i).map(|args| (*fm, args));
+    }
+    None
+}
+
+type WrapperCall<'a> = (Vec<&'a [WebTok]>, Option<&'static str>, bool);
+
+fn match_wrapper_call<'a>(body: &'a [WebTok], i: usize, ctx: &Context) -> Option<WrapperCall<'a>> {
+    if let Some((fm, args)) = lookup_fetcher_call(body, i, ctx) {
+        let m = match fm {
+            FetcherMethod::Get => "GET",
+            FetcherMethod::Post => "POST",
+            FetcherMethod::Call | FetcherMethod::Raw => return None,
+        };
+        return Some((args, Some(m), true));
+    }
+    if tok_ident(body, i) == Some("fetch")
+        && !is_prop_access(body, i)
+        && let Some(args) = call_args(body, i)
+    {
+        return Some((args, None, false));
+    }
+    None
+}
+
+fn scan_init_obj(
+    init_arg: &[WebTok],
+    params: &[String],
+    ctx: &Context,
+) -> (Option<usize>, bool, Option<Vec<String>>) {
+    let (mut spread_idx, mut saw_method, mut method_ms) = (None, false, None);
+    let Some(close) = tok_punct(init_arg, 0, b'{')
+        .then(|| matching_delim(init_arg, 0, b'{', b'}'))
+        .flatten()
+    else {
+        return (None, false, None);
+    };
+    for f in split_top_level(&init_arg[1..close], b',', false) {
+        if tok_punct(f, 0, b'.') && tok_punct(f, 1, b'.') && tok_punct(f, 2, b'.') {
+            spread_idx = tok_ident(f, 3).and_then(|id| params.iter().position(|p| p == id));
+        } else if tok_ident(f, 0) == Some("method") {
+            saw_method = true;
+            if tok_punct(f, 1, b':') {
+                method_ms = eval_methods(&f[2..], ctx);
+            }
+        }
+    }
+    (spread_idx, saw_method, method_ms)
 }
 
 fn inspect_wrapper_init(
@@ -757,223 +946,124 @@ fn inspect_wrapper_init(
     if init_arg.len() == 1
         && let Some(idx) = tok_ident(init_arg, 0).and_then(|id| params.iter().position(|p| p == id))
     {
-        return (Some(idx), Some("GET".to_string()));
+        return (Some(idx), Some("GET".into()));
     }
-    if tok_punct(init_arg, 0, b'{')
-        && let Some(close) = matching_delim(init_arg, 0, b'{', b'}')
-    {
-        let mut init_param_idx = None;
-        let mut explicit = None;
-        for field in split_top_level(&init_arg[1..close], b',', false) {
-            if tok_punct(field, 0, b'.') && tok_punct(field, 1, b'.') && tok_punct(field, 2, b'.') {
-                init_param_idx =
-                    tok_ident(field, 3).and_then(|id| params.iter().position(|p| p == id));
-            } else if tok_ident(field, 0) == Some("method") && tok_punct(field, 1, b':') {
-                explicit = eval_methods(&field[2..], ctx, &BTreeMap::new());
-            }
-        }
-        if let Some(ms) = explicit
-            && ms.len() == 1
-        {
-            return (init_param_idx, Some(ms[0].clone()));
-        }
-        return (init_param_idx, Some("GET".to_string()));
-    }
-    (None, Some("GET".to_string()))
+    let (spread_idx, _, explicit) = scan_init_obj(init_arg, params, ctx);
+    let method = explicit
+        .filter(|ms| ms.len() == 1)
+        .map_or_else(|| "GET".into(), |ms| ms[0].clone());
+    (spread_idx, Some(method))
 }
 
-fn try_extract_call_at(
-    toks: &[WebTok],
-    i: usize,
-    lex: &LexedFile,
-    rel_path: &str,
-    ctx: &Context,
-    calls: &mut Vec<ClientHttpCall>,
-) {
-    let line = lex.line_of_offset(toks[i].offset);
-    if let Some(recv) = tok_ident(toks, i)
-        && matches!(ctx.lookup(recv), Some(Binding::FetcherVar))
-        && is_member_dot(toks, i + 1)
-        && let Some(fm) = match tok_ident(toks, i + 2) {
-            Some("get") => Some(FetcherMethod::Get),
-            Some("post") => Some(FetcherMethod::Post),
-            Some("call") => Some(FetcherMethod::Call),
-            Some("raw") => Some(FetcherMethod::Raw),
-            _ => None,
-        }
-        && let Some(open) = call_open_after_callee(toks, i + 2)
-        && let Some(close) = matching_delim(toks, open, b'(', b')')
+fn try_extract_call_at(toks: &[WebTok], i: usize, ctx: &Context, out: &mut ScanOut<'_>) {
+    if ctx.in_skip_wrapper_body() {
+        return;
+    }
+    let off = toks[i].offset;
+    if tok_ident(toks, i) == Some("new")
+        && !is_prop_access(toks, i)
+        && tok_ident(toks, i + 1) == Some("EventSource")
+        && let Some(args) = call_args(toks, i + 1)
+        && let Some(url_arg) = args.first()
     {
-        emit_fetcher_call(
-            fm,
-            &split_top_level(&toks[open + 1..close], b',', false),
-            rel_path,
-            line,
-            ctx,
-            calls,
+        out.emit_pairs(
+            &["GET".to_string()],
+            &eval_normalized_paths(url_arg, "", false, ctx),
+            off,
         );
         return;
     }
-
-    if let Some(name) = tok_ident(toks, i)
-        && !is_prop_access(toks, i)
-    {
-        match ctx.lookup(name) {
-            Some(Binding::FetcherMethod(fm)) => {
-                if let Some(open) = call_open_after_callee(toks, i)
-                    && let Some(close) = matching_delim(toks, open, b'(', b')')
-                {
-                    emit_fetcher_call(
-                        *fm,
-                        &split_top_level(&toks[open + 1..close], b',', false),
-                        rel_path,
-                        line,
-                        ctx,
-                        calls,
+    if let Some((fm, args)) = lookup_fetcher_call(toks, i, ctx) {
+        match fm {
+            FetcherMethod::Get | FetcherMethod::Post => {
+                if let Some(p_arg) = args.first() {
+                    let m = if fm == FetcherMethod::Get {
+                        "GET"
+                    } else {
+                        "POST"
+                    };
+                    out.emit_pairs(
+                        &[m.into()],
+                        &eval_normalized_paths(p_arg, "", true, ctx),
+                        off,
                     );
                 }
             }
-            Some(Binding::FetchWrapper(w)) => {
-                if let Some(open) = call_open_after_callee(toks, i)
-                    && let Some(close) = matching_delim(toks, open, b'(', b')')
+            FetcherMethod::Call | FetcherMethod::Raw => {
+                if let (Some(m_arg), Some(p_arg)) = (args.first(), args.get(1))
+                    && let Some(ms) = eval_methods(m_arg, ctx)
                 {
-                    let args = split_top_level(&toks[open + 1..close], b',', false);
-                    if let Some(path_arg) = args.get(w.path_param_idx) {
-                        let def = w.default_method.as_deref().unwrap_or("GET");
-                        let methods = match w.init_param_idx.and_then(|idx| args.get(idx)) {
-                            None => Some(vec![def.to_string()]),
-                            Some(init_arg) => eval_init_methods(init_arg, ctx, def),
-                        };
-                        if let Some(ms) = methods {
-                            emit_pairs(
-                                &ms,
-                                &eval_url_paths(path_arg, &w.url_prefix, ctx),
-                                rel_path,
-                                line,
-                                calls,
-                            );
-                        }
-                    }
+                    out.emit_pairs(&ms, &eval_normalized_paths(p_arg, "", true, ctx), off);
                 }
             }
-            _ if name == "fetch" && !ctx.in_skip_direct_fetch() => {
-                if let Some(open) = call_open_after_callee(toks, i)
-                    && let Some(close) = matching_delim(toks, open, b'(', b')')
-                {
-                    let args = split_top_level(&toks[open + 1..close], b',', false);
-                    if let Some(url_arg) = args.first() {
-                        let methods = match args.get(1) {
-                            None => Some(vec!["GET".to_string()]),
-                            Some(init_arg) => eval_init_methods(init_arg, ctx, "GET"),
-                        };
-                        if let Some(ms) = methods {
-                            emit_pairs(
-                                &ms,
-                                &eval_url_paths(url_arg, "", ctx),
-                                rel_path,
-                                line,
-                                calls,
-                            );
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
+        return;
     }
-}
-
-fn emit_fetcher_call(
-    fm: FetcherMethod,
-    args: &[&[WebTok]],
-    rel_path: &str,
-    line: usize,
-    ctx: &Context,
-    calls: &mut Vec<ClientHttpCall>,
-) {
-    match fm {
-        FetcherMethod::Get | FetcherMethod::Post => {
-            if let Some(path_arg) = args.first() {
-                let m = if fm == FetcherMethod::Get {
-                    "GET"
-                } else {
-                    "POST"
-                };
-                emit_pairs(
-                    &[m.to_string()],
-                    &eval_fetcher_paths(path_arg, ctx),
-                    rel_path,
-                    line,
-                    calls,
-                );
-            }
-        }
-        FetcherMethod::Call | FetcherMethod::Raw => {
-            if let (Some(m_arg), Some(p_arg)) = (args.first(), args.get(1))
-                && let Some(ms) = eval_methods(m_arg, ctx, &BTreeMap::new())
-            {
-                emit_pairs(&ms, &eval_fetcher_paths(p_arg, ctx), rel_path, line, calls);
-            }
-        }
+    let Some(name) = tok_ident(toks, i).filter(|_| !is_prop_access(toks, i)) else {
+        return;
+    };
+    let Some(args) = call_args(toks, i) else {
+        return;
+    };
+    let (path_idx, init_idx, def, prefix, ensure_api) = match ctx.lookup(name) {
+        Some(Binding::FetchWrapper(w)) => (
+            w.path_param_idx,
+            w.init_param_idx,
+            w.default_method.as_deref().unwrap_or("GET"),
+            w.url_prefix.as_str(),
+            w.needs_api_prefix,
+        ),
+        _ if name == "fetch" => (0, Some(1), "GET", "", false),
+        _ => return,
+    };
+    if let Some(path_arg) = args.get(path_idx)
+        && let Some(ms) = init_idx.and_then(|idx| args.get(idx)).map_or_else(
+            || Some(vec![def.to_string()]),
+            |ia| eval_init_methods(ia, ctx, def),
+        )
+    {
+        out.emit_pairs(
+            &ms,
+            &eval_normalized_paths(path_arg, prefix, ensure_api, ctx),
+            off,
+        );
     }
-}
-
-fn emit_pairs(
-    methods: &[String],
-    paths: &[String],
-    rel_path: &str,
-    line: usize,
-    calls: &mut Vec<ClientHttpCall>,
-) {
-    for method in methods {
-        for path in paths {
-            calls.push(ClientHttpCall {
-                client: "web".to_string(),
-                method: method.clone(),
-                path: path.clone(),
-                source_file: rel_path.to_string(),
-                line,
-            });
-        }
-    }
-}
-
-fn eval_fetcher_paths(expr: &[WebTok], ctx: &Context) -> Vec<String> {
-    eval_normalized_paths(expr, "", true, ctx)
-}
-
-fn eval_url_paths(expr: &[WebTok], prefix: &str, ctx: &Context) -> Vec<String> {
-    eval_normalized_paths(expr, prefix, false, ctx)
 }
 
 fn eval_normalized_paths(
     expr: &[WebTok],
     prefix: &str,
-    ensure_api_prefix: bool,
+    ensure_api: bool,
     ctx: &Context,
 ) -> Vec<String> {
+    let ext = |r: &str| {
+        ["http://", "https://", "ws://", "wss://", "//"]
+            .iter()
+            .any(|p| r.trim().starts_with(p))
+    };
     let mut out = BTreeSet::new();
     for v in eval_expr(expr, ctx, &BTreeMap::new(), 0) {
         let raw = match v {
-            Val::Text(s) if !is_external_url(&s) => {
-                if ensure_api_prefix {
-                    if s.starts_with("/api/") || s == "/api" {
-                        s
-                    } else if s.starts_with('/') {
-                        format!("/api{s}")
-                    } else {
-                        format!("/api/{s}")
-                    }
-                } else if prefix.is_empty() {
+            Val::Text(s) if !ext(&s) && ensure_api => {
+                if s.starts_with("/api/") || s == "/api" {
+                    s
+                } else if s.starts_with('/') {
+                    format!("/api{s}")
+                } else {
+                    format!("/api/{s}")
+                }
+            }
+            Val::Text(s) if !ext(&s) => {
+                if prefix.is_empty() {
                     s
                 } else {
                     format!("{prefix}{s}")
                 }
             }
-            Val::QueryOnly if !ensure_api_prefix && !prefix.is_empty() => prefix.to_string(),
+            Val::QueryOnly if !ensure_api && !prefix.is_empty() => prefix.to_string(),
             _ => continue,
         };
-        if !is_external_url(&raw)
+        if !ext(&raw)
             && let Some(norm) = normalize_api_path(&raw)
         {
             out.insert(norm);
@@ -982,44 +1072,26 @@ fn eval_normalized_paths(
     out.into_iter().collect()
 }
 
-fn is_external_url(raw: &str) -> bool {
-    let t = raw.trim();
-    ["http://", "https://", "ws://", "wss://", "//"]
-        .iter()
-        .any(|p| t.starts_with(p))
-}
-
-fn eval_init_methods(
-    init_arg: &[WebTok],
-    ctx: &Context,
-    default_method: &str,
-) -> Option<Vec<String>> {
-    let close = matching_delim(init_arg, 0, b'{', b'}')?;
-    for field in split_top_level(&init_arg[1..close], b',', false) {
-        if tok_ident(field, 0) == Some("method") {
-            return tok_punct(field, 1, b':')
-                .then(|| eval_methods(&field[2..], ctx, &BTreeMap::new()))
-                .flatten();
-        }
+fn eval_init_methods(init_arg: &[WebTok], ctx: &Context, def: &str) -> Option<Vec<String>> {
+    if !tok_punct(init_arg, 0, b'{') {
+        return Some(vec![def.into()]);
     }
-    Some(vec![default_method.to_string()])
+    let (_, saw_method, ms) = scan_init_obj(init_arg, &[], ctx);
+    if saw_method {
+        ms
+    } else {
+        Some(vec![def.into()])
+    }
 }
 
-fn eval_methods(
-    expr: &[WebTok],
-    ctx: &Context,
-    bindings: &BTreeMap<String, ArgBinding>,
-) -> Option<Vec<String>> {
-    let methods: BTreeSet<String> = eval_expr(expr, ctx, bindings, 0)
+fn eval_methods(expr: &[WebTok], ctx: &Context) -> Option<Vec<String>> {
+    const ALLOWED: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    let methods: BTreeSet<String> = eval_expr(expr, ctx, &BTreeMap::new(), 0)
         .into_iter()
         .filter_map(|v| match v {
             Val::Text(s) => {
                 let up = s.trim().to_ascii_uppercase();
-                matches!(
-                    up.as_str(),
-                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
-                )
-                .then_some(up)
+                ALLOWED.contains(&up.as_str()).then_some(up)
             }
             _ => None,
         })
@@ -1041,13 +1113,18 @@ fn eval_expr(
         return Vec::new();
     }
     if let Some((q_idx, colon_idx)) = find_top_level_ternary(toks) {
-        let (cond, t_br, f_br) = (
-            &toks[..q_idx],
-            &toks[q_idx + 1..colon_idx],
-            &toks[colon_idx + 1..],
-        );
-        if let Some(present) = eval_param_presence(cond, bindings) {
-            return eval_expr(if present { t_br } else { f_br }, ctx, bindings, depth + 1);
+        let c = strip_outer_parens_and_ts(&toks[..q_idx]);
+        let (t_br, f_br) = (&toks[q_idx + 1..colon_idx], &toks[colon_idx + 1..]);
+        if let Some(b) = (c.len() == 1)
+            .then(|| tok_ident(c, 0).and_then(|id| bindings.get(id)))
+            .flatten()
+        {
+            let chosen = if matches!(b, ArgBinding::Omitted) {
+                f_br
+            } else {
+                t_br
+            };
+            return eval_expr(chosen, ctx, bindings, depth + 1);
         }
         let mut out = eval_expr(t_br, ctx, bindings, depth + 1);
         out.extend(eval_expr(f_br, ctx, bindings, depth + 1));
@@ -1055,16 +1132,27 @@ fn eval_expr(
     }
     let plus_parts = split_top_level(toks, b'+', false);
     if plus_parts.len() > 1 {
+        let evals: Vec<Vec<Val>> = plus_parts
+            .iter()
+            .map(|p| eval_expr(p, ctx, bindings, depth + 1))
+            .collect();
+        if !evals
+            .iter()
+            .any(|vs| vs.iter().any(|v| !matches!(v, Val::QueryOnly)))
+        {
+            return Vec::new();
+        }
         let mut acc = Vec::new();
-        for (idx, part) in plus_parts.into_iter().enumerate() {
-            let vals = eval_expr(part, ctx, bindings, depth + 1);
-            if vals.is_empty() {
-                return Vec::new();
-            }
-            acc = if idx == 0 {
-                vals
+        for (idx, vals) in evals.into_iter().enumerate() {
+            let chunk = if vals.is_empty() {
+                subst_unknown(&acc)
             } else {
-                concat_val_sets(&acc, &vals)
+                vals
+            };
+            acc = if idx == 0 {
+                chunk
+            } else {
+                concat_val_sets(&acc, &chunk)
             };
         }
         return acc;
@@ -1077,28 +1165,30 @@ fn eval_expr(
                 Val::Text(s.clone())
             }],
             WebTokKind::Template(parts) => eval_template(parts, ctx, bindings, depth + 1),
-            WebTokKind::Ident(id) => {
-                if let Some(arg) = bindings.get(id) {
-                    return match arg {
-                        ArgBinding::Omitted => vec![Val::Text(String::new())],
-                        ArgBinding::Provided(v) => v.clone(),
-                    };
-                }
-                if matches!(
-                    id.as_str(),
-                    "origin" | "serverOrigin" | "baseUrl" | "apiOrigin"
-                ) {
-                    return vec![Val::Origin];
-                }
-                match ctx.lookup(id) {
+            WebTokKind::Ident(id) => match bindings.get(id) {
+                Some(ArgBinding::Omitted) => vec![Val::Text(String::new())],
+                Some(ArgBinding::Provided(v)) => v.clone(),
+                None => match ctx.lookup(id) {
                     Some(Binding::Value(v)) => v.clone(),
+                    _ if matches!(
+                        id.as_str(),
+                        "origin" | "serverOrigin" | "baseUrl" | "apiOrigin"
+                    ) =>
+                    {
+                        vec![Val::Origin]
+                    }
                     _ => Vec::new(),
-                }
-            }
+                },
+            },
             _ => Vec::new(),
         };
     }
-    if is_query_expr(toks) {
+    if (matches!(tok_ident(toks, 0), Some("qs" | "queryString" | "locatorQs"))
+        && call_open_after_callee(toks, 0)
+            .and_then(|o| matching_delim(toks, o, b'(', b')'))
+            .is_some_and(|c| c + 1 == toks.len()))
+        || (tok_ident(toks, 0) == Some("new") && tok_ident(toks, 1) == Some("URLSearchParams"))
+    {
         return vec![Val::QueryOnly];
     }
     if let Some(callee) = tok_ident(toks, 0)
@@ -1108,28 +1198,35 @@ fn eval_expr(
         && let Some(Binding::PathHelper(helper)) = ctx.lookup(callee)
     {
         let args = split_top_level(&toks[open + 1..close], b',', false);
-        let sub_bindings: BTreeMap<_, _> = helper
-            .params
-            .iter()
-            .enumerate()
-            .map(|(idx, p_name)| {
-                let binding = match args.get(idx) {
-                    None => ArgBinding::Omitted,
-                    Some(arg_toks) => {
-                        let ev = eval_expr(arg_toks, ctx, bindings, depth + 1);
-                        ArgBinding::Provided(if ev.is_empty() {
-                            vec![Val::Text("{param}".to_string())]
-                        } else {
-                            ev
-                        })
-                    }
-                };
-                (p_name.clone(), binding)
-            })
-            .collect();
+        let mut sub_bindings = BTreeMap::new();
+        for (idx, p_name) in helper.params.iter().enumerate() {
+            let b = match args.get(idx) {
+                None => ArgBinding::Omitted,
+                Some(at) => {
+                    let ev = eval_expr(at, ctx, bindings, depth + 1);
+                    ArgBinding::Provided(if ev.is_empty() {
+                        vec![Val::Text("{param}".into())]
+                    } else {
+                        ev
+                    })
+                }
+            };
+            sub_bindings.insert(p_name.clone(), b);
+        }
         return eval_expr(&helper.body, ctx, &sub_bindings, depth + 1);
     }
     Vec::new()
+}
+
+fn subst_unknown(acc: &[Val]) -> Vec<Val> {
+    let has_q = acc
+        .iter()
+        .any(|v| matches!(v, Val::QueryOnly) || matches!(v, Val::Text(s) if s.contains('?')));
+    vec![if has_q {
+        Val::QueryOnly
+    } else {
+        Val::Text("{param}".to_string())
+    }]
 }
 
 fn eval_template(
@@ -1144,40 +1241,31 @@ fn eval_template(
     let mut acc = vec![Val::Text(String::new())];
     for part in parts {
         let rhs = match part {
-            TemplatePart::Text(s) => {
-                if s.starts_with('?')
-                    && acc
-                        .iter()
-                        .all(|v| matches!(v, Val::Text(t) if !t.is_empty()))
-                {
-                    vec![Val::QueryOnly]
-                } else {
-                    vec![Val::Text(s.clone())]
-                }
-            }
+            TemplatePart::Text(s) => vec![Val::Text(s.clone())],
             TemplatePart::Expr(expr) => {
-                let evaluated = eval_expr(expr, ctx, bindings, depth + 1);
-                if !evaluated.is_empty() {
-                    evaluated
-                } else if acc.iter().any(|v| {
-                    matches!(v, Val::QueryOnly) || matches!(v, Val::Text(s) if s.contains('?'))
-                }) {
-                    vec![Val::QueryOnly]
+                let ev = eval_expr(expr, ctx, bindings, depth + 1);
+                if ev.is_empty() {
+                    subst_unknown(&acc)
                 } else {
-                    vec![Val::Text("{param}".to_string())]
+                    ev
                 }
             }
         };
         acc = concat_val_sets(&acc, &rhs);
     }
-    acc
+    acc.into_iter()
+        .map(|v| match v {
+            Val::Text(s) if s.starts_with('?') => Val::QueryOnly,
+            other => other,
+        })
+        .collect()
 }
 
 fn concat_val_sets(lhs: &[Val], rhs: &[Val]) -> Vec<Val> {
     let mut out = Vec::new();
     for a in lhs {
         for b in rhs {
-            let combined = match (a, b) {
+            let v = match (a, b) {
                 (Val::Origin, Val::Origin) => Val::Origin,
                 (Val::Origin, Val::QueryOnly) | (Val::QueryOnly, _) => Val::QueryOnly,
                 (Val::Origin, Val::Text(t)) => Val::Text(t.clone()),
@@ -1195,8 +1283,8 @@ fn concat_val_sets(lhs: &[Val], rhs: &[Val]) -> Vec<Val> {
                     format!("{a_s}{b_s}")
                 }),
             };
-            if !out.contains(&combined) {
-                out.push(combined);
+            if !out.contains(&v) {
+                out.push(v);
             }
         }
     }
@@ -1204,11 +1292,9 @@ fn concat_val_sets(lhs: &[Val], rhs: &[Val]) -> Vec<Val> {
 }
 
 fn collapse_query_if_only(vals: Vec<Val>) -> Vec<Val> {
-    let has_q = vals.iter().any(|v| matches!(v, Val::QueryOnly));
-    let all_q_or_empty = vals
-        .iter()
-        .all(|v| matches!(v, Val::QueryOnly) || matches!(v, Val::Text(s) if s.is_empty()));
-    if has_q && all_q_or_empty {
+    let is_q_or_empty =
+        |v: &Val| matches!(v, Val::QueryOnly) || matches!(v, Val::Text(s) if s.is_empty());
+    if vals.iter().any(|v| matches!(v, Val::QueryOnly)) && vals.iter().all(is_q_or_empty) {
         return vec![Val::QueryOnly];
     }
     let mut out = Vec::new();
@@ -1220,22 +1306,6 @@ fn collapse_query_if_only(vals: Vec<Val>) -> Vec<Val> {
     out
 }
 
-fn is_query_expr(toks: &[WebTok]) -> bool {
-    (matches!(tok_ident(toks, 0), Some("qs" | "queryString" | "locatorQs"))
-        && call_open_after_callee(toks, 0)
-            .and_then(|o| matching_delim(toks, o, b'(', b')'))
-            .is_some_and(|c| c + 1 == toks.len()))
-        || (tok_ident(toks, 0) == Some("new") && tok_ident(toks, 1) == Some("URLSearchParams"))
-}
-
-fn eval_param_presence(cond: &[WebTok], bindings: &BTreeMap<String, ArgBinding>) -> Option<bool> {
-    let c = strip_outer_parens_and_ts(cond);
-    (c.len() == 1)
-        .then(|| tok_ident(c, 0).and_then(|id| bindings.get(id)))
-        .flatten()
-        .map(|b| !matches!(b, ArgBinding::Omitted))
-}
-
 fn strip_outer_parens_and_ts(mut toks: &[WebTok]) -> &[WebTok] {
     loop {
         if toks.len() >= 2
@@ -1245,17 +1315,15 @@ fn strip_outer_parens_and_ts(mut toks: &[WebTok]) -> &[WebTok] {
             toks = &toks[1..toks.len() - 1];
             continue;
         }
-        if toks.last().is_some_and(|t| tok_punct_is(t, b'!')) {
+        if toks.last().is_some_and(|t| t.is_punct(b'!')) {
             toks = &toks[..toks.len() - 1];
             continue;
         }
         let mut d = Delims::default();
         if let Some(cut) = toks.iter().enumerate().find_map(|(idx, t)| {
-            let cut = d.is_top(false)
-                && idx > 0
-                && matches!(t.kind, WebTokKind::Ident(ref k) if k == "as" || k == "satisfies");
+            let hit = d.is_top(false) && idx > 0 && (t.is_ident("as") || t.is_ident("satisfies"));
             d.step(t, false);
-            cut.then_some(idx)
+            hit.then_some(idx)
         }) {
             toks = &toks[..cut];
             continue;
@@ -1269,13 +1337,13 @@ fn find_top_level_ternary(toks: &[WebTok]) -> Option<(usize, usize)> {
     let (mut d, mut q_idx, mut nested_q) = (Delims::default(), None, 0usize);
     for (idx, t) in toks.iter().enumerate() {
         if d.is_top(false) {
-            if tok_punct_is(t, b'?') {
+            if t.is_punct(b'?') {
                 if q_idx.is_none() {
                     q_idx = Some(idx);
                 } else {
                     nested_q += 1;
                 }
-            } else if tok_punct_is(t, b':') && q_idx.is_some() {
+            } else if t.is_punct(b':') && q_idx.is_some() {
                 if nested_q == 0 {
                     return Some((q_idx?, idx));
                 }
@@ -1315,10 +1383,10 @@ fn matching_angle_close(toks: &[WebTok], open_idx: usize) -> Option<usize> {
         if matches!(t.kind, WebTokKind::Arrow) {
             continue;
         }
-        if d.is_top(false) && tok_punct_is(t, b';') {
+        if d.is_top(false) && t.is_punct(b';') {
             return None;
         }
-        if d.is_top(false) && tok_punct_is(t, b'>') && d.angle == 1 {
+        if d.is_top(false) && t.is_punct(b'>') && d.angle == 1 {
             return Some(idx);
         }
         if !d.step(t, true) {
@@ -1334,9 +1402,9 @@ fn matching_delim(toks: &[WebTok], open_idx: usize, open_ch: u8, close_ch: u8) -
     }
     let mut depth = 0usize;
     for (idx, t) in toks.iter().enumerate().skip(open_idx) {
-        if tok_punct_is(t, open_ch) {
+        if t.is_punct(open_ch) {
             depth += 1;
-        } else if tok_punct_is(t, close_ch) {
+        } else if t.is_punct(close_ch) {
             depth -= 1;
             if depth == 0 {
                 return Some(idx);
@@ -1349,7 +1417,7 @@ fn matching_delim(toks: &[WebTok], open_idx: usize, open_ch: u8, close_ch: u8) -
 fn split_top_level(toks: &[WebTok], sep: u8, track_angle: bool) -> Vec<&[WebTok]> {
     let (mut out, mut d, mut start) = (Vec::new(), Delims::default(), 0usize);
     for (idx, t) in toks.iter().enumerate() {
-        if d.is_top(track_angle) && tok_punct_is(t, sep) {
+        if d.is_top(track_angle) && t.is_punct(sep) {
             out.push(&toks[start..idx]);
             start = idx + 1;
         }
@@ -1361,54 +1429,17 @@ fn split_top_level(toks: &[WebTok], sep: u8, track_angle: bool) -> Vec<&[WebTok]
     out
 }
 
-fn find_assign_after_pattern(toks: &[WebTok], mut k: usize) -> Option<usize> {
-    if tok_punct(toks, k, b':') {
-        k = find_assign_or_semi(toks, k + 1);
-    }
-    tok_punct(toks, k, b'=').then_some(k)
-}
-
-fn find_assign_or_semi(toks: &[WebTok], start: usize) -> usize {
+fn find_top_level_stop(toks: &[WebTok], start: usize, targets: &[u8], track_angle: bool) -> usize {
     let mut d = Delims::default();
     for (idx, t) in toks.iter().enumerate().skip(start) {
-        if d.is_top(true) && (tok_punct_is(t, b'=') || tok_punct_is(t, b';')) {
+        if d.is_top(track_angle) && targets.iter().any(|&c| t.is_punct(c)) {
             return idx;
         }
-        d.step(t, true);
-    }
-    toks.len()
-}
-
-fn find_decl_end(toks: &[WebTok], start: usize, stop_at_comma: bool) -> usize {
-    let mut d = Delims::default();
-    for (idx, t) in toks.iter().enumerate().skip(start) {
-        if d.is_top(false) && (tok_punct_is(t, b';') || (stop_at_comma && tok_punct_is(t, b','))) {
-            return idx;
-        }
-        if !d.step(t, false) {
+        if !d.step(t, track_angle) {
             return idx;
         }
     }
     toks.len()
-}
-
-fn tok_ident(toks: &[WebTok], idx: usize) -> Option<&str> {
-    match toks.get(idx).map(|t| &t.kind) {
-        Some(WebTokKind::Ident(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn tok_ident_is(tok: &WebTok, expected: &str) -> bool {
-    matches!(&tok.kind, WebTokKind::Ident(s) if s == expected)
-}
-
-fn tok_punct(toks: &[WebTok], idx: usize, ch: u8) -> bool {
-    toks.get(idx).is_some_and(|t| tok_punct_is(t, ch))
-}
-
-fn tok_punct_is(tok: &WebTok, ch: u8) -> bool {
-    matches!(tok.kind, WebTokKind::Punct(c) if c == ch)
 }
 
 fn is_member_dot(toks: &[WebTok], idx: usize) -> bool {
@@ -1418,12 +1449,4 @@ fn is_member_dot(toks: &[WebTok], idx: usize) -> bool {
 
 fn is_prop_access(toks: &[WebTok], idx: usize) -> bool {
     idx > 0 && is_member_dot(toks, idx - 1)
-}
-
-fn is_decl_keyword_before(toks: &[WebTok], idx: usize) -> bool {
-    idx > 0
-        && matches!(
-            tok_ident(toks, idx - 1),
-            Some("const" | "let" | "var" | "function")
-        )
 }
