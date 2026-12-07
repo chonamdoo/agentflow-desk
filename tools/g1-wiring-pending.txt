@@ -39,7 +39,6 @@ gpui POST /api/updates/rollback | unguarded_capability:app.self_update
 web DELETE /api/voice/local/models/{param} | unguarded_capability:voice.local_stt
 web GET /api/automations/templates | unguarded_capability:automations.templates
 web GET /api/automations/upcoming | unguarded_capability:automations.upcoming
-web GET /api/bots/library | unguarded_capability:bots.library_index
 web GET /api/bots/packs | unguarded_capability:bots.templates
 web GET /api/bots/templates | unguarded_capability:bots.templates
 web GET /api/github/connection | unguarded_capability:github.sync

@@ -56,7 +56,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::BotsLibraryIndex,
         routes: &[route(Verb::Get, "/api/bots/library")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsOnboarding,
