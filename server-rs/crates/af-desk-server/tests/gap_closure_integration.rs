@@ -682,25 +682,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::OK);
     assert_eq!(pb_list["playbooks"][0]["playbookId"], "pb-1");
 
-    let (st, wf1) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/bots/{bot_id}/workflows"),
-        Some(json!({ "workflowId": "wf-gap", "stepCount": 1 })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    let wf1 = db_reopen
+        .create_workflow_run(&bot_id, &json!({ "workflowId": "wf-gap", "stepCount": 1 }))
+        .expect("create wf1 run");
     let wfr1 = wf1["workflowRunId"].as_str().expect("wfr1").to_string();
-    let (st, wf2) = http_req(
-        port,
-        token,
-        Method::POST,
-        &format!("/api/bots/{bot_id}/workflows"),
-        Some(json!({ "workflowId": "wf-cancel", "stepCount": 2 })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    let wf2 = db_reopen
+        .create_workflow_run(
+            &bot_id,
+            &json!({ "workflowId": "wf-cancel", "stepCount": 2 }),
+        )
+        .expect("create wf2 run");
     let wfr2 = wf2["workflowRunId"].as_str().expect("wfr2").to_string();
 
     db_reopen

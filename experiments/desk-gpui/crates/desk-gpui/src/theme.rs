@@ -288,6 +288,9 @@ pub mod channels_ops {
 pub mod thread_layout {
     pub const READING_MAX_WIDTH_PX: f32 = 780.0;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
+    pub const SLASH_POPUP_WIDTH_PX: f32 = 380.0;
+    pub const SLASH_FALLBACK_ANCHOR_X_PX: f32 = 280.0;
+    pub const SLASH_FALLBACK_ANCHOR_Y_PX: f32 = 420.0;
 }
 
 pub mod modal_layout {
@@ -300,10 +303,6 @@ pub mod workspace_empty {
     pub const BRAND_MARK_ICON_PX: f32 = 28.0;
     pub const BUTTON_ICON_PX: f32 = 13.5;
     pub const SHORTCUTS_MAX_WIDTH_PX: f32 = 270.0;
-}
-
-pub mod automations_layout {
-    pub const HEADER_LEFT_MIN_WIDTH_PX: f32 = 180.0;
 }
 
 pub mod diff_layout {

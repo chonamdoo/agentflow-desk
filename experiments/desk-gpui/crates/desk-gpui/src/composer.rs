@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,9 @@ use crate::theme::{ThemePalette, radius, space, type_scale};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
+pub const DEFAULT_COMPOSER_MAX_BYTES: usize = 256 * 1024;
+pub const MAX_SINGLE_LINE_CANVAS_BYTES: usize = 4 * 1024;
+pub const MAX_MULTILINE_CANVAS_BYTES: usize = 64 * 1024;
 pub const MAX_COMPOSER_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES: u64 = 12 * 1024 * 1024;
 pub const MAX_COMPOSER_ATTACHMENTS: usize = 4;
@@ -111,11 +115,23 @@ pub struct ComposerBuffer {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    max_bytes: Option<usize>,
 }
 
 impl ComposerBuffer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: Some(max_bytes),
+            ..Self::default()
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes.unwrap_or(DEFAULT_COMPOSER_MAX_BYTES)
     }
 
     pub fn text(&self) -> &str {
@@ -185,8 +201,8 @@ impl ComposerBuffer {
 
     pub fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) {
         let range = self.resolve_utf8_range(range_utf16);
-        self.splice_text(range.clone(), new_text);
-        let end = range.start + new_text.len();
+        let inserted = self.splice_text(range.clone(), new_text);
+        let end = range.start + inserted;
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -199,16 +215,16 @@ impl ComposerBuffer {
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
         let range = self.resolve_utf8_range(range_utf16);
-        self.splice_text(range.clone(), new_text);
+        let inserted = self.splice_text(range.clone(), new_text);
         self.selection_reversed = false;
 
-        if new_text.is_empty() {
+        if inserted == 0 {
             self.marked_range = None;
             self.selected_range = range.start..range.start;
             return;
         }
 
-        let marked_end = range.start + new_text.len();
+        let marked_end = range.start + inserted;
         self.marked_range = Some(range.start..marked_end);
 
         self.selected_range = match new_selected_range_utf16 {
@@ -225,8 +241,8 @@ impl ComposerBuffer {
     pub fn insert_newline(&mut self) {
         self.unmark_text();
         let range = self.selected_range.clone();
-        self.splice_text(range.clone(), "\n");
-        let end = range.start + 1;
+        let inserted = self.splice_text(range.clone(), "\n");
+        let end = range.start + inserted;
         self.selected_range = end..end;
         self.selection_reversed = false;
     }
@@ -507,7 +523,8 @@ impl ComposerBuffer {
 
     pub fn restore_if_empty(&mut self, draft: &str) {
         if self.text.trim().is_empty() && !draft.trim().is_empty() {
-            self.text = draft.to_string();
+            let cap = floor_char_boundary(draft, self.max_bytes());
+            self.text = draft[..cap].to_string();
             let end = self.text.len();
             self.selected_range = end..end;
             self.selection_reversed = false;
@@ -539,14 +556,78 @@ impl ComposerBuffer {
             .unwrap_or_else(|| self.selected_range.clone())
     }
 
-    fn splice_text(&mut self, range: Range<usize>, replacement: &str) {
+    fn splice_text(&mut self, range: Range<usize>, replacement: &str) -> usize {
         let start = self
             .text
             .floor_char_boundary(range.start.min(self.text.len()));
         let end = self
             .text
             .floor_char_boundary(range.end.min(self.text.len()).max(start));
-        self.text.replace_range(start..end, replacement);
+        let kept = self.text.len().saturating_sub(end - start);
+        let remaining = self.max_bytes().saturating_sub(kept);
+        let capped_len = floor_char_boundary(replacement, remaining);
+        let bounded = &replacement[..capped_len];
+        self.text.replace_range(start..end, bounded);
+        bounded.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClampedCanvasText<'a> {
+    pub text: Cow<'a, str>,
+    pub selected: Range<usize>,
+    pub marked: Option<Range<usize>>,
+}
+
+pub fn clamp_single_line_canvas_text<'a>(
+    text: &'a str,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    max_bytes: usize,
+) -> ClampedCanvasText<'a> {
+    let clamped_len = floor_char_boundary(text, max_bytes);
+    let prefix = &text[..clamped_len];
+    let sanitized: Cow<'a, str> = if prefix.contains(['\r', '\n']) {
+        Cow::Owned(prefix.replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(prefix)
+    };
+    clamp_canvas_ranges(sanitized, selected, marked)
+}
+
+pub fn clamp_multiline_canvas_text<'a>(
+    text: &'a str,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    max_bytes: usize,
+) -> ClampedCanvasText<'a> {
+    let clamped_len = floor_char_boundary(text, max_bytes);
+    let prefix = &text[..clamped_len];
+    let normalized: Cow<'a, str> = if prefix.contains('\r') {
+        Cow::Owned(prefix.replace('\r', " "))
+    } else {
+        Cow::Borrowed(prefix)
+    };
+    clamp_canvas_ranges(normalized, selected, marked)
+}
+
+fn clamp_canvas_ranges<'a>(
+    text: Cow<'a, str>,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+) -> ClampedCanvasText<'a> {
+    let len = text.len();
+    let sel_start = floor_char_boundary(&text, selected.start.min(len));
+    let sel_end = floor_char_boundary(&text, selected.end.min(len)).max(sel_start);
+    let clamped_marked = marked.and_then(|r| {
+        let m_start = floor_char_boundary(&text, r.start.min(len));
+        let m_end = floor_char_boundary(&text, r.end.min(len)).max(m_start);
+        (m_start < m_end).then_some(m_start..m_end)
+    });
+    ClampedCanvasText {
+        text,
+        selected: sel_start..sel_end,
+        marked: clamped_marked,
     }
 }
 
@@ -1608,13 +1689,22 @@ fn take_by_display_width(text: &str, max_width: usize) -> String {
 }
 
 pub fn truncate_attachment_name(name: &str, max_width: usize) -> String {
-    if display_width(name) <= max_width || max_width < 6 {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(name) <= max_width {
         return name.to_string();
     }
-    if let Some(dot) = name.rfind('.') {
+    if max_width < 6 {
+        let prefix = take_by_display_width(name, max_width - 1);
+        return format!("{prefix}…");
+    }
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
         let ext = &name[dot..];
         let ext_w = display_width(ext);
-        if ext_w > 1 && ext_w <= 8 && max_width > ext_w + 3 {
+        if ext_w > 1 && ext_w <= 12 && max_width > ext_w + 3 {
             let keep_w = max_width - ext_w - 1;
             let prefix = take_by_display_width(&name[..dot], keep_w);
             return format!("{prefix}…{ext}");
@@ -1853,6 +1943,7 @@ pub fn render_attachment_chips(
 
         let mut pill = div()
             .id((id_prefix, idx))
+            .min_w(px(crate::theme::space::S8U))
             .max_w(px(260.0))
             .overflow_hidden()
             .px(px(space::S2U))
@@ -1867,12 +1958,14 @@ pub fn render_attachment_chips(
             .child(kind_badge)
             .child(
                 div()
-                    .overflow_hidden()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
-                    .child(truncate_attachment_name(&att.name, 26)),
+                    .child(truncate_attachment_name(&att.name, 18)),
             )
             .child(
                 div()
@@ -2569,5 +2662,69 @@ mod tests {
             word_range_at_utf8(double_nl, empty_mid_nl),
             empty_mid_nl..empty_mid_nl
         );
+    }
+
+    #[test]
+    fn composer_buffer_enforces_byte_limit_on_utf8_boundaries() {
+        let mut buf = ComposerBuffer::with_max_bytes(8);
+        buf.replace_text_in_range(None, "가나다라");
+        assert_eq!(buf.text(), "가나");
+        assert_eq!(buf.selected_range(), 6..6);
+
+        buf.replace_and_mark_text_in_range(None, "다라", None);
+        assert_eq!(buf.text(), "가나");
+        assert!(!buf.is_composing());
+
+        buf.insert_newline();
+        assert_eq!(buf.text(), "가나\n");
+        buf.insert_newline();
+        assert_eq!(buf.text(), "가나\n\n");
+        buf.insert_newline();
+        assert_eq!(buf.text(), "가나\n\n");
+
+        let mut restored = ComposerBuffer::with_max_bytes(5);
+        restored.restore_if_empty("가나다");
+        assert_eq!(restored.text(), "가");
+    }
+
+    #[test]
+    fn canvas_text_clamp_sanitizes_newlines_and_clamps_ranges() {
+        let clamped = clamp_single_line_canvas_text("첫줄\r\n둘째줄", 4..99, Some(3..99), 8);
+        assert!(!clamped.text.contains(['\r', '\n']));
+        assert!(clamped.text.len() <= 8);
+        assert!(clamped.selected.end <= clamped.text.len());
+        assert!(clamped.text.is_char_boundary(clamped.selected.start));
+        assert!(clamped.text.is_char_boundary(clamped.selected.end));
+        assert!(
+            clamped
+                .marked
+                .as_ref()
+                .is_some_and(|r| r.end <= clamped.text.len())
+        );
+
+        let multi = clamp_multiline_canvas_text("a\r\nb\nc", 0..99, None, 4);
+        assert!(!multi.text.contains('\r'));
+        assert!(multi.text.len() <= 4);
+        assert_eq!(multi.selected, 0..multi.text.len());
+    }
+
+    #[test]
+    fn long_attachment_filenames_preserve_extension_and_width_limits() {
+        assert_eq!(truncate_attachment_name("abcdef.png", 0), "");
+        let tiny = truncate_attachment_name("abcdef.png", 4);
+        assert!(display_width(&tiny) <= 4);
+        assert!(tiny.ends_with('…'));
+
+        let dotfile = truncate_attachment_name(".gitignore_very_long_hidden_filename", 18);
+        assert!(display_width(&dotfile) <= 18);
+        assert!(dotfile.ends_with('…'));
+
+        let md = truncate_attachment_name("architecture_specification_final_v2.markdown", 18);
+        assert!(md.ends_with(".markdown"));
+        assert!(display_width(&md) <= 18);
+
+        let wide = truncate_attachment_name(&format!("{}.png", "W".repeat(32)), 18);
+        assert!(wide.ends_with(".png"));
+        assert!(display_width(&wide) <= 18);
     }
 }

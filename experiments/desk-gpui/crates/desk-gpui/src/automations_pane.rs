@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AutomationRecord, AutomationRunRecord, CreateAutomationRequest, DeskClient,
-    ProjectAutomationSettings, UpdateAutomationRequest,
+    ProjectAutomationSettings, RunAutomationOutcome, UpdateAutomationRequest,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -17,8 +17,8 @@ use tokio::runtime::Runtime;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, automations_layout, danger_pill_colors,
-    panel_border, primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
@@ -659,6 +659,7 @@ impl AutomationsPane {
         };
         let pid = self.active_project_id.clone();
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -672,9 +673,37 @@ impl AutomationsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(run) => {
-                            pane.status_message = Some(format!("실행 시작됨 ({})", run.id));
+                        Ok(RunAutomationOutcome::Started { run, session_id }) => {
+                            pane.error_message = None;
+                            pane.status_message =
+                                Some(if session_id.is_some() || run.session_id.is_some() {
+                                    format!(
+                                        "실행 시작됨 ({}) — 실행 기록에서 세션을 열 수 있습니다.",
+                                        run.id
+                                    )
+                                } else {
+                                    format!("실행 시작됨 ({})", run.id)
+                                });
                             pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Queued { run, .. }) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("대기열 추가됨 ({})", run.id));
+                            pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Skipped { run }) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("실행 건너뜀 ({})", run.id));
+                            pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Joined { session_id }) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("기존 세션 합류 ({session_id})"));
+                            pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Conflict { .. }) => {
+                            pane.error_message =
+                                Some("이미 실행 중인 자동화 작업과 충돌했습니다.".to_string());
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
@@ -876,20 +905,23 @@ impl AutomationsPane {
         };
         let raw_payload: Value =
             serde_json::from_str(self.import_composer.text().trim()).unwrap_or_else(|_| json!({}));
+        let expected_count = parsed.len();
         self.busy = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let _ = client.import_automations(&raw_payload).await;
-            let mut created = 0usize;
-            for req in parsed {
-                if let Err(err) = client.create_automation(&req).await {
-                    let _ = tx.send(Err(err.to_string())).await;
-                    return;
-                }
-                created += 1;
-            }
-            let _ = tx.send(Ok(created)).await;
+            let res = client
+                .import_automations(&raw_payload)
+                .await
+                .map(|val| {
+                    val.get("count")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .or_else(|| val.get("imported").and_then(Value::as_array).map(Vec::len))
+                        .unwrap_or(expected_count)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
@@ -1093,7 +1125,7 @@ impl AutomationsPane {
                     self.probe_children(
                         "auto-top-left",
                         div()
-                            .min_w(px(automations_layout::HEADER_LEFT_MIN_WIDTH_PX))
+                            .min_w(px(space::S9U + space::S9U + space::S7U))
                             .max_w_full()
                             .flex_1()
                             .flex()
@@ -1141,7 +1173,7 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id("auto-refresh-btn")
-                                    .px(px(space::legacy::PX9))
+                                    .px(px(space::S2_5U))
                                     .py(px(space::legacy::PX5))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
@@ -1167,7 +1199,7 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id("auto-new-btn")
-                                    .px(px(space::legacy::PX11))
+                                    .px(px(space::S3U))
                                     .py(px(space::legacy::PX5))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)

@@ -2178,3 +2178,138 @@ async fn agent_config_get_diff_endpoint_roundtrips_ok_payload_g69() {
     assert!(diff.diff.contains("+sync line"));
     server.await.expect("server join");
 }
+
+#[tokio::test]
+async fn slash_commands_side_chat_and_compact_endpoints_roundtrip_g54() {
+    use desk_protocol::{SlashCommandKind, StartSideChatRequest};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..5 {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("").to_string();
+            requests.push(first_line.clone());
+
+            let (status, body) = if first_line.starts_with("GET /api/commands") {
+                (
+                    "200 OK",
+                    serde_json::to_string(&json!([
+                        { "name": "code-review", "description": "Review", "kind": "skill", "argumentHint": "[ref]" }
+                    ]))
+                    .expect("json"),
+                )
+            } else if first_line.starts_with("GET /api/projects/p-1/commands") {
+                (
+                    "200 OK",
+                    serde_json::to_string(&json!([
+                        { "name": "deploy-check", "description": "Check", "kind": "command" }
+                    ]))
+                    .expect("json"),
+                )
+            } else if first_line.starts_with("GET /api/sessions/s-1/commands") {
+                (
+                    "200 OK",
+                    serde_json::to_string(&json!([
+                        { "name": "triage", "description": "Triage", "kind": "skill" }
+                    ]))
+                    .expect("json"),
+                )
+            } else if first_line.starts_with("POST /api/sessions/s-1/side-chat") {
+                (
+                    "201 Created",
+                    serde_json::to_string(&json!({
+                        "sessionId": "s-side-1",
+                        "seq": 42,
+                        "session": {
+                            "id": "s-side-1",
+                            "projectId": null,
+                            "parentSessionId": "s-1",
+                            "forkedFrom": { "sessionId": "s-1", "kind": "side_chat" },
+                            "workItemId": null,
+                            "roomId": null,
+                            "role": "coding",
+                            "provider": "claude",
+                            "model": null,
+                            "effort": null,
+                            "accountId": null,
+                            "cwd": "/tmp/ws",
+                            "branch": null,
+                            "worktreePath": null,
+                            "status": "running",
+                            "autonomy": "read_only",
+                            "createdAt": "2026-12-07T00:00:00Z",
+                            "updatedAt": "2026-12-07T00:00:00Z",
+                            "archived": false
+                        }
+                    }))
+                    .expect("json"),
+                )
+            } else if first_line.starts_with("POST /api/sessions/s-1/compact") {
+                (
+                    "200 OK",
+                    serde_json::to_string(&json!({ "ok": true })).expect("json"),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.expect("write");
+        }
+        requests
+    });
+
+    let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").expect("cfg");
+    let client = DeskClient::new(cfg).expect("client");
+
+    let global_cmds = client
+        .list_global_slash_commands(Some("claude"))
+        .await
+        .expect("global commands");
+    assert_eq!(global_cmds.len(), 1);
+    assert_eq!(global_cmds[0].name, "code-review");
+    assert_eq!(global_cmds[0].kind, SlashCommandKind::Skill);
+
+    let proj_cmds = client
+        .list_project_slash_commands("p-1", "codex")
+        .await
+        .expect("project commands");
+    assert_eq!(proj_cmds[0].name, "deploy-check");
+    assert_eq!(proj_cmds[0].kind, SlashCommandKind::Command);
+
+    let sess_cmds = client
+        .list_session_slash_commands("s-1")
+        .await
+        .expect("session commands");
+    assert_eq!(sess_cmds[0].name, "triage");
+
+    let side = client
+        .start_side_chat(
+            "s-1",
+            &StartSideChatRequest {
+                question: Some("why?".to_string()),
+                turn_id: None,
+            },
+        )
+        .await
+        .expect("side chat");
+    assert_eq!(side.session_id, "s-side-1");
+
+    client.compact_session("s-1").await.expect("compact");
+
+    let seen = server.await.expect("server join");
+    assert!(seen[0].starts_with("GET /api/commands?provider=claude"));
+    assert!(seen[1].starts_with("GET /api/projects/p-1/commands?provider=codex"));
+    assert!(seen[2].starts_with("GET /api/sessions/s-1/commands"));
+    assert!(seen[3].starts_with("POST /api/sessions/s-1/side-chat"));
+    assert!(seen[4].starts_with("POST /api/sessions/s-1/compact"));
+}

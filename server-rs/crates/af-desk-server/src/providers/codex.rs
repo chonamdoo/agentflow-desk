@@ -187,6 +187,7 @@ impl ProviderAdapter for CodexAdapter {
             af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
+            read_only: true,
             usage_mode: UsageMode::CumulativeThread,
         },
     };
@@ -1316,5 +1317,95 @@ mod tests {
             normal_snap.peak_context_tokens().unwrap(),
             normal_snap.last_context_tokens().unwrap()
         ));
+    }
+
+    #[test]
+    fn codex_passes_fixed_skills_readonly_add_dir_on_turn1_and_preserves_resume_contract() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let root = std::env::temp_dir().join(format!(
+            "af-codex-staged-dir-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let skills_dir = root.join("data/skills-readonly");
+        let ws_dir = root.join("workspace");
+        std::fs::create_dir_all(&skills_dir).expect("skills dir");
+        std::fs::create_dir_all(&ws_dir).expect("ws dir");
+
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+        let perm = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+
+        let turn1 = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "implement helper",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: perm,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: std::slice::from_ref(&skills_dir),
+            cwd: Some(ws_dir.as_path()),
+        });
+        let turn1_args = &turn1.spawn_spec().args;
+        assert!(
+            turn1_args
+                .windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == skills_dir.display().to_string()),
+            "Codex Turn 1 must pass fixed --add-dir skills-readonly: {turn1_args:?}"
+        );
+        assert!(
+            !turn1_args.iter().any(|a| a == "resume"),
+            "Codex Turn 1 must not pass resume: {turn1_args:?}"
+        );
+
+        let turn2_resume = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "continue edit",
+            resume_token: Some("cx-thread-1"),
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: perm,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: std::slice::from_ref(&skills_dir),
+            cwd: Some(ws_dir.as_path()),
+        });
+        let turn2_args = &turn2_resume.spawn_spec().args;
+        assert!(
+            turn2_args
+                .windows(2)
+                .any(|w| w == ["resume", "cx-thread-1"]),
+            "Codex Turn 2 must invoke resume: {turn2_args:?}"
+        );
+        assert!(
+            !turn2_args.iter().any(|a| a == "--add-dir"),
+            "Codex exec resume must not pass --add-dir while Turn 1 fixed skills-readonly remains intact on disk: {turn2_args:?}"
+        );
+        assert!(skills_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

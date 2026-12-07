@@ -746,6 +746,7 @@ mod tests {
                 actions: None,
                 waiting: None,
                 waiting_on: None,
+                review: None,
             }],
             requests: vec![],
             attach: None,

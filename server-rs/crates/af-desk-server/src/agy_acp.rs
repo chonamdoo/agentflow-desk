@@ -895,7 +895,7 @@ fn extract_acp_tool_call_paths(tool_call: &Value) -> Vec<PathBuf> {
     out
 }
 
-fn permission_outcome_for_policy_with_context(
+pub fn permission_outcome_for_policy_with_context(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
     params: &Value,
@@ -1013,6 +1013,26 @@ fn permission_outcome_for_policy_with_context(
             return select_permission(params, kinds);
         }
         return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+    }
+    if policy == TurnPermissionPolicy::Supervised
+        && profile != ToolProfile::NoTools
+        && !is_interaction
+        && has_tool_call_id
+        && kind == "read"
+    {
+        let fallback_cwd = Path::new("/");
+        let base_cwd = cwd.unwrap_or(fallback_cwd);
+        let target_paths = extract_acp_tool_call_paths(tool_call);
+        if !target_paths.is_empty()
+            && target_paths.iter().all(|target| {
+                (cwd.is_some() || target.is_absolute())
+                    && readable_dirs
+                        .iter()
+                        .any(|dir| path_is_within_root(target, dir, base_cwd))
+            })
+        {
+            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+        }
     }
     if is_interaction {
         return json!({ "outcome": "cancelled" });
@@ -1787,6 +1807,43 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+            || !self.capture_updates
+            || !self.matches_active_session(params)
+            || self.readable_dirs.is_empty()
+        {
+            return false;
+        }
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        if is_interaction_tool_call(tool_call) {
+            return false;
+        }
+        let has_tool_call_id = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        let kind = tool_call
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !has_tool_call_id || kind != "read" {
+            return false;
+        }
+        let fallback_cwd = Path::new("/");
+        let base_cwd = self.cwd.as_deref().unwrap_or(fallback_cwd);
+        let target_paths = extract_acp_tool_call_paths(tool_call);
+        !target_paths.is_empty()
+            && target_paths.iter().all(|target| {
+                (self.cwd.is_some() || target.is_absolute())
+                    && self
+                        .readable_dirs
+                        .iter()
+                        .any(|dir| path_is_within_root(target, dir, base_cwd))
+            })
+    }
+
     fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
         let mut servers = Vec::new();
         let mut eager = Vec::new();
@@ -1922,6 +1979,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_readonly_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
+            && !self.is_readable_dir_read_permission(params)
         {
             self.record_evidence(|ev| {
                 ev.permission_requests = ev.permission_requests.saturating_add(1);
@@ -1994,6 +2052,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     || self.is_readonly_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
+                    || self.is_readable_dir_read_permission(params)
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
@@ -2026,7 +2085,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if method != "session/update" {
             return;
         }
-        if params.get("sessionId").and_then(Value::as_str) != self.session_id.as_deref() {
+        if !self.matches_active_session(params) {
             return;
         }
         let Some(update) = params.get("update") else {
@@ -2607,6 +2666,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
 enum SessionOpenMode {
     New,
     Resumed,
+    Loaded,
     FellBackToNew,
 }
 
@@ -2619,7 +2679,14 @@ struct OpenedSession {
 
 impl OpenedSession {
     const fn is_resumed(&self) -> bool {
-        matches!(self.mode, SessionOpenMode::Resumed)
+        matches!(
+            self.mode,
+            SessionOpenMode::Resumed | SessionOpenMode::Loaded
+        )
+    }
+
+    const fn is_loaded_history(&self) -> bool {
+        matches!(self.mode, SessionOpenMode::Loaded)
     }
 }
 
@@ -2669,7 +2736,7 @@ async fn resume_session<W, R, F>(
     state: &mut TurnState<F>,
     params: Value,
     caps: AgentCapabilities,
-) -> Result<Value, AcpFailure>
+) -> Result<(Value, SessionOpenMode), AcpFailure>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -2678,13 +2745,17 @@ where
     if caps.can_resume {
         match conn.request("session/resume", params.clone(), state).await {
             Err(failure) if failure.is_method_not_found() && caps.can_load => {
-                return load_session_history(conn, state, params).await;
+                return load_session_history(conn, state, params)
+                    .await
+                    .map(|setup| (setup, SessionOpenMode::Loaded));
             }
-            other => return other,
+            other => return other.map(|setup| (setup, SessionOpenMode::Resumed)),
         }
     }
     if caps.can_load {
-        return load_session_history(conn, state, params).await;
+        return load_session_history(conn, state, params)
+            .await
+            .map(|setup| (setup, SessionOpenMode::Loaded));
     }
     Err(AcpFailure::Rpc {
         code: JSONRPC_METHOD_NOT_FOUND,
@@ -2726,7 +2797,7 @@ where
             );
             state.session_id = Some(resume_id.to_string());
             match resume_session(conn, state, params, caps).await {
-                Ok(setup) => {
+                Ok((setup, mode)) => {
                     let session_id = setup
                         .get("sessionId")
                         .and_then(Value::as_str)
@@ -2736,7 +2807,7 @@ where
                     state.session_id = Some(session_id.clone());
                     return Ok(OpenedSession {
                         session_id,
-                        mode: SessionOpenMode::Resumed,
+                        mode,
                         setup,
                         prompt: plan.prompt.clone(),
                     });
@@ -3205,7 +3276,12 @@ where
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.is_resumed();
     state.sync_setup(&opened.setup);
-    conn.drain_buffered_notifications(state).await?;
+    if opened.is_loaded_history() {
+        let guard = LoadingHistoryGuard::enter(state);
+        conn.drain_buffered_notifications(guard.state).await?;
+    } else {
+        conn.drain_buffered_notifications(state).await?;
+    }
     apply_model_selection(conn, state, &opened, plan).await?;
     conn.drain_buffered_notifications(state).await?;
     ensure_active_model_not_placeholder(state)?;
@@ -8222,5 +8298,338 @@ done
                 "case {session_id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn readonly_and_supervised_allow_read_in_readable_dirs_and_reject_edit_write() {
+        let root =
+            std::env::temp_dir().join(format!("agy-staged-skills-perm-{}", uuid::Uuid::new_v4()));
+        let ws_dir = root.join("workspace");
+        let skills_dir = root.join("data/skills-readonly/coding-and-review-principles@1.1.0");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&ws_dir).expect("ws dir");
+        std::fs::create_dir_all(&skills_dir).expect("skills dir");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let staged_skill = skills_dir.join("SKILL.md");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&staged_skill, "# skill").expect("write staged");
+        std::fs::write(&outside_file, "secret").expect("write outside");
+
+        let skills_root = root.join("data/skills-readonly");
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let make_req = |kind: &str, path: &Path| {
+            json!({
+                "sessionId": "acp-staged-1",
+                "toolCall": {
+                    "toolCallId": format!("tc-{kind}"),
+                    "kind": kind,
+                    "rawInput": { "path": path.display().to_string() }
+                },
+                "options": options
+            })
+        };
+
+        for (profile, policy) in [
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+            ),
+            (ToolProfile::WriteWorker, TurnPermissionPolicy::Supervised),
+        ] {
+            let read_outcome = permission_outcome_for_policy_with_context(
+                profile,
+                policy,
+                &make_req("read", &staged_skill),
+                Some(&ws_dir),
+                std::slice::from_ref(&skills_root),
+                false,
+                false,
+            );
+            assert_eq!(
+                read_outcome["optionId"], "allow",
+                "{policy:?} must allow read under readable_dirs"
+            );
+
+            let outside_outcome = permission_outcome_for_policy_with_context(
+                profile,
+                policy,
+                &make_req("read", &outside_file),
+                Some(&ws_dir),
+                std::slice::from_ref(&skills_root),
+                false,
+                false,
+            );
+            assert_eq!(
+                outside_outcome["optionId"], "reject",
+                "{policy:?} must reject read outside readable_dirs"
+            );
+
+            for write_kind in ["edit", "write"] {
+                let write_outcome = permission_outcome_for_policy_with_context(
+                    profile,
+                    policy,
+                    &make_req(write_kind, &staged_skill),
+                    Some(&ws_dir),
+                    std::slice::from_ref(&skills_root),
+                    false,
+                    false,
+                );
+                assert_eq!(
+                    write_outcome["optionId"], "reject",
+                    "{policy:?} must reject {write_kind} under readable_dirs"
+                );
+            }
+
+            let mut state = TurnState::new(
+                profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            state.permission_policy = policy;
+            state.session_id = Some("acp-staged-1".to_string());
+            state.capture_updates = true;
+            state.cwd = Some(ws_dir.clone());
+            state.readable_dirs = vec![skills_root.clone()];
+
+            let async_read: Value = serde_json::from_str(
+                &state
+                    .answer_request_async(
+                        &json!(1),
+                        "session/request_permission",
+                        &make_req("read", &staged_skill),
+                    )
+                    .await,
+            )
+            .expect("json");
+            assert_eq!(
+                async_read["result"]["outcome"]["optionId"], "allow",
+                "{policy:?} async request_permission must allow read under readable_dirs"
+            );
+
+            for write_kind in ["edit", "write"] {
+                let async_write: Value = serde_json::from_str(
+                    &state
+                        .answer_request_async(
+                            &json!(2),
+                            "session/request_permission",
+                            &make_req(write_kind, &staged_skill),
+                        )
+                        .await,
+                )
+                .expect("json");
+                assert_eq!(
+                    async_write["result"]["outcome"]["optionId"], "reject",
+                    "{policy:?} async request_permission must reject {write_kind}"
+                );
+            }
+        }
+
+        for (blocked_profile, blocked_policy) in [
+            (ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly),
+            (
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+            ),
+        ] {
+            let blocked_read = permission_outcome_for_policy_with_context(
+                blocked_profile,
+                blocked_policy,
+                &make_req("read", &staged_skill),
+                Some(&ws_dir),
+                std::slice::from_ref(&skills_root),
+                false,
+                false,
+            );
+            assert_eq!(
+                blocked_read["optionId"], "reject",
+                "{blocked_profile:?}/{blocked_policy:?} must reject read under readable_dirs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sessionless_update_notification_is_ignored_before_session_id_is_set() {
+        let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(
+            false,
+        )));
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            noop_progress,
+        );
+        state.evidence_sink = Some(Arc::clone(&evidence));
+        assert!(state.session_id.is_none());
+
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "premature" }
+                }
+            }),
+        );
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": Value::Null,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "premature-tc",
+                    "title": "Hidden tool",
+                    "kind": "read"
+                }
+            }),
+        );
+
+        let ev = evidence.lock().expect("ev").clone();
+        assert!(state.text_bytes.is_empty());
+        assert!(state.tool_events.is_empty());
+        assert_eq!(ev.output_text_bytes, 0);
+        assert_eq!(ev.tool_use_count, 0);
+        assert!(ev.is_side_effect_free());
+    }
+
+    #[tokio::test]
+    async fn session_load_trailing_unflagged_replay_after_ok_is_suppressed_by_drain() {
+        let mut load_plan = plan(ToolProfile::WriteWorker);
+        load_plan.resume_session_id = Some("hist-load-trailing".to_string());
+        let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let frames = match method {
+                    "initialize" => vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "loadSession": true }
+                        }
+                    })],
+                    "session/load" => vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "hist-load-trailing" }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "trailing-hist-tc",
+                                    "title": "Prior tool",
+                                    "kind": "read"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "trailing replay" }
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "usage": { "inputTokens": 4096, "outputTokens": 512 }
+                                }
+                            }
+                        }),
+                    ],
+                    "session/prompt" => vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "live-tc-1",
+                                    "title": "Read file",
+                                    "kind": "read"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "fresh reply" }
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    ],
+                    _ => vec![json!({ "jsonrpc": "2.0", "id": id, "result": {} })],
+                };
+                let mut batch = String::new();
+                for frame in frames {
+                    batch.push_str(&format!("{frame}\n"));
+                }
+                if agent_write.write_all(batch.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut state = TurnState::new(
+            load_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            noop_progress,
+        );
+        state.evidence_sink = Some(Arc::clone(&evidence));
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+        let outcome = drive_turn(&mut conn, &mut state, &load_plan, "/tmp/work").await;
+        drop(conn);
+        let _ = agent_task.await;
+        let ev = evidence.lock().expect("ev").clone();
+
+        assert_eq!(outcome.expect("turn ok"), "end_turn");
+        assert!(!state.loading_history);
+        assert!(state.resumed_session);
+        assert_eq!(ev.tool_use_count, 1);
+        assert_eq!(ev.output_text_bytes, "fresh reply".len() as u64);
+        assert_eq!(ev.usage.input_tokens, 0);
+        assert_eq!(ev.usage.output_tokens, 0);
+        let output = state.finish("end_turn").expect("output");
+        assert_eq!(output.parsed.text, "fresh reply");
+        assert_eq!(output.parsed.tool_events.len(), 1);
     }
 }

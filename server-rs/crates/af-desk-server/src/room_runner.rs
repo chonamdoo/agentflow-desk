@@ -90,6 +90,7 @@ struct ActiveRoomRunGuard {
     state: Arc<Batch3State>,
     room_id: String,
     run_id: String,
+    _activity_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for ActiveRoomRunGuard {
@@ -117,6 +118,36 @@ pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
         .contains_key(room_id)
 }
 
+/// Returns true if `room_id` has an active room turn running, awaiting any post-`COMPLETED` runner teardown.
+pub async fn has_blocking_active_room_run(
+    db: &Arc<DeskDb>,
+    state: &Batch3State,
+    room_id: &str,
+) -> bool {
+    loop {
+        let mut rx = {
+            let guard = state
+                .active_room_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(handle) = guard.get(room_id) else {
+                return false;
+            };
+            let mut rx = handle.activity_rx.clone();
+            rx.borrow_and_update();
+            rx
+        };
+        let rid = room_id.to_string();
+        let Ok(room) = run_db(db, move |d| d.get_p4_room(&rid)).await else {
+            return false;
+        };
+        if room["state"].as_str() == Some("TURN_ACTIVE") {
+            return true;
+        }
+        let _ = rx.changed().await;
+    }
+}
+
 /// Cancels any currently running multi-bot execution task for `room_id`.
 pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
     let mut guard = state
@@ -134,6 +165,7 @@ pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
 pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
     let run_id = format!("rrun_{}", new_uuid());
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (activity_tx, activity_rx) = tokio::sync::watch::channel(0u64);
     {
         let mut guard = runtime
             .state
@@ -148,6 +180,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
             ActiveRoomRunHandle {
                 run_id: run_id.clone(),
                 cancel_tx,
+                activity_rx,
             },
         );
     }
@@ -158,13 +191,14 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
             state: Arc::clone(&runtime.state),
             room_id: req.room_id.clone(),
             run_id,
+            _activity_tx: activity_tx.clone(),
         };
         let room_lock = runtime.state.room_lock(&req.room_id);
         let _room_guard = room_lock.lock_owned().await;
         if cancel_rx.try_recv().is_ok() {
             return;
         }
-        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx).await;
+        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx, &activity_tx).await;
     });
 }
 
@@ -365,6 +399,32 @@ struct ParsedRoomResponse {
     handoff_brief: Option<String>,
     control: Option<RoomControlAction>,
     action_proposal: Option<ActionProposalSpec>,
+    is_pass: bool,
+}
+
+pub(crate) fn parse_room_pass_signal(raw: &str) -> Option<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in ["(pass)", "[pass]", "<pass/>", "<pass />"] {
+        if lower == marker {
+            return Some(None);
+        }
+        if lower.starts_with(marker) {
+            let rest = trimmed[marker.len()..].trim();
+            let reason = rest.trim_start_matches(':').trim_start_matches('-').trim();
+            if rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with('-')
+                || trimmed[marker.len()..].starts_with(char::is_whitespace)
+            {
+                return Some((!reason.is_empty()).then(|| reason.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn extract_tag_attr(tag_inner: &str, attr: &str) -> Option<String> {
@@ -468,13 +528,20 @@ fn strip_self_closing_tag(
 
 fn parse_room_response(raw: &str, routing: BotRouting) -> ParsedRoomResponse {
     if routing != BotRouting::ResponseTags {
+        let pass_opt = parse_room_pass_signal(raw);
+        let content = match pass_opt {
+            Some(Some(ref reason)) => reason.clone(),
+            Some(None) => "(pass)".to_string(),
+            None => raw.trim().to_string(),
+        };
         return ParsedRoomResponse {
-            content: raw.trim().to_string(),
+            content,
             handoff_summary: None,
             handoff_to: None,
             handoff_brief: None,
             control: None,
             action_proposal: None,
+            is_pass: pass_opt.is_some(),
         };
     }
     let masked = mask_non_mention_regions(raw);
@@ -519,7 +586,15 @@ fn parse_room_response(raw: &str, routing: BotRouting) -> ParsedRoomResponse {
     });
 
     let trimmed = after_control.trim();
-    let content = if !trimmed.is_empty() {
+    let pass_opt = if handoff_to.is_none() && control.is_none() && action_proposal.is_none() {
+        parse_room_pass_signal(trimmed)
+    } else {
+        None
+    };
+    let is_pass = pass_opt.is_some();
+    let content = if let Some(reason_opt) = pass_opt {
+        reason_opt.unwrap_or_else(|| "(pass)".to_string())
+    } else if !trimmed.is_empty() {
         trimmed.to_string()
     } else if let Some(summary) = handoff_summary.as_ref() {
         summary.clone()
@@ -541,6 +616,7 @@ fn parse_room_response(raw: &str, routing: BotRouting) -> ParsedRoomResponse {
         handoff_brief,
         control,
         action_proposal,
+        is_pass,
     }
 }
 
@@ -576,13 +652,25 @@ fn parse_routed_room_response(raw: &str, routing_call: Option<RoutingCall>) -> P
         }
         None => (None, None, None),
     };
+    let pass_opt = if handoff_to.is_none() && control.is_none() && route.action_proposal.is_none() {
+        parse_room_pass_signal(&content)
+    } else {
+        None
+    };
+    let is_pass = pass_opt.is_some();
+    let final_content = match pass_opt {
+        Some(Some(reason)) => reason,
+        Some(None) => "(pass)".to_string(),
+        None => content,
+    };
     ParsedRoomResponse {
-        content,
+        content: final_content,
         handoff_summary: route.summary,
         handoff_to,
         handoff_brief,
         control,
         action_proposal: route.action_proposal,
+        is_pass,
     }
 }
 
@@ -594,13 +682,20 @@ fn parse_room_response_for_provider(
     let Ok(routing) =
         SupportedProvider::from_id(provider_id).map(|p| p.descriptor().capabilities.bot_routing)
     else {
+        let pass_opt = parse_room_pass_signal(raw_text);
+        let content = match pass_opt {
+            Some(Some(ref r)) => r.clone(),
+            Some(None) => "(pass)".to_string(),
+            None => raw_text.trim().to_string(),
+        };
         return ParsedRoomResponse {
-            content: raw_text.trim().to_string(),
+            content,
             handoff_summary: None,
             handoff_to: None,
             handoff_brief: None,
             control: None,
             action_proposal: None,
+            is_pass: pass_opt.is_some(),
         };
     };
     match routing {
@@ -1357,7 +1452,9 @@ async fn check_room_run_allowed(
             return Ok(Some(StopTrigger::Estop));
         }
         let bot = db.get_bot(&bot_id)?;
-        if bot["state"].as_str() != Some("active") {
+        if bot["state"].as_str() != Some("active")
+            || db.ensure_bot_exec_host_local_ready(&bot_id).is_err()
+        {
             return Ok(Some(StopTrigger::RoomInactive));
         }
         let snap = db.load_p4_room_execution_snapshot(&room_id)?;
@@ -2124,7 +2221,7 @@ async fn execute_single_room_bot_cli(
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-        let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
         let mut skill_events = Vec::new();
         collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
         Ok((provider, model, account_id, instructions, skill_events))
@@ -2545,6 +2642,7 @@ async fn load_active_member_bots(
         for id in member_ids {
             if let Ok(bot) = db.get_bot(&id)
                 && bot["state"].as_str() == Some("active")
+                && db.ensure_bot_exec_host_local_ready(&id).is_ok()
             {
                 active_ids.push(id.clone());
                 by_id.insert(id, bot.clone());
@@ -2682,6 +2780,10 @@ fn persist_chain_checkpoint_from_room(db: &DeskDb, chain_id: &str, room_messages
         if msg["chainId"].as_str() != Some(chain_id) {
             continue;
         }
+        let msg_status = msg["status"].as_str().unwrap_or("");
+        if msg_status == "passed" {
+            continue;
+        }
         let seq = msg["seqOrder"].as_i64().unwrap_or(-1);
         if seq <= after_seq {
             continue;
@@ -2778,7 +2880,7 @@ async fn run_room_deep_drill_entry_pass1(
     let bot_id_for_db = bot_id.clone();
     let Ok((raw_provider, raw_model, account_id, instructions)) = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-        let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
         Ok((provider, model, account_id, instructions))
     })
     .await
@@ -2903,6 +3005,7 @@ async fn execute_room_chain(
     req: &RoomRunRequest,
     run_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
+    activity_tx: &tokio::sync::watch::Sender<u64>,
 ) {
     let room_id = req.room_id.clone();
     let initial_check = run_db(&runtime.db, move |db| {
@@ -3533,7 +3636,11 @@ async fn execute_room_chain(
                     provider: Some(provider),
                     model,
                     handoff_summary: safe_summary,
-                    status: "done".to_string(),
+                    status: if parsed.is_pass {
+                        "passed".to_string()
+                    } else {
+                        "done".to_string()
+                    },
                     tool_events,
                     tokens_used: commit_tokens_delta,
                     duration_ms: Some(elapsed_ms),
@@ -3627,6 +3734,7 @@ async fn execute_room_chain(
                             .await
                             {
                                 Ok(reopened) => {
+                                    activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
                                         reopened["activeChainId"].as_str().map(ToString::to_string);
@@ -3722,6 +3830,106 @@ async fn execute_room_chain(
                                     );
                                 }
                             }
+                        }
+                        let rid_queue = req.room_id.clone();
+                        if let Ok(Some((queued_item, reopened))) = run_db(&runtime.db, move |db| {
+                            db.pop_next_p4_room_queued_item_and_open_turn(&rid_queue)
+                        })
+                        .await
+                        {
+                            activity_tx.send_modify(|n| *n = n.wrapping_add(1));
+                            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                            expected_chain_id = reopened
+                                .pointer("/room/activeChainId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            trigger_message_id = reopened
+                                .pointer("/message/messageId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let q_content = queued_item
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Continue the discussion.")
+                                .to_string();
+                            let q_target = queued_item
+                                .get("targetBotId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let q_rt = parse_persisted_reply_target(queued_item.get("replyTarget"));
+                            match q_rt {
+                                RoomReplyTarget::Bot(target_id)
+                                    if active_members.iter().any(|id| id == &target_id) =>
+                                {
+                                    targeted_single = true;
+                                    sequential_targets = None;
+                                    current_bot_id = target_id;
+                                    initial_task_prompt = q_content;
+                                    effective_max_hops = usize::try_from(initial_snapshot.max_hops)
+                                        .unwrap_or(MAX_EXECUTION_HOPS)
+                                        .clamp(1, MAX_EXECUTION_HOPS);
+                                }
+                                RoomReplyTarget::All => {
+                                    targeted_single = false;
+                                    sequential_targets = Some(active_members.clone());
+                                    current_bot_id = active_members[0].clone();
+                                    initial_task_prompt = q_content;
+                                    effective_max_hops = active_members.len().max(1);
+                                }
+                                _ => {
+                                    let (mentioned_bots, cleaned_task) =
+                                        resolve_room_mentioned_bots(&q_content, &active_bots);
+                                    if mentioned_bots.len() == 1 {
+                                        targeted_single = true;
+                                        sequential_targets = None;
+                                        current_bot_id = mentioned_bots[0]["botId"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        initial_task_prompt = cleaned_task;
+                                        effective_max_hops =
+                                            usize::try_from(initial_snapshot.max_hops)
+                                                .unwrap_or(MAX_EXECUTION_HOPS)
+                                                .clamp(1, MAX_EXECUTION_HOPS);
+                                    } else if mentioned_bots.len() >= 2 {
+                                        let subset: Vec<String> = mentioned_bots
+                                            .iter()
+                                            .filter_map(|b| {
+                                                b["botId"].as_str().map(ToString::to_string)
+                                            })
+                                            .collect();
+                                        targeted_single = false;
+                                        current_bot_id = subset[0].clone();
+                                        effective_max_hops = subset.len().max(1);
+                                        sequential_targets = Some(subset);
+                                        initial_task_prompt = cleaned_task;
+                                    } else {
+                                        targeted_single = false;
+                                        sequential_targets = None;
+                                        current_bot_id = q_target
+                                            .filter(|id| active_members.iter().any(|m| m == id))
+                                            .unwrap_or_else(|| {
+                                                if snapshot.mode == "coordinator"
+                                                    && let Some(coord) =
+                                                        snapshot.coordinator_bot_id.as_deref()
+                                                    && active_members.iter().any(|id| id == coord)
+                                                {
+                                                    coord.to_string()
+                                                } else {
+                                                    active_members[0].clone()
+                                                }
+                                            });
+                                        initial_task_prompt = q_content;
+                                        effective_max_hops =
+                                            usize::try_from(initial_snapshot.max_hops)
+                                                .unwrap_or(MAX_EXECUTION_HOPS)
+                                                .clamp(1, MAX_EXECUTION_HOPS);
+                                    }
+                                }
+                            }
+                            turns_executed = 0;
+                            local_visits.clear();
+                            continue;
                         }
                         return;
                     }
@@ -4520,6 +4728,7 @@ mod tests {
                         handoff_brief: None,
                         control: None,
                         action_proposal: None,
+                        is_pass: false,
                     };
                     let plain_next = decide_next_transition(&TransitionContext {
                         snapshot: &snap,
@@ -5080,6 +5289,7 @@ mod tests {
             handoff_brief: Some("skip b".to_string()),
             control: Some(RoomControlAction::Complete),
             action_proposal: None,
+            is_pass: false,
         };
         let step1 = decide_next_transition(&TransitionContext {
             snapshot: &snap,
@@ -5757,5 +5967,93 @@ mod tests {
         assert_eq!(unknown_blocked.handoff_brief, None);
         assert_eq!(unknown_blocked.control, None);
         assert!(unknown_blocked.action_proposal.is_none());
+    }
+
+    #[tokio::test]
+    async fn blocking_active_room_run_waits_for_completed_teardown_and_blocks_turn_active() {
+        let dir =
+            std::env::temp_dir().join(format!("room-race-test-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("desk.db"), Some(&migrations)).expect("open db"));
+        db.create_bot(&json!({
+            "botId": "bot-a",
+            "displayName": "Bot A",
+            "provider": "claude",
+            "autonomyLevel": "supervised"
+        }))
+        .expect("create bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-race-1",
+            "name": "Race Room",
+            "mode": "pipeline",
+            "memberBotIds": ["bot-a"]
+        }))
+        .expect("create room");
+
+        let state = Arc::new(Batch3State::default());
+        assert!(!has_blocking_active_room_run(&db, &state, "room-race-1").await);
+
+        let (tx1, rx1) = tokio::sync::watch::channel(0u64);
+        let (cancel_tx1, _cancel_rx1) = oneshot::channel();
+        {
+            let mut guard = state.active_room_runs.lock().expect("lock");
+            guard.insert(
+                "room-race-1".to_string(),
+                ActiveRoomRunHandle {
+                    run_id: "r-active".to_string(),
+                    cancel_tx: cancel_tx1,
+                    activity_rx: rx1,
+                },
+            );
+        }
+        db.send_p4_room_message(
+            "room-race-1",
+            &json!({ "senderRole": "user", "content": "Run turn" }),
+        )
+        .expect("open turn");
+        assert!(has_blocking_active_room_run(&db, &state, "room-race-1").await);
+
+        db.commit_p4_room_bot_turn(&af_desk_db::rooms::RoomBotTurnCommit {
+            room_id: "room-race-1".to_string(),
+            expected_chain_id: None,
+            expected_turn_seq: None,
+            expected_turn_progress: None,
+            bot_id: "bot-a".to_string(),
+            content: "finished".to_string(),
+            provider: Some("claude".to_string()),
+            model: None,
+            handoff_summary: None,
+            status: "completed".to_string(),
+            tool_events: Vec::new(),
+            next: af_desk_db::rooms::RoomTurnNext::Completed,
+            action_proposal: None,
+            tokens_used: 10,
+            duration_ms: Some(5),
+        })
+        .expect("commit completed");
+
+        let db2 = Arc::clone(&db);
+        let state2 = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            has_blocking_active_room_run(&db2, &state2, "room-race-1").await
+        });
+        tokio::task::yield_now().await;
+        {
+            let guard = ActiveRoomRunGuard {
+                state: Arc::clone(&state),
+                room_id: "room-race-1".to_string(),
+                run_id: "r-active".to_string(),
+                _activity_tx: tx1,
+            };
+            drop(guard);
+        }
+        let blocked = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("did not deadlock")
+            .expect("join");
+        assert!(!blocked);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

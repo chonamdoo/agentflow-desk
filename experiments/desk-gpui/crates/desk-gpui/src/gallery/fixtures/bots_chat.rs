@@ -11,7 +11,7 @@ use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
 
-const SOURCES: &[&str] = &["bots_pane.rs"];
+const SOURCES: &[&str] = &["bots_pane.rs", "bot_workflows_view.rs"];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
 
@@ -160,6 +160,7 @@ fn demo_bot() -> BotListItemView {
         origin_template_id: None,
         conversation_id: Some(CONVERSATION_ID.to_string()),
         avatar_seed: None,
+        exec_host_id: None,
         state: "idle".to_string(),
         autonomy_level: 1,
         approval_mode: None,

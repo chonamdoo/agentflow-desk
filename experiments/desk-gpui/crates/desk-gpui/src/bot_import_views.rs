@@ -153,6 +153,13 @@ impl GalleryImportState {
             .collect()
     }
 
+    pub fn has_preview_input(&self) -> bool {
+        match self.import_mode {
+            ImportInputMode::Link => !self.url_composer.text().trim().is_empty(),
+            ImportInputMode::PasteBundle => !self.bundle_composer.text().trim().is_empty(),
+        }
+    }
+
     pub fn can_approve(&self) -> bool {
         if self.committing || self.preview_loading {
             return false;
@@ -558,7 +565,8 @@ pub fn render_import_tab(
         );
     }
 
-    let (btn_bg, btn_fg) = primary_action_style(palette, !import_state.preview_loading);
+    let can_preview = !import_state.preview_loading && import_state.has_preview_input();
+    let (btn_bg, btn_fg) = primary_action_style(palette, can_preview);
     let mut form = div().flex().flex_col().gap(px(space::S2U));
     match import_state.import_mode {
         ImportInputMode::Link => {
@@ -603,14 +611,15 @@ pub fn render_import_tab(
                         .text_color(rgb(palette.fg2))
                         .child("YAML (agents.yaml / skills.yaml), BOT.md 또는 JSON 설정 붙여넣기"),
                 )
-                .child(modal.render_input_box(
-                    AddBotField::ImportBundleText,
-                    "BOT.md, agents.yaml 또는 JSON 구성을 붙여 넣으세요",
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                ));
+                .child(modal.render_bundle_input(caret_visible, palette, cx));
+            if import_state.bundle_composer.text().trim().is_empty() {
+                form = form.child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.fg4))
+                        .child("설정을 붙여 넣으면 안전 미리보기를 실행할 수 있습니다."),
+                );
+            }
         }
     }
 
@@ -987,6 +996,29 @@ mod tests {
             state.filtered_templates()[0].pack_id,
             "expense-policy-review"
         );
+    }
+
+    #[test]
+    fn has_preview_input_tracks_link_and_paste_bundle_whitespace() {
+        let mut state = GalleryImportState {
+            import_mode: ImportInputMode::PasteBundle,
+            ..Default::default()
+        };
+        assert!(!state.has_preview_input());
+        state.bundle_composer.replace_text_in_range(None, "   \n  ");
+        assert!(!state.has_preview_input());
+        state
+            .bundle_composer
+            .replace_text_in_range(None, "name: safe-bot\n");
+        assert!(state.has_preview_input());
+
+        state.import_mode = ImportInputMode::Link;
+        assert!(!state.has_preview_input());
+        state.url_composer.replace_text_in_range(
+            None,
+            "https://github.com/org/repo/blob/0123456789abcdef0123456789abcdef01234567/BOT.md",
+        );
+        assert!(state.has_preview_input());
     }
 
     #[test]

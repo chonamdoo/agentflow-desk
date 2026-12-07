@@ -360,7 +360,9 @@ public struct IncidentDraftRow: Identifiable, Sendable, Equatable, Hashable {
     public let reasonCode: String
     public let status: String
     public let ownerRepo: String
+    public let ownerRepoLabel: String
     public let occurrenceCount: Int
+    public let linkedIssue: String?
     public let isPrivate: Bool
 
     public init(
@@ -369,7 +371,9 @@ public struct IncidentDraftRow: Identifiable, Sendable, Equatable, Hashable {
         reasonCode: String,
         status: String,
         ownerRepo: String,
+        ownerRepoLabel: String? = nil,
         occurrenceCount: Int,
+        linkedIssue: String? = nil,
         isPrivate: Bool
     ) {
         self.id = id
@@ -377,17 +381,35 @@ public struct IncidentDraftRow: Identifiable, Sendable, Equatable, Hashable {
         self.reasonCode = reasonCode
         self.status = status
         self.ownerRepo = ownerRepo
+        self.ownerRepoLabel = ownerRepoLabel ?? Self.formatOwnerRepo(ownerRepo)
         self.occurrenceCount = occurrenceCount
+        self.linkedIssue = linkedIssue
         self.isPrivate = isPrivate
     }
 
+    public static func formatOwnerRepo(_ raw: String) -> String {
+        switch raw {
+        case "core": return "agentflow-core"
+        case "desk": return "agentflow-desk"
+        case "both": return "agentflow-core · desk"
+        case "": return "-"
+        default: return raw
+        }
+    }
+
     public var statusLabelKo: String {
+        if linkedIssue != nil {
+            return "이슈 연결"
+        }
         switch status {
         case "linked_issue", "issue_linked": return "이슈 연결"
         case "reported": return "신고"
         case "fix_pr", "fix_pr_open": return "수정 PR"
         case "awaiting_rollout", "awaiting_deploy": return "배포 확인 대기"
+        case "confirmed": return "확인됨"
+        case "investigating": return "조사 중"
         case "draft": return "초안"
+        case "": return "미분류"
         default: return status
         }
     }
@@ -398,17 +420,20 @@ public struct IncidentOverview: Sendable, Equatable {
     public let privateDrafts: [IncidentDraftRow]
     public let unobservedCount: Int
     public let envOnlyCount: Int
+    public let publishSupported: Bool
 
     public init(
         sharedDrafts: [IncidentDraftRow],
         privateDrafts: [IncidentDraftRow],
         unobservedCount: Int,
-        envOnlyCount: Int
+        envOnlyCount: Int,
+        publishSupported: Bool = false
     ) {
         self.sharedDrafts = sharedDrafts
         self.privateDrafts = privateDrafts
         self.unobservedCount = unobservedCount
         self.envOnlyCount = envOnlyCount
+        self.publishSupported = publishSupported
     }
 }
 

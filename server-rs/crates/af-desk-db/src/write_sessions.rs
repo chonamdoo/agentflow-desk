@@ -1364,10 +1364,12 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .get("planMode")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let forked_from = input
-        .get("forkedFrom")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let forked_from = input.get("forkedFrom").and_then(|v| match v {
+        Value::Null => None,
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        other => json_text(Some(other)),
+    });
     let account_id = input
         .get("accountId")
         .or_else(|| input.get("account_id"))
@@ -1634,6 +1636,50 @@ impl DeskDb {
             })
         })?;
         Ok((self.get_session(id)?, seq))
+    }
+
+    /// Lists non-removed session worktrees inactive since `cutoff_iso` without open pull requests.
+    pub fn list_stale_inactive_session_worktrees(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<Vec<(String, Option<String>, String)>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, worktree_path, pr FROM sessions \
+                 WHERE worktree_removed_at IS NULL \
+                   AND TRIM(COALESCE(worktree_path, '')) != '' \
+                   AND updated_at <= ?1 \
+                   AND COALESCE(LOWER(status), '') NOT IN ('running', 'queued', 'starting') \
+                 ORDER BY updated_at ASC LIMIT 200",
+            )?;
+            let rows = stmt.query_map(params![cutoff_iso], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            let mut candidates = Vec::new();
+            for row in rows {
+                let (id, project_id, wt_path, pr_raw) = row?;
+                let has_open_pr = pr_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .is_some_and(|v| {
+                        let st = v
+                            .get("state")
+                            .or_else(|| v.get("prState"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("open");
+                        st.eq_ignore_ascii_case("open")
+                    });
+                if !has_open_pr {
+                    candidates.push((id, project_id, wt_path));
+                }
+            }
+            Ok(candidates)
+        })
     }
 
     /// Marks a session's linked worktree as removed on disk.
@@ -3368,6 +3414,114 @@ impl DeskDb {
             "cwd": propagated_cwd,
             "worktreePath": propagated_worktree,
             "forkedFrom": source_id,
+            "accountId": source.account_id
+        });
+        self.create_session(&input)
+    }
+
+    pub fn create_side_chat_session(
+        &self,
+        source_id: &str,
+        body: &Value,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        let source = self.get_session(source_id)?;
+        if source.archived_at.is_some() || source.status == "archived" {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot start a side chat on an archived session".to_string(),
+            });
+        }
+        if let Some(pid) = source.project_id.as_deref()
+            && let Ok(project) = self.get_project(pid)
+            && project.archived_at.is_some()
+        {
+            return Err(DbError::Conflict {
+                code: "project_archived",
+                message: "Cannot start a side chat in an archived project".to_string(),
+            });
+        }
+        if source
+            .forked_from
+            .as_ref()
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str)
+            == Some("side_chat")
+        {
+            return Err(DbError::Conflict {
+                code: "side_chat_nested",
+                message: "Cannot start a side chat from another side chat".to_string(),
+            });
+        }
+        let question = body
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let turn_id = body
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let id = new_uuid();
+        let src_prefix: String = source.id.chars().take(8).collect();
+        let id_prefix: String = id.chars().take(8).collect();
+        let title = question
+            .and_then(derive_first_line_title)
+            .unwrap_or_else(|| "Side chat".to_string());
+        let purpose = question.map(ToString::to_string).unwrap_or_else(|| {
+            format!(
+                "Side chat: {}",
+                source.title.as_deref().unwrap_or(&source.purpose)
+            )
+        });
+        let cwd = if source.worktree_removed_at.is_none()
+            && let Some(wt) = source
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        {
+            wt.to_string()
+        } else {
+            source.cwd.clone()
+        };
+        let mut start_meta = serde_json::Map::new();
+        start_meta.insert("autonomyExplicit".to_string(), Value::Bool(true));
+        start_meta.insert("sideChat".to_string(), Value::Bool(true));
+        if let Some(mode) = source.session_mode.as_ref() {
+            start_meta.insert("sessionMode".to_string(), mode.clone());
+        }
+        if let Some(lens) = source.lens.as_ref() {
+            start_meta.insert("lens".to_string(), lens.clone());
+        }
+        let mut forked_from = json!({
+            "sessionId": source.id,
+            "checkpoint": Value::Null,
+            "kind": "side_chat",
+        });
+        if let Some(tid) = turn_id {
+            forked_from["turnId"] = Value::String(tid.to_string());
+        }
+        let input = json!({
+            "id": id,
+            "projectId": source.project_id,
+            "role": "agent",
+            "parentSessionId": source.id,
+            "startedBy": { "kind": "user" },
+            "purpose": purpose,
+            "workKey": format!("side-chat:{src_prefix}:{id_prefix}"),
+            "scope": source.scope,
+            "title": title,
+            "provider": body.get("provider").and_then(Value::as_str).unwrap_or(&source.provider),
+            "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
+            "effort": source.effort,
+            "autonomy": "read_only",
+            "planMode": false,
+            "startMeta": Value::Object(start_meta),
+            "status": "idle",
+            "cwd": cwd,
+            "worktreePath": Value::Null,
+            "forkedFrom": forked_from,
             "accountId": source.account_id
         });
         self.create_session(&input)

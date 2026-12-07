@@ -37,6 +37,8 @@ import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
   acceptFirstChatOnboarding,
+  type BotTemplatesResponse,
+  fetchBotTemplates,
   fetchWorkBoardSnapshot,
 } from "@/components/bots/bot-templates-api";
 import {
@@ -184,6 +186,10 @@ export function BotsPage({
     readonly originTemplateId?: string;
   } | null>(null);
   const [createNonce, setCreateNonce] = useState(0);
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
+  const [galleryTemplatesData, setGalleryTemplatesData] = useState<BotTemplatesResponse | null>(
+    null,
+  );
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [estopBusy, setEstopBusy] = useState(false);
@@ -1545,6 +1551,9 @@ export function BotsPage({
           botMessagesByBotId={botMessagesByBotId}
           installingPackId={installingPackId}
           estopActive={status?.estop === true}
+          templatesOpen={templatesModalOpen}
+          onTemplatesOpenChange={setTemplatesModalOpen}
+          externalTemplatesData={galleryTemplatesData}
           onPreviewPack={handlePreviewPack}
           onOpenCreateBot={() => {
             setCreateError(null);
@@ -1626,6 +1635,20 @@ export function BotsPage({
           busy={createBusy}
           error={createError}
           initialDraft={createInitialDraft}
+          onOpenTemplates={() => {
+            setCreateInitialDraft(null);
+            setCreateModalOpen(false);
+            void fetchBotTemplates(effectiveSelectedBotId || undefined)
+              .then((loaded) => {
+                setGalleryTemplatesData(loaded);
+                setTemplatesModalOpen(true);
+              })
+              .catch((err) => {
+                setDispatchError(
+                  err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.",
+                );
+              });
+          }}
           onSubmit={handleCreateBot}
           onCancel={() => {
             setCreateInitialDraft(null);
