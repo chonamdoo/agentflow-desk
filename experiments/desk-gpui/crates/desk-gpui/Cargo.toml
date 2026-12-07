@@ -102,3 +102,7 @@ harness = false
 [[test]]
 name = "composer_real_server_journey"
 harness = false
+
+[[test]]
+name = "channels_ops_real_server_journey"
+harness = false

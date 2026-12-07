@@ -213,6 +213,208 @@ pub fn build_ticket_create_request(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TicketsLoadState {
+    #[default]
+    Loaded,
+    Unavailable(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ChannelsReloadPayload {
+    pairings: desk_protocol::ChannelPairingsResponse,
+    tickets: Vec<ChannelActionTicket>,
+    tickets_state: TicketsLoadState,
+    ingress: Option<ChannelIngressResponse>,
+    status: Option<ChannelIngressResponse>,
+}
+
+struct ChannelsSnapshotInput<'a> {
+    pairings: &'a [ChannelPairingRecord],
+    pending: &'a [ChannelPairingRecord],
+    tickets: Vec<ChannelActionTicket>,
+    tickets_state: TicketsLoadState,
+    ingress: Option<ChannelIngressResponse>,
+}
+
+struct ChannelsSnapshotTarget<'a> {
+    pairings: &'a mut Vec<ChannelPairingRecord>,
+    pending_pairings: &'a mut Vec<ChannelPairingRecord>,
+    tickets: &'a mut Vec<ChannelActionTicket>,
+    tickets_state: &'a mut TicketsLoadState,
+    selected_ticket_id: &'a mut Option<String>,
+    ingress: &'a mut Option<ChannelIngressResponse>,
+}
+
+fn apply_snapshot_fields(target: ChannelsSnapshotTarget<'_>, input: ChannelsSnapshotInput<'_>) {
+    let partitioned = partition_pairings(input.pairings, input.pending);
+    *target.pairings = partitioned.paired;
+    *target.pending_pairings = partitioned.pending;
+    *target.tickets = input.tickets;
+    *target.tickets_state = input.tickets_state;
+    *target.selected_ticket_id = target.tickets.first().map(|t| t.action_id.clone());
+    *target.ingress = input.ingress;
+}
+
+fn apply_post_snapshot_fields(
+    pairings: &[ChannelPairingRecord],
+    tickets_state_out: &mut TicketsLoadState,
+    status_summary_out: &mut Option<ChannelIngressResponse>,
+    ticket_record_id: &mut ComposerBuffer,
+    error_message: &mut Option<String>,
+    tickets_state: TicketsLoadState,
+    status: Option<ChannelIngressResponse>,
+) {
+    *tickets_state_out = tickets_state;
+    if let TicketsLoadState::Failed(ref err) = *tickets_state_out {
+        *error_message = Some(err.clone());
+    }
+    if ticket_record_id.text().trim().is_empty()
+        && let Some(first_active) = pairings.iter().find(|p| !p.is_revoked())
+    {
+        ticket_record_id.replace_text_in_range(None, first_active.effective_id());
+    }
+    *status_summary_out = status;
+}
+
+fn tickets_queue_heading(tickets_len: usize, tickets_state: &TicketsLoadState) -> String {
+    match tickets_state {
+        TicketsLoadState::Loaded => format!("ActionTicket 대기열 ({tickets_len})"),
+        TicketsLoadState::Unavailable(_) => "ActionTicket 대기열 (사용 불가)".to_string(),
+        TicketsLoadState::Failed(_) => "ActionTicket 대기열 (불러오기 실패)".to_string(),
+    }
+}
+
+struct TicketsNoticeSpec<'a> {
+    title: &'a str,
+    pill_icon: &'static str,
+    pill_label: &'a str,
+    tone: StatusTone,
+    detail: &'a str,
+    is_error: bool,
+}
+
+fn render_tickets_notice_well(
+    palette: &'static ThemePalette,
+    spec: TicketsNoticeSpec<'_>,
+) -> gpui::Div {
+    let (danger_fg, _, danger_border) = danger_pill_colors(palette);
+    let mut box_el = well_surface(palette)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .p(px(space::S3U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U));
+    if spec.is_error {
+        box_el = box_el.border_color(danger_border);
+    }
+    box_el
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if spec.is_error {
+                            danger_fg
+                        } else {
+                            rgb(palette.fg)
+                        })
+                        .child(spec.title.to_string()),
+                )
+                .child(status_pill(
+                    palette,
+                    spec.pill_icon,
+                    spec.pill_label.to_string(),
+                    spec.tone,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(spec.detail.to_string()),
+        )
+}
+
+fn is_tickets_unavailable_error(err: &desk_protocol::DeskError) -> bool {
+    match err {
+        desk_protocol::DeskError::HttpStatus { status: 501, .. } => true,
+        desk_protocol::DeskError::HttpStatus {
+            status: 503,
+            message,
+        } => serde_json::from_str::<serde_json::Value>(message)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_str())
+                    .map(|code| code == "capability_unavailable")
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn format_tickets_unavailable_reason(err: &desk_protocol::DeskError) -> String {
+    match err {
+        desk_protocol::DeskError::HttpStatus { status, message } => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(message)
+                && let Some(msg) = parsed
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            {
+                return format!("HTTP {status}: {msg}");
+            }
+            format!("HTTP {status}")
+        }
+        _ => err.to_string(),
+    }
+}
+
+async fn fetch_channels_reload_payload(
+    client: &DeskClient,
+) -> Result<ChannelsReloadPayload, String> {
+    let (pairings_res, tickets_res, ingress_res, status_res) = tokio::join!(
+        client.get_channel_pairings(),
+        client.list_channel_tickets(),
+        client.get_channel_ingress(),
+        client.get_channel_status(),
+    );
+    let pairings = pairings_res.map_err(|e| e.to_string())?;
+    let (tickets, tickets_state) = match tickets_res {
+        Ok(resp) => (resp.tickets, TicketsLoadState::Loaded),
+        Err(err) if is_tickets_unavailable_error(&err) => (
+            Vec::new(),
+            TicketsLoadState::Unavailable(format_tickets_unavailable_reason(&err)),
+        ),
+        Err(err) => (Vec::new(), TicketsLoadState::Failed(err.to_string())),
+    };
+    let ingress = ingress_res.ok();
+    let status = status_res.ok();
+    Ok(ChannelsReloadPayload {
+        pairings,
+        tickets,
+        tickets_state,
+        ingress,
+        status,
+    })
+}
+
 /// Native GPUI sub-views for channel pairings, action tickets, and inbound inspection.
 pub struct ChannelsOpsView {
     pub focus_handle: FocusHandle,
@@ -223,6 +425,7 @@ pub struct ChannelsOpsView {
     pairings: Vec<ChannelPairingRecord>,
     pending_pairings: Vec<ChannelPairingRecord>,
     tickets: Vec<ChannelActionTicket>,
+    tickets_state: TicketsLoadState,
     selected_ticket_id: Option<String>,
     ingress: Option<ChannelIngressResponse>,
     status_summary: Option<ChannelIngressResponse>,
@@ -230,7 +433,7 @@ pub struct ChannelsOpsView {
     biometric_challenge: Option<BiometricChallengeResponse>,
     email_preview_result: Option<InboundEmailPreviewResponse>,
     inbound_test_result: Option<InboundTestResponse>,
-    loading: bool,
+    pub loading: bool,
     busy: bool,
     error_message: Option<String>,
     status_banner: Option<String>,
@@ -287,6 +490,7 @@ impl ChannelsOpsView {
             pairings: Vec::new(),
             pending_pairings: Vec::new(),
             tickets: Vec::new(),
+            tickets_state: TicketsLoadState::Loaded,
             selected_ticket_id: None,
             ingress: None,
             status_summary: None,
@@ -354,13 +558,53 @@ impl ChannelsOpsView {
         ingress: Option<ChannelIngressResponse>,
         cx: &mut Context<Self>,
     ) {
-        let partitioned = partition_pairings(&pairings, &pending);
-        self.pairings = partitioned.paired;
-        self.pending_pairings = partitioned.pending;
-        self.tickets = tickets;
-        self.selected_ticket_id = self.tickets.first().map(|t| t.action_id.clone());
-        self.ingress = ingress;
+        apply_snapshot_fields(
+            ChannelsSnapshotTarget {
+                pairings: &mut self.pairings,
+                pending_pairings: &mut self.pending_pairings,
+                tickets: &mut self.tickets,
+                tickets_state: &mut self.tickets_state,
+                selected_ticket_id: &mut self.selected_ticket_id,
+                ingress: &mut self.ingress,
+            },
+            ChannelsSnapshotInput {
+                pairings: &pairings,
+                pending: &pending,
+                tickets,
+                tickets_state: TicketsLoadState::Loaded,
+                ingress,
+            },
+        );
         cx.notify();
+    }
+
+    pub fn set_tickets_load_state(&mut self, state: TicketsLoadState, cx: &mut Context<Self>) {
+        self.tickets_state = state;
+        cx.notify();
+    }
+
+    pub fn pairings(&self) -> &[ChannelPairingRecord] {
+        &self.pairings
+    }
+
+    pub fn pending_pairings(&self) -> &[ChannelPairingRecord] {
+        &self.pending_pairings
+    }
+
+    pub fn tickets(&self) -> &[ChannelActionTicket] {
+        &self.tickets
+    }
+
+    pub fn tickets_load_state(&self) -> &TicketsLoadState {
+        &self.tickets_state
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    pub fn ticket_record_id_text(&self) -> &str {
+        self.ticket_record_id.text()
     }
 
     fn current_client(&self) -> Result<DeskClient, String> {
@@ -420,41 +664,31 @@ impl ChannelsOpsView {
 
         self.spawn_backend_task(
             cx,
-            async move {
-                let (pairings_res, tickets_res, ingress_res, status_res) = tokio::join!(
-                    client.get_channel_pairings(),
-                    client.list_channel_tickets(),
-                    client.get_channel_ingress(),
-                    client.get_channel_status(),
-                );
-                let pairings = pairings_res.map_err(|e| e.to_string())?;
-                let tickets = tickets_res.map_err(|e| e.to_string())?;
-                let ingress = ingress_res.ok();
-                let status = status_res.ok();
-                Ok((pairings, tickets, ingress, status))
-            },
+            async move { fetch_channels_reload_payload(&client).await },
             move |view, result, cx| {
                 if view.request_generation != req_gen {
                     return;
                 }
                 view.loading = false;
                 match result {
-                    Ok((pairings_resp, tickets_resp, ingress, status)) => {
+                    Ok(payload) => {
                         view.set_snapshot_data(
-                            pairings_resp.pairings,
-                            pairings_resp.pending,
-                            tickets_resp.tickets,
-                            ingress,
+                            payload.pairings.pairings,
+                            payload.pairings.pending,
+                            payload.tickets,
+                            payload.ingress,
                             cx,
                         );
-                        if view.ticket_record_id.text().trim().is_empty()
-                            && let Some(first_active) =
-                                view.pairings.iter().find(|p| !p.is_revoked())
-                        {
-                            view.ticket_record_id
-                                .replace_text_in_range(None, first_active.effective_id());
-                        }
-                        view.status_summary = status;
+                        view.set_tickets_load_state(payload.tickets_state.clone(), cx);
+                        apply_post_snapshot_fields(
+                            &view.pairings,
+                            &mut view.tickets_state,
+                            &mut view.status_summary,
+                            &mut view.ticket_record_id,
+                            &mut view.error_message,
+                            payload.tickets_state,
+                            payload.status,
+                        );
                     }
                     Err(err) => {
                         view.error_message = Some(err);
@@ -828,7 +1062,7 @@ impl ChannelsOpsView {
         }
         let provider = PAIRING_PROVIDERS[self.ticket_provider_idx % PAIRING_PROVIDERS.len()];
         let req = match build_ticket_create_request(TicketCreateInput {
-            record_id: self.ticket_record_id.text(),
+            record_id: self.ticket_record_id_text(),
             provider,
             channel_id: self.ticket_channel_id.text(),
             project: self.ticket_project.text(),
@@ -1468,7 +1702,7 @@ impl ChannelsOpsView {
             );
         root = root.child(request_card);
 
-        if !self.pending_pairings.is_empty() {
+        if !self.pending_pairings().is_empty() {
             let mut pending_card = card_surface(palette)
                 .w_full()
                 .p(px(16.0))
@@ -1481,9 +1715,12 @@ impl ChannelsOpsView {
                         .text_size(px(13.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
-                        .child(format!("로컬 확인 대기 ({})", self.pending_pairings.len())),
+                        .child(format!(
+                            "로컬 확인 대기 ({})",
+                            self.pending_pairings().len()
+                        )),
                 );
-            for (ix, item) in self.pending_pairings.iter().enumerate() {
+            for (ix, item) in self.pending_pairings().iter().enumerate() {
                 let pid = item.effective_id().to_string();
                 let pid_confirm = pid.clone();
                 let scopes = item.effective_scopes().join(", ");
@@ -1580,9 +1817,9 @@ impl ChannelsOpsView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
-                    .child(format!("페어링된 채널 ({})", self.pairings.len())),
+                    .child(format!("페어링된 채널 ({})", self.pairings().len())),
             );
-        if self.pairings.is_empty() {
+        if self.pairings().is_empty() {
             paired_card = paired_card.child(
                 well_surface(palette)
                     .w_full()
@@ -1728,7 +1965,10 @@ impl ChannelsOpsView {
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("ActionTicket 대기열 ({})", self.tickets.len())),
+                            .child(tickets_queue_heading(
+                                self.tickets().len(),
+                                self.tickets_load_state(),
+                            )),
                     )
                     .child(render_small_pill(
                         "ticket-biometric-btn",
@@ -1769,15 +2009,45 @@ impl ChannelsOpsView {
             );
         }
 
-        if self.tickets.is_empty() {
-            queue_card = queue_card.child(
-                well_surface(palette)
-                    .w_full()
-                    .p(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(palette.fg3))
-                    .child("활성 ActionTicket이 없습니다. 아래에서 새 티켓을 발급하거나 봇 티켓을 전달하세요."),
-            );
+        if self.tickets().is_empty() {
+            match self.tickets_load_state() {
+                TicketsLoadState::Loaded => {
+                    queue_card = queue_card.child(
+                        well_surface(palette)
+                            .w_full()
+                            .p(px(space::S3U))
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(palette.fg3))
+                            .child("활성 ActionTicket이 없습니다. 아래에서 새 티켓을 발급하거나 봇 티켓을 전달하세요."),
+                    );
+                }
+                TicketsLoadState::Unavailable(reason) => {
+                    queue_card = queue_card.child(render_tickets_notice_well(
+                        palette,
+                        TicketsNoticeSpec {
+                            title: "현재 서버에서 ActionTicket 기능을 사용할 수 없습니다.",
+                            pill_icon: "⏸",
+                            pill_label: "지원되지 않음",
+                            tone: StatusTone::Idle,
+                            detail: reason,
+                            is_error: false,
+                        },
+                    ));
+                }
+                TicketsLoadState::Failed(err) => {
+                    queue_card = queue_card.child(render_tickets_notice_well(
+                        palette,
+                        TicketsNoticeSpec {
+                            title: "ActionTicket 목록을 불러오지 못했습니다.",
+                            pill_icon: "!",
+                            pill_label: "오류",
+                            tone: StatusTone::Failed,
+                            detail: err,
+                            is_error: true,
+                        },
+                    ));
+                }
+            }
         } else {
             for (ix, ticket) in self.tickets.iter().enumerate() {
                 let consumed = ticket.consumed_at.is_some();
@@ -2499,7 +2769,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S3_5U));
 
-        if let Some(err) = self.error_message.as_deref() {
+        if let Some(err) = self.error_message() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             col = col.child(
                 div()
@@ -2960,5 +3230,481 @@ mod tests {
         assert_eq!(ok.pairing_id, "pair-1");
         assert_eq!(ok.confirmation_code, "ABCD2345");
         assert!(ok.confirmed_human);
+    }
+
+    async fn serve_channels_mock(
+        listener: tokio::net::TcpListener,
+        pairings_resp: (&'static str, String),
+        tickets_resp: (&'static str, String),
+        ingress_resp: (&'static str, String),
+        status_resp: (&'static str, String),
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let pairings_resp = pairings_resp.clone();
+            let tickets_resp = tickets_resp.clone();
+            let ingress_resp = ingress_resp.clone();
+            let status_resp = status_resp.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut socket);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).await.unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status_line, body) = match path {
+                    "/api/channels/pairings" => pairings_resp,
+                    "/api/channels/tickets" => tickets_resp,
+                    "/api/channels/ingress" => ingress_resp,
+                    "/api/channels/status" => status_resp,
+                    _ => ("404 Not Found", "{}".to_string()),
+                };
+                if status_line.is_empty() {
+                    return;
+                }
+                let raw = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(raw.as_bytes()).await;
+            });
+        }
+    }
+
+    struct TestOpsState {
+        pairings: Vec<ChannelPairingRecord>,
+        pending_pairings: Vec<ChannelPairingRecord>,
+        tickets: Vec<ChannelActionTicket>,
+        tickets_state: TicketsLoadState,
+        selected_ticket_id: Option<String>,
+        ingress: Option<ChannelIngressResponse>,
+        status_summary: Option<ChannelIngressResponse>,
+        ticket_record_id: ComposerBuffer,
+        error_message: Option<String>,
+    }
+
+    impl TestOpsState {
+        fn new() -> Self {
+            Self {
+                pairings: Vec::new(),
+                pending_pairings: Vec::new(),
+                tickets: Vec::new(),
+                tickets_state: TicketsLoadState::Loaded,
+                selected_ticket_id: None,
+                ingress: None,
+                status_summary: None,
+                ticket_record_id: ComposerBuffer::new(),
+                error_message: None,
+            }
+        }
+
+        fn apply(&mut self, outcome: Result<ChannelsReloadPayload, String>) {
+            match outcome {
+                Ok(payload) => {
+                    apply_snapshot_fields(
+                        ChannelsSnapshotTarget {
+                            pairings: &mut self.pairings,
+                            pending_pairings: &mut self.pending_pairings,
+                            tickets: &mut self.tickets,
+                            tickets_state: &mut self.tickets_state,
+                            selected_ticket_id: &mut self.selected_ticket_id,
+                            ingress: &mut self.ingress,
+                        },
+                        ChannelsSnapshotInput {
+                            pairings: &payload.pairings.pairings,
+                            pending: &payload.pairings.pending,
+                            tickets: payload.tickets,
+                            tickets_state: payload.tickets_state.clone(),
+                            ingress: payload.ingress,
+                        },
+                    );
+                    apply_post_snapshot_fields(
+                        &self.pairings,
+                        &mut self.tickets_state,
+                        &mut self.status_summary,
+                        &mut self.ticket_record_id,
+                        &mut self.error_message,
+                        payload.tickets_state,
+                        payload.status,
+                    );
+                }
+                Err(err) => {
+                    self.error_message = Some(err);
+                }
+            }
+        }
+    }
+
+    fn run_channels_reload_case(
+        pairings_resp: (&'static str, String),
+        tickets_resp: (&'static str, String),
+        ingress_resp: (&'static str, String),
+        status_resp: (&'static str, String),
+    ) -> Result<ChannelsReloadPayload, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}");
+            let client = desk_protocol::DeskClient::new(
+                desk_protocol::DeskConfig::new(&url, "t".repeat(32)).unwrap(),
+            )
+            .unwrap();
+            let server = tokio::spawn(serve_channels_mock(
+                listener,
+                pairings_resp,
+                tickets_resp,
+                ingress_resp,
+                status_resp,
+            ));
+            let res = fetch_channels_reload_payload(&client).await;
+            let _ = server.await;
+            res
+        })
+    }
+
+    fn sample_pairings_json() -> String {
+        serde_json::json!({
+            "pairings": [
+                {
+                    "id": "pair-active-1",
+                    "provider": "telegram",
+                    "senderId": "tg-100",
+                    "displayName": "Ops Phone",
+                    "status": "confirmed",
+                    "scopes": ["board:read"]
+                }
+            ],
+            "pending": [
+                {
+                    "id": "pair-pending-1",
+                    "provider": "slack",
+                    "senderId": "U900",
+                    "displayName": "Pending Reviewer",
+                    "status": "pending",
+                    "scopes": ["board:read"]
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    fn sample_ingress_json() -> String {
+        serde_json::json!({
+            "ok": true,
+            "channels": [{"provider": "telegram", "configured": true}],
+            "emailApprovalEnabled": false
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn reload_populates_pairings_and_surfaces_unavailable_when_tickets_returns_501() {
+        let tickets_501 = serde_json::json!({
+            "error": {
+                "code": "capability_unavailable",
+                "message": "This feature is not supported on this platform.",
+                "capability": "bots.action_tickets",
+                "reason": "unsupported_platform"
+            }
+        })
+        .to_string();
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("501 Not Implemented", tickets_501),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert_eq!(state.pairings[0].effective_id(), "pair-active-1");
+        assert_eq!(state.pending_pairings.len(), 1);
+        assert_eq!(state.pending_pairings[0].effective_id(), "pair-pending-1");
+        assert_eq!(state.ticket_record_id.text(), "pair-active-1");
+        assert!(state.ingress.is_some());
+        assert!(state.status_summary.is_some());
+        assert!(state.error_message.is_none());
+        assert!(state.tickets.is_empty());
+        assert!(matches!(
+            state.tickets_state,
+            TicketsLoadState::Unavailable(_)
+        ));
+        assert_eq!(
+            tickets_queue_heading(state.tickets.len(), &state.tickets_state),
+            "ActionTicket 대기열 (사용 불가)"
+        );
+    }
+
+    #[test]
+    fn reload_populates_pairings_when_tickets_returns_503_capability_unavailable() {
+        let tickets_503 = serde_json::json!({
+            "error": {
+                "code": "capability_unavailable",
+                "message": "This feature is turned off.",
+                "capability": "bots.action_tickets",
+                "reason": "disabled"
+            }
+        })
+        .to_string();
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("503 Service Unavailable", tickets_503),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert_eq!(state.pending_pairings.len(), 1);
+        assert!(state.error_message.is_none());
+        assert_eq!(
+            state.tickets_state,
+            TicketsLoadState::Unavailable("HTTP 503: This feature is turned off.".to_string())
+        );
+    }
+
+    #[test]
+    fn reload_aborts_and_preserves_existing_pairings_when_pairings_endpoint_fails() {
+        let outcome = run_channels_reload_case(
+            (
+                "500 Internal Server Error",
+                "{\"error\":\"db\"}".to_string(),
+            ),
+            ("501 Not Implemented", "{}".to_string()),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.pairings.push(ChannelPairingRecord {
+            id: "existing-pair".to_string(),
+            status: Some("confirmed".to_string()),
+            ..Default::default()
+        });
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert_eq!(state.pairings[0].effective_id(), "existing-pair");
+        assert!(
+            state
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("500"))
+        );
+    }
+
+    #[test]
+    fn reload_preserves_pairings_and_surfaces_unexpected_tickets_server_error() {
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "500 Internal Server Error",
+                "{\"error\":\"boom\"}".to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert_eq!(state.pending_pairings.len(), 1);
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(
+            state
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("500"))
+        );
+        assert_eq!(
+            tickets_queue_heading(state.tickets.len(), &state.tickets_state),
+            "ActionTicket 대기열 (불러오기 실패)"
+        );
+    }
+
+    #[test]
+    fn reload_succeeds_normally_when_tickets_returns_200() {
+        let tickets_200 = serde_json::json!({
+            "ok": true,
+            "tickets": [
+                {
+                    "actionId": "act-1",
+                    "recordId": "pair-active-1",
+                    "provider": "telegram",
+                    "channelId": "chat-1",
+                    "project": "proj-1",
+                    "run": "run-1",
+                    "actionKey": "approve_step",
+                    "op": "approve"
+                }
+            ]
+        })
+        .to_string();
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("200 OK", tickets_200),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert_eq!(state.pending_pairings.len(), 1);
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.selected_ticket_id.as_deref(), Some("act-1"));
+        assert_eq!(state.tickets_state, TicketsLoadState::Loaded);
+        assert!(state.error_message.is_none());
+        assert_eq!(
+            tickets_queue_heading(state.tickets.len(), &state.tickets_state),
+            "ActionTicket 대기열 (1)"
+        );
+    }
+
+    #[test]
+    fn reload_treats_generic_503_without_capability_code_as_failure() {
+        let non_cap_503 = serde_json::json!({
+            "error": {
+                "code": "upstream_busy",
+                "message": "temporary overload capability_unavailable_unrelated"
+            }
+        })
+        .to_string();
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("503 Service Unavailable", non_cap_503),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(
+            state
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("503"))
+        );
+        assert!(!is_tickets_unavailable_error(
+            &desk_protocol::DeskError::HttpStatus {
+                status: 503,
+                message: "service unavailable".to_string(),
+            }
+        ));
+    }
+
+    #[test]
+    fn reload_preserves_pairings_and_surfaces_transport_error_on_tickets() {
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("", String::new()),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn reload_clears_stale_tickets_when_transitioning_from_loaded_to_unavailable_or_failed() {
+        let loaded_outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "tickets": [{
+                        "actionId": "act-stale-1",
+                        "recordId": "pair-active-1",
+                        "provider": "telegram",
+                        "channelId": "chat-1",
+                        "project": "proj-1",
+                        "run": "run-1",
+                        "actionKey": "approve_step",
+                        "op": "approve"
+                    }]
+                })
+                .to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(loaded_outcome);
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.selected_ticket_id.as_deref(), Some("act-stale-1"));
+
+        let unavail_outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("501 Not Implemented", "{}".to_string()),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        state.apply(unavail_outcome);
+        assert!(state.tickets.is_empty());
+        assert!(state.selected_ticket_id.is_none());
+        assert!(matches!(
+            state.tickets_state,
+            TicketsLoadState::Unavailable(_)
+        ));
+        assert!(state.error_message.is_none());
+
+        state.apply(run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "tickets": [{
+                        "actionId": "act-stale-2",
+                        "recordId": "pair-active-1",
+                        "provider": "telegram",
+                        "channelId": "chat-1",
+                        "project": "proj-1",
+                        "run": "run-1",
+                        "actionKey": "approve_step",
+                        "op": "approve"
+                    }]
+                })
+                .to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        ));
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.selected_ticket_id.as_deref(), Some("act-stale-2"));
+
+        let failed_outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "500 Internal Server Error",
+                "{\"error\":\"down\"}".to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        state.apply(failed_outcome);
+        assert!(state.tickets.is_empty());
+        assert!(state.selected_ticket_id.is_none());
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(
+            state
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("500"))
+        );
     }
 }
