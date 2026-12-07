@@ -294,7 +294,7 @@ impl ImageEngineDescriptor {
     }
 }
 
-fn artifact_local_date(created_at: &str) -> Option<String> {
+pub(crate) fn artifact_local_date(created_at: &str) -> Option<String> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(created_at.trim()) {
         return Some(dt.with_timezone(&Local).format("%Y-%m-%d").to_string());
     }
@@ -306,7 +306,7 @@ fn artifact_local_date(created_at: &str) -> Option<String> {
     }
 }
 
-fn evaluate_codex_image_engine(
+pub(crate) fn evaluate_codex_image_engine(
     data_dir: &Path,
     probe_env: &SetupProbeEnv,
     disabled_providers: &[String],
