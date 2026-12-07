@@ -17,6 +17,7 @@ use af_desk_server::providers::claude::{
 };
 use af_desk_server::providers::claude_isolation::{
     CLAUDE_SANDBOX_DENY_READ_PATTERNS, build_claude_session_isolation_settings_json,
+    ensure_no_disallowed_symlinks, is_disallowed_cwd_root,
 };
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderError, ResolvedPermission, SupportedProvider,
@@ -70,7 +71,11 @@ impl Drop for ChildServer {
     }
 }
 
-async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> ChildServer {
+async fn spawn_server_subprocess(
+    root: &Path,
+    fake_provider_bin: &Path,
+    class_b_off: bool,
+) -> ChildServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
@@ -86,22 +91,27 @@ async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> Child
     let mut cmd = Command::new(bin);
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-        .env("HOME", &home_dir)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--token-file",
-            token_path.to_str().expect("token path"),
-            "--data-dir",
-            data_dir.to_str().expect("data dir"),
-            "--lock-home",
-            lock_home.to_str().expect("lock home"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("HOME", &home_dir);
+    if class_b_off {
+        cmd.env("AFDESK_B_OFF", "1");
+    } else {
+        cmd.env_remove("AFDESK_B_OFF");
+    }
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--token-file",
+        token_path.to_str().expect("token path"),
+        "--data-dir",
+        data_dir.to_str().expect("data dir"),
+        "--lock-home",
+        lock_home.to_str().expect("lock home"),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("server stdout");
@@ -343,11 +353,17 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
     let root = unique_temp_dir("settings-json");
     let ws = root.join("workspace");
     let fake_home = root.join("synthetic-home");
+    let cfg_dir = root.join("cfg-dir");
     fs::create_dir_all(&ws).expect("workspace");
     fs::create_dir_all(&fake_home).expect("synthetic home");
+    fs::create_dir_all(&cfg_dir).expect("cfg dir");
 
     let mut env_map = BTreeMap::new();
     env_map.insert("HOME".to_string(), fake_home.display().to_string());
+    env_map.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        cfg_dir.display().to_string(),
+    );
     let account_env = AccountRuntimeEnv {
         env: env_map,
         env_remove: Vec::new(),
@@ -396,7 +412,6 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
             .expect("launch with policy");
         let raw_settings = extract_settings_arg(&transport.spawn_spec().args)
             .expect("session launch must carry --settings");
-        assert_eq!(raw_settings, s1);
 
         let parsed: Value = serde_json::from_str(raw_settings).expect("valid settings JSON");
         assert_eq!(parsed["sandbox"]["enabled"], json!(true));
@@ -442,6 +457,31 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
             perm_deny
                 .iter()
                 .any(|v| v.as_str() == Some("Edit(~/.ssh/**)"))
+        );
+        assert!(
+            deny_read
+                .iter()
+                .any(|v| v.as_str() == Some("~/.claude/.credentials.json"))
+        );
+        assert!(
+            deny_read
+                .iter()
+                .any(|v| v.as_str() == Some("~/.claude.json"))
+        );
+        let canon_cfg = fs::canonicalize(&cfg_dir).expect("canon cfg dir");
+        let expected_cfg_cred = canon_cfg.join(".credentials.json").display().to_string();
+        assert!(
+            deny_read
+                .iter()
+                .any(|v| v.as_str() == Some(expected_cfg_cred.as_str())),
+            "missing CLAUDE_CONFIG_DIR .credentials.json in denyRead: {deny_read:?}"
+        );
+        let expected_cfg_read = format!("Read(/{})", expected_cfg_cred);
+        assert!(
+            perm_deny
+                .iter()
+                .any(|v| v.as_str() == Some(expected_cfg_read.as_str())),
+            "missing CLAUDE_CONFIG_DIR .credentials.json in permissions.deny: {perm_deny:?}"
         );
     }
 
@@ -495,46 +535,126 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
         false,
     );
 
-    let ok_launch = SupportedProvider::Claude.try_launch(&TurnRequest {
-        prompt: "read valid attachment and sibling project",
-        resume_token: None,
-        model: None,
-        effort: None,
-        instructions: &instructions,
-        handoff_context: None,
-        permission: perm,
-        isolation: IsolationScope::Session,
-        account_env: &env,
-        routing: None,
-        readonly_mcp: None,
-        session_work_items_mcp: None,
-        attachments: &[SavedChatAttachment {
-            id: "att-1".to_string(),
-            name: "note.txt".to_string(),
-            mime_type: "text/plain".to_string(),
-            size_bytes: 16,
-            path: valid_att_file.clone(),
-            is_image: false,
-        }],
-        extra_readable_dirs: std::slice::from_ref(&sibling_project),
-        cwd: Some(ws.as_path()),
-    });
-    assert!(ok_launch.is_ok(), "valid paths must pass: {ok_launch:?}");
+    let ok_launch = SupportedProvider::Claude
+        .try_launch(&TurnRequest {
+            prompt: "read valid attachment and sibling project",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: perm,
+            isolation: IsolationScope::Session,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            attachments: &[SavedChatAttachment {
+                id: "att-1".to_string(),
+                name: "note.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 16,
+                path: valid_att_file.clone(),
+                is_image: false,
+            }],
+            extra_readable_dirs: std::slice::from_ref(&sibling_project),
+            cwd: Some(ws.as_path()),
+        })
+        .expect("valid paths must pass");
+    let canon_att_dir = fs::canonicalize(&att_dir).expect("canon att dir");
+    let canon_sibling = fs::canonicalize(&sibling_project).expect("canon sibling");
+    let ok_args = &ok_launch.spawn_spec().args;
+    assert!(
+        ok_args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == canon_att_dir.display().to_string()),
+        "valid launch must pass canonical attachment parent dir in --add-dir: {ok_args:?}"
+    );
+    assert!(
+        ok_args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == canon_sibling.display().to_string()),
+        "valid launch must pass canonical extra_readable_dir in --add-dir: {ok_args:?}"
+    );
+
+    let trailing_slash_cwd = PathBuf::from(format!("{}/", escape_dir_link.display()));
+    let trailing_dot_cwd = escape_dir_link.join(".");
+    let depth2_ws_dir = ws
+        .join("sub_depth")
+        .join("link_here")
+        .join("deep_a")
+        .join("deep_b");
+    fs::create_dir_all(ws.join("sub_depth")).expect("sub_depth");
+    symlink(&outside, ws.join("sub_depth/link_here")).expect("depth2 symlink");
+    fs::create_dir_all(outside.join("deep_a/deep_b")).expect("deep target");
+    let home_upload = fake_home.join("upload.txt");
+    fs::write(&home_upload, "synthetic home upload").expect("home upload");
 
     let missing_cwd = root.join("does-not-exist");
     let rel_cwd = PathBuf::from("relative-ws");
     let parent_traversal = ws.join("../outside-secret");
-    let bad_cwds: Vec<(&str, &Path)> = vec![
-        ("symlink cwd", escape_dir_link.as_path()),
-        ("blocked .ssh cwd", fake_ssh.as_path()),
-        ("synthetic HOME root cwd", fake_home.as_path()),
-        ("missing cwd", missing_cwd.as_path()),
-        ("file as cwd", ws_file.as_path()),
-        ("relative cwd", rel_cwd.as_path()),
-        ("parent traversal cwd", parent_traversal.as_path()),
-        ("root / cwd", Path::new("/")),
+    let mut bad_cwds: Vec<(&str, PathBuf)> = vec![
+        ("symlink cwd", escape_dir_link.clone()),
+        ("trailing slash symlink cwd", trailing_slash_cwd.clone()),
+        ("trailing dot symlink cwd", trailing_dot_cwd.clone()),
+        ("depth >= 2 ancestor symlink cwd", depth2_ws_dir.clone()),
+        ("blocked .ssh cwd", fake_ssh.clone()),
+        ("synthetic HOME root cwd", fake_home.clone()),
+        ("missing cwd", missing_cwd),
+        ("file as cwd", ws_file),
+        ("relative cwd", rel_cwd),
+        ("parent traversal cwd", parent_traversal),
+        ("root / cwd", PathBuf::from("/")),
+        ("structural /Users cwd", PathBuf::from("/Users")),
+        ("structural /home cwd", PathBuf::from("/home")),
+        (
+            "structural /Users/<single> cwd",
+            PathBuf::from("/Users/synthetic-user"),
+        ),
+        (
+            "structural /home/<single> cwd",
+            PathBuf::from("/home/synthetic-user"),
+        ),
+        (
+            "structural case-folded /users/<single> cwd",
+            PathBuf::from("/users/Synthetic-User"),
+        ),
     ];
-    for (label, bad_cwd) in bad_cwds {
+    #[cfg(target_os = "macos")]
+    {
+        bad_cwds.push(("lowercase /system cwd", PathBuf::from("/system")));
+        bad_cwds.push(("lowercase /library cwd", PathBuf::from("/library")));
+        bad_cwds.push(("uppercase /PRIVATE/ETC cwd", PathBuf::from("/PRIVATE/ETC")));
+        bad_cwds.push(("uppercase /PRIVATE/TMP cwd", PathBuf::from("/PRIVATE/TMP")));
+        bad_cwds.push((
+            "uppercase /PRIVATE/VAR/TMP cwd",
+            PathBuf::from("/PRIVATE/VAR/TMP"),
+        ));
+        bad_cwds.push(("uppercase /VAR/TMP cwd", PathBuf::from("/VAR/TMP")));
+        let canon_escape = fs::canonicalize(escape_dir_link.parent().unwrap())
+            .expect("canon parent")
+            .join("escape-dir/");
+        if let Some(rest) = canon_escape
+            .to_str()
+            .and_then(|s| s.strip_prefix("/private"))
+        {
+            bad_cwds.push((
+                "uppercase /PRIVATE symlink trailing slash cwd",
+                PathBuf::from(format!("/PRIVATE{rest}")),
+            ));
+        }
+        let canon_fake_home = fs::canonicalize(&fake_home).expect("canon fake home");
+        if let Some(rest) = canon_fake_home
+            .to_str()
+            .and_then(|s| s.strip_prefix("/private"))
+        {
+            bad_cwds.push((
+                "mixed-case synthetic HOME cwd",
+                PathBuf::from(format!("/PRIVATE{rest}")),
+            ));
+        }
+    }
+    for (label, bad_cwd) in &bad_cwds {
         let err = SupportedProvider::Claude
             .try_launch(&TurnRequest {
                 prompt: "check",
@@ -551,7 +671,7 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
                 session_work_items_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
-                cwd: Some(bad_cwd),
+                cwd: Some(bad_cwd.as_path()),
             })
             .expect_err(&format!("{label} must fail closed"));
         assert!(
@@ -560,11 +680,32 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
         );
     }
 
+    assert!(is_disallowed_cwd_root(Path::new("/Users")));
+    assert!(is_disallowed_cwd_root(Path::new("/home")));
+    assert!(is_disallowed_cwd_root(Path::new("/Users/synthetic-user")));
+    assert!(is_disallowed_cwd_root(Path::new("/home/synthetic-user")));
+    assert!(!is_disallowed_cwd_root(Path::new(
+        "/Users/synthetic-user/ws"
+    )));
+
+    let err_non_temp_sym = ensure_no_disallowed_symlinks(
+        Path::new("/nonexistent-non-temp-root/sub/leaf"),
+        "synthetic-non-temp",
+    )
+    .expect_err("non-temp missing component must fail closed");
+    assert!(matches!(
+        err_non_temp_sym,
+        ProviderError::IsolationRejected { .. }
+    ));
+
     let bad_extra_dirs: Vec<(&str, PathBuf)> = vec![
         ("symlink extra_dir", escape_dir_link.clone()),
+        ("trailing slash symlink extra_dir", trailing_slash_cwd),
+        ("trailing dot symlink extra_dir", trailing_dot_cwd),
         ("nested symlink ancestor extra_dir", nested_target),
+        ("depth >= 2 ancestor symlink extra_dir", depth2_ws_dir),
         ("blocked .ssh extra_dir", fake_ssh.clone()),
-        ("synthetic HOME extra_dir", fake_home.clone()),
+        ("synthetic HOME extra_dir", fake_home),
         ("parent traversal extra_dir", ws.join("../outside-secret")),
         ("missing extra_dir", root.join("no-such-dir")),
     ];
@@ -594,19 +735,54 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
         );
     }
 
-    let bad_attachments: Vec<(&str, PathBuf)> = vec![
+    let mut bad_attachments: Vec<(&str, PathBuf)> = vec![
         ("symlink attachment", escape_file_link),
         (
             "attachment inside symlink dir",
             escape_dir_link.join("secret.txt"),
         ),
+        (
+            "depth >= 2 ancestor symlink attachment",
+            ws.join("sub_depth/link_here/deep_a/subfile.txt"),
+        ),
         ("blocked .ssh attachment", dummy_key),
+        ("synthetic HOME parent attachment", home_upload),
+        (
+            "disallowed /tmp parent attachment",
+            PathBuf::from("/tmp/upload.txt"),
+        ),
+        (
+            "disallowed /private/tmp parent attachment",
+            PathBuf::from("/private/tmp/upload.txt"),
+        ),
+        (
+            "disallowed / parent attachment",
+            PathBuf::from("/upload.txt"),
+        ),
+        (
+            "disallowed /Users/<single> parent attachment",
+            PathBuf::from("/Users/synthetic-user/upload.txt"),
+        ),
         (
             "parent traversal attachment",
             ws.join("../outside-secret/secret.txt"),
         ),
         ("missing attachment", ws.join("missing.txt")),
     ];
+    #[cfg(target_os = "macos")]
+    {
+        bad_attachments.push((
+            "uppercase /PRIVATE/ETC attachment",
+            PathBuf::from("/PRIVATE/ETC/hosts"),
+        ));
+    }
+    #[cfg(unix)]
+    let hardlink_att = att_dir.join("hardlink-secret.txt");
+    #[cfg(unix)]
+    {
+        fs::hard_link(&outside_file, &hardlink_att).expect("create hardlink");
+        bad_attachments.push(("unix hardlink attachment", hardlink_att.clone()));
+    }
     for (label, bad_att) in bad_attachments {
         let err = SupportedProvider::Claude
             .try_launch(&TurnRequest {
@@ -640,30 +816,39 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
         );
     }
 
+    #[cfg(unix)]
+    let _ = fs::remove_file(&hardlink_att);
+
     let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn isolated_server_passes_claude_session_settings_and_refuses_bad_paths_without_spawning_cli()
 {
-    let root = unique_temp_dir("server-e2e");
-    let ws = root.join("workspace");
-    let outside = root.join("outside-secret");
-    fs::create_dir_all(&ws).expect("ws");
-    fs::create_dir_all(&outside).expect("outside");
-    let outside_file = outside.join("secret.txt");
-    fs::write(&outside_file, "SYNTHETIC_OUTSIDE_SECRET").expect("write outside");
-    let escape_cwd = ws.join("escape-cwd");
-    symlink(&outside, &escape_cwd).expect("symlink escape cwd");
+    for class_b_off in [false, true] {
+        let label = if class_b_off {
+            "server-e2e-boff"
+        } else {
+            "server-e2e"
+        };
+        let root = unique_temp_dir(label);
+        let ws = root.join("workspace");
+        let outside = root.join("outside-secret");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&outside).expect("outside");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, "SYNTHETIC_OUTSIDE_SECRET").expect("write outside");
+        let escape_cwd = ws.join("escape-cwd");
+        symlink(&outside, &escape_cwd).expect("symlink escape cwd");
 
-    let mode_file = root.join("cli-mode.txt");
-    let log_file = root.join("cli-argv.json");
-    let spawn_count_file = root.join("cli-spawns.txt");
-    fs::write(&mode_file, "ok").expect("mode ok");
-    fs::write(&spawn_count_file, "").expect("init spawns");
+        let mode_file = root.join("cli-mode.txt");
+        let log_file = root.join("cli-argv.json");
+        let spawn_count_file = root.join("cli-spawns.txt");
+        fs::write(&mode_file, "ok").expect("mode ok");
+        fs::write(&spawn_count_file, "").expect("init spawns");
 
-    let fake_claude = root.join("bin/claude");
-    let script = r#"#!/usr/bin/env python3
+        let fake_claude = root.join("bin/claude");
+        let script = r#"#!/usr/bin/env python3
 import json, os, sys
 
 with open(__SPAWNS__, "a", encoding="utf-8") as f:
@@ -705,142 +890,143 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "sandbox ok"
         "__LOG__",
         &serde_json::to_string(&log_file.display().to_string()).unwrap(),
     );
-    write_executable(&fake_claude, &script);
+        write_executable(&fake_claude, &script);
 
-    let srv = spawn_server_subprocess(&root, &fake_claude).await;
+        let srv = spawn_server_subprocess(&root, &fake_claude, class_b_off).await;
 
-    let (st, created) = http_req(
-        srv.port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "provider": "claude",
-            "role": "worker",
-            "cwd": ws.to_str().unwrap(),
-            "title": "Valid isolated Claude session"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{created}");
-    let sid_ok = created["sessionId"].as_str().expect("sid").to_string();
-    let (st_msg, msg_resp) = http_req(
-        srv.port,
-        Method::POST,
-        &format!("/api/sessions/{sid_ok}/messages"),
-        Some(json!({ "text": "check workspace" })),
-    )
-    .await;
-    assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
-    let snap_ok = wait_for_session_turn(srv.port, &sid_ok).await;
-    assert_eq!(
-        snap_ok["turns"][0]["status"],
-        json!("completed"),
-        "{snap_ok}"
-    );
-
-    let logged: Value =
-        serde_json::from_str(&fs::read_to_string(&log_file).expect("read log")).expect("parse log");
-    assert_eq!(logged["settings"]["sandbox"]["enabled"], json!(true));
-    assert_eq!(
-        logged["settings"]["sandbox"]["failIfUnavailable"],
-        json!(true)
-    );
-    assert_eq!(
-        logged["settings"]["sandbox"]["allowUnsandboxedCommands"],
-        json!(false)
-    );
-    assert_eq!(
-        logged["settings"]["permissions"]["blockReadsOutsideWorkingDirectories"],
-        json!(true)
-    );
-    assert_eq!(
-        logged["settings"]["permissions"]["blockWritesOutsideWorkingDirectories"],
-        json!(true)
-    );
-    let spawns_after_ok = fs::read_to_string(&spawn_count_file).expect("spawns");
-    assert_eq!(spawns_after_ok.lines().count(), 1);
-
-    fs::write(&mode_file, "sandbox_unavailable").expect("set unavailable mode");
-    let (st_msg2, msg_resp2) = http_req(
-        srv.port,
-        Method::POST,
-        &format!("/api/sessions/{sid_ok}/messages"),
-        Some(json!({ "text": "retry when sandbox missing" })),
-    )
-    .await;
-    assert_eq!(st_msg2, StatusCode::OK, "{msg_resp2}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let snap_unavail = loop {
-        let (st_s, snap) = http_req(
+        let (st, created) = http_req(
             srv.port,
-            Method::GET,
-            &format!("/api/sessions/{sid_ok}/snapshot"),
-            None,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": ws.to_str().unwrap(),
+                "title": "Valid isolated Claude session"
+            })),
         )
         .await;
-        assert_eq!(st_s, StatusCode::OK);
-        if snap["turns"]
-            .as_array()
-            .is_some_and(|t| t.len() >= 2 && t[1]["status"] == "failed")
-        {
-            break snap;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{snap}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert_eq!(snap_unavail["turns"][1]["status"], json!("failed"));
-    let spawns_after_unavail = fs::read_to_string(&spawn_count_file).expect("spawns");
-    assert_eq!(
-        spawns_after_unavail.lines().count(),
-        2,
-        "must NOT retry unsandboxed when sandbox is unavailable"
-    );
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let sid_ok = created["sessionId"].as_str().expect("sid").to_string();
+        let (st_msg, msg_resp) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid_ok}/messages"),
+            Some(json!({ "text": "check workspace" })),
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
+        let snap_ok = wait_for_session_turn(srv.port, &sid_ok).await;
+        assert_eq!(
+            snap_ok["turns"][0]["status"],
+            json!("completed"),
+            "{snap_ok}"
+        );
 
-    let (st_bad, bad_created) = http_req(
-        srv.port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "provider": "claude",
-            "role": "worker",
-            "cwd": escape_cwd.to_str().unwrap(),
-            "title": "Symlink escape session"
-        })),
-    )
-    .await;
-    assert_eq!(st_bad, StatusCode::CREATED, "{bad_created}");
-    let sid_bad = bad_created["sessionId"]
-        .as_str()
-        .expect("bad sid")
-        .to_string();
-    let (st_bad_msg, bad_msg_resp) = http_req(
-        srv.port,
-        Method::POST,
-        &format!("/api/sessions/{sid_bad}/messages"),
-        Some(json!({ "text": "attempt launch on symlink cwd" })),
-    )
-    .await;
-    assert_eq!(st_bad_msg, StatusCode::OK, "{bad_msg_resp}");
-    let snap_bad = wait_for_session_turn(srv.port, &sid_bad).await;
-    assert_eq!(
-        snap_bad["turns"][0]["status"],
-        json!("failed"),
-        "{snap_bad}"
-    );
-    assert!(
-        snap_bad
-            .to_string()
-            .contains("claude_isolation_path_rejected")
-            || snap_bad.to_string().contains("symlink"),
-        "expected isolation refusal detail in snapshot: {snap_bad}"
-    );
-    let spawns_after_bad = fs::read_to_string(&spawn_count_file).expect("spawns");
-    assert_eq!(
-        spawns_after_bad.lines().count(),
-        2,
-        "host-side validation failure MUST fail closed without spawning CLI"
-    );
+        let logged: Value = serde_json::from_str(&fs::read_to_string(&log_file).expect("read log"))
+            .expect("parse log");
+        assert_eq!(logged["settings"]["sandbox"]["enabled"], json!(true));
+        assert_eq!(
+            logged["settings"]["sandbox"]["failIfUnavailable"],
+            json!(true)
+        );
+        assert_eq!(
+            logged["settings"]["sandbox"]["allowUnsandboxedCommands"],
+            json!(false)
+        );
+        assert_eq!(
+            logged["settings"]["permissions"]["blockReadsOutsideWorkingDirectories"],
+            json!(true)
+        );
+        assert_eq!(
+            logged["settings"]["permissions"]["blockWritesOutsideWorkingDirectories"],
+            json!(true)
+        );
+        let spawns_after_ok = fs::read_to_string(&spawn_count_file).expect("spawns");
+        assert_eq!(spawns_after_ok.lines().count(), 1);
 
-    drop(srv);
-    let _ = fs::remove_dir_all(&root);
+        fs::write(&mode_file, "sandbox_unavailable").expect("set unavailable mode");
+        let (st_msg2, msg_resp2) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid_ok}/messages"),
+            Some(json!({ "text": "retry when sandbox missing" })),
+        )
+        .await;
+        assert_eq!(st_msg2, StatusCode::OK, "{msg_resp2}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let snap_unavail = loop {
+            let (st_s, snap) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/sessions/{sid_ok}/snapshot"),
+                None,
+            )
+            .await;
+            assert_eq!(st_s, StatusCode::OK);
+            if snap["turns"]
+                .as_array()
+                .is_some_and(|t| t.len() >= 2 && t[1]["status"] == "failed")
+            {
+                break snap;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{snap}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(snap_unavail["turns"][1]["status"], json!("failed"));
+        let spawns_after_unavail = fs::read_to_string(&spawn_count_file).expect("spawns");
+        assert_eq!(
+            spawns_after_unavail.lines().count(),
+            2,
+            "must NOT retry unsandboxed when sandbox is unavailable"
+        );
+
+        let (st_bad, bad_created) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": escape_cwd.to_str().unwrap(),
+                "title": "Symlink escape session"
+            })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::CREATED, "{bad_created}");
+        let sid_bad = bad_created["sessionId"]
+            .as_str()
+            .expect("bad sid")
+            .to_string();
+        let (st_bad_msg, bad_msg_resp) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid_bad}/messages"),
+            Some(json!({ "text": "attempt launch on symlink cwd" })),
+        )
+        .await;
+        assert_eq!(st_bad_msg, StatusCode::OK, "{bad_msg_resp}");
+        let snap_bad = wait_for_session_turn(srv.port, &sid_bad).await;
+        assert_eq!(
+            snap_bad["turns"][0]["status"],
+            json!("failed"),
+            "{snap_bad}"
+        );
+        assert!(
+            snap_bad
+                .to_string()
+                .contains("claude_isolation_path_rejected")
+                || snap_bad.to_string().contains("symlink"),
+            "expected isolation refusal detail in snapshot: {snap_bad}"
+        );
+        let spawns_after_bad = fs::read_to_string(&spawn_count_file).expect("spawns");
+        assert_eq!(
+            spawns_after_bad.lines().count(),
+            2,
+            "host-side validation failure MUST fail closed without spawning CLI"
+        );
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

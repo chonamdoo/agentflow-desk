@@ -1003,9 +1003,9 @@ impl ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(plan) = isolation_plan {
+        if let Some(plan) = isolation_plan.as_ref() {
             args.push("--settings".to_string());
-            args.push(plan.settings_json);
+            args.push(plan.settings_json.clone());
         }
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
@@ -1027,15 +1027,47 @@ impl ClaudeAdapter {
             }
         }
         args.extend(self.permission_plan_for_scope(request.permission, request.isolation));
-        let mut readable_dirs =
-            crate::chat_attachments::collect_attachment_parent_dirs(request.attachments);
-        for extra_dir in request.extra_readable_dirs {
-            if !extra_dir.as_os_str().is_empty()
-                && !readable_dirs.iter().any(|existing| existing == extra_dir)
-            {
-                readable_dirs.push(extra_dir.clone());
+        let (effective_cwd, readable_dirs, rule_dirs) = match isolation_plan.as_ref() {
+            Some(plan) => {
+                let mut canonical_rule_dirs: Vec<std::path::PathBuf> = Vec::with_capacity(
+                    plan.canonical_attachments.len() + plan.canonical_extra_readable_dirs.len(),
+                );
+                for att in &plan.canonical_attachments {
+                    if let Some(parent) = att.parent()
+                        && !canonical_rule_dirs
+                            .iter()
+                            .any(|existing| existing == parent)
+                    {
+                        canonical_rule_dirs.push(parent.to_path_buf());
+                    }
+                }
+                for extra_dir in &plan.canonical_extra_readable_dirs {
+                    if !canonical_rule_dirs
+                        .iter()
+                        .any(|existing| existing == extra_dir)
+                    {
+                        canonical_rule_dirs.push(extra_dir.clone());
+                    }
+                }
+                (
+                    plan.canonical_cwd.as_deref(),
+                    plan.add_dirs.clone(),
+                    canonical_rule_dirs,
+                )
             }
-        }
+            None => {
+                let mut dirs =
+                    crate::chat_attachments::collect_attachment_parent_dirs(request.attachments);
+                for extra_dir in request.extra_readable_dirs {
+                    if !extra_dir.as_os_str().is_empty()
+                        && !dirs.iter().any(|existing| existing == extra_dir)
+                    {
+                        dirs.push(extra_dir.clone());
+                    }
+                }
+                (request.cwd, dirs.clone(), dirs)
+            }
+        };
         for dir in &readable_dirs {
             args.push("--add-dir".to_string());
             args.push(dir.display().to_string());
@@ -1044,14 +1076,14 @@ impl ClaudeAdapter {
         let has_web_url = crate::chat_attachments::prompt_contains_http_url(request.prompt);
         if request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
             let mut scoped_rules: Vec<String> = Vec::new();
-            if let Some(cwd) = request.cwd {
+            if let Some(cwd) = effective_cwd {
                 for tool in ["Read", "Edit", "Write", "Glob", "Grep"] {
                     if let Some(rule) = claude_abs_dir_glob_rule(tool, cwd) {
                         scoped_rules.push(rule);
                     }
                 }
             }
-            for dir in &readable_dirs {
+            for dir in &rule_dirs {
                 if let Some(rule) = claude_abs_dir_glob_rule("Read", dir) {
                     scoped_rules.push(rule);
                 }
@@ -1067,14 +1099,14 @@ impl ClaudeAdapter {
             && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
         {
             let mut ro_rules: Vec<String> = Vec::new();
-            if let Some(cwd) = request.cwd {
+            if let Some(cwd) = effective_cwd {
                 for tool in ["Read", "Grep", "Glob"] {
                     if let Some(rule) = claude_abs_dir_glob_rule(tool, cwd) {
                         ro_rules.push(rule);
                     }
                 }
             }
-            for dir in &readable_dirs {
+            for dir in &rule_dirs {
                 for tool in ["Read", "Grep", "Glob"] {
                     if let Some(rule) = claude_abs_dir_glob_rule(tool, dir) {
                         ro_rules.push(rule);
@@ -1094,9 +1126,8 @@ impl ClaudeAdapter {
             let mut allowed_rules: Vec<String> = Vec::new();
             if has_attachments {
                 unlocked_tools.push("Read".to_string());
-                if request.permission.profile() == ToolProfile::NoTools && !readable_dirs.is_empty()
-                {
-                    for dir in &readable_dirs {
+                if request.permission.profile() == ToolProfile::NoTools && !rule_dirs.is_empty() {
+                    for dir in &rule_dirs {
                         if let Some(rule) = claude_abs_dir_glob_rule("Read", dir) {
                             allowed_rules.push(rule);
                         }
