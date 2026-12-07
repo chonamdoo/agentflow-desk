@@ -305,6 +305,15 @@ describe("the Factory view's figures (#181)", () => {
     const unbudgeted = byId(status({ spendToday: 4.5, limits: FactoryLimits.parse({}) }));
     expect(unbudgeted.spend).toMatchObject({ value: "$4.50", detail: "no budget set" });
     expect(unbudgeted.spend?.bar).toEqual({ value: 4.5, max: 0, warn: true });
+
+    const scalarWithTokenBudget = byId(
+      status({
+        spendToday: 12.5,
+        limits: FactoryLimits.parse({ dailyBudget: { tokens: 1_800_000 } }),
+      }),
+    );
+    expect(scalarWithTokenBudget.spend).toMatchObject({ value: "$13", detail: "no budget set" });
+    expect(scalarWithTokenBudget.spend?.bar).toEqual({ value: 12.5, max: 0, warn: true });
   });
 
   it("shows no median without merges", () => {

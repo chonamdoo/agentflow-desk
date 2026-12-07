@@ -63,7 +63,7 @@ export function viewStats(f: FactoryStatus): StatTile[] {
       value: useTokenSpend ? compact(spendTokens) : usd(spendUsd),
       detail: budgetUsd
         ? `of ${usd(budgetUsd)}`
-        : budgetTokens
+        : useTokenSpend && budgetTokens
           ? `of ${compact(budgetTokens)} tokens`
           : "no budget set",
       bar: {

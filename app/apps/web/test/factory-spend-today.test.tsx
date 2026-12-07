@@ -3,6 +3,8 @@ import { screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FactoryPanel } from "@/components/factory/factory-panel";
 import { StatsStrip } from "@/components/factory-view/stats-strip";
+import { FactoryNotConnectedError, httpFactoryApi } from "@/lib/api/factory-api";
+import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { projects } from "@/lib/api/mock/fixtures/world";
 import { renderWithClient } from "./utils";
@@ -88,5 +90,85 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
     );
     expect(container.querySelector('[data-stat="spend"]')?.textContent).toContain("50K");
     expect(container.querySelector('[data-stat="spend"]')?.textContent).toContain("of 100K tokens");
+  });
+
+  it("adapts attached real-server FactoryProjectState responses into FactoryStatus without losing detached-worker errors", async () => {
+    const attachedWithoutInlineLimits = {
+      projectId: storefront.id,
+      loop: {
+        projectId: storefront.id,
+        state: "idle",
+        loop: {
+          mode: "software_factory",
+          worker: { attached: true, reason: "" },
+          pausedReason: null,
+          spendToday: 12.5,
+          consecutiveFailures: 0,
+          currentDay: "2026-12-07",
+          lastPassAt: "2026-12-07T09:00:00Z",
+        },
+        updatedAt: "2026-12-07T09:00:00Z",
+      },
+      items: [],
+      held: [],
+      digests: [],
+      lessons: [],
+      worker: { attached: true, reason: "" },
+    };
+    const fetcher: Fetcher = {
+      get: async <T,>(path: string, parse?: (v: unknown) => T) => {
+        const body =
+          path === "/snapshot"
+            ? {
+                projects: [
+                  {
+                    id: storefront.id,
+                    autonomyMode: "software_factory",
+                    killSwitch: false,
+                    factoryLimits: { dailyBudgetUsd: 25 },
+                  },
+                ],
+                settings: { factory: { killSwitch: false } },
+              }
+            : attachedWithoutInlineLimits;
+        return (parse ? parse(body) : body) as T;
+      },
+      call: async <T,>(_m: string, _p: string, _b?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse(attachedWithoutInlineLimits) : attachedWithoutInlineLimits) as T,
+      post: async <T,>(_p: string, _b?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse(attachedWithoutInlineLimits) : attachedWithoutInlineLimits) as T,
+      raw: async () => new Response(null),
+    };
+
+    const status = await httpFactoryApi(fetcher).status(storefront.id);
+    expect(status.spendToday).toBe(12.5);
+    expect(status.limits.dailyBudget.usd).toBe(25);
+    expect(status.loopState).toBe("idle");
+
+    const nullSpend = {
+      ...attachedWithoutInlineLimits,
+      loop: {
+        ...attachedWithoutInlineLimits.loop,
+        loop: { ...attachedWithoutInlineLimits.loop.loop, spendToday: null },
+      },
+    };
+    const nullStatus = await httpFactoryApi({
+      ...fetcher,
+      get: async <T,>(path: string, parse?: (v: unknown) => T) =>
+        (parse ? parse(path === "/snapshot" ? { projects: [] } : nullSpend) : nullSpend) as T,
+    }).status(storefront.id);
+    expect(nullStatus.spendToday).toBe(0);
+
+    const detached = {
+      ...attachedWithoutInlineLimits,
+      worker: { attached: false, reason: "no_autonomous_worker_attached" },
+    };
+    await expect(
+      httpFactoryApi({
+        ...fetcher,
+        get: async <T,>(_path: string, parse?: (v: unknown) => T) =>
+          (parse ? parse(detached) : detached) as T,
+      }).status(storefront.id),
+    ).rejects.toBeInstanceOf(FactoryNotConnectedError);
   });
 });

@@ -905,6 +905,10 @@ export const FactorySpendTodayLegacy = z.object({
   usd: nonNegFiniteNumber,
 });
 
+function normalizeNegZero(value: unknown): unknown {
+  return typeof value === "number" && Object.is(value, -0) ? 0 : value;
+}
+
 /**
  * Today's factory spend (`FactoryStatus.spendToday`): `server-rs` emits a scalar USD number (`0`
  * when idle, `null`/`undefined` when absent), while legacy `{ tokens, usd }` objects remain
@@ -913,9 +917,16 @@ export const FactorySpendTodayLegacy = z.object({
 export const FactorySpendToday = z.preprocess(
   (v) => {
     if (v === null || v === undefined) return 0;
-    if (typeof v === "number") return Object.is(v, -0) ? 0 : v;
-    if (typeof v === "object" && "usd" in v && Object.is((v as { usd?: unknown }).usd, -0)) {
-      return { ...v, usd: 0 };
+    if (typeof v === "number") return normalizeNegZero(v);
+    if (typeof v === "object" && !Array.isArray(v)) {
+      const obj = v as { tokens?: unknown; usd?: unknown };
+      if (Object.is(obj.usd, -0) || Object.is(obj.tokens, -0)) {
+        return {
+          ...obj,
+          ...("usd" in obj ? { usd: normalizeNegZero(obj.usd) } : {}),
+          ...("tokens" in obj ? { tokens: normalizeNegZero(obj.tokens) } : {}),
+        };
+      }
     }
     return v;
   },
@@ -935,7 +946,8 @@ export function spendTodayTokens(spendToday: FactorySpendToday | null | undefine
   if (spendToday === null || spendToday === undefined || typeof spendToday === "number") {
     return null;
   }
-  return Number.isFinite(spendToday.tokens) && spendToday.tokens >= 0 ? spendToday.tokens : null;
+  if (!Number.isFinite(spendToday.tokens) || spendToday.tokens < 0) return null;
+  return Object.is(spendToday.tokens, -0) ? 0 : spendToday.tokens;
 }
 
 /** `GET /api/projects/:id/factory`: everything the factory panel shows. */

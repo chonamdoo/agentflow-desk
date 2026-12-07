@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { FactoryLimits, FactorySpendToday, FactoryStatus } from "@codeden/contracts";
+import { FactorySpendToday } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -21,32 +21,32 @@ function makeGitRepo(dir: string) {
   execFileSync("git", ["commit", "-m", "chore: init"], { cwd: dir });
 }
 
-function makeStatusPayload(projectId: string, spendToday: unknown): Record<string, unknown> {
-  return {
-    projectId,
-    mode: "software_factory",
-    experimental: true,
-    loopState: "idle",
-    pausedReason: null,
-    killSwitch: false,
-    globalKillSwitch: false,
-    limits: FactoryLimits.parse({ dailyBudget: { usd: 25 } }),
-    tuning: {},
-    spendToday,
-    mergesToday: 0,
-    consecutiveFailures: 0,
-    activeSessions: 0,
-    backlog: [],
-    inProgress: [],
-    mergeChecks: [],
-    recent: [],
-    visionExists: true,
-    lastDigest: null,
-    lastTickAt: null,
-  };
+function updateLoopSpendToday(dbPath: string, projectId: string, spendToday: number | null) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    const row = db
+      .prepare("SELECT state, loop, updated_at FROM factory_loops WHERE project_id = ?")
+      .get(projectId) as { state: string; loop: string; updated_at: string } | undefined;
+    const loopObj = row ? (JSON.parse(row.loop) as Record<string, unknown>) : {};
+    loopObj.spendToday = spendToday;
+    loopObj.worker = { attached: true, reason: "" };
+    db.prepare(
+      `INSERT INTO factory_loops (project_id, state, loop, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at`,
+    ).run(
+      projectId,
+      row?.state ?? "idle",
+      JSON.stringify(loopObj),
+      row?.updated_at ?? "2026-12-07T09:00:00Z",
+    );
+  } finally {
+    db.close();
+  }
 }
 
-test("real af-desk-server scalar spendToday decodes cleanly and renders in FactoryPanel & FactoryView", async ({
+test("real unmocked af-desk-server scalar spendToday decodes and renders in FactoryPanel & FactoryView", async ({
   page,
 }) => {
   const pageErrors: string[] = [];
@@ -72,6 +72,7 @@ test("real af-desk-server scalar spendToday decodes cleanly and renders in Facto
 
   const tmpRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "af-spend-today-e2e-")));
   const repoDir = join(tmpRoot, "repo");
+  const dbPath = join(env("CODEDEN_E2E_HOME"), "agentflow.db");
 
   try {
     makeGitRepo(repoDir);
@@ -106,32 +107,29 @@ test("real af-desk-server scalar spendToday decodes cleanly and renders in Facto
     });
     expect(autonomyRes.status(), await autonomyRes.text()).toBe(200);
 
-    await page.goto(`${baseUrl}/projects/${projectId}?tab=work`);
-    await expect(page.getByTestId("factory-not-connected")).toBeVisible();
+    await expect
+      .poll(async () => {
+        const res = await page.request.fetch(`${baseUrl}/api/projects/${projectId}/factory`, {
+          headers: authHeaders,
+        });
+        if (!res.ok()) return null;
+        const json = (await res.json()) as {
+          worker?: { attached?: boolean };
+          loop?: { loop?: { lastPassAt?: unknown; spendToday?: unknown } } | null;
+        };
+        return json.worker?.attached === true && typeof json.loop?.loop?.lastPassAt === "string"
+          ? json.loop.loop.spendToday
+          : null;
+      })
+      .toBe(0);
 
-    const db = new DatabaseSync(join(env("CODEDEN_E2E_HOME"), "agentflow.db"));
-    try {
-      db.exec("PRAGMA busy_timeout = 5000;");
-      db.prepare(
-        `INSERT INTO factory_loops (project_id, state, loop, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at`,
-      ).run(
-        projectId,
-        "idle",
-        JSON.stringify({
-          mode: "software_factory",
-          worker: { attached: true, reason: null },
-          pausedReason: null,
-          spendToday: 12.5,
-          consecutiveFailures: 0,
-          currentDay: "2026-12-07",
-        }),
-        "2026-12-07T09:00:00Z",
-      );
-    } finally {
-      db.close();
-    }
+    await page.goto(`${baseUrl}/projects/${projectId}?tab=work`);
+    const panel = page.getByTestId("factory-panel");
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("$0.00 / $25");
+    await expect(panel).toContainText("$0.00 spent today");
+
+    updateLoopSpendToday(dbPath, projectId, 12.5);
 
     const factoryRes = await page.request.fetch(`${baseUrl}/api/projects/${projectId}/factory`, {
       headers: authHeaders,
@@ -140,30 +138,10 @@ test("real af-desk-server scalar spendToday decodes cleanly and renders in Facto
     const factoryJson = (await factoryRes.json()) as {
       loop: { loop: { spendToday: unknown } } | null;
     };
-    const liveSpendToday = factoryJson.loop?.loop.spendToday;
-    expect(liveSpendToday).toBe(12.5);
-    expect(FactorySpendToday.parse(liveSpendToday)).toBe(12.5);
-    expect(FactorySpendToday.parse(0)).toBe(0);
-    expect(FactorySpendToday.parse(null)).toBe(0);
-
-    const parsedStatus = FactoryStatus.parse(makeStatusPayload(projectId, liveSpendToday));
-    expect(parsedStatus.spendToday).toBe(12.5);
-
-    let routedSpend: unknown = liveSpendToday;
-    await page.route(`**/api/projects/${projectId}/factory`, async (route) => {
-      if (route.request().method() !== "GET") {
-        await route.continue();
-        return;
-      }
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(makeStatusPayload(projectId, routedSpend)),
-      });
-    });
+    expect(factoryJson.loop?.loop.spendToday).toBe(12.5);
+    expect(FactorySpendToday.parse(factoryJson.loop?.loop.spendToday)).toBe(12.5);
 
     await page.goto(`${baseUrl}/projects/${projectId}?tab=work`);
-    const panel = page.getByTestId("factory-panel");
     await expect(panel).toBeVisible();
     await expect(panel).toContainText("$13 / $25");
     await expect(panel).toContainText("$13 spent today");
@@ -174,7 +152,7 @@ test("real af-desk-server scalar spendToday decodes cleanly and renders in Facto
     await expect(spendStat).toContainText("$13");
     await expect(spendStat).toContainText("of $25");
 
-    routedSpend = null;
+    updateLoopSpendToday(dbPath, projectId, null);
     await page.goto(`${baseUrl}/projects/${projectId}/factory/view`);
     await expect(spendStat).toBeVisible();
     await expect(spendStat).toContainText("$0.00");
