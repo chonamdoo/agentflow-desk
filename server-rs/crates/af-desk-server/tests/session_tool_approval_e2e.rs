@@ -1084,3 +1084,75 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
 }
+
+#[tokio::test]
+async fn tool_approval_routes_reject_malformed_ids_decisions_hashes_and_missing_records() {
+    let stage = temp_dir("neg-routes-stage");
+    let fake_claude = stage.join("bin/claude");
+    write_executable(&fake_claude, "#!/bin/sh\nexit 0\n");
+    let fx = ApprovalFixture::start("neg-routes", fake_claude, None).await;
+    let valid_hash = "a".repeat(64);
+
+    let (st_bad_aid, body_bad_aid) = send_json(
+        fx.port,
+        "POST",
+        "/api/tool-approvals/%20/decision",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "deny", "actionHash": valid_hash })),
+    )
+    .await;
+    assert_eq!(st_bad_aid, StatusCode::BAD_REQUEST, "{body_bad_aid}");
+    assert_eq!(body_bad_aid["error"]["code"], "invalid_approval_id");
+
+    let (st_bad_sid, body_bad_sid) = send_json(
+        fx.port,
+        "GET",
+        "/api/sessions/%20/tool-approvals",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_sid, StatusCode::BAD_REQUEST, "{body_bad_sid}");
+    assert_eq!(body_bad_sid["error"]["code"], "invalid_session_id");
+
+    let (st_bad_dec, body_bad_dec) = send_json(
+        fx.port,
+        "POST",
+        "/api/tool-approvals/tapp-missing/decision",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "maybe", "actionHash": valid_hash })),
+    )
+    .await;
+    assert_eq!(st_bad_dec, StatusCode::BAD_REQUEST, "{body_bad_dec}");
+    assert_eq!(body_bad_dec["error"]["code"], "invalid_decision");
+
+    let (st_bad_hash, body_bad_hash) = send_json(
+        fx.port,
+        "POST",
+        "/api/tool-approvals/tapp-missing/decision",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "deny", "actionHash": "short" })),
+    )
+    .await;
+    assert_eq!(st_bad_hash, StatusCode::BAD_REQUEST, "{body_bad_hash}");
+    assert_eq!(body_bad_hash["error"]["code"], "invalid_action_hash");
+
+    let (st_missing, body_missing) = send_json(
+        fx.port,
+        "POST",
+        "/api/sessions/s-none/tool-approvals/tapp-missing/decision",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "deny", "actionHash": valid_hash })),
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::NOT_FOUND, "{body_missing}");
+    assert_eq!(body_missing["error"]["code"], "tool_approval_not_found");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
