@@ -27,7 +27,7 @@ fn ro_err(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
     ctx.actor.starts_with("mobile:readonly").then(|| {
         ctx.err(
             StatusCode::FORBIDDEN,
-            "mobile_scope_denied",
+            "forbidden",
             "Read-only session cannot mutate.",
         )
     })
