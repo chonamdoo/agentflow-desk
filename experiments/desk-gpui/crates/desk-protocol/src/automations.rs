@@ -58,26 +58,6 @@ impl DeskClient {
         Ok(envelope.automations)
     }
 
-    /// Calls `PATCH /api/automations/:id/enabled` to enable or disable a project automation.
-    pub async fn set_automation_enabled(
-        &self,
-        automation_id: &str,
-        enabled: bool,
-    ) -> Result<Value, DeskError> {
-        let trimmed = automation_id.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-            return Err(DeskError::InvalidConfig(
-                "automation_id must not be empty or relative".to_string(),
-            ));
-        }
-        let encoded = percent_encode_path_segment(trimmed);
-        let url = self
-            .config()
-            .http_url(&format!("api/automations/{encoded}/enabled"))?;
-        let body = json!({ "enabled": enabled });
-        self.bots_send_json(Method::PATCH, url, Some(&body)).await
-    }
-
     /// Calls `POST /api/automations/:id/run` to run a project automation manually.
     pub async fn run_automation(&self, automation_id: &str) -> Result<Value, DeskError> {
         let trimmed = automation_id.trim();
