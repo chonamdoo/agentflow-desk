@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::automation_engine::{
-    AutomationRuntime, AutomationSchedulerState, run_automation_scheduler_tick,
+    AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
+    run_automation_scheduler_tick,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
@@ -374,8 +375,124 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     assert_eq!(ev_resp["runs"][0]["triggeredBy"], "event");
     let ev_sid = ev_resp["runs"][0]["sessionId"]
         .as_str()
-        .expect("event session id");
-    assert!(db.get_session(ev_sid).is_ok());
+        .expect("event session id")
+        .to_string();
+    assert!(db.get_session(&ev_sid).is_ok());
+    assert!(db.is_automation_run_session(&ev_sid).expect("owned check"));
+
+    let ev_run_id = ev_resp["runs"][0]["id"]
+        .as_str()
+        .expect("event run id")
+        .to_string();
+    state.batch4_state.publish_event(
+        999_001,
+        "agent.turn.completed",
+        None,
+        Some(ev_sid.clone()),
+        json!({ "sessionId": ev_sid }),
+    );
+    let mut completed = false;
+    for _ in 0..40 {
+        if let Ok(r) = db.get_automation_run(&ev_run_id)
+            && r.status == "completed"
+            && r.finished_at.is_some()
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        completed,
+        "watcher must transition run on agent.turn.completed"
+    );
+
+    let (st, fail_run) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{cron_auto_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fail_run}");
+    let fail_run_id = fail_run["id"].as_str().expect("fail run id").to_string();
+    let fail_sid = fail_run["sessionId"]
+        .as_str()
+        .expect("fail session id")
+        .to_string();
+    state.batch4_state.publish_event(
+        999_002,
+        "agent.turn.failed",
+        None,
+        Some(fail_sid.clone()),
+        json!({ "sessionId": fail_sid, "error": { "message": "boom" } }),
+    );
+    let mut failed = false;
+    for _ in 0..40 {
+        if let Ok(r) = db.get_automation_run(&fail_run_id)
+            && r.status == "failed"
+            && r.finished_at.is_some()
+        {
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(failed, "watcher must transition run on agent.turn.failed");
+
+    for internal_ev in ["session.created", "session.updated", "agent.turn.completed"] {
+        let (st, _) = send_req(
+            port,
+            "POST",
+            "/api/automations",
+            Some(&json!({
+                "name": format!("LoopGuard {internal_ev}"),
+                "enabled": true,
+                "trigger": { "type": "event", "event": internal_ev },
+                "action": { "type": "prompt", "prompt": "must never recurse" },
+                "target": { "projectId": pid }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let rec = dispatch_automation_event(&runtime, internal_ev, Some(&pid), &json!({})).await;
+        assert!(
+            rec.is_empty(),
+            "{internal_ev} must not recursively dispatch"
+        );
+    }
+
+    let (st, untargeted) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "Untargeted Cron",
+            "enabled": true,
+            "trigger": { "type": "cron", "cron": "* * * * *" },
+            "action": { "type": "prompt", "prompt": "check default project" },
+            "target": {}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let untargeted_id = untargeted["id"].as_str().expect("uid").to_string();
+    let (st, _) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{untargeted_id}/skip-next"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let untargeted_runs =
+        run_automation_scheduler_tick(&runtime, &awake_gate, &mut sched, base_ms + 300_000).await;
+    let skipped_untargeted = untargeted_runs
+        .iter()
+        .find(|r| r.automation_id == untargeted_id)
+        .expect("untargeted cron run");
+    assert_eq!(skipped_untargeted.status, "skipped");
+    assert_eq!(skipped_untargeted.skip_reason.as_deref(), Some("skip_next"));
 
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();

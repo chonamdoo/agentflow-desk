@@ -284,14 +284,14 @@ pub async fn execute_automation_run(
                 Ok(Ok(ev)) if ev.session_id.as_deref() == Some(watch_session_id.as_str()) => {
                     let terminal =
                         match ev.event_type.as_str() {
-                            "turn.completed" => Some(("completed", None)),
-                            "turn.failed" => Some((
+                            "agent.turn.completed" | "turn.completed" => Some(("completed", None)),
+                            "agent.turn.failed" | "turn.failed" => Some((
                                 "failed",
                                 Some(ev.payload.get("error").cloned().unwrap_or_else(
                                     || json!({ "message": "Automation turn failed" }),
                                 )),
                             )),
-                            "turn.cancelled" => Some(("cancelled", None)),
+                            "agent.turn.cancelled" | "turn.cancelled" => Some(("cancelled", None)),
                             _ => None,
                         };
                     if let Some((final_status, err_val)) = terminal {
@@ -404,49 +404,37 @@ pub async fn run_automation_scheduler_tick(
         let slot_min = latest_due / 60_000;
         let slot_key = format!("cron:{}:{slot_min}", auto.id);
         let db_check = Arc::clone(&runtime.db);
-        let auto_id_check = auto.id.clone();
-        let target_pid = auto
-            .target
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let auto_check = auto.clone();
         let slot_key_check = slot_key.clone();
-        let check_res =
-            tokio::task::spawn_blocking(move || -> Result<(bool, bool, bool), DbError> {
-                let paused =
-                    db_check.is_automation_paused(&auto_id_check, target_pid.as_deref())?;
+        let check_res = tokio::task::spawn_blocking(
+            move || -> Result<(bool, bool, bool, Option<String>), DbError> {
+                let eff_pid = resolve_effective_project_id(&db_check, &auto_check, None);
+                let paused = db_check.is_automation_paused(&auto_check.id, eff_pid.as_deref())?;
                 if paused {
-                    return Ok((true, false, false));
+                    return Ok((true, false, false, eff_pid));
                 }
                 let already =
-                    db_check.has_automation_run_for_work_key(&auto_id_check, &slot_key_check)?;
+                    db_check.has_automation_run_for_work_key(&auto_check.id, &slot_key_check)?;
                 if already {
-                    return Ok((false, true, false));
+                    return Ok((false, true, false, eff_pid));
                 }
                 let skip =
-                    db_check.consume_automation_skip_next(&auto_id_check, target_pid.as_deref())?;
-                Ok((false, false, skip))
-            })
-            .await;
+                    db_check.consume_automation_skip_next(&auto_check.id, eff_pid.as_deref())?;
+                Ok((false, false, skip, eff_pid))
+            },
+        )
+        .await;
 
-        let Ok(Ok((paused, already, skip_next))) = check_res else {
+        let Ok(Ok((paused, already, skip_next, eff_pid))) = check_res else {
             continue;
         };
         if paused || already {
             continue;
         }
-        let eff_pid = auto
-            .target
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if skip_next {
             let db_skip = Arc::clone(&runtime.db);
             let aid_skip = auto.id.clone();
-            let pid_skip = eff_pid.map(ToString::to_string);
+            let pid_skip = eff_pid.clone();
             let wk_skip = slot_key.clone();
             if let Ok(Ok(skipped)) = tokio::task::spawn_blocking(move || {
                 db_skip.create_automation_run_with_details(AutomationRunSpec {
@@ -468,7 +456,7 @@ pub async fn run_automation_scheduler_tick(
         if let Ok(run) = execute_automation_run(
             runtime,
             &auto.id,
-            eff_pid,
+            eff_pid.as_deref(),
             "cron",
             None,
             Some(&slot_key),
@@ -482,13 +470,24 @@ pub async fn run_automation_scheduler_tick(
     dispatched
 }
 
+fn is_internal_lifecycle_event(event_type: &str) -> bool {
+    event_type.starts_with("automation.")
+        || event_type.starts_with("turn.")
+        || event_type.starts_with("agent.")
+        || event_type.starts_with("session.queue.")
+        || matches!(
+            event_type,
+            "session.created" | "session.updated" | "session.archived"
+        )
+}
+
 pub async fn dispatch_automation_event(
     runtime: &AutomationRuntime,
     event_type: &str,
     project_id: Option<&str>,
     payload: &Value,
 ) -> Vec<AutomationRunRecord> {
-    if event_type.starts_with("automation.") || event_type.starts_with("turn.") {
+    if is_internal_lifecycle_event(event_type) {
         return Vec::new();
     }
     let db_list = Arc::clone(&runtime.db);
@@ -588,6 +587,17 @@ pub fn spawn_automation_scheduler(
                     }
                     match ev_res {
                         Ok(ev) => {
+                            if let Some(sid) = ev.session_id.clone() {
+                                let db_own = Arc::clone(&runtime.db);
+                                let owned = tokio::task::spawn_blocking(move || {
+                                    db_own.is_automation_run_session(&sid).unwrap_or(false)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if owned {
+                                    continue;
+                                }
+                            }
                             let pid = ev.payload.get("projectId").and_then(Value::as_str);
                             let _ = dispatch_automation_event(
                                 &runtime,

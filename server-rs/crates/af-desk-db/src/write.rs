@@ -1775,6 +1775,20 @@ impl DeskDb {
         })
     }
 
+    pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {
+        let sid = session_id.to_string();
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM automation_runs WHERE session_id = ?1 LIMIT 1",
+                    [&sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
     pub fn import_automations(&self, items: &[Value]) -> Result<Vec<AutomationRecord>, DbError> {
         if items.is_empty() {
             return Err(DbError::InvalidInput {
