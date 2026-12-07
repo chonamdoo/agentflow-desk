@@ -913,6 +913,8 @@ pub fn capability_label_ko(id: CapabilityId) -> &'static str {
         CapabilityId::QaMobileTooling => "QA 모바일 도구",
         CapabilityId::QaIosSimulatorInput => "QA iOS 시뮬레이터 입력",
         CapabilityId::SessionsSideChat => "사이드 대화",
+        CapabilityId::ImagesConnectionTest => "이미지 연결 테스트",
+        CapabilityId::AppSelfUpdate => "앱 자체 업데이트",
         CapabilityId::VoiceSpeech => "음성 합성",
         CapabilityId::VoiceLocalStt => "로컬 음성 인식",
         _ => id.id(),

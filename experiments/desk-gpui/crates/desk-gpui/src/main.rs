@@ -10527,7 +10527,9 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let snap_caps = snap.capabilities.clone();
             self.settings_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps, cx);
                 p.sync_from_snapshot(
                     &snap.settings,
                     &snap.runner.providers,
@@ -11024,6 +11026,10 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.capabilities.clone());
+        let caps_for_settings = self.capabilities.clone();
+        self.settings_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_settings, cx);
+        });
 
         self.projects = project_overviews;
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
