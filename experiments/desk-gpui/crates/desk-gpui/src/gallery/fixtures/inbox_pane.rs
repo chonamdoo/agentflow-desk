@@ -84,10 +84,34 @@ fn empty(fx: &mut FixtureCx) -> GalleryView {
 fn dense(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |pane| {
         pane.set_items(vec![
-            sample_item("inbox-1", "pr_review", "urgent", "릴리즈 PR 병합 검토", "CI 4/4 통과"),
-            sample_item("inbox-2", "spec_approval", "high", "API 스펙 승인", "신규 필드 2건 추가"),
-            sample_item("inbox-3", "question", "normal", "배포 대상 환경 확인", "스테이징 반영 여부"),
-            sample_item("inbox-4", "message", "low", "주간 리포트 생성 완료", "요약 파일 저장됨"),
+            sample_item(
+                "inbox-1",
+                "pr_review",
+                "urgent",
+                "릴리즈 PR 병합 검토",
+                "CI 4/4 통과",
+            ),
+            sample_item(
+                "inbox-2",
+                "spec_approval",
+                "high",
+                "API 스펙 승인",
+                "신규 필드 2건 추가",
+            ),
+            sample_item(
+                "inbox-3",
+                "question",
+                "normal",
+                "배포 대상 환경 확인",
+                "스테이징 반영 여부",
+            ),
+            sample_item(
+                "inbox-4",
+                "message",
+                "low",
+                "주간 리포트 생성 완료",
+                "요약 파일 저장됨",
+            ),
         ]);
         pane.set_bot_approvals(vec![sample_bot_card()]);
     })

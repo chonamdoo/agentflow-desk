@@ -88,18 +88,9 @@ fn build_view(
                 ));
             }
             if let Some(gallery) = &panel_gallery {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S2U))
-                        .child(render_image_preview_panel(
-                            gallery,
-                            palette,
-                            noop_callbacks(),
-                        )),
-                );
+                card = card.child(div().w_full().flex().flex_col().gap(px(space::S2U)).child(
+                    render_image_preview_panel(gallery, palette, noop_callbacks()),
+                ));
             }
         }
         centered_scroll("gallery-media-preview", &scroll, theme, card)
@@ -109,8 +100,14 @@ fn build_view(
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     build_view(
         fx,
-        vec![img("preview-dashboard.png", "/tmp/nonexistent/preview-dashboard.png")],
-        vec![link("http://127.0.0.1:4173/dashboard", "http://127.0.0.1:4173/dashboard")],
+        vec![img(
+            "preview-dashboard.png",
+            "/tmp/nonexistent/preview-dashboard.png",
+        )],
+        vec![link(
+            "http://127.0.0.1:4173/dashboard",
+            "http://127.0.0.1:4173/dashboard",
+        )],
         false,
     )
 }
@@ -129,8 +126,14 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             img("screen-04.png", "/tmp/nonexistent/screen-04.png"),
         ],
         vec![
-            link("http://127.0.0.1:4173/preview", "http://127.0.0.1:4173/preview"),
-            link("http://localhost:3000/reports", "http://localhost:3000/reports"),
+            link(
+                "http://127.0.0.1:4173/preview",
+                "http://127.0.0.1:4173/preview",
+            ),
+            link(
+                "http://localhost:3000/reports",
+                "http://localhost:3000/reports",
+            ),
         ],
         true,
     )

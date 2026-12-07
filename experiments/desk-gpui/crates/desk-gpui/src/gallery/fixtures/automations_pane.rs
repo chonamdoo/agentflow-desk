@@ -10,7 +10,8 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
 const SOURCES: &[&str] = &["automations_pane.rs"];
 const LONG_NAME: &str = "매우긴자동화규칙이름-배포전회귀검증및보안감사정기실행파이프라인-20261208";
-const LONG_DESC: &str = "https://ci.internal.example.com/automations/nightly-regression/long-pipeline-description";
+const LONG_DESC: &str =
+    "https://ci.internal.example.com/automations/nightly-regression/long-pipeline-description";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AutomationsPane, SOURCES;
     "typical", Typical, typical, || sv(&["자동화 관리", "아침 PR 요약"]), None;
@@ -19,7 +20,13 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AutomationsPane, SOURCES;
     "long-text", LongText, long_text, || sv(&["자동화 관리", LONG_NAME]), None;
 );
 
-fn sample_automation(id: &str, name: &str, desc: &str, enabled: bool, cron: Option<&str>) -> AutomationRecord {
+fn sample_automation(
+    id: &str,
+    name: &str,
+    desc: &str,
+    enabled: bool,
+    cron: Option<&str>,
+) -> AutomationRecord {
     let trigger = match cron {
         Some(expr) => json!({ "type": "cron", "cron": expr }),
         None => json!({ "type": "manual" }),
@@ -108,9 +115,27 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         fx,
         AutomationsTab::List,
         vec![
-            sample_automation("auto-1", "아침 PR 요약", "열린 PR 요약", true, Some("0 9 * * 1-5")),
-            sample_automation("auto-2", "야간 회귀 점검", "전체 테스트 스위트 실행", true, Some("0 2 * * *")),
-            sample_automation("auto-3", "릴리즈 노트 초안", "수동 변경 로그 정리", false, None),
+            sample_automation(
+                "auto-1",
+                "아침 PR 요약",
+                "열린 PR 요약",
+                true,
+                Some("0 9 * * 1-5"),
+            ),
+            sample_automation(
+                "auto-2",
+                "야간 회귀 점검",
+                "전체 테스트 스위트 실행",
+                true,
+                Some("0 2 * * *"),
+            ),
+            sample_automation(
+                "auto-3",
+                "릴리즈 노트 초안",
+                "수동 변경 로그 정리",
+                false,
+                None,
+            ),
         ],
         vec![
             sample_run("run-1", "auto-1", "succeeded", "아침 PR 요약"),

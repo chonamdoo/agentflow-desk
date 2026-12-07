@@ -12,7 +12,8 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::reports_pane::{ReportsPane, ReportsPaneCallbacks};
 
 const SOURCES: &[&str] = &["reports_pane.rs"];
-const LONG_PROJECT_NAME: &str = "매우긴프로젝트이름-글로벌결제및보안정산자동검증파이프라인-20261208";
+const LONG_PROJECT_NAME: &str =
+    "매우긴프로젝트이름-글로벌결제및보안정산자동검증파이프라인-20261208";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ReportsPane, SOURCES;
     "typical", Typical, typical, || sv(&["사용량 · 리포트", "일별 추이 및 세부 내역"]), None;
@@ -214,7 +215,13 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             to: "2026-12-08".to_string(),
             totals: counts(210_000, 3.60, 21),
             by_day: vec![bucket("2026-12-08", "2026-12-08", 210_000, 3.60, 21)],
-            by_provider: vec![bucket(LONG_PROJECT_NAME, LONG_PROJECT_NAME, 210_000, 3.60, 21)],
+            by_provider: vec![bucket(
+                LONG_PROJECT_NAME,
+                LONG_PROJECT_NAME,
+                210_000,
+                3.60,
+                21,
+            )],
             by_model: vec![bucket("gpt-5", "gpt-5", 210_000, 3.60, 21)],
             by_project: vec![bucket("proj-long", LONG_PROJECT_NAME, 210_000, 3.60, 21)],
         }),
@@ -223,7 +230,13 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             from: "2026-11-09".to_string(),
             to: "2026-12-08".to_string(),
             totals: counts(210_000, 3.60, 21),
-            buckets: vec![bucket(LONG_PROJECT_NAME, LONG_PROJECT_NAME, 210_000, 3.60, 21)],
+            buckets: vec![bucket(
+                LONG_PROJECT_NAME,
+                LONG_PROJECT_NAME,
+                210_000,
+                3.60,
+                21,
+            )],
         }),
         None,
         None,
