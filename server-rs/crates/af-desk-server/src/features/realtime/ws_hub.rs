@@ -132,7 +132,9 @@ pub async fn serve_socket(
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
         "/ws" => run_main_ws(&mut ws, db, realtime, server_version).await,
-        "/ws/pty" => run_pty_ws(&mut ws, db, raw_query, data_dir).await,
+        "/ws/pty" => {
+            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
+        }
         "/ws/browser" => run_browser_relay_ws(&mut ws, realtime, false).await,
         "/ws/browser-host" => run_browser_relay_ws(&mut ws, realtime, true).await,
         _ => {
@@ -386,10 +388,12 @@ async fn run_main_ws(
     }
 }
 
-async fn resolve_pty_ready_payload(
+pub(super) async fn resolve_pty_ready_payload(
     db: &Arc<DeskDb>,
     raw_query: Option<&str>,
     data_dir: Option<&PathBuf>,
+    cols: u16,
+    rows: u16,
 ) -> Value {
     let q = parse_query_map(raw_query);
     let requested_provider_enum = q
@@ -493,8 +497,8 @@ async fn resolve_pty_ready_payload(
 
     let mut ready = Map::new();
     ready.insert("type".to_string(), json!("pty.ready"));
-    ready.insert("cols".to_string(), json!(80));
-    ready.insert("rows".to_string(), json!(24));
+    ready.insert("cols".to_string(), json!(cols));
+    ready.insert("rows".to_string(), json!(rows));
 
     let resolved_account_id = matched_account
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
@@ -531,55 +535,6 @@ async fn resolve_pty_ready_payload(
     }
 
     Value::Object(ready)
-}
-
-async fn run_pty_ws(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
-    db: Arc<DeskDb>,
-    raw_query: Option<String>,
-    data_dir: Option<PathBuf>,
-) {
-    let ready = resolve_pty_ready_payload(&db, raw_query.as_deref(), data_dir.as_ref()).await;
-    if ws
-        .send(Message::Text(ready.to_string().into()))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    while let Some(msg) = ws.next().await {
-        match msg {
-            Ok(Message::Text(txt)) => {
-                let val = serde_json::from_str::<Value>(&txt).unwrap_or(Value::Null);
-                let kind = val.get("type").and_then(Value::as_str).unwrap_or("input");
-                let reply = match kind {
-                    "resize" => json!({
-                        "type": "pty.resized",
-                        "cols": val.get("cols").and_then(Value::as_u64).unwrap_or(80),
-                        "rows": val.get("rows").and_then(Value::as_u64).unwrap_or(24)
-                    }),
-                    _ => json!({
-                        "type": "pty.output",
-                        "data": val.get("data").and_then(Value::as_str).unwrap_or(&txt)
-                    }),
-                };
-                if ws
-                    .send(Message::Text(reply.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(Message::Ping(data)) => {
-                if ws.send(Message::Pong(data)).await.is_err() {
-                    break;
-                }
-            }
-            Ok(Message::Close(_)) | Err(_) => break,
-            _ => {}
-        }
-    }
 }
 
 async fn run_browser_relay_ws(

@@ -43,6 +43,9 @@ tokio-tungstenite = "0.26"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+pty-process = { version = "0.5", features = ["async"] }
+
 [dev-dependencies]
 af-desk-server = { path = ".", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
