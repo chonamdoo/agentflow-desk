@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path};
 
 use af_desk_db::bot_templates::{CommitPackInstallInput, UpsertInstallIntentInput};
 use af_desk_db::channel_pairings::ct_eq_hex_64;
@@ -119,7 +120,8 @@ fn jstr<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+fn ok_no_store(ctx: &Batch3Context<'_>, status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
+    let mut resp = json_response_opts(status, body, ctx.csp_host, ctx.skip_csp);
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -156,19 +158,14 @@ fn preview_reject(
     code: &'static str,
     message_ko: &str,
 ) -> Response<Full<Bytes>> {
-    let body = json!({
-        "ok": false,
-        "code": code,
-        "messageKo": message_ko,
-        "blockers": [code],
-        "files": [],
-    });
-    no_store(json_response_opts(
+    ok_no_store(
+        ctx,
         status,
-        &body,
-        ctx.csp_host,
-        ctx.skip_csp,
-    ))
+        &json!({
+            "ok": false, "code": code, "messageKo": message_ko,
+            "blockers": [code], "files": [],
+        }),
+    )
 }
 
 fn decode_b64(input: &str) -> Result<Vec<u8>, ()> {
@@ -630,7 +627,7 @@ fn parse_files(
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "bundle_too_large",
-                    "Bundle exceeds 1 MiB limit".to_string(),
+                    "Bundle exceeds 512 KiB limit".to_string(),
                 ));
             }
             out.push(BundleFile {
@@ -646,7 +643,7 @@ fn parse_files(
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "bundle_too_large",
-                "rawText exceeds 1 MiB limit".to_string(),
+                "rawText exceeds 512 KiB limit".to_string(),
             ));
         }
         let fmt = jstr(body, &["format"])
@@ -672,7 +669,7 @@ fn parse_files(
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "bundle_too_large",
-                "Decoded bundle exceeds 1 MiB limit".to_string(),
+                "Decoded bundle exceeds 512 KiB limit".to_string(),
             ));
         }
         return Ok((
@@ -891,12 +888,7 @@ fn import_preview_response(ctx: &Batch3Context<'_>, p: PersistedPreview) -> Resp
         "installPreview": p.preview_json,
         "files": p.wire_files,
     });
-    no_store(json_response_opts(
-        status,
-        &body,
-        ctx.csp_host,
-        ctx.skip_csp,
-    ))
+    ok_no_store(ctx, status, &body)
 }
 
 fn rewrite_github_link(
@@ -942,6 +934,12 @@ async fn handle_link_preview(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
+    if let Err(resp) = require_local_owner(
+        ctx,
+        "Remote bot link preview requires a local Desk owner session",
+    ) {
+        return *resp;
+    }
     let body = match ctx.parse_json() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -1005,7 +1003,7 @@ async fn handle_link_preview(
         return ctx.err(
             StatusCode::PAYLOAD_TOO_LARGE,
             "link_body_too_large",
-            "Fetched remote template exceeds 1 MiB limit",
+            "Fetched remote template exceeds 512 KiB limit",
         );
     }
     let actual_sha = sha256_lower_hex(&resp.body);
@@ -1082,14 +1080,20 @@ async fn handle_template_preview(
         bytes: bot_md.into_bytes(),
     }];
     match analyze_and_persist(ctx, b1, files, "bot_md", None, row.2, Some(&pack_id)).await {
-        Ok(p) => no_store(json_response_opts(
+        Ok(p) => ok_no_store(
+            ctx,
             StatusCode::OK,
             &json!({ "templateId": row.0, "policyEpoch": p.policy_epoch, "listing": listing, "preview": p.preview_json, "files": p.wire_files }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        )),
+        ),
         Err(r) => *r,
     }
+}
+
+fn is_sensitive_local_path(path: &Path) -> bool {
+    let low = path.to_string_lossy().to_ascii_lowercase();
+    ".ssh,.gnupg,.aws,.env,id_rsa,id_ed25519,install-token,vault,secrets.json,credentials,keychain"
+        .split(',')
+        .any(|p| low.contains(p))
 }
 
 async fn handle_local_preview(
@@ -1106,32 +1110,29 @@ async fn handle_local_preview(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let Some(raw_path) = jstr(&body, &["path", "filePath"]).filter(|p| !p.contains('\0')) else {
-        return ctx.err(StatusCode::BAD_REQUEST, "invalid_path", "path is required");
+    let Some(raw_path) = jstr(&body, &["path", "filePath"])
+        .filter(|p| !p.contains('\0'))
+        .filter(|p| {
+            let p = Path::new(p);
+            p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+        })
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Absolute local path without '..' is required",
+        );
     };
     let path = Path::new(raw_path);
-    let low_path = path.to_string_lossy().to_ascii_lowercase();
-    if [
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        ".env",
-        "id_rsa",
-        "id_ed25519",
-        "install-token",
-        "vault",
-        "secrets.json",
-        "credentials",
-        "keychain",
-    ]
-    .iter()
-    .any(|p| low_path.contains(p))
-    {
-        return ctx.err(
+    let sensitive_err = || {
+        ctx.err(
             StatusCode::FORBIDDEN,
             "forbidden_local_path",
             "Secret or sensitive local paths cannot be imported",
-        );
+        )
+    };
+    if is_sensitive_local_path(path) {
+        return sensitive_err();
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return ctx.err(
@@ -1147,23 +1148,26 @@ async fn handle_local_preview(
             "Only regular non-symlink local files may be imported",
         );
     }
-    if meta.len() > MAX_LOCAL_BYTES {
+    let Ok(canon) = std::fs::canonicalize(path) else {
         return ctx.err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "local_file_too_large",
-            "Local import file exceeds 256 KiB limit",
+            StatusCode::NOT_FOUND,
+            "local_file_not_found",
+            "Requested local file does not exist",
         );
+    };
+    if is_sensitive_local_path(&canon) {
+        return sensitive_err();
     }
-    let file_name = path
+    let file_name = canon
         .file_name()
+        .or_else(|| path.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("BOT.md")
         .to_string();
     let low = file_name.to_ascii_lowercase();
-    if !low.ends_with(".md")
-        && !low.ends_with(".yaml")
-        && !low.ends_with(".yml")
-        && !low.ends_with(".json")
+    if ![".md", ".yaml", ".yml", ".json"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
     {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -1171,13 +1175,23 @@ async fn handle_local_preview(
             "Local import supports .md, .yaml, .yml, and .json only",
         );
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let mut bytes = Vec::new();
+    let read_res = std::fs::File::open(&canon)
+        .and_then(|f| f.take(MAX_LOCAL_BYTES + 1).read_to_end(&mut bytes));
+    if read_res.is_err() {
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "local_file_read_failed",
             "Could not read requested local file",
         );
-    };
+    }
+    if bytes.len() as u64 > MAX_LOCAL_BYTES {
+        return ctx.err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "local_file_too_large",
+            "Local import file exceeds 256 KiB limit",
+        );
+    }
     let fmt = ext_format(&file_name);
     let files = vec![BundleFile {
         rel_path: file_name,
@@ -1243,12 +1257,7 @@ async fn handle_pack_commit(
         origin_template_id: jstr(&body, &["originTemplateId"]).map(str::to_string),
     };
     match run_db(ctx.db, move |db| db.commit_owner_install_pack(&commit_in)).await {
-        Ok(v) => no_store(json_response_opts(
-            StatusCode::OK,
-            &v,
-            ctx.csp_host,
-            ctx.skip_csp,
-        )),
+        Ok(v) => ok_no_store(ctx, StatusCode::OK, &v),
         Err(err) => db_error_response(err, b1),
     }
 }
@@ -1319,16 +1328,12 @@ pub async fn try_handle_bot_templates(
         let body = json!({
             "asOf": now_millis(),
             "categories": [
-                { "id": "all", "labelKo": "전체" },
-                { "id": "coding", "labelKo": "개발·코드" },
-                { "id": "releases_ci", "labelKo": "릴리스·CI" },
-                { "id": "support_triage", "labelKo": "지원·분류" },
-                { "id": "planning_docs", "labelKo": "기획·문서" },
-                { "id": "ops", "labelKo": "운영·장애" },
+                { "id": "all", "labelKo": "전체" }, { "id": "coding", "labelKo": "개발·코드" },
+                { "id": "releases_ci", "labelKo": "릴리스·CI" }, { "id": "support_triage", "labelKo": "지원·분류" },
+                { "id": "planning_docs", "labelKo": "기획·문서" }, { "id": "ops", "labelKo": "운영·장애" },
                 { "id": "personal_assistant", "labelKo": "개인 비서·채널" }
             ],
-            "templates": templates,
-            "rolePacks": templates,
+            "templates": templates, "rolePacks": templates,
         });
         return Some(json_response_opts(
             StatusCode::OK,
@@ -1398,12 +1403,7 @@ pub async fn try_handle_bot_templates(
         })
         .await;
         return Some(match res {
-            Ok(v) => no_store(json_response_opts(
-                StatusCode::CREATED,
-                &v,
-                ctx.csp_host,
-                ctx.skip_csp,
-            )),
+            Ok(v) => ok_no_store(ctx, StatusCode::CREATED, &v),
             Err(err) => db_error_response(err, b1),
         });
     }
@@ -1425,12 +1425,7 @@ pub async fn try_handle_bot_templates(
             })
             .await
             {
-                Ok(v) => no_store(json_response_opts(
-                    StatusCode::OK,
-                    &v,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )),
+                Ok(v) => ok_no_store(ctx, StatusCode::OK, &v),
                 Err(err) => db_error_response(err, b1),
             },
         );

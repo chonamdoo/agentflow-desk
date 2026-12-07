@@ -1050,8 +1050,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read
-        && (matches_path_prefix(path, "/api/bots/import/local")
-            || matches_path_prefix(path, "/api/bots/packs"))
+        && (matches_path_prefix(path, "/api/bots/import")
+            || matches_path_prefix(path, "/api/bots/packs")
+            || matches_path_prefix(path, "/api/bots/templates"))
     {
         return true;
     }
@@ -1675,6 +1676,9 @@ mod cds_denied_path_tests {
             ));
             for path in [
                 "/api/bots/import/local/preview",
+                "/api/bots/import/bundle/preview",
+                "/api/bots/templates/link/preview",
+                "/api/bots/templates/tpl-researcher/preview",
                 "/api/bots/packs/install-approvals",
                 "/api/bots/packs/install-approvals/apr-1/approve",
                 "/api/bots/packs/commit",
@@ -1684,6 +1688,11 @@ mod cds_denied_path_tests {
                     "expected POST {path} denied for {scope}"
                 );
             }
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/bots/templates",
+                scope
+            ));
         }
     }
 

@@ -49,12 +49,12 @@ use crate::room_runner::{
     has_active_room_run, spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
+use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_summary_turn::{
     QaSummaryTurnParams, UnwiredModelExecutor, execute_qa_summary_turn,
     gate_unbound_proposed_action, is_non_chat_mode, parse_proposed_action,
     parse_turn_skill_selection,
 };
-use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];

@@ -495,6 +495,44 @@ async fn g15_link_bundle_local_previews_blockers_and_draft() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{local_secret}");
     assert_eq!(local_secret["error"]["code"], "forbidden_local_path");
 
+    let (st, local_rel) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(json!({ "path": "relative/bot.md" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{local_rel}");
+    assert_eq!(local_rel["error"]["code"], "invalid_path");
+
+    let (st, local_dotdot) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(json!({ "path": format!("{}/../local-bot.md", h.root.display()) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{local_dotdot}");
+    assert_eq!(local_dotdot["error"]["code"], "invalid_path");
+
+    #[cfg(unix)]
+    {
+        let ssh_dir = h.root.join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+        fs::write(ssh_dir.join("bot.json"), r#"{"name":"secret"}"#).expect("write secret json");
+        let safe_alias = h.root.join("safe-dir");
+        std::os::unix::fs::symlink(&ssh_dir, &safe_alias).expect("symlink parent dir");
+        let (st, sym_parent) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(json!({ "path": safe_alias.join("bot.json").to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{sym_parent}");
+        assert_eq!(sym_parent["error"]["code"], "forbidden_local_path");
+    }
+
     let (st, bad_draft) = req_json(
         p,
         "POST",
