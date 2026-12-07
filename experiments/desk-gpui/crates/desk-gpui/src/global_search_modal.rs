@@ -20,8 +20,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier, kbd_chip,
-    neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, is_primary_shortcut_modifier,
+    kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
@@ -458,7 +458,12 @@ impl GlobalSearchModal {
         }
     }
 
-    fn handle_paste(&mut self, _: &GlobalSearchPaste, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_paste(
+        &mut self,
+        _: &GlobalSearchPaste,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
@@ -616,7 +621,8 @@ impl EntityInputHandler for GlobalSearchModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.query_buffer.text_for_range(range_utf16, adjusted_range)
+        self.query_buffer
+            .text_for_range(range_utf16, adjusted_range)
     }
 
     fn selected_text_range(
@@ -883,7 +889,10 @@ impl gpui::Element for SearchQueryInputHook {
                 let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
                     .clamp(bounds.left(), bounds.right() - px(2.0));
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y + px(1.0)), size(px(2.0), px(18.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y + px(border::HAIRLINE)),
+                        size(px(border::THICK), px(space::S4U + space::S0_5U)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -976,7 +985,11 @@ pub fn build_global_search_card_shell(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(icon_svg(IconName::Search, 15.0, Hsla::from(rgb(palette.fg3))))
+                .child(icon_svg(
+                    IconName::Search,
+                    15.0,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
                 .child(header_input_row),
         )
         .child(filter_bar)
@@ -1063,7 +1076,11 @@ pub fn render_global_search_surface(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .child(icon_svg(IconName::Close, 13.0, Hsla::from(rgb(palette.fg2))));
+        .child(icon_svg(
+            IconName::Close,
+            13.0,
+            Hsla::from(rgb(palette.fg2)),
+        ));
     if let Some(m) = modal_entity.clone() {
         close_btn = close_btn.on_click(move |_, _, app| {
             m.update(app, |this, _| {
@@ -1196,8 +1213,7 @@ pub fn render_global_search_surface(
 
     filter_rows = filter_rows.child(project_row).child(provider_row);
 
-    let location_counts =
-        collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
+    let location_counts = collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
     if !location_counts.is_empty() {
         let total_loc: usize = location_counts.iter().map(|(_, c)| *c).sum();
         let mut kind_all = render_filter_pill(
@@ -1282,7 +1298,16 @@ pub fn render_global_search_surface(
             .justify_center()
             .flex_wrap()
             .gap(px(6.0));
-        for label in ["메시지", "답변", "명령", "파일", "도구", "계획", "승인", "질문"] {
+        for label in [
+            "메시지",
+            "답변",
+            "명령",
+            "파일",
+            "도구",
+            "계획",
+            "승인",
+            "질문",
+        ] {
             chips = chips.child(neutral_chip(palette, label));
         }
         results_col = results_col.child(
@@ -1304,7 +1329,9 @@ pub fn render_global_search_surface(
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(palette.fg3))
-                        .child("모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다."),
+                        .child(
+                            "모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다.",
+                        ),
                 )
                 .child(chips),
         );
@@ -1345,16 +1372,7 @@ pub fn render_global_search_surface(
     } else {
         for (ix, hit) in visible.iter().enumerate() {
             let hit_owned = (*hit).clone();
-            let mut card = render_hit_card(
-                ix,
-                hit,
-                snap.sessions.get(&hit.session_id),
-                snap.projects,
-                snap.registry,
-                snap.executed_query,
-                ix == clamped_selected,
-                palette,
-            );
+            let mut card = render_hit_card(ix, hit, snap, ix == clamped_selected, palette);
             if let Some(m) = modal_entity.clone() {
                 card = card.on_click(move |_, _, app| {
                     let hit_owned = hit_owned.clone();
@@ -1403,11 +1421,8 @@ pub fn render_global_search_surface(
         }
     }
 
-    let viewport = render_block_scroll_viewport(
-        "global-search-results-scroll",
-        scroll_handle,
-        results_col,
-    );
+    let viewport =
+        render_block_scroll_viewport("global-search-results-scroll", scroll_handle, results_col);
     let footer = div()
         .w_full()
         .flex_shrink_0()
@@ -1443,17 +1458,17 @@ pub fn render_global_search_surface(
     build_global_search_card_shell(palette, header_input_row, filter_rows, viewport, footer)
 }
 
-#[expect(clippy::too_many_arguments, reason = "Render search hit card with registry provider label")]
 fn render_hit_card(
     ix: usize,
     hit: &ServerTranscriptSearchHit,
-    session: Option<&SearchSessionMeta>,
-    projects: &[SearchProjectOption],
-    registry: &ProviderRegistry,
-    query: &str,
+    snap: &GlobalSearchRenderSnapshot<'_>,
     selected: bool,
     palette: &'static ThemePalette,
 ) -> Stateful<Div> {
+    let session = snap.sessions.get(&hit.session_id);
+    let projects = snap.projects;
+    let registry = snap.registry;
+    let query = snap.executed_query;
     let session_title = session
         .map(|s| s.title.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -1465,9 +1480,7 @@ fn render_hit_card(
     let role_label = session
         .map(|s| role_label_ko(&s.role))
         .unwrap_or("에이전트");
-    let provider_id = session
-        .map(|s| s.provider.trim())
-        .filter(|s| !s.is_empty());
+    let provider_id = session.map(|s| s.provider.trim()).filter(|s| !s.is_empty());
     let kind_label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
     let (snippet_text, highlights) = build_highlighted_snippet(hit, query, palette);
     let ts_label = format_hit_timestamp(&hit.created_at);

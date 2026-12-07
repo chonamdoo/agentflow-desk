@@ -61,7 +61,9 @@ use crate::theme::{ThemeMode, ThemePalette};
 
 const VIEWPORTS: [(f32, f32); 3] = [(900.0, 640.0), (1024.0, 700.0), (1280.0, 800.0)];
 
-fn make_search_fixture(hit_count: usize) -> (
+fn make_search_fixture(
+    hit_count: usize,
+) -> (
     Vec<SearchProjectOption>,
     Vec<String>,
     HashMap<String, SearchSessionMeta>,
@@ -153,7 +155,9 @@ fn make_search_fixture(hit_count: usize) -> (
     (projects, providers, sessions, hits)
 }
 
-fn make_reports_fixture(populated: bool) -> (
+fn make_reports_fixture(
+    populated: bool,
+) -> (
     Vec<ReportProjectOption>,
     UsageReportResponse,
     Vec<UsageRateLimitWindowRecord>,
@@ -434,8 +438,18 @@ fn measure_reports_pane(
     let pane_h = (win_h - 82.0).max(320.0);
     let (projects, report, limits, budgets, prices) = make_reports_fixture(populated);
     let accounts = [
-        reports_pane::ReportQuotaAccount { id: "acct-claude-1".into(), label: "개인".into(), provider: "claude".into(), subscribed: true },
-        reports_pane::ReportQuotaAccount { id: "acct-claude-2".into(), label: "회사".into(), provider: "claude".into(), subscribed: true },
+        reports_pane::ReportQuotaAccount {
+            id: "acct-claude-1".into(),
+            label: "개인".into(),
+            provider: "claude".into(),
+            subscribed: true,
+        },
+        reports_pane::ReportQuotaAccount {
+            id: "acct-claude-2".into(),
+            label: "회사".into(),
+            provider: "claude".into(),
+            subscribed: true,
+        },
     ];
     let empty_registry = desk_protocol::ProviderRegistry::default();
     let snap = ReportsRenderSnapshot {
@@ -495,8 +509,8 @@ fn measure_reports_pane(
     let inner_bounds_cap = Rc::clone(&inner_bounds);
     let inner_children_cap = Rc::clone(&inner_children);
 
-    let inner = render_reports_inner(&snap, None, palette)
-        .on_children_prepainted(move |children, _, _| {
+    let inner =
+        render_reports_inner(&snap, None, palette).on_children_prepainted(move |children, _, _| {
             *inner_children_cap.borrow_mut() = children;
         });
 
@@ -573,9 +587,16 @@ fn measure_reports_pane(
     Ok(())
 }
 
-fn measure_narrow_quota_card(window: &mut Window, cx: &mut App, palette: &'static ThemePalette) -> Result<(), String> {
+fn measure_narrow_quota_card(
+    window: &mut Window,
+    cx: &mut App,
+    palette: &'static ThemePalette,
+) -> Result<(), String> {
     let accounts = [reports_pane::ReportQuotaAccount {
-        id: "team-a".into(), label: "회사".into(), provider: "codex".into(), subscribed: true,
+        id: "team-a".into(),
+        label: "회사".into(),
+        provider: "codex".into(),
+        subscribed: true,
     }];
     let width = px(172.0);
     let bounds = Rc::new(RefCell::new(Vec::new()));
@@ -584,15 +605,29 @@ fn measure_narrow_quota_card(window: &mut Window, cx: &mut App, palette: &'stati
     let grid = reports_pane::render_quota_grid(&empty_registry, &[], &accounts, 85, palette)
         .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
     let mut host = div().w(width).child(grid).into_any_element();
-    host.prepaint_as_root(point(px(0.0), px(0.0)), size(AvailableSpace::Definite(width), AvailableSpace::MinContent), window, cx);
+    host.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+        window,
+        cx,
+    );
     let cards = bounds.borrow();
-    if cards.len() != 1 || cards[0].left() < px(0.0) || cards[0].right() > width || cards[0].size.width != width || cards[0].size.height <= px(0.0) {
+    if cards.len() != 1
+        || cards[0].left() < px(0.0)
+        || cards[0].right() > width
+        || cards[0].size.width != width
+        || cards[0].size.height <= px(0.0)
+    {
         return Err(format!("narrow unobserved subscription quota: {cards:?}"));
     }
     Ok(())
 }
 
-fn measure_shell_quota(window: &mut Window, cx: &mut App, palette: &'static ThemePalette) -> Result<(), String> {
+fn measure_shell_quota(
+    window: &mut Window,
+    cx: &mut App,
+    palette: &'static ThemePalette,
+) -> Result<(), String> {
     for (pct, status, reset, width) in [
         (Some(0), Some("없음"), Some("12/3 00:00"), 250.0),
         (Some(45), None, None, 120.0),
@@ -600,22 +635,62 @@ fn measure_shell_quota(window: &mut Window, cx: &mut App, palette: &'static Them
     ] {
         let bounds = Rc::new(RefCell::new(Vec::new()));
         let captured = Rc::clone(&bounds);
-        let row = ui_components::render_shell_quota_window("주간".into(), pct, status, reset, 20.0, palette.done, palette)
-            .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
-        let mut host = div().flex().w(px(width)).h(px(24.0)).font_family(theme::MONO_FONT_FAMILY)
-            .text_size(px(10.0)).items_center().child(row).into_any_element();
-        host.prepaint_as_root(point(px(0.0), px(0.0)), size(AvailableSpace::Definite(px(width)), AvailableSpace::Definite(px(24.0))), window, cx);
+        let row = ui_components::render_shell_quota_window(
+            "주간".into(),
+            pct,
+            status,
+            reset,
+            20.0,
+            palette.done,
+            palette,
+        )
+        .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
+        let mut host = div()
+            .flex()
+            .w(px(width))
+            .h(px(24.0))
+            .font_family(theme::MONO_FONT_FAMILY)
+            .text_size(px(10.0))
+            .items_center()
+            .child(row)
+            .into_any_element();
+        host.prepaint_as_root(
+            point(px(0.0), px(0.0)),
+            size(
+                AvailableSpace::Definite(px(width)),
+                AvailableSpace::Definite(px(24.0)),
+            ),
+            window,
+            cx,
+        );
         let children = bounds.borrow();
-        let expected = 1 + usize::from(pct.is_some()) * 2 + usize::from(status.is_some()) + usize::from(reset.is_some());
-        if children.len() != expected || children.iter().any(|b| b.size.width <= px(0.0) || b.right() > px(width + 1.0) || b.bottom() > px(25.0))
-            || children.windows(2).any(|pair| pair[0].right() > pair[1].left()) {
-            return Err(format!("shell quota geometry: {width}px, {pct:?}, {children:?}"));
+        let expected = 1
+            + usize::from(pct.is_some()) * 2
+            + usize::from(status.is_some())
+            + usize::from(reset.is_some());
+        if children.len() != expected
+            || children.iter().any(|b| {
+                b.size.width <= px(0.0) || b.right() > px(width + 1.0) || b.bottom() > px(25.0)
+            })
+            || children
+                .windows(2)
+                .any(|pair| pair[0].right() > pair[1].left())
+        {
+            return Err(format!(
+                "shell quota geometry: {width}px, {pct:?}, {children:?}"
+            ));
         }
         if pct.is_some() {
             let bar = children[2 + usize::from(status.is_some())];
-            if bar.size != size(px(20.0), px(4.0)) { return Err(format!("quota meter geometry: {bar:?}")); }
+            if bar.size != size(px(20.0), px(4.0)) {
+                return Err(format!("quota meter geometry: {bar:?}"));
+            }
         }
-        println!("QUOTA {} @ {width}px: {pct:?}, {} visible elements", palette.mode.label(), children.len());
+        println!(
+            "QUOTA {} @ {width}px: {pct:?}, {} visible elements",
+            palette.mode.label(),
+            children.len()
+        );
     }
     Ok(())
 }
@@ -627,17 +702,23 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
 
     for mode in themes {
         let palette = ThemePalette::for_mode(mode);
-        if let Err(err) = measure_shell_quota(window, cx, palette) { failures.push(err); }
-        if let Err(err) = measure_narrow_quota_card(window, cx, palette) { failures.push(err); }
+        if let Err(err) = measure_shell_quota(window, cx, palette) {
+            failures.push(err);
+        }
+        if let Err(err) = measure_narrow_quota_card(window, cx, palette) {
+            failures.push(err);
+        }
         for (win_w, win_h) in VIEWPORTS {
             for (hit_count, q) in [(0, ""), (4, "검색어"), (18, long_query)] {
-                if let Err(err) = measure_search_modal(window, cx, win_w, win_h, hit_count, q, palette)
+                if let Err(err) =
+                    measure_search_modal(window, cx, win_w, win_h, hit_count, q, palette)
                 {
                     failures.push(err);
                 }
             }
             for populated in [false, true] {
-                if let Err(err) = measure_reports_pane(window, cx, win_w, win_h, populated, palette) {
+                if let Err(err) = measure_reports_pane(window, cx, win_w, win_h, populated, palette)
+                {
                     failures.push(err);
                 }
             }
@@ -665,7 +746,9 @@ impl Render for ProbeRoot {
                         std::process::exit(1);
                     }
                     Err(_) => {
-                        eprintln!("FAIL: unexpected panic during search/reports layout measurement");
+                        eprintln!(
+                            "FAIL: unexpected panic during search/reports layout measurement"
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -704,15 +787,16 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         .ok_or_else(|| "locate repo root".to_string())?
         .to_path_buf();
     let migrations_dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+    let server_bin = if let Some(explicit) = std::env::var_os("AF_DESK_SERVER_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("server-rs/target"));
-    let server_bin = target_dir.join(format!(
-        "debug/af-desk-server{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    if !server_bin.is_file() {
+    {
+        explicit
+    } else {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo_root.join("server-rs/target"));
         let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
             .current_dir(&repo_root)
             .args([
@@ -733,7 +817,11 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         if !status.success() {
             return Err("cargo build af-desk-server failed".to_string());
         }
-    }
+        target_dir.join(format!(
+            "debug/af-desk-server{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    };
     if !server_bin.is_file() {
         return Err(format!(
             "af-desk-server missing at {}",
@@ -1034,10 +1122,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
             cx,
         );
     });
-    if click_probe
-        .borrow()
-        .contains_key("global-search-load-more")
-    {
+    if click_probe.borrow().contains_key("global-search-load-more") {
         return Err(
             "expected load-more button to disappear once pagination is exhausted".to_string(),
         );
