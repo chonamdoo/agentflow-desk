@@ -137,7 +137,8 @@ describe("BotsPage workspace visibility & launch UX", () => {
     renderWithClient(<BotsPage />);
 
     const botsPage = screen.getByTestId("bots-page");
-    expect(botsPage.className).toContain("h-full");
+    expect(botsPage.className).toContain("min-h-0");
+    expect(botsPage.className).toContain("flex-1");
     expect(botsPage.className).toContain("overflow-y-auto");
     expect(botsPage.className).not.toContain("flex-col");
 
