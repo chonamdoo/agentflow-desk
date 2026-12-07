@@ -762,8 +762,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/studios/bot/command",
-            "studios.bot_command",
+            "/api/utility/speech-summary",
+            "voice.speech",
             "not_built",
         ),
         (
