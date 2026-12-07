@@ -205,10 +205,11 @@ fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pend
     assert!(pre.g4_ok);
     assert_eq!(pre.executed_journey_tests, 2);
     assert_eq!(pre.capability_gated_count, 5);
+    assert_eq!(pre.g1_pending_count, Some(157));
     assert_eq!(pre.g2_pending_count, 2);
     assert_eq!(pre.g3_pending_count, 11);
     assert_eq!(pre.g5_pending_count, 0);
-    assert_eq!(pre.total_ungated_non_works, 13);
+    assert_eq!(pre.total_ungated_non_works, 170);
 
     let rel = check_repo_with_options(
         &ws,
@@ -218,11 +219,11 @@ fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pend
             vitest_bin: None,
         },
     );
-    assert!(!rel.ok, "release mode must fail while 13 pending remain");
+    assert!(!rel.ok, "release mode must fail while 170 pending remain");
     assert!(
         rel.errors
             .iter()
-            .any(|e| e.contains("release blocked: 13 ungated non-WORKS item(s) remain")),
+            .any(|e| e.contains("release blocked: 170 ungated non-WORKS item(s) remain")),
         "errors={:?}",
         rel.errors
     );
