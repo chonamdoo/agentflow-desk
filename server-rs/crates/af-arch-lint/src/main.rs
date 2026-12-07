@@ -18,6 +18,7 @@ use af_arch_lint::check::{
     CheckOptions, collect_active_full_violations, resolve_contained_baseline_path, run_check,
 };
 use af_arch_lint::glob::normalize_posix_path;
+use af_arch_lint::routing_boundary::{ROUTING_BOUNDARY_RULE_ID, run_routing_boundary_check};
 use af_arch_lint::schema::validate_config;
 use af_arch_lint::toml_io::parse_rules_toml;
 use serde_json::json;
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
         "backtest" => cmd_backtest(&args[1..]),
         "baseline" => cmd_baseline(&args[1..]),
         "agy-check" => cmd_agy_check(&args[1..]),
+        "routing-check" => cmd_routing_check(&args[1..]),
         other => {
             eprintln!("af-arch-lint: unknown subcommand '{other}'");
             print_usage();
@@ -680,6 +682,67 @@ fn fail_agy_check(msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+fn cmd_routing_check(args: &[String]) -> ExitCode {
+    let mut rule_id: Option<&str> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut strict = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rule" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-arch-lint routing-check: --rule requires a value");
+                    return ExitCode::from(2);
+                };
+                rule_id = Some(val.as_str());
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            o if o.starts_with('-') => {
+                eprintln!("af-arch-lint routing-check: unknown option '{o}'");
+                return ExitCode::from(2);
+            }
+            a if target.is_none() => {
+                target = Some(PathBuf::from(a));
+                i += 1;
+            }
+            extra => {
+                eprintln!("af-arch-lint routing-check: unexpected argument '{extra}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let rule = rule_id
+        .map(str::to_string)
+        .or_else(|| env::var("AF_ARCH_RULE_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ROUTING_BOUNDARY_RULE_ID.to_string());
+    let dir = target.unwrap_or_else(|| PathBuf::from("."));
+    let payload = match run_routing_boundary_check(&dir, &rule) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("af-arch-lint routing-check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let json = match serde_json::to_string(&payload) {
+        Ok(j) => j,
+        Err(err) => {
+            eprintln!("af-arch-lint routing-check: serialize payload: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    println!("{json}");
+    if strict && !payload.violations.is_empty() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!(
@@ -695,4 +758,5 @@ fn print_usage() {
     eprintln!(
         "  af-arch-lint agy-check --mode <fs|keychain|launch-site|subcommand|forbidden-flags> [--group <argv|credential>] [--rule <id>] [<target_dir>]"
     );
+    eprintln!("  af-arch-lint routing-check [--rule <id>] [--strict] [<target_dir>]");
 }

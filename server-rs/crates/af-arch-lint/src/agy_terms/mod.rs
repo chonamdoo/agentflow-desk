@@ -150,6 +150,18 @@ pub(crate) struct Emitter {
     out: Vec<CheckAdapterViolation>,
 }
 impl Emitter {
+    pub(crate) fn new(rule_id: impl Into<String>) -> Self {
+        Self {
+            rule_id: rule_id.into(),
+            seen: BTreeSet::new(),
+            out: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_violations(self) -> Vec<CheckAdapterViolation> {
+        self.out
+    }
+
     pub(crate) fn emit(&mut self, path: &str, line: usize, msg: &str) {
         let line = line.max(1);
         if self.seen.insert((path.into(), line, msg.into())) {

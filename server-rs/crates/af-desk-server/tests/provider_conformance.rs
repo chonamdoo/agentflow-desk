@@ -18,7 +18,7 @@ use af_desk_server::agent_instructions::{
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
-    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, LoginVerification,
+    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
     ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
     TurnRequest, TurnTransport, all_provider_dtos,
 };
@@ -1366,6 +1366,15 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         .zip(snapshot_providers.iter())
     {
         let desc = provider.descriptor();
+        let expected_routing = match provider {
+            SupportedProvider::Agy => BotRouting::DeskMcpTools,
+            SupportedProvider::Claude | SupportedProvider::Codex => BotRouting::ResponseTags,
+        };
+        assert_eq!(desc.capabilities.bot_routing, expected_routing);
+        assert_eq!(
+            dto["capabilities"]["routingTools"],
+            json!(expected_routing == BotRouting::DeskMcpTools)
+        );
         assert_eq!(dto["displayName"], desc.display_name);
         assert_eq!(dto["setupLabel"], desc.setup.label);
         assert_eq!(dto["setupSubtitle"], desc.setup.subtitle);
