@@ -1,11 +1,14 @@
+import { capabilityState } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
   type Bot,
+  ClipboardCheck,
+  Compass,
   FolderPlus,
   GitPullRequest,
   ListChecks,
   Lock,
-  ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { RoleChat } from "@/components/orchestration/role-chat";
@@ -17,11 +20,17 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
-const suggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
+const activeSuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
   { icon: Sparkles, key: "home.suggestion1" },
   { icon: ListChecks, key: "home.suggestion2" },
-  { icon: ShieldAlert, key: "home.suggestion3" },
-  { icon: GitPullRequest, key: "home.suggestion4" },
+  { icon: ClipboardCheck, key: "home.suggestion3" },
+];
+
+const emptySuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
+  { icon: Sparkles, key: "home.emptySuggestion1" },
+  { icon: Compass, key: "home.emptySuggestion2" },
+  { icon: ShieldCheck, key: "home.emptySuggestion3" },
+  { icon: ListChecks, key: "home.emptySuggestion4" },
 ];
 
 /** Suggestions that fill the composer; shared by the orchestrator and PM empty states. */
@@ -83,7 +92,19 @@ function ProjectsStrip() {
 
 function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
   const { t } = useI18n();
-  const suggestions = suggestionKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
+  const projects = useSnapshotData((s) => s.projects, []);
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const hasProjects = projects.length > 0;
+  const githubSyncAvailable = capabilityState(capabilities, "github.sync").state === "available";
+  const resolvedKeys = hasProjects
+    ? [
+        ...activeSuggestionKeys,
+        githubSyncAvailable
+          ? { icon: GitPullRequest, key: "home.suggestion4Github" as const }
+          : { icon: Compass, key: "home.suggestion4" as const },
+      ]
+    : emptySuggestionKeys;
+  const suggestions = resolvedKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
   return (
     <div className="relative flex min-h-full flex-1 flex-col items-center justify-center px-6 pt-10 pb-12">
       <div
@@ -121,7 +142,7 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
         {t("home.heading")}
       </h2>
       <p className="relative mt-2.5 max-w-md text-center text-[14px] leading-[22px] text-muted-foreground">
-        {t("home.subtitle")}
+        {t(hasProjects ? "home.subtitle" : "home.subtitleEmpty")}
       </p>
       <SuggestionGrid draftKey={draftKey} items={suggestions} />
       <ProjectsStrip />

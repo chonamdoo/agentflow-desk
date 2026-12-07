@@ -7,7 +7,7 @@ import { toInputAttachments } from "@/components/composer/attachments";
 import {
   ComposerBox,
   canSendDraft,
-  composerPlaceholders,
+  composerPlaceholderKeys,
   isSendKey,
 } from "@/components/composer/composer-box";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
@@ -64,6 +64,7 @@ export function StartComposer({
 }) {
   const client = useClient();
   const project = useProject(projectId);
+  const projects = useSnapshotData((s) => s.projects, []);
   const { t } = useI18n();
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
@@ -102,7 +103,7 @@ export function StartComposer({
             steps={[
               {
                 id: `role-start-${role}`,
-                label: "대화 시작하는 중",
+                label: t("role.startingChat"),
                 status: "running",
                 icon: "think",
               },
@@ -113,7 +114,11 @@ export function StartComposer({
       ) : null}
       <ComposerBox
         draftKey={key}
-        placeholder={composerPlaceholders[role]}
+        placeholder={t(
+          role === "orchestrator" && projects.length === 0
+            ? "composer.placeholder.orchestratorEmpty"
+            : composerPlaceholderKeys[role],
+        )}
         onKeyDown={(e) => {
           if (!isSendKey(e)) return;
           e.preventDefault();

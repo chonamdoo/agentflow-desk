@@ -31,7 +31,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import {
   ComposerBox,
   canSendDraft,
-  composerPlaceholders,
+  composerPlaceholderKeys,
   draftInput,
   isSendKey,
 } from "./composer-box";
@@ -74,6 +74,7 @@ export function Composer({
   onSend: (input: UserInputInit, mode: SendMode) => void;
   onStop?: () => void;
 }) {
+  const { t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const { setText } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -182,7 +183,7 @@ export function Composer({
         canSteer && (
           <div
             className="mr-1 flex h-7 items-center rounded-lg border border-border p-0.5 text-2xs pointer-coarse:h-10"
-            title="While a turn runs"
+            title={t("composer.whileRunning")}
           >
             {(["queue", "steer"] as const).map((m) => (
               <button
@@ -196,7 +197,7 @@ export function Composer({
                 )}
               >
                 {m === "queue" ? <ListPlus className="size-3" /> : <Zap className="size-3" />}
-                {m}
+                {t(m === "queue" ? "composer.mode.queue" : "composer.mode.steer")}
               </button>
             ))}
           </div>
@@ -219,7 +220,13 @@ export function Composer({
           className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => submit()}
           disabled={!canSend || sending}
-          aria-label={running ? (canSteer ? `${mode} message` : "Queue message") : "Send"}
+          aria-label={
+            running
+              ? canSteer && mode === "steer"
+                ? t("composer.steerMessage")
+                : t("composer.queueMessage")
+              : t("role.send")
+          }
         >
           {running ? mode === "steer" && canSteer ? <Zap /> : <ListPlus /> : <ArrowUp />}
         </Button>
@@ -229,6 +236,7 @@ export function Composer({
 }
 
 function ExecutionLocationBar({ session }: { session: Session }) {
+  const { t } = useI18n();
   const everyday = isEverydaySession(session);
   const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
   const folderName = session.cwd?.split(/[\\/]/).at(-1);
@@ -242,17 +250,19 @@ function ExecutionLocationBar({ session }: { session: Session }) {
         <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
           <Lock className="size-2.5" />
           {session.role === "orchestrator"
-            ? "Read-only · No worktree"
+            ? t("role.readonlyNoWorktree")
             : session.role === "pm"
-              ? "Read-only · Project scope"
+              ? t("role.readonlyProjectScope")
               : everyday
-                ? "Scratch workspace · Read-only"
-                : "Read-only"}
+                ? t("role.readonlyScratch")
+                : t("role.readonly")}
         </span>
       ) : (
         <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
           <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-          <span className="truncate">{worktreeName ?? folderName ?? "Workspace"}</span>
+          <span className="truncate">
+            {worktreeName ?? folderName ?? t("composer.workspaceFallback")}
+          </span>
         </span>
       )}
       {session.branch && (
@@ -297,6 +307,7 @@ export function SessionComposer({
   const client = useClient();
   const { t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
+  const projects = useSnapshotData((s) => s.projects, []);
   const archived = useProjectArchived(session.projectId);
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
@@ -321,14 +332,14 @@ export function SessionComposer({
       return { snapshot };
     },
     onSuccess: (_d, { sendMode }) => {
-      if (sendMode === "steer") toast("Sent to the running turn");
+      if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
     },
     onError: (e, { input }, context) => {
       setText(session.id, context?.snapshot.text ?? input.text);
       if (context?.snapshot.attachments.length) {
         addAttachments(session.id, context.snapshot.attachments);
       }
-      toast.error("Message not sent", { description: e.message });
+      toast.error(t("role.sendError"), { description: e.message });
     },
   });
   const sideChat = useMutation({
@@ -345,7 +356,7 @@ export function SessionComposer({
   });
   const stop = useMutation({
     mutationFn: () => client.interrupt(session.id),
-    onError: (e) => toast.error("답변을 멈추지 못했습니다", { description: e.message }),
+    onError: (e) => toast.error(t("composer.stopError"), { description: e.message }),
   });
 
   // The server refuses input to an archived project's sessions: say so instead of a composer.
@@ -357,10 +368,7 @@ export function SessionComposer({
           className="flex items-center gap-2 rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
         >
           <Archive className="size-4 shrink-0" />
-          <span>
-            This project is archived, so its sessions are read-only. Add its folder again to restore
-            it.
-          </span>
+          <span>{t("composer.archivedProjectReadonly")}</span>
         </div>
       </div>
     );
@@ -374,8 +382,12 @@ export function SessionComposer({
         compact
           ? t("composer.sideChatPlaceholder")
           : running
-            ? "Queue a follow-up, or steer the running turn…"
-            : composerPlaceholders[session.role]
+            ? t("composer.placeholder.running")
+            : t(
+                session.role === "orchestrator" && projects.length === 0
+                  ? "composer.placeholder.orchestratorEmpty"
+                  : composerPlaceholderKeys[session.role],
+              )
       }
       options={compact ? null : <SessionOptions session={session} running={running} />}
       pinnedBanner={pinnedBanner}

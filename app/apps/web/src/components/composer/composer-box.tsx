@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
@@ -28,10 +29,10 @@ import { DictationStrip } from "./dictation-strip";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
-export const composerPlaceholders: Record<Session["role"], string> = {
-  orchestrator: "Ask the orchestrator to start a project, triage issues or check on work…",
-  pm: "Message the project manager…",
-  agent: "Message the agent — @ to mention files, / for commands and skills",
+export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
+  orchestrator: "composer.placeholder.orchestrator",
+  pm: "composer.placeholder.pm",
+  agent: "composer.placeholder.agent",
 };
 
 /** A draft can be sent with text, attachments or both. */
@@ -89,6 +90,7 @@ export function ComposerBox({
   children: ReactNode;
   dictationEngine?: SpeechToText;
 }) {
+  const { t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const focusToken = useComposerStore((s) => s.focusToken);
   const { setText, addAttachments, removeAttachment } = useComposerStore.getState();
@@ -121,7 +123,7 @@ export function ComposerBox({
     const { attachments, tooLarge, issues } = await filesToAttachments(files, current);
     if (attachments.length > 0) addAttachments(draftKey, attachments);
     if (tooLarge.length > 0) {
-      toast.error(`파일당 최대 ${MAX_ATTACHMENT_MB} MB까지 첨부할 수 있습니다.`, {
+      toast.error(t("composer.tooLargeTitle", { maxMb: MAX_ATTACHMENT_MB }), {
         description: tooLarge.join(", "),
       });
     }
@@ -148,7 +150,7 @@ export function ComposerBox({
         {pinnedBanner}
         <fieldset
           ref={box}
-          aria-label="Message composer"
+          aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
             e.preventDefault();
             setDragging(true);
@@ -178,7 +180,7 @@ export function ComposerBox({
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             placeholder={placeholder}
-            aria-label="Message"
+            aria-label={t("composer.messageAria")}
             {...(combobox
               ? {
                   role: "combobox" as const,
@@ -210,12 +212,12 @@ export function ComposerBox({
                   size="icon-sm"
                   className="text-muted-foreground"
                   onClick={() => fileInput.current?.click()}
-                  aria-label="Attach files"
+                  aria-label={t("composer.attachAria")}
                 >
                   <Paperclip />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Attach files or paste an image</TooltipContent>
+              <TooltipContent>{t("composer.attachTooltip")}</TooltipContent>
             </Tooltip>
             {options}
             <div className="ml-auto flex items-center gap-1">
