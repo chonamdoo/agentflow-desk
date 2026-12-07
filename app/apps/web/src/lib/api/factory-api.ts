@@ -169,7 +169,7 @@ function parseOptionalTimestamp(v: unknown): string | null {
   return parsed.success ? parsed.data : null;
 }
 
-export function adaptFactoryLimits(raw: unknown): FactoryLimits {
+function adaptFactoryLimits(raw: unknown): FactoryLimits {
   if (!isRecord(raw)) return FactoryLimits.parse({});
   if (isRecord(raw.dailyBudget) || isRecord(raw.itemBudget)) {
     const parsed = FactoryLimits.safeParse(raw);
