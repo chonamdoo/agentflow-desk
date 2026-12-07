@@ -510,6 +510,18 @@ pub fn build_claude_session_isolation_settings_json_for_env(
     synthetic_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
 ) -> Result<String, ProviderError> {
+    build_claude_session_isolation_settings_json_for_env_with_ask(
+        synthetic_home,
+        claude_config_dir,
+        &[],
+    )
+}
+
+pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
+    synthetic_home: Option<&Path>,
+    claude_config_dir: Option<&Path>,
+    ask_tools: &[&str],
+) -> Result<String, ProviderError> {
     let mut deny_read: Vec<String> = CLAUDE_SANDBOX_DENY_READ_PATTERNS
         .iter()
         .map(|pat| (*pat).to_string())
@@ -535,12 +547,22 @@ pub fn build_claude_session_isolation_settings_json_for_env(
         add_abs_deny_target(&mut deny_read, &mut perm_deny, &cred_file, false);
     }
 
+    let mut permissions = serde_json::Map::new();
+    permissions.insert(
+        "blockReadsOutsideWorkingDirectories".to_string(),
+        json!(true),
+    );
+    permissions.insert(
+        "blockWritesOutsideWorkingDirectories".to_string(),
+        json!(true),
+    );
+    permissions.insert("deny".to_string(), json!(perm_deny));
+    if !ask_tools.is_empty() {
+        permissions.insert("ask".to_string(), json!(ask_tools));
+    }
+
     let settings: Value = json!({
-        "permissions": {
-            "blockReadsOutsideWorkingDirectories": true,
-            "blockWritesOutsideWorkingDirectories": true,
-            "deny": perm_deny,
-        },
+        "permissions": Value::Object(permissions),
         "sandbox": {
             "allowUnsandboxedCommands": false,
             "autoAllowBashIfSandboxed": false,
@@ -621,9 +643,16 @@ pub fn validate_and_build_claude_session_isolation(
         canonical_extra_readable_dirs.push(canon_dir);
     }
 
-    let settings_json = build_claude_session_isolation_settings_json_for_env(
+    let ask_tools: &[&str] =
+        if request.permission.policy() == crate::session_runner::TurnPermissionPolicy::Supervised {
+            crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS
+        } else {
+            &[]
+        };
+    let settings_json = build_claude_session_isolation_settings_json_for_env_with_ask(
         synthetic_home.as_deref(),
         claude_config_dir.as_deref(),
+        ask_tools,
     )?;
     Ok(Some(ClaudeSessionIsolationPlan {
         settings_json,

@@ -499,6 +499,7 @@ async fn t9_browser_ops_run_creation_is_refused_without_a_bot_run_row() {
     let h = Harness::start("t9").await;
     let bot_id = h.create_bot("browser-bot").await;
 
+    h.state.set_test_live_browser_bin(None).await;
     let (st, refused) = h
         .owner(
             "POST",
@@ -508,12 +509,33 @@ async fn t9_browser_ops_run_creation_is_refused_without_a_bot_run_row() {
         .await;
     assert_eq!(
         st,
-        StatusCode::NOT_IMPLEMENTED,
-        "browser_ops must be refused: {refused}"
+        StatusCode::SERVICE_UNAVAILABLE,
+        "browser_ops without binary must be refused: {refused}"
     );
     assert_eq!(refused["error"]["code"], "capability_unavailable");
     assert_eq!(refused["error"]["capability"], "bots.browser");
-    assert_eq!(refused["error"]["reason"], "not_built");
+    assert_eq!(refused["error"]["reason"], "missing_dependency");
+    assert_eq!(h.bot_run_count(&bot_id), 0);
+
+    h.state
+        .set_test_live_browser_bin(Some(PathBuf::from("/bin/sh")))
+        .await;
+    let (st_no_cap, refused_no_cap) = h
+        .owner(
+            "POST",
+            &format!("/api/bots/{bot_id}/runs"),
+            Some(&json!({ "domain": "browser_ops", "prompt": "open the site" })),
+        )
+        .await;
+    assert_eq!(
+        st_no_cap,
+        StatusCode::FORBIDDEN,
+        "browser_ops without browser.read capability must be refused: {refused_no_cap}"
+    );
+    assert_eq!(
+        refused_no_cap["error"]["code"],
+        "browser_read_capability_required"
+    );
     assert_eq!(h.bot_run_count(&bot_id), 0);
 
     let (st, created) = h

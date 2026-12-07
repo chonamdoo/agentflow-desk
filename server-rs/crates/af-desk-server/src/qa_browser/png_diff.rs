@@ -21,10 +21,10 @@ pub(crate) struct PixelDiff {
 }
 
 #[derive(Debug, Clone)]
-struct DecodedPng {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+pub(crate) struct DecodedPng {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
 }
 
 pub(crate) fn compare_pngs(
@@ -81,7 +81,7 @@ pub(crate) fn compare_pngs(
     })
 }
 
-fn decode_png(bytes: &[u8]) -> QaResult<DecodedPng> {
+pub(crate) fn decode_png(bytes: &[u8]) -> QaResult<DecodedPng> {
     if !bytes.starts_with(PNG_MAGIC) {
         return Err(QaError::browser("Invalid PNG signature"));
     }
@@ -585,6 +585,78 @@ fn inflate_huffman(
             }
         }
     }
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn png_adler32(bytes: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn png_push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_buf = Vec::with_capacity(4 + data.len());
+    crc_buf.extend_from_slice(kind);
+    crc_buf.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
+}
+
+pub(crate) fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> QaResult<Vec<u8>> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| QaError::browser("PNG row stride overflow"))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| QaError::browser("PNG buffer size overflow"))?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(QaError::browser("Invalid RGBA dimensions for PNG encoding"));
+    }
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for row in rgba.chunks_exact(row_bytes) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk = &raw[offset..(offset + 65535).min(raw.len())];
+        offset += chunk.len();
+        let final_flag = u8::from(offset == raw.len());
+        zlib.push(final_flag);
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&png_adler32(&raw).to_be_bytes());
+
+    let mut png = PNG_MAGIC.to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_push_chunk(&mut png, b"IHDR", &ihdr);
+    png_push_chunk(&mut png, b"IDAT", &zlib);
+    png_push_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
 }
 
 #[cfg(test)]
