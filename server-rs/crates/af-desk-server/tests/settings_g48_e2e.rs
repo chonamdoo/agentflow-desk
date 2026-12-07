@@ -317,6 +317,7 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(initial["source"], json!("source"));
     assert_eq!(initial["canRestart"], json!(false));
     assert_eq!(initial["canRollback"], json!(false));
+    assert_eq!(initial.get("error"), Some(&Value::Null));
 
     fs::write(
         h.data_dir.join("update-check.json"),
@@ -334,6 +335,7 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(available_res["latest"], json!("1.3.0"));
     assert_eq!(available_res["updateAvailable"], json!(true));
     assert_eq!(available_res["available"], json!(true));
+    assert_eq!(available_res.get("error"), Some(&Value::Null));
 
     let (st, _) = api_req(
         h.port(),
@@ -350,6 +352,7 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(off_res["enabled"], json!(false));
     assert_eq!(off_res["updateAvailable"], json!(false));
     assert!(off_res["latest"].is_null());
+    assert_eq!(off_res.get("error"), Some(&Value::Null));
 
     let (st, _) = api_req(
         h.port(),
@@ -365,6 +368,7 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(refreshed["mode"], json!("auto"));
     assert_eq!(refreshed["enabled"], json!(true));
     assert!(refreshed["checkedAt"].as_str().is_some());
+    assert_eq!(refreshed.get("error"), Some(&Value::Null));
 
     fs::write(
         h.data_dir.join("CHANGELOG.md"),
@@ -391,6 +395,26 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
         notes["notes"],
         json!(["Real image engines reader", "Honest capability gating"])
     );
+
+    let (st, missing_notes) = api_req(
+        h.port(),
+        Method::GET,
+        "/api/updates/notes?version=9.9.9",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{missing_notes}");
+    assert_eq!(missing_notes["body"], Value::Null);
+
+    let (st, bad_ver) = api_req(
+        h.port(),
+        Method::GET,
+        "/api/updates/notes?version=../etc",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ver}");
+    assert_eq!(bad_ver["error"]["code"], json!("invalid_version"));
 
     let (st, install_cap) = api_req(
         h.port(),

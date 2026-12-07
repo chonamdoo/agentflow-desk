@@ -1197,15 +1197,12 @@ async fn fetch_remote_update_check(feed_url: &str) -> Result<UpdateCheckCache, S
                 resp.status().as_u16()
             ));
         }
-        let body = resp
-            .into_body()
+        let limited = http_body_util::Limited::new(resp.into_body(), MAX_UPDATE_CHECK_BODY_BYTES);
+        let body = limited
             .collect()
             .await
-            .map_err(|err| format!("업데이트 응답 읽기 실패: {err}"))?
+            .map_err(|_| "업데이트 응답 크기가 제한을 초과하거나 읽기에 실패했습니다".to_string())?
             .to_bytes();
-        if body.len() > MAX_UPDATE_CHECK_BODY_BYTES {
-            return Err("업데이트 응답 크기가 제한을 초과했습니다".to_string());
-        }
         Ok::<Bytes, String>(body)
     })
     .await
@@ -1294,7 +1291,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "agentflow-desk"
     };
 
-    let mut payload = json!({
+    let payload = json!({
         "current": ctx.version,
         "currentVersion": ctx.version,
         "latest": if enabled { cache.latest } else { None },
@@ -1303,6 +1300,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "enabled": enabled,
         "mode": mode,
         "checkedAt": cache.checked_at,
+        "error": if enabled { cache.error } else { None },
         "command": command,
         "source": source,
         "state": "idle",
@@ -1316,12 +1314,6 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "canRollback": false,
         "warning": Value::Null,
     });
-    if enabled
-        && let Some(err) = cache.error
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("error".to_string(), Value::String(err));
-    }
 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
@@ -1372,13 +1364,27 @@ fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
         }
     }
 
-    let chosen = if !section.is_empty() {
+    let chosen = if !clean.is_empty() {
         section
     } else {
         first_section
     };
     let text = chosen.join("\n").trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+fn normalize_update_notes_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn extract_markdown_bullets(body: &str) -> Vec<Value> {
@@ -1396,17 +1402,21 @@ fn extract_markdown_bullets(body: &str) -> Vec<Value> {
 
 fn handle_get_update_notes(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let q = parse_query_map(ctx.raw_query);
-    let version = q
-        .get("version")
-        .map(|s| s.trim().strip_prefix('v').unwrap_or(s.trim()).to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            ctx.version
-                .trim()
-                .strip_prefix('v')
-                .unwrap_or(ctx.version.trim())
-                .to_string()
-        });
+    let version = if let Some(raw_ver) = q.get("version").map(String::as_str) {
+        let Some(valid) = normalize_update_notes_version(raw_ver) else {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_version",
+                "올바르지 않은 버전 형식입니다",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        };
+        valid
+    } else {
+        normalize_update_notes_version(ctx.version)
+            .unwrap_or_else(|| ctx.version.trim().to_string())
+    };
     let url = format!("https://github.com/chonamdoo/agentflow-desk/releases/tag/v{version}");
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -3693,6 +3703,8 @@ exit 1
         let md = "## [1.4.0] - 2026-12-07\n- First bullet\n* Second bullet\n\n## [1.3.0]\n- Older bullet\n";
         let sec = super::extract_changelog_section(md, "v1.4.0").expect("extract section");
         assert_eq!(sec, "- First bullet\n* Second bullet");
+        assert!(super::extract_changelog_section(md, "9.9.9").is_none());
+        assert!(super::normalize_update_notes_version("1.4.0/../../etc").is_none());
         assert_eq!(
             super::extract_markdown_bullets(&sec),
             vec![json!("First bullet"), json!("Second bullet")]
