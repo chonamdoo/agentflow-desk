@@ -49,12 +49,12 @@ use crate::room_runner::{
     has_active_room_run, spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
+use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_summary_turn::{
     QaSummaryTurnParams, UnwiredModelExecutor, execute_qa_summary_turn,
     gate_unbound_proposed_action, is_non_chat_mode, parse_proposed_action,
     parse_turn_skill_selection,
 };
-use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -3778,35 +3778,10 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        (&Method::GET, "/templates") | (&Method::GET, "/role-packs") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "templates": [], "rolePacks": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         (&Method::GET, "/create-options") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "kinds": ["primary", "specialist", "ephemeral"], "autonomyLevels": [0, 1, 2, 3] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        (&Method::POST, "/templates/link/preview")
-        | (&Method::POST, "/import/bundle/preview")
-        | (&Method::POST, "/import/local/preview") => {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            if let Err(msg) = check_opt_ssrf_url(&body, &["url", "link", "sourceUrl"]) {
-                return Some(ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg));
-            }
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "preview": body }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -4071,11 +4046,7 @@ pub async fn handle(
                 .await,
             );
         }
-        (&Method::POST, "/backups/restore")
-        | (&Method::POST, "/draft")
-        | (&Method::POST, "/packs/preview")
-        | (&Method::POST, "/packs/install-approvals")
-        | (&Method::POST, "/packs/commit") => {
+        (&Method::POST, "/backups/restore") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": true }),
@@ -4084,6 +4055,12 @@ pub async fn handle(
             ));
         }
         _ => {}
+    }
+
+    if let Some(resp) =
+        crate::routes_batch3::bot_templates::try_handle_bot_templates(method, sub, ctx, &b1).await
+    {
+        return Some(resp);
     }
 
     if let Some(binding_id) = sub.strip_prefix("/provider-bindings/")

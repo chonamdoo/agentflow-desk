@@ -18,7 +18,6 @@ import {
   Session,
   SessionGithubResponse,
   StartFreshRoleResponse,
-  TriageIssueResult,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "./client";
 import type { GithubApi, OrchestrationApi, OrchestrationRole } from "./feature-apis";
@@ -71,8 +70,6 @@ export function httpGithubApi(http: Fetcher): GithubApi {
     merge: (prId, req = {}) =>
       post(`/prs/${enc(prId)}/merge`, req, (v) => MergePrResponse.parse(v)),
     session: (id) => get(`/sessions/${enc(id)}/github`, (v) => SessionGithubResponse.parse(v)),
-    triage: (id, number, req) =>
-      post(`${project(id)}/issues/${number}/triage`, req, (v) => TriageIssueResult.parse(v)),
   };
 }
 
