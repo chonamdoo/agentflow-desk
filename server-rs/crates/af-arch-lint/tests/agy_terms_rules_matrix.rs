@@ -16,6 +16,10 @@ const AGY: &str = "server-rs/crates/af-desk-server/src/providers/agy.rs";
 const ACP: &str = "server-rs/crates/af-desk-server/src/agy_acp.rs";
 const ACC: &str = "server-rs/crates/af-desk-server/src/agy_account.rs";
 const PROBE: &str = "server-rs/crates/af-desk-server/src/providers/agy_usage_probe.rs";
+const SMALLS: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
+const MOBILE: &str = "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
+const CONNECTORS: &str = "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
+const AGY_ROUTING: &str = "server-rs/crates/af-desk-server/src/agy_routing.rs";
 const CLI: &str = "server-rs/crates/af-desk-server/src/features/af_cli/cli.rs";
 const PLAN: &str = "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";
 const CARGO: &str = "server-rs/crates/af-desk-server/Cargo.toml";
@@ -324,6 +328,25 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("trait-const-bad-acp-args", ACP, "pub trait T {\n    const AGY_ACP_ARGS: [&'static str; 2] = [\"debug\", \"--stdio\"];\n}\n", 2, "AGY_ACP_ARGS"),
         ("subcmd-acp-const-nonlit-first-elem", ACP, "const BAD: &str = \"debug\";\npub const AGY_ACP_ARGS: [&str; 2] = [BAD, \"acp\"];\n", 2, "AGY_ACP_ARGS"),
         ("subcmd-other-const-tainted-ident-elem", AGY, "const BAD: &str = \"login\";\nconst OTHER_ARGS: [&str; 2] = [BAD, \"--stdio\"];\n", 2, "const argv array"),
+        ("endpoint-cloudcode-non-agy-file", R, r#"pub fn url() -> &'static str { "https://cloudcode-pa.googleapis.com/v1/x" }"#, 1, "Google API endpoint"),
+        ("endpoint-cloudcode-in-smalls", SMALLS, r#"pub fn url() -> &'static str { "https://daily-cloudcode-pa.sandbox.googleapis.com/v1/x" }"#, 1, "Google API endpoint"),
+        ("endpoint-oauth-in-rogue-file", R, r#"pub fn url() -> &'static str { "https://oauth2.googleapis.com/token" }"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-in-agy-provider", AGY, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
+        ("endpoint-fcm-in-agy-account", ACC, r#"pub fn url() -> &'static str { "https://fcm.googleapis.com/v1/projects/p/messages:send" }"#, 1, "Google API endpoint"),
+        ("endpoint-gmail-in-agy-routing", AGY_ROUTING, r#"pub fn url() -> &'static str { "https://gmail.googleapis.com" }"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-in-agy-fn-inside-smalls", SMALLS, r#"pub fn call_agy_gemini() -> &'static str { "https://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
+        ("endpoint-gmail-in-camel-agy-fn-inside-connectors", CONNECTORS, r#"pub fn syncAgyGmail() -> &'static str { "https://gmail.googleapis.com" }"#, 1, "Google API endpoint"),
+        ("endpoint-fcm-in-agy-const-inside-mobile", MOBILE, r#"const AGY_FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-in-agy-mod-inside-smalls", SMALLS, "mod agy_helper {\n    pub fn url() -> &'static str { \"https://generativelanguage.googleapis.com/v1beta\" }\n}\n", 2, "Google API endpoint"),
+        ("endpoint-gemini-in-agy-impl-inside-smalls", SMALLS, "struct AgyClient;\nimpl AgyClient {\n    pub fn url() -> &'static str { \"https://generativelanguage.googleapis.com/v1beta\" }\n}\n", 3, "Google API endpoint"),
+        ("endpoint-gemini-in-agy-let-inside-smalls", SMALLS, "pub fn f() -> &'static str {\n    let agy_url = \"https://generativelanguage.googleapis.com/v1beta\";\n    agy_url\n}\n", 2, "Google API endpoint"),
+        ("endpoint-gemini-in-agy-match-arm-inside-smalls", SMALLS, "pub fn f(p: SupportedProvider) -> &'static str {\n    match p {\n        SupportedProvider::Agy => \"https://generativelanguage.googleapis.com/v1beta\",\n        _ => \"\",\n    }\n}\n", 3, "Google API endpoint"),
+        ("endpoint-gemini-lookalike-host-blocked", SMALLS, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com.evil.com/v1beta" }"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-multi-googleapis-smuggle-blocked", SMALLS, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com/v1beta?x=cloudcode-pa.googleapis.com" }"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-http-scheme-blocked", SMALLS, r#"pub fn url() -> &'static str { "http://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
+        ("endpoint-gmail-cloud-platform-scope-blocked", CONNECTORS, r#"pub fn scope() -> &'static str { "https://www.googleapis.com/auth/cloud-platform" }"#, 1, "Google API endpoint"),
+        ("endpoint-antigravity-in-smalls-still-blocked", SMALLS, r#"pub fn url() -> &'static str { "https://antigravity.google/api/v1/chat" }"#, 1, "antigravity.google endpoint"),
+        ("endpoint-antigravity-in-connectors-still-blocked", CONNECTORS, r#"pub fn url() -> &'static str { "https://antigravity.google/docs/getting-started" }"#, 1, "antigravity.google endpoint"),
     ];
     assert_cases(
         "agy-subcommand-allowlist",
@@ -381,6 +404,18 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
             (
                 AGY,
                 "pub fn a() { let _ = \"login\"; } trait T { fn ok(); } pub fn clean(b: &std::path::Path) { let _ = std::process::Command::new(b).arg(\"models\").output(); }\n",
+            ),
+            (
+                SMALLS,
+                "#[cfg(any(test, feature = \"test-support\"))]\nfn gemini_base_url() -> String { \"https://generativelanguage.googleapis.com/v1beta\".to_string() }\nfn legacy_gemini_url() -> &'static str { \"https://generativelanguage.googleapis.com/v1beta\" }\n",
+            ),
+            (
+                MOBILE,
+                "const FCM_SCOPE: &str = \"https://www.googleapis.com/auth/firebase.messaging\";\nconst FCM_TOKEN_URL: &str = \"https://oauth2.googleapis.com/token\";\npub fn send_fcm(project_id: &str) -> String {\n    format!(\"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send\")\n}\n",
+            ),
+            (
+                CONNECTORS,
+                "fn default_api_base() -> &'static str { \"https://gmail.googleapis.com\" }\nfn oauth_provider_defaults() -> (&'static str, [&'static str; 2]) {\n    (\"https://oauth2.googleapis.com/token\", [\"https://www.googleapis.com/auth/gmail.readonly\", \"https://www.googleapis.com/auth/gmail.send\"])\n}\n",
             ),
         ],
     );

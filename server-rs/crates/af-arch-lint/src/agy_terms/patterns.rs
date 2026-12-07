@@ -14,8 +14,19 @@ pub(crate) const ATTACH_PLAN_PATH: &str =
     "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";
 pub(crate) const VAULT_CARGO_TOML_PATH: &str = "server-rs/crates/af-vault/Cargo.toml";
 pub(crate) const VAULT_OS_KEYSTORE_PATH: &str = "server-rs/crates/af-vault/src/os_keystore.rs";
+pub(crate) const SMALLS_PATH: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
+pub(crate) const MOBILE_PARITY_PATH: &str =
+    "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
+pub(crate) const CONNECTORS_RUNTIME_PATH: &str =
+    "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
 
 pub(crate) const GOOGLEAPIS_HOST: &str = "googleapis.com";
+pub(crate) const GEMINI_IMAGE_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+pub(crate) const FCM_SEND_BASE_URL: &str = "https://fcm.googleapis.com";
+pub(crate) const FCM_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
+pub(crate) const GMAIL_API_BASE_URL: &str = "https://gmail.googleapis.com";
+pub(crate) const GMAIL_OAUTH_SCOPE_PREFIX: &str = "https://www.googleapis.com/auth/gmail.";
+pub(crate) const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub(crate) const ANTIGRAVITY_HOST: &str = "antigravity.google";
 pub(crate) const INSTALL_HINT_CMD: &str = "curl -fssl https://antigravity.google/install.sh | sh";
 pub(crate) const INSTALL_HINT_DOCS: &str = "https://antigravity.google/docs/getting-started";
