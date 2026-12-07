@@ -1465,6 +1465,29 @@ const AFFINITIES: &[SkillAffinity] = &[
             "verifiedscope",
         ],
     },
+    SkillAffinity {
+        id: "codebase-gardener",
+        stacks: &[],
+        primary_for: &[],
+        coding_core: false,
+        review_core: false,
+        review_boost: false,
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &[
+            "codebase-gardener",
+            "gardener",
+            "gardening",
+            "shallow-module",
+            "deletion-test",
+            "af-arch-lint",
+            "paired-fixture",
+            "revert-mining",
+            "prose-trim",
+            "deepening-report",
+        ],
+    },
 ];
 
 /// Returns all skill IDs registered in the static stack-affinity table.
@@ -1848,6 +1871,14 @@ fn tokenize_query(query: &str) -> Vec<String> {
         ("온콜", "oncall"),
         ("장애 재현", "oncall-repro"),
         ("회귀 재현", "repro"),
+        ("코드 정원사", "codebase-gardener"),
+        ("정원사", "gardener"),
+        ("codebase gardener", "codebase-gardener"),
+        ("리버트 채굴", "revert-mining"),
+        ("삭제 시험", "deletion-test"),
+        ("얕은 모듈", "shallow-module"),
+        ("쌍 픽스처", "paired-fixture"),
+        ("산문 절감", "prose-trim"),
     ] {
         if lowered_full.contains(needle) {
             tokens.insert(mapped.to_string());

@@ -782,6 +782,47 @@
       ]
     },
     {
+      "id": "codebase-gardener",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/codebase-gardener/1.0.0",
+            "baseCommit": "1d7e6b011153bcff9bb2a127734c706c7151b42a"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "e085c562c552a5adcb4275cb06a37fc0df732be8088027a4069f8427224753f3",
+              "bytes": 5738
+            },
+            {
+              "relPath": "references/report-template.md",
+              "sha256": "143daafae0fe3de54772ba2157fb2590ce955e90577af4285f9831578310d901",
+              "bytes": 10261
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "6dd004e4bb115d7d8834d57a2f3308fec0c194ca02bb0c17aff19ad87ff7380e"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "e1b160c21ec5df4491923cda4acc414814a0bcb9c04a1e19da268ffc98f6f79e",
+            "bytes": 5379
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "coding-and-review-principles",
       "tier": "desk",
       "releases": [

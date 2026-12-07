@@ -1,0 +1,583 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use af_desk_db::{AF_DELEGATION_STATUS_DONE_VERIFIED, DeskDb};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::{BotTurnContext, BotWriteMode, ResolvedPermission};
+use af_desk_server::routes_batch3::bots_platform::{
+    backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot, is_codebase_gardener_bot,
+};
+use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
+use af_skill_bundle::registry::find_reviewed_release;
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "gardener-e2e-token-0123456789abcdef0123456789";
+
+struct GardenerFixture {
+    server: RunningServer,
+    root: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl GardenerFixture {
+    async fn start(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "af-codebase-gardener-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&lock_home).expect("create lock dir");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] }
+            }))
+            .expect("serialize settings"),
+        )
+        .expect("write settings");
+
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TEST_TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "gardener-e2e".to_string(),
+                instance_id: format!("gardener-e2e-{label}"),
+                attach_port: None,
+                headless_host: true,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("spawn server");
+
+        Self {
+            server,
+            root,
+            data_dir,
+        }
+    }
+
+    fn open_db(&self) -> DeskDb {
+        DeskDb::open(
+            &self.data_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+    }
+
+    fn create_git_repo(&self, name: &str) -> PathBuf {
+        let repo_dir = self.root.join(name);
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+        for args in [
+            vec!["config", "user.name", "Gardener Test"],
+            vec!["config", "user.email", "gardener@example.test"],
+        ] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git config");
+            assert!(st.success(), "git config failed");
+        }
+        fs::write(repo_dir.join("README.md"), "# Gardener E2E\n").expect("write readme");
+        let add_st = Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git add");
+        assert!(add_st.success(), "git add failed");
+        let commit_st = Command::new("git")
+            .args(["commit", "-q", "-m", "initial"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git commit");
+        assert!(commit_st.success(), "git commit failed");
+        repo_dir
+    }
+
+    fn install_fake_af(&self, script_body: &str) -> PathBuf {
+        let af_bin = self
+            .root
+            .join(format!("fake-af-{}.sh", uuid::Uuid::new_v4()));
+        fs::write(&af_bin, script_body).expect("write fake af");
+        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        let lock_payload = json!({
+            "schema": 1,
+            "af": {
+                "path": af_bin.display().to_string()
+            }
+        });
+        fs::write(
+            self.data_dir.join("tools.lock.json"),
+            serde_json::to_string_pretty(&lock_payload).expect("serialize lock"),
+        )
+        .expect("write tools.lock.json");
+        af_bin
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", self.server.port()))
+            .await
+            .expect("connect");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let payload = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).expect("encode body")
+        };
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.server.port()))
+            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        if !payload.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let parsed = serde_json::from_slice(&raw)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw) }));
+        (status, parsed)
+    }
+}
+
+impl Drop for GardenerFixture {
+    fn drop(&mut self) {
+        let sibling_ws = self.root.join("data-workspaces");
+        let _ = fs::remove_dir_all(&sibling_ws);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn build_fake_af_script(
+    state_file: &Path,
+    argv_log: &Path,
+    af_run_id: &str,
+    branch: &str,
+    worktree: &str,
+) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{log}"
+cmd="${{1:-}}"
+case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
+  state-root)
+    exit 1
+    ;;
+  start)
+    printf '%s\n' '{{"requested":"req-gardener","origin":"bot:codebase-gardener","run":"{run_id}"}}'
+    printf '%s\n' '{{"run":"{run_id}","branch":"{branch}","worktree":"{worktree}"}}'
+    exit 0
+    ;;
+  status)
+    count=0
+    if [ -f "{state}" ]; then
+      count=$(cat "{state}")
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" > "{state}"
+    if [ "$count" -eq 1 ]; then
+      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run_id}","desired":"live","card_state":"WORKING","waiting_on":"none"}}]}}'
+      exit 0
+    fi
+    for arg in "$@"; do
+      if [ "$arg" = "--summary" ]; then
+        printf '%s\n' '{{"summary":{{"sha":"11223344556677889900aabbccddeeff00112233","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","branch":"{branch}","worktree":"{worktree}"}}}}'
+        exit 0
+      fi
+    done
+    printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"{branch}","worktree":"{worktree}","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","summary":{{"sha":"11223344556677889900aabbccddeeff00112233","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}]}}'
+    exit 0
+    ;;
+  *)
+    printf '%s\n' '{{"error":"unsupported"}}' >&2
+    exit 2
+    ;;
+esac
+"#,
+        log = argv_log.display(),
+        state = state_file.display(),
+        run_id = af_run_id,
+        branch = branch,
+        worktree = worktree
+    )
+}
+
+#[test]
+fn codebase_gardener_bot_matcher_handles_slug_prefix_and_origin_template() {
+    assert!(is_codebase_gardener_bot("codebase-gardener", None));
+    assert!(is_codebase_gardener_bot("codebase-gardener-2", None));
+    assert!(is_codebase_gardener_bot("codebase-gardener-weekly", None));
+    assert!(is_codebase_gardener_bot(
+        "custom-slug",
+        Some("codebase-gardener")
+    ));
+    assert!(is_codebase_gardener_bot(
+        "custom-slug",
+        Some("codebase_gardener")
+    ));
+    assert!(!is_codebase_gardener_bot("codebase-gardener2", None));
+    assert!(!is_codebase_gardener_bot("coding-lead", None));
+    assert!(!is_codebase_gardener_bot("ui-design", Some("ui-design")));
+    assert!(!is_codebase_gardener_bot(
+        "market-research",
+        Some("market-research")
+    ));
+}
+
+#[tokio::test]
+async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_on_boot() {
+    let fixture = GardenerFixture::start("auto-pin").await;
+    let expected_release = find_reviewed_release("codebase-gardener", "1.0.0")
+        .expect("load reviewed releases")
+        .expect("codebase-gardener@1.0.0 must exist in embedded lock");
+
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "slug": "codebase-gardener",
+                "displayName": "코드 정원사",
+                "kind": "specialist",
+                "role": "반복 실수와 얕은 모듈 결합 점검",
+                "autonomyLevel": 0,
+                "writeMode": "read_only",
+                "originTemplateId": "codebase-gardener"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let bot_id = created["bot"]["botId"].as_str().expect("botId").to_string();
+
+    let db = fixture.open_db();
+    let skills = db.list_bot_skills(&bot_id).expect("list bot skills");
+    let installed = skills
+        .iter()
+        .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
+        .expect("codebase-gardener@1.0.0 must be auto-pinned on bot creation");
+    assert_eq!(installed["version"], "1.0.0");
+    assert_eq!(
+        installed["treeSha256"],
+        expected_release.release.tree.sha256
+    );
+
+    let bots_root = fixture.data_dir.join("bots");
+    assert!(
+        !ensure_default_skills_for_bot(
+            &db,
+            &bots_root,
+            &bot_id,
+            "codebase-gardener",
+            Some("codebase-gardener"),
+        )
+        .expect("idempotent second call")
+    );
+    assert_eq!(
+        db.list_bot_skills(&bot_id)
+            .expect("list bot skills after idempotent call")
+            .len(),
+        1
+    );
+
+    let secondary = db
+        .create_bot(&json!({
+            "slug": "codebase-gardener-2",
+            "displayName": "코드 정원사 2",
+            "kind": "specialist",
+            "role": "주간 저장소 점검",
+            "autonomyLevel": 0
+        }))
+        .expect("create second gardener bot");
+    let secondary_id = secondary["botId"]
+        .as_str()
+        .expect("secondary botId")
+        .to_string();
+
+    let equipped =
+        backfill_default_bot_skills_on_boot(&db, &fixture.data_dir).expect("boot backfill");
+    assert_eq!(equipped, 1);
+
+    let secondary_skills = db
+        .list_bot_skills(&secondary_id)
+        .expect("list secondary bot skills");
+    let backfilled = secondary_skills
+        .iter()
+        .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
+        .expect("codebase-gardener@1.0.0 must be pinned on boot backfill");
+    assert_eq!(backfilled["version"], "1.0.0");
+    assert_eq!(
+        backfilled["treeSha256"],
+        expected_release.release.tree.sha256
+    );
+
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &fixture.data_dir).expect("idempotent backfill"),
+        0
+    );
+}
+
+#[test]
+fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
+    for profile in [
+        ToolProfile::NoTools,
+        ToolProfile::ReadOnlyExplorer,
+        ToolProfile::WriteWorker,
+    ] {
+        for write_mode in [BotWriteMode::ReadOnly, BotWriteMode::WorkspaceWrite] {
+            let perm =
+                ResolvedPermission::for_bot_turn(profile, write_mode, BotTurnContext::Routine);
+            assert_eq!(perm.policy(), TurnPermissionPolicy::ReadOnly);
+            assert!(!perm.is_workspace_writable());
+            let expected_profile = match profile {
+                ToolProfile::ReadOnlyExplorer => ToolProfile::ReadOnlyExplorer,
+                ToolProfile::NoTools | ToolProfile::WriteWorker => ToolProfile::NoTools,
+            };
+            assert_eq!(perm.profile(), expected_profile);
+        }
+    }
+
+    let direct_ro = ResolvedPermission::for_bot_turn(
+        ToolProfile::ReadOnlyExplorer,
+        BotWriteMode::ReadOnly,
+        BotTurnContext::Direct,
+    );
+    assert_eq!(direct_ro.policy(), TurnPermissionPolicy::ReadOnly);
+    assert!(!direct_ro.is_workspace_writable());
+}
+
+#[tokio::test]
+async fn codebase_gardener_self_improvement_auto_promotion_is_blocked_by_m7_g7() {
+    let fixture = GardenerFixture::start("m7-g7").await;
+    let repo_dir = fixture.create_git_repo("gardener-m7-repo");
+
+    let (st_proj, created_proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "name": "Gardener M7 G7 Repo",
+                "path": repo_dir.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    for blocked_mode in ["staged", "local", "team", "auto_promote"] {
+        let (st, err) = fixture
+            .request(
+                Method::PATCH,
+                "/api/settings",
+                json!({ "selfImprovement": { "proposalMode": blocked_mode } }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
+    }
+
+    let (st_enable, enabled) = fixture
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "selfImprovement": { "enabled": true, "proposalMode": "draft_only" } }),
+        )
+        .await;
+    assert_eq!(st_enable, StatusCode::OK, "{enabled}");
+
+    let endpoint = format!("/api/projects/{project_id}/self-improvement/arch-proposals");
+    for blocked_body in [
+        json!({ "apply": true }),
+        json!({ "apply": "true" }),
+        json!({ "promote": true }),
+        json!({ "autoApply": true }),
+        json!({ "writeFiles": true }),
+        json!({ "stage": "local" }),
+        json!({ "targetStage": "promote" }),
+    ] {
+        let (st, err) = fixture.request(Method::POST, &endpoint, blocked_body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
+    }
+}
+
+#[tokio::test]
+async fn codebase_gardener_owner_approved_delegate_af_records_delegation_and_completes_via_af_cli()
+{
+    let fixture = GardenerFixture::start("delegate-af").await;
+    let repo_dir = fixture.create_git_repo("gardener-delegate-repo");
+    let state_file = fixture.root.join("af-poll-gardener.count");
+    let argv_log = fixture.root.join("af-argv.log");
+    let wt_path = fixture.root.join("wt-gardener-101");
+    fixture.install_fake_af(&build_fake_af_script(
+        &state_file,
+        &argv_log,
+        "af-run-gardener-101",
+        "af/af-run-gardener-101",
+        &wt_path.display().to_string(),
+    ));
+
+    let (st_proj, proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-gardener-git",
+                "name": "Gardener Git Repo",
+                "path": repo_dir.display().to_string(),
+                "defaultBranch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
+
+    let (st_bot, bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-gardener-delegate",
+                "slug": "codebase-gardener",
+                "displayName": "코드 정원사",
+                "kind": "specialist",
+                "role": "반복 실수와 얕은 모듈 결합 점검",
+                "autonomyLevel": 0,
+                "writeMode": "read_only",
+                "originTemplateId": "codebase-gardener",
+                "agentHarness": "codex"
+            }),
+        )
+        .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "{bot}");
+
+    let (st_del, delegated) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/bot-gardener-delegate/delegate-af",
+            json!({
+                "projectId": "proj-gardener-git",
+                "conversationId": "conv-gardener-1",
+                "branchName": "feat/gardener-rule-1",
+                "task": "Promote selected codebase-gardener candidate #1 into paired-fixture arch rule"
+            }),
+        )
+        .await;
+    assert_eq!(st_del, StatusCode::OK, "{delegated}");
+    assert_eq!(delegated["delegated"], true);
+    assert_eq!(delegated["afRunId"], "af-run-gardener-101");
+
+    let db = fixture.open_db();
+    let delegations = db
+        .list_af_delegations(Some("proj-gardener-git"), Some("bot-gardener-delegate"))
+        .expect("list af_delegations");
+    assert_eq!(delegations.len(), 1);
+    assert_eq!(
+        delegations[0].af_run_id.as_deref(),
+        Some("af-run-gardener-101")
+    );
+    let delegation_id = delegations[0].delegation_id.clone();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st_msg, msgs_res) = fixture
+            .request(
+                Method::GET,
+                "/api/bots/bot-gardener-delegate/messages?conversationId=conv-gardener-1",
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st_msg, StatusCode::OK, "{msgs_res}");
+        let arr = msgs_res["messages"].as_array().expect("messages array");
+        if let Some(found) = arr.iter().find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("af-run-gardener-101") && c.contains("run.done"))
+        }) {
+            assert_eq!(found["linkedRunId"], "af-run-gardener-101");
+            assert!(
+                found["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("af/af-run-gardener-101")
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for codebase-gardener delegation completion: {msgs_res}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let final_record = db
+        .get_af_delegation(&delegation_id)
+        .expect("load final af_delegation");
+    assert_eq!(final_record.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+    assert_eq!(
+        final_record.run_done_event_sha256.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+
+    let invoked_log = fs::read_to_string(&argv_log).expect("read fake af argv log");
+    assert!(
+        invoked_log.lines().any(|line| line.starts_with("start ")),
+        "expected af start invocation in log: {invoked_log}"
+    );
+    assert!(
+        invoked_log.lines().any(|line| line.starts_with("status ")),
+        "expected af status invocation in log: {invoked_log}"
+    );
+}

@@ -62,10 +62,12 @@ export function AddAccountDialog({
     }
     setBusy(true);
     try {
+      const resolvedAuthMode: AccountAuthMode = isLocalHttp ? "local_none" : authMode;
       await client.providerAccounts.create({
         providerKind,
         label: trimmedLabel,
-        authMode: isLocalHttp ? "local_none" : authMode,
+        authMode: resolvedAuthMode,
+        ...(resolvedAuthMode === "subscription_cli" ? { profileIsolation: "isolated_dir" } : {}),
         ...(authMode === "api_key" && !isLocalHttp ? { apiKey: apiKey.trim() } : {}),
         ...(needsEndpoint && endpointUrl.trim() ? { endpointUrl: endpointUrl.trim() } : {}),
       });

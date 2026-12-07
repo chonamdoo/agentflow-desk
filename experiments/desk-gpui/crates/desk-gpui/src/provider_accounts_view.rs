@@ -380,7 +380,11 @@ impl ProviderAccountsViewState {
         let matching: Vec<&ProviderAccountWithStatus> = self
             .accounts
             .iter()
-            .filter(|a| self.registry.normalize_or_raw(&a.account.provider_kind) == norm)
+            .filter(|a| {
+                a.account.enabled
+                    && a.account.archived_at.is_none()
+                    && self.registry.normalize_or_raw(&a.account.provider_kind) == norm
+            })
             .collect();
         let runtime_expired = self.auth_expired_providers.contains(&norm);
         if matching.is_empty() {
@@ -1495,10 +1499,50 @@ fn render_provider_accounts_settings_observed_internal(
                                 .min_w_0()
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child(match &status.account_email {
-                                    Some(email) => format!("{email} · {quota_copy}"),
-                                    None => quota_copy,
-                                }),
+                                .child(
+                                    match (
+                                        &status.account_email,
+                                        acct.endpoint_url
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty()),
+                                    ) {
+                                        (Some(email), _) => format!("{email} · {quota_copy}"),
+                                        (None, Some(endpoint)) => {
+                                            format!("{endpoint} · {quota_copy}")
+                                        }
+                                        (None, None) => quota_copy,
+                                    },
+                                ),
+                        )
+                        .when_some(
+                            status
+                                .error_message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            |col, err_msg| {
+                                let err_color = match status.auth_state {
+                                    AccountAuthState::Error | AccountAuthState::MissingKey => {
+                                        palette.failed
+                                    }
+                                    AccountAuthState::NeedsLogin | AccountAuthState::Expiring => {
+                                        palette.needs
+                                    }
+                                    AccountAuthState::Ready
+                                    | AccountAuthState::NotConnected
+                                    | AccountAuthState::Unknown => palette.text_tertiary,
+                                };
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(space::S9U))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(err_color))
+                                        .child(err_msg),
+                                )
+                            },
                         ),
                 );
 
@@ -1534,10 +1578,15 @@ fn render_provider_accounts_settings_observed_internal(
             if acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                 let cb = on_action.clone();
                 let id = acct.id.clone();
+                let login_txt = if status.auth_state == AccountAuthState::NeedsLogin {
+                    "다시 로그인"
+                } else {
+                    "로그인"
+                };
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-login", idx),
-                    "로그인",
+                    login_txt,
                     move || cb(ProviderSettingsAction::ShowLoginCommand(id.clone())),
                 ));
             }
@@ -1555,7 +1604,11 @@ fn render_provider_accounts_settings_observed_internal(
                     palette,
                     ("acct-probe", idx),
                     probe_txt,
-                    move || cb(ProviderSettingsAction::ProbeAccount(id.clone())),
+                    move || {
+                        if !probing {
+                            cb(ProviderSettingsAction::ProbeAccount(id.clone()));
+                        }
+                    },
                 ));
             }
             {
@@ -1699,9 +1752,11 @@ fn render_provider_accounts_settings_observed_internal(
                                     "다시 확인"
                                 },
                                 move || {
-                                    probe_cb(ProviderSettingsAction::ProbeAccount(
-                                        recheck_account_id.clone(),
-                                    ))
+                                    if !is_probing {
+                                        probe_cb(ProviderSettingsAction::ProbeAccount(
+                                            recheck_account_id.clone(),
+                                        ));
+                                    }
                                 },
                             ))
                             .child(small_btn(palette, "acct-login-close", "닫기", move || {
@@ -3549,5 +3604,365 @@ mod tests {
             .find(|r| r.id == "codex")
             .expect("codex recovered row");
         assert!(!codex_ok.needs_login);
+    }
+
+    #[test]
+    fn provider_toggle_rows_ignore_disabled_and_archived_accounts_and_render_probe_errors() {
+        let mut archived_ready = mk_acct(
+            "a-claude-arch",
+            "claude",
+            "Archived",
+            AccountAuthState::Ready,
+            true,
+        );
+        archived_ready.account.archived_at = Some("2026-12-01T00:00:00Z".to_string());
+        let mut active_needs = mk_acct(
+            "a-claude-live",
+            "claude",
+            "Live",
+            AccountAuthState::NeedsLogin,
+            true,
+        );
+        active_needs.status.error_message = Some("Claude Code 로그인이 필요합니다".to_string());
+        let mut disabled_needs = mk_acct(
+            "a-codex-off",
+            "codex",
+            "Codex Off",
+            AccountAuthState::NeedsLogin,
+            false,
+        );
+        disabled_needs.status.error_message = Some("비활성".to_string());
+        let mut ollama_err = mk_acct(
+            "a-ollama",
+            "ollama",
+            "Ollama",
+            AccountAuthState::Error,
+            true,
+        );
+        ollama_err.account.auth_mode = ProviderAccountAuthMode::LocalNone;
+        ollama_err.account.endpoint_url = Some("http://127.0.0.1:1".to_string());
+        ollama_err.status.error_message = Some("엔드포인트 연결 실패".to_string());
+
+        let state = ProviderAccountsViewState {
+            registry: test_registry(),
+            accounts: vec![archived_ready, active_needs, disabled_needs, ollama_err],
+            ..Default::default()
+        };
+
+        let rows = state.provider_toggle_rows();
+        let claude = rows.iter().find(|r| r.id == "claude").expect("claude row");
+        assert!(claude.needs_login);
+        assert_eq!(claude.reauth_account_id.as_deref(), Some("a-claude-live"));
+        let codex = rows.iter().find(|r| r.id == "codex").expect("codex row");
+        assert!(!codex.needs_login);
+
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
+            let palette = ThemePalette::for_mode(mode);
+            let _ = render_provider_accounts_settings(&state, palette, |_| {});
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_controller_and_provider_accounts_view_round_trip_isolated_probe_states() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        use crate::backend::{BackendController, BackendMsg};
+        use desk_protocol::{
+            CreateProviderAccountRequest, DeskClient, DeskConfig, ProviderDescriptorDto,
+        };
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let server_bin = std::env::var_os("AF_DESK_SERVER_BIN")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(|d| PathBuf::from(d).join("debug/af-desk-server"))
+                    .filter(|p| p.is_file())
+            })
+            .unwrap_or_else(|| {
+                manifest_dir.join("../../../../server-rs/target/debug/af-desk-server")
+            });
+        assert!(
+            server_bin.is_file(),
+            "af-desk-server binary missing: {}",
+            server_bin.display()
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "af-g30-g61-view-e2e-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        let bin_dir = root.join("bin");
+        let fake_home = root.join("home");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let token = "g30-g61-view-e2e-token-0123456789abcdef";
+        let migrations_dir =
+            manifest_dir.join("../../../../server-rs/crates/af-desk-db/migrations");
+        let child = Command::new(&server_bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--lock-home",
+                lock_dir.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--migrations-dir",
+                migrations_dir.to_str().unwrap(),
+            ])
+            .env("AFDESK_TOKEN", token)
+            .env("AFDESK_TEST", "1")
+            .env("AFDESK_ISOLATED_BIN_DIR", &bin_dir)
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+            .env("HOME", &fake_home)
+            .env("PATH", &bin_dir)
+            .env_remove("AGY_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn af-desk-server");
+        let mut child_guard = ChildGuard(Some(child));
+        let stdout = child_guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let ready: Value = serde_json::from_str(line.trim()).unwrap();
+        let base_url = ready["url"].as_str().unwrap().to_string();
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let (claude_id, ollama_id) = runtime.block_on(async {
+            let client = DeskClient::new(DeskConfig::new(&base_url, token).unwrap()).unwrap();
+            let claude = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "claude".to_string(),
+                    label: "Claude View E2E".to_string(),
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .unwrap();
+            let ollama = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "ollama".to_string(),
+                    label: "Ollama Closed".to_string(),
+                    auth_mode: ProviderAccountAuthMode::LocalNone,
+                    profile_isolation: None,
+                    api_key: None,
+                    endpoint_url: Some(format!("http://127.0.0.1:{closed_port}")),
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .unwrap();
+            (claude.account.id, ollama.account.id)
+        });
+
+        let (ui_tx, ui_rx) = async_channel::unbounded();
+        let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
+        let client = DeskClient::new(DeskConfig::new(&base_url, token).unwrap()).unwrap();
+        backend.connect_client(client);
+
+        let mut view_state = ProviderAccountsViewState {
+            registry: ProviderRegistry::new(vec![
+                ProviderDescriptorDto {
+                    id: "claude".to_string(),
+                    display_name: "Claude".to_string(),
+                    ..Default::default()
+                },
+                ProviderDescriptorDto {
+                    id: "codex".to_string(),
+                    display_name: "Codex".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let pump = |state: &mut ProviderAccountsViewState,
+                    pred: &dyn Fn(&ProviderAccountsViewState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                while let Ok(msg) = ui_rx.try_recv() {
+                    match msg {
+                        BackendMsg::ProviderAccountProbeStarted(_, req, id) => {
+                            if backend.latest_account_action(req) {
+                                state.probing_account_id = Some(id);
+                            }
+                        }
+                        BackendMsg::ProviderAccountActionResult(_, req, res) => {
+                            if res.is_ok() {
+                                backend.refresh_provider_accounts();
+                            }
+                            if backend.latest_account_action(req) {
+                                state.probing_account_id = None;
+                                state.error_message = res.err();
+                            }
+                        }
+                        BackendMsg::ProviderAccountsLoaded(_, _, Ok(list)) => {
+                            state.host_kind = list.host_kind;
+                            state.is_b_off = list.is_b_off;
+                            state.accounts = list.accounts;
+                        }
+                        BackendMsg::ProviderAccountsLoaded(_, _, Err(err)) => {
+                            state.error_message = Some(err);
+                        }
+                        _ => {}
+                    }
+                }
+                if pred(state) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!(
+                "timed out waiting for ProviderAccountsViewState: {:?}",
+                state.accounts
+            );
+        };
+
+        let conn_gen = backend.connection_generation();
+        backend.probe_provider_account(conn_gen, claude_id.clone());
+        pump(&mut view_state, &|s| {
+            s.probing_account_id.is_none()
+                && s.accounts
+                    .iter()
+                    .find(|a| a.account.id == claude_id)
+                    .is_some_and(|a| a.status.auth_state == AccountAuthState::NotConnected)
+        });
+
+        backend.probe_provider_account(conn_gen, ollama_id.clone());
+        pump(&mut view_state, &|s| {
+            s.probing_account_id.is_none()
+                && s.accounts
+                    .iter()
+                    .find(|a| a.account.id == ollama_id)
+                    .is_some_and(|a| {
+                        a.status.auth_state == AccountAuthState::Error
+                            && a.status.error_message.is_some()
+                    })
+        });
+
+        let claude_bin = bin_dir.join("claude");
+        std::fs::write(
+            &claude_bin,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "auth" ] && [ "$2" = "status" ]
+if [ -f "$CLAUDE_CONFIG_DIR/authenticated" ]; then
+  echo '{"loggedIn":true,"email":"gpui@example.com"}'
+  exit 0
+fi
+echo '{"loggedIn":false}'
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        backend.probe_provider_account(conn_gen, claude_id.clone());
+        pump(&mut view_state, &|s| {
+            s.probing_account_id.is_none()
+                && s.accounts
+                    .iter()
+                    .find(|a| a.account.id == claude_id)
+                    .is_some_and(|a| a.status.auth_state == AccountAuthState::NeedsLogin)
+        });
+        let rows_needs = view_state.provider_toggle_rows();
+        let claude_needs = rows_needs.iter().find(|r| r.id == "claude").unwrap();
+        assert!(claude_needs.needs_login);
+        assert_eq!(
+            claude_needs.reauth_account_id.as_deref(),
+            Some(claude_id.as_str())
+        );
+        let _ = render_provider_accounts_settings(
+            &view_state,
+            ThemePalette::for_mode(crate::theme::ThemeMode::Dark),
+            |_| {},
+        );
+
+        std::fs::write(
+            data_dir
+                .join("profiles")
+                .join(&claude_id)
+                .join("authenticated"),
+            "1",
+        )
+        .unwrap();
+        backend.probe_provider_account(conn_gen, claude_id.clone());
+        pump(&mut view_state, &|s| {
+            s.probing_account_id.is_none()
+                && s.accounts
+                    .iter()
+                    .find(|a| a.account.id == claude_id)
+                    .is_some_and(|a| {
+                        a.status.auth_state == AccountAuthState::Ready
+                            && a.status.account_email.as_deref() == Some("gpui@example.com")
+                            && a.status.error_message.is_none()
+                    })
+        });
+        let rows_ready = view_state.provider_toggle_rows();
+        let claude_ready = rows_ready.iter().find(|r| r.id == "claude").unwrap();
+        assert!(!claude_ready.needs_login);
+        assert!(claude_ready.reauth_account_id.is_none());
+        let _ = render_provider_accounts_settings(
+            &view_state,
+            ThemePalette::for_mode(crate::theme::ThemeMode::Light),
+            |_| {},
+        );
     }
 }

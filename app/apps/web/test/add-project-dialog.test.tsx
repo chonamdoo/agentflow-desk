@@ -501,4 +501,66 @@ describe("ProjectSourcePicker", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
   });
+
+  it("constrains DialogContent grid track and wraps long lock paths inside AddProjectDialog", async () => {
+    const longPath =
+      "/Users/tester/workspaces/very-long-organization-name/nested-monorepo-package/codebase-gardener-demo";
+    const longLockPath = `${longPath}/.agent-flow/state/tools.lock.json`;
+    const client = {
+      ...createMockClient(),
+      afOp: vi
+        .fn()
+        .mockRejectedValue(
+          new ApiRequestError(
+            502,
+            "tools_lock_missing",
+            `tools.lock.json missing at ${longLockPath}`,
+          ),
+        ),
+      listDirectory: vi.fn(async () => ({
+        path: longPath,
+        parent: "/Users/tester/workspaces",
+        home: "/Users/tester",
+        roots: [],
+        truncated: false,
+        entries: [{ name: "repo", path: `${longPath}/repo`, hidden: false, isGitRepo: true }],
+      })),
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useUiStore.getState().setAddProjectOpen(true);
+    });
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <AddProjectDialog />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.className).toContain("grid-cols-1");
+
+    const folderInput = await screen.findByLabelText("Folder path");
+    fireEvent.change(folderInput, { target: { value: longPath } });
+    const form = folderInput.closest("form");
+    if (!form) throw new Error("Expected form element");
+    fireEvent.submit(form);
+
+    const submitBtn = screen.getByTestId("add-project-submit");
+    await waitFor(() => expect((submitBtn as HTMLButtonElement).disabled).toBe(false));
+    await act(async () => fireEvent.click(submitBtn));
+
+    const alert = await screen.findByTestId("project-add-remediation-alert");
+    expect(alert.className).toContain("min-w-0");
+    expect(alert.className).toContain("overflow-hidden");
+    expect(alert.textContent).toContain(longLockPath);
+    const lockCode = alert.querySelector("code.break-all");
+    expect(lockCode).not.toBeNull();
+  });
 });
