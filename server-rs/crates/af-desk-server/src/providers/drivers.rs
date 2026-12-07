@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
@@ -23,8 +26,9 @@ use crate::providers::codex::{
     matches_codex_session_not_found_signature, parse_codex_output,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, ProcessSpec, ProviderError, StartupTimeout, StreamDialect,
-    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnTransport,
+    AccountEnvSpec, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec, ProviderError, StartupTimeout,
+    StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    TurnTransport,
 };
 use crate::routes_batch3::Batch3State;
 use crate::session_runner::{
@@ -410,19 +414,45 @@ pub(crate) async fn run_turn_with_evidence<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    run_turn_with_evidence_and_approval(cli, transport, handles, evidence_sink, None, on_progress)
+        .await
+}
+
+pub(crate) struct OneShotControlOptions<'a> {
+    pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
+    pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
+    pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+}
+
+pub(crate) async fn run_turn_with_evidence_and_approval<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
+    tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
     match transport {
         TurnTransport::OneShotCli {
             spawn,
             dialect,
             startup_timeout,
+            interactive_control,
         } => {
-            run_one_shot_with_evidence(
+            run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
                 *dialect,
                 *startup_timeout,
                 handles,
-                evidence_sink,
+                OneShotControlOptions {
+                    evidence_sink,
+                    interactive_control: interactive_control.as_ref(),
+                    tool_approval,
+                },
                 on_progress,
             )
             .await
@@ -438,6 +468,7 @@ where
                     file_sink: handles.file_sink,
                     evidence_sink,
                     cancel_rx: handles.cancel_rx,
+                    tool_approval,
                 },
                 on_progress,
             )
@@ -485,14 +516,46 @@ pub(crate) async fn execute_managed_one_shot_with_evidence<F>(
     spawn: &ProcessSpec,
     startup_timeout_policy: StartupTimeout,
     handles: TurnHandles<'_>,
-    mut tracker: StreamingUsageTracker,
+    tracker: StreamingUsageTracker,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     on_progress: F,
 ) -> Result<OneShotProcessOutput, CliTurnError>
 where
     F: FnMut(CliProgressSignal),
 {
+    execute_managed_one_shot_with_evidence_and_approval(
+        cli,
+        spawn,
+        startup_timeout_policy,
+        handles,
+        tracker,
+        OneShotControlOptions {
+            evidence_sink,
+            interactive_control: None,
+            tool_approval: None,
+        },
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn execute_managed_one_shot_with_evidence_and_approval<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
+    mut tracker: StreamingUsageTracker,
+    mut control: OneShotControlOptions<'_>,
+    on_progress: F,
+) -> Result<OneShotProcessOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    let evidence_sink = control.evidence_sink.take();
     let mut cmd = cli.command_from_spec(spawn);
+    if control.interactive_control.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|err| {
         CliTurnError::new(
             "cli_spawn_failed",
@@ -525,12 +588,13 @@ where
             Box<Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>>,
         ),
     }
+    let approval_for_cancel = control.tool_approval.clone();
     let race_outcome = tokio::select! {
         biased;
         _ = wait_cancel_opt(handles.cancel_rx) => CollectRaceOutcome::Cancelled,
         outcome = tokio::time::timeout(
             timeout,
-            collect_child_output_with_limits(
+            collect_child_output_with_limits_and_control(
                 &mut child,
                 ChildCollectConfig {
                     child_pgid,
@@ -542,6 +606,7 @@ where
                     inactivity_timeout: Some(inactivity_timeout),
                 },
                 tracker,
+                control,
                 on_progress,
             ),
         ) => CollectRaceOutcome::Collected(Box::new(outcome)),
@@ -549,6 +614,9 @@ where
 
     let collected = match race_outcome {
         CollectRaceOutcome::Cancelled => {
+            if let Some(ctx) = &approval_for_cancel {
+                ctx.expire_all_pending_for_turn("turn_cancelled").await;
+            }
             let wait_limit = reap_grace + Duration::from_secs(1);
             tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
@@ -661,6 +729,7 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_one_shot_with_evidence<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
@@ -673,7 +742,36 @@ pub(crate) async fn run_one_shot_with_evidence<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    run_one_shot_with_evidence_and_approval(
+        cli,
+        spawn,
+        dialect,
+        startup_timeout_policy,
+        handles,
+        OneShotControlOptions {
+            evidence_sink,
+            interactive_control: None,
+            tool_approval: None,
+        },
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_one_shot_with_evidence_and_approval<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    dialect: StreamDialect,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
+    control: OneShotControlOptions<'_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
     let provider_label = handles.provider_label;
+    let evidence_sink = control.evidence_sink.clone();
     let resume_requested = evidence_sink.as_ref().is_some_and(|sink| {
         sink.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -689,13 +787,13 @@ where
         claude_terminal,
         stream_terminal,
         streamed_files,
-    } = execute_managed_one_shot_with_evidence(
+    } = execute_managed_one_shot_with_evidence_and_approval(
         cli,
         spawn,
         startup_timeout_policy,
         handles,
         tracker,
-        evidence_sink.clone(),
+        control,
         on_progress,
     )
     .await?;
@@ -2470,10 +2568,59 @@ async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
     }
 }
 
+async fn write_stdin_line_best_effort(stdin: &mut Option<tokio::process::ChildStdin>, line: &str) {
+    let Some(writer) = stdin.as_mut() else {
+        return;
+    };
+    let mut payload = Vec::with_capacity(line.len() + 1);
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\n');
+    if let Err(err) = writer.write_all(&payload).await {
+        if err.kind() == ErrorKind::BrokenPipe {
+            *stdin = None;
+        }
+        return;
+    }
+    if let Err(err) = writer.flush().await
+        && err.kind() == ErrorKind::BrokenPipe
+    {
+        *stdin = None;
+    }
+}
+
+type PendingControlApprovalFut = Pin<
+    Box<dyn Future<Output = (String, Value, crate::tool_approvals::ToolApprovalVerdict)> + Send>,
+>;
+
+#[cfg(test)]
 pub(crate) async fn collect_child_output_with_limits<F>(
     child: &mut tokio::process::Child,
     cfg: ChildCollectConfig,
+    tracker: StreamingUsageTracker,
+    on_progress: F,
+) -> Result<CollectedChildOutput, std::io::Error>
+where
+    F: FnMut(CliProgressSignal),
+{
+    collect_child_output_with_limits_and_control(
+        child,
+        cfg,
+        tracker,
+        OneShotControlOptions {
+            evidence_sink: None,
+            interactive_control: None,
+            tool_approval: None,
+        },
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn collect_child_output_with_limits_and_control<F>(
+    child: &mut tokio::process::Child,
+    cfg: ChildCollectConfig,
     mut tracker: StreamingUsageTracker,
+    control: OneShotControlOptions<'_>,
     mut on_progress: F,
 ) -> Result<CollectedChildOutput, std::io::Error>
 where
@@ -2490,6 +2637,19 @@ where
     } = cfg;
     #[cfg(not(unix))]
     let _ = (child_pgid, reap_grace);
+
+    let mut child_stdin = if control.interactive_control.is_some() {
+        child.stdin.take()
+    } else {
+        None
+    };
+    if let Some(spec) = control.interactive_control {
+        write_stdin_line_best_effort(&mut child_stdin, &spec.initial_user_message).await;
+    }
+    let tool_approval = control.tool_approval;
+    let mut control_line_buf: Vec<u8> = Vec::new();
+    let mut pending_approvals: FuturesUnordered<PendingControlApprovalFut> =
+        FuturesUnordered::new();
 
     let mut stdout_reader = child.stdout.take();
     let mut stderr_reader = child.stderr.take();
@@ -2520,16 +2680,78 @@ where
         tokio::select! {
             res = &mut wait_fut, if exit_status.is_none() => {
                 exit_status = Some(res?);
+                child_stdin = None;
                 startup_deadline = None;
                 inactivity_deadline = None;
                 post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+            }
+            Some((req_id, tool_input, verdict)) = pending_approvals.next(), if !pending_approvals.is_empty() => {
+                let response_line = crate::tool_approvals::build_claude_control_response(
+                    &req_id,
+                    &tool_input,
+                    &verdict,
+                );
+                write_stdin_line_best_effort(&mut child_stdin, &response_line).await;
+                if exit_status.is_none() {
+                    inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+                }
+                if tracker.claude_terminal.is_some() && pending_approvals.is_empty() {
+                    child_stdin = None;
+                }
             }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
                 match res? {
                     0 => stdout_reader = None,
                     n => {
-                        tracker.feed_bytes(&stdout_chunk[..n]);
-                        stdout_retainer.push(&stdout_chunk[..n]);
+                        let bytes = &stdout_chunk[..n];
+                        tracker.feed_bytes(bytes);
+                        stdout_retainer.push(bytes);
+                        if child_stdin.is_some() {
+                            control_line_buf.extend_from_slice(bytes);
+                            if control_line_buf.len() > MAX_USAGE_LINE_BYTES {
+                                control_line_buf.clear();
+                            }
+                            while let Some(nl_pos) = control_line_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = control_line_buf.drain(..=nl_pos).collect();
+                                if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes)
+                                    && let Some(req) =
+                                        crate::tool_approvals::parse_claude_can_use_tool_request(&val)
+                                {
+                                    if let Some(ctx) = tool_approval.clone() {
+                                        let req_id = req.request_id;
+                                        let tool_name = req.tool_name;
+                                        let tool_input = req.tool_input;
+                                        pending_approvals.push(Box::pin(async move {
+                                            let verdict = ctx
+                                                .request_approval(
+                                                    crate::tool_approvals::LiveToolApprovalInput {
+                                                        request_id: &req_id,
+                                                        tool_name: &tool_name,
+                                                        acp_kind: None,
+                                                        tool_input: &tool_input,
+                                                    },
+                                                    None,
+                                                )
+                                                .await;
+                                            (req_id, tool_input, verdict)
+                                        }));
+                                    } else {
+                                        let deny = crate::tool_approvals::build_claude_control_response(
+                                            &req.request_id,
+                                            &req.tool_input,
+                                            &crate::tool_approvals::ToolApprovalVerdict::Deny {
+                                                message: "No tool approval broker configured"
+                                                    .to_string(),
+                                            },
+                                        );
+                                        write_stdin_line_best_effort(&mut child_stdin, &deny).await;
+                                    }
+                                }
+                            }
+                            if tracker.claude_terminal.is_some() && pending_approvals.is_empty() {
+                                child_stdin = None;
+                            }
+                        }
                         saw_output = true;
                         startup_deadline = None;
                         if exit_status.is_none() {
@@ -2576,7 +2798,7 @@ where
             _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
             }
-            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() => {
+            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
             }
             _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
@@ -2602,6 +2824,13 @@ where
     #[cfg(unix)]
     if !reaped_after_exit && let Some(pgid) = child_pgid {
         reap_process_group_async(pgid, reap_grace).await;
+    }
+
+    if !pending_approvals.is_empty() {
+        drop(pending_approvals);
+        if let Some(ctx) = &tool_approval {
+            ctx.expire_all_pending_for_turn("process_exited").await;
+        }
     }
 
     tracker.flush_remaining();

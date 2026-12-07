@@ -457,6 +457,7 @@ impl TurnLauncher for CodexAdapter {
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
+            interactive_control: None,
         }
     }
 }

@@ -66,6 +66,7 @@ pub struct Batch3State {
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
+    pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
 }
 
 impl Batch3State {
@@ -779,6 +780,13 @@ pub async fn try_handle_batch3(
     }
     if trimmed == "/schedules/parse" {
         return crate::schedule::handle_parse_schedule_route(method, ctx).await;
+    }
+    if (trimmed == "/tool-approvals"
+        || trimmed.starts_with("/tool-approvals/")
+        || (trimmed.starts_with("/sessions/") && trimmed.contains("/tool-approvals")))
+        && let Some(resp) = crate::tool_approvals::handle_route(method, trimmed, ctx).await
+    {
+        return Some(resp);
     }
     if (trimmed == "/browser/dev-servers"
         || (trimmed.starts_with("/sessions/") && trimmed.contains("/browser")))
