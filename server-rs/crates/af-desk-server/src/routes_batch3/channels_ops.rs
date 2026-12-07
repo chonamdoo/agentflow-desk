@@ -761,22 +761,47 @@ pub async fn handle_channel_connector_delivery(
                 ));
             }
             let tid_q = ticket_id.to_string();
-            let ticket = match run_db(ctx.db, move |db| db.get_channel_ticket(&tid_q)).await {
-                Ok(Some(t)) => t,
-                Ok(None) => {
-                    return Some(ctx.err(
-                        StatusCode::NOT_FOUND,
-                        "ticket_not_found",
-                        "Channel action ticket not found",
-                    ));
-                }
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
-            if ticket.consumed_at.is_some() {
+            let (ticket, ticket_status) =
+                match run_db(ctx.db, move |db| db.get_channel_ticket_with_status(&tid_q)).await {
+                    Ok(Some(t)) => t,
+                    Ok(None) => {
+                        return Some(ctx.err(
+                            StatusCode::NOT_FOUND,
+                            "ticket_not_found",
+                            "Channel action ticket not found",
+                        ));
+                    }
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+            if ticket_status == "revoked" {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_revoked",
+                    "Channel action ticket has been revoked",
+                ));
+            }
+            if ticket_status == "consumed" || ticket.consumed_at.is_some() {
                 return Some(ctx.err(
                     StatusCode::CONFLICT,
                     "ticket_already_consumed",
                     "Channel action ticket has already been consumed",
+                ));
+            }
+            let is_expired = chrono::DateTime::parse_from_rfc3339(&ticket.expires_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+                .unwrap_or(true);
+            if is_expired {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_expired",
+                    "Channel action ticket has expired",
+                ));
+            }
+            if !ticket.provider.eq_ignore_ascii_case(provider) {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_provider_mismatch",
+                    "Channel action ticket provider does not match delivery provider",
                 ));
             }
             let channel_id = body
@@ -1083,37 +1108,37 @@ async fn handle_signed_webhook(
         .map(str::trim)
         .unwrap_or("");
     let sig_hex = sig_header.strip_prefix("sha256=").unwrap_or(sig_header);
-    let ts_header = headers
+    let Some(ts_raw) = headers
         .and_then(|h| h.get("x-agentflow-timestamp"))
         .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    if let Some(ts_raw) = ts_header {
-        let Ok(ts_secs) = ts_raw.parse::<i64>() else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "invalid_webhook_signature",
-                "x-agentflow-timestamp must be a valid unix timestamp in seconds",
-            );
-        };
-        let now_secs = now_millis() / 1_000;
-        if (now_secs - ts_secs).abs() > MAX_WEBHOOK_REPLAY_SKEW_SECS {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "invalid_webhook_signature",
-                "Webhook timestamp exceeded replay skew window",
-            );
-        }
-    }
-    let signed_payload = match ts_header {
-        Some(ts) => {
-            let mut buf = Vec::with_capacity(ts.len() + 1 + ctx.body.len());
-            buf.extend_from_slice(ts.as_bytes());
-            buf.push(b'.');
-            buf.extend_from_slice(ctx.body);
-            buf
-        }
-        None => ctx.body.to_vec(),
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "Missing required x-agentflow-timestamp header",
+        );
     };
+    let Ok(ts_secs) = ts_raw.parse::<i64>() else {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "x-agentflow-timestamp must be a valid unix timestamp in seconds",
+        );
+    };
+    let now_secs = now_millis() / 1_000;
+    if (now_secs - ts_secs).abs() > MAX_WEBHOOK_REPLAY_SKEW_SECS {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "Webhook timestamp exceeded replay skew window",
+        );
+    }
+    let mut signed_payload = Vec::with_capacity(ts_raw.len() + 1 + ctx.body.len());
+    signed_payload.extend_from_slice(ts_raw.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(ctx.body);
     let expected = hmac_sha256_lower_hex(secret.as_bytes(), &signed_payload);
     if !ct_eq_hex_64(&expected, &sig_hex.to_ascii_lowercase()) {
         return ctx.err(
@@ -1411,6 +1436,13 @@ pub async fn handle_bot_ticket_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                if let Err((st, code, msg)) = require_local_owner_ingress(
+                    ctx.ingress_mode,
+                    ctx.actor,
+                    "Channel action ticket dispatch requires a local Desk owner session",
+                ) {
+                    return ctx.err(st, code, &msg);
+                }
                 let tid_owned = channel_tid.to_string();
                 return match run_db(ctx.db, move |db| db.consume_channel_ticket(&tid_owned)).await {
                     Ok(ticket) => json_response_opts(

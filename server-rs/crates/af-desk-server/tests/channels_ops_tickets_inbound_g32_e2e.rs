@@ -841,6 +841,57 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
     assert_eq!(st, StatusCode::CREATED, "{exp_tkt}");
     let exp_tid = exp_tkt["ticket"]["ticketId"].as_str().expect("exp tid");
     let exp_mac = exp_tkt["ticket"]["mac"].as_str().expect("exp mac");
+
+    let actor_mismatch = db
+        .consume_bot_action_ticket(exp_tid, exp_mac, "mobile:standard", None)
+        .expect_err("cross-actor bot ticket dispatch must fail closed");
+    assert!(
+        matches!(
+            actor_mismatch,
+            af_desk_db::DbError::Forbidden {
+                code: "ticket_actor_mismatch",
+                ..
+            }
+        ),
+        "expected ticket_actor_mismatch, got {actor_mismatch:?}"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
+            [exp_appr_id],
+        )?;
+        Ok(())
+    })
+    .expect("expire approval while ticket still live");
+    let (st, _, disp_exp_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": { "ticketId": exp_tid, "mac": exp_mac },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{disp_exp_appr}");
+    assert_eq!(disp_exp_appr["error"]["code"], "approval_expired");
+
+    let (st, _, appr_exp_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": exp_appr_id,
+            "action": "approve",
+            "payloadSha256": exp_sha,
+            "policyEpoch": exp_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{appr_exp_resp}");
+    assert_eq!(appr_exp_resp["error"]["code"], "approval_expired");
+
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE action_tickets SET exp = 1 WHERE ticket_id = ?1",
@@ -861,29 +912,6 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{tkt_exp_resp}");
     assert_eq!(tkt_exp_resp["error"]["code"], "ticket_expired");
-
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
-            [exp_appr_id],
-        )?;
-        Ok(())
-    })
-    .expect("expire approval");
-    let (st, _, appr_exp_resp) = req_json(
-        p,
-        "POST",
-        "/api/bots/tickets/issue",
-        Some(json!({
-            "approvalId": exp_appr_id,
-            "action": "approve",
-            "payloadSha256": exp_sha,
-            "policyEpoch": exp_epoch,
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{appr_exp_resp}");
-    assert_eq!(appr_exp_resp["error"]["code"], "approval_expired");
 
     let now = now_millis();
     db.with_conn(|conn| {
@@ -1416,7 +1444,123 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
     assert_eq!(st, StatusCode::CONFLICT, "{send_consumed}");
     assert_eq!(send_consumed["error"]["code"], "ticket_already_consumed");
 
+    let (st, _, rev_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "slack",
+            "channelId": "C_SEND",
+            "project": "proj-a",
+            "run": "run-rev",
+            "actionKey": "act-rev",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{rev_tkt}");
+    let rev_tid = rev_tkt["ticket"]["actionId"].as_str().expect("rev tid");
+    let (st, _, _) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/tickets/{rev_tid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, send_revoked) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": rev_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_revoked}");
+    assert_eq!(send_revoked["error"]["code"], "ticket_revoked");
+
+    let (st, _, exp_ch_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "slack",
+            "channelId": "C_SEND",
+            "project": "proj-a",
+            "run": "run-exp",
+            "actionKey": "act-exp",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{exp_ch_tkt}");
+    let exp_ch_tid = exp_ch_tkt["ticket"]["actionId"]
+        .as_str()
+        .expect("exp ch tid");
+    h.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE channel_action_tickets SET expires_at = '2000-01-01T00:00:00.000Z' WHERE action_id = ?1",
+                [exp_ch_tid],
+            )?;
+            Ok(())
+        })
+        .expect("expire channel ticket");
+    let (st, _, send_expired) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": exp_ch_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_expired}");
+    assert_eq!(send_expired["error"]["code"], "ticket_expired");
+
+    let (st, _, tg_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "telegram",
+            "channelId": "12345",
+            "project": "proj-a",
+            "run": "run-tg",
+            "actionKey": "act-tg",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tg_tkt}");
+    let tg_tid = tg_tkt["ticket"]["actionId"].as_str().expect("tg tid");
+    let (st, _, send_mismatch) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tg_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_mismatch}");
+    assert_eq!(send_mismatch["error"]["code"], "ticket_provider_mismatch");
+    assert_eq!(mock.count(), 1);
+
     let wh_payload = br#"{"event":"ping","challenge":"ok"}"#.to_vec();
+    let raw_only_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(wh_secret.as_bytes(), &wh_payload)
+    );
+    let (st, _, no_ts) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[("x-agentflow-signature", &raw_only_sig)],
+        Some(wh_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{no_ts}");
+    assert_eq!(no_ts["error"]["code"], "invalid_webhook_signature");
     let (st, _, bad_sig) = send_raw(
         p,
         "POST",
@@ -1546,6 +1690,42 @@ async fn g32_local_confirmation_required_on_non_local_ticket_mutation() {
     let bytes2 = resp2.into_body().collect().await.expect("body").to_bytes();
     let val2: Value = serde_json::from_slice(&bytes2).expect("json");
     assert_eq!(val2["error"]["code"], "local_confirmation_required");
+
+    let dispatch_body = json!({
+        "kind": "ticket",
+        "ticketId": "act_non_local_test",
+    })
+    .to_string()
+    .into_bytes();
+    let dispatch_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &discovery,
+        db: &db,
+        b2: &b2,
+        state: &b3,
+        realtime: &b4,
+        data_dir: &h.data_dir,
+        host_state: &host_state,
+        ingress_mode: &ingress,
+        actor: "mobile:standard",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: h.port(),
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        body: &dispatch_body,
+    };
+    let resp3 = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::POST,
+        "/api/bots/tickets/dispatch",
+        &dispatch_ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    let bytes3 = resp3.into_body().collect().await.expect("body").to_bytes();
+    let val3: Value = serde_json::from_slice(&bytes3).expect("json");
+    assert_eq!(val3["error"]["code"], "local_confirmation_required");
 
     h.shutdown().await;
 }

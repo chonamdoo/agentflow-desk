@@ -20,9 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{
-    ConfirmChannelPairingBody, DeskClient, DeskConfig, DeskError, RequestChannelPairingBody,
-};
+use desk_protocol::{ConfirmChannelPairingBody, DeskClient, DeskConfig, RequestChannelPairingBody};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
     IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,

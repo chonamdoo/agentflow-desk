@@ -157,6 +157,28 @@ impl DeskDb {
         })
     }
 
+    pub fn get_channel_ticket_with_status(
+        &self,
+        action_id: &str,
+    ) -> Result<Option<(ChannelActionTicketRecord, String)>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT action_id, record_id, provider, channel_id, project, run, action_key, \
+                        op, choice_index, choice_key, created_at, expires_at, consumed_at, status \
+                 FROM channel_action_tickets \
+                 WHERE action_id = ?1",
+                [action_id],
+                |r| {
+                    let rec = map_channel_ticket_row(r)?;
+                    let status: String = r.get(13)?;
+                    Ok((rec, status))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     pub fn create_channel_ticket(
         &self,
         input: &CreateChannelTicketInput,
@@ -529,6 +551,12 @@ impl DeskDb {
                         message: "Action ticket MAC verification failed".to_string(),
                     });
                 }
+                if rec.device_binding != actor {
+                    return Err(DbError::Forbidden {
+                        code: "ticket_actor_mismatch",
+                        message: "Action ticket is bound to a different actor".to_string(),
+                    });
+                }
                 if rec.status != "pending" {
                     return Err(DbError::Conflict {
                         code: "ticket_already_consumed",
@@ -542,6 +570,32 @@ impl DeskDb {
                     });
                 }
 
+                let appr_row: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT status, expires_at FROM bot_approvals WHERE approval_id = ?1",
+                        [&rec.approval_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((appr_status, appr_exp)) = appr_row else {
+                    return Err(DbError::NotFound {
+                        code: "approval_not_found",
+                        message: "Referenced bot approval not found".to_string(),
+                    });
+                };
+                if appr_status != "pending" {
+                    return Err(DbError::Conflict {
+                        code: "approval_not_pending",
+                        message: "Referenced bot approval is no longer pending".to_string(),
+                    });
+                }
+                if now > appr_exp {
+                    return Err(DbError::Conflict {
+                        code: "approval_expired",
+                        message: "Referenced bot approval has expired".to_string(),
+                    });
+                }
+
                 let next_approval_status = if rec.action == "approve" {
                     "approved"
                 } else {
@@ -550,7 +604,8 @@ impl DeskDb {
                 let updated_approval = tx.execute(
                     "UPDATE bot_approvals \
                      SET status = ?2, approved_at = ?3, approved_by = ?4, channel = ?5 \
-                     WHERE approval_id = ?1 AND status = 'pending' AND payload_sha256 = ?6 AND policy_epoch = ?7",
+                     WHERE approval_id = ?1 AND status = 'pending' AND payload_sha256 = ?6 \
+                       AND policy_epoch = ?7 AND expires_at >= ?8",
                     params![
                         rec.approval_id,
                         next_approval_status,
@@ -558,7 +613,8 @@ impl DeskDb {
                         actor,
                         rec.channel,
                         rec.payload_sha256,
-                        rec.policy_epoch
+                        rec.policy_epoch,
+                        now
                     ],
                 )?;
                 if updated_approval == 0 {
