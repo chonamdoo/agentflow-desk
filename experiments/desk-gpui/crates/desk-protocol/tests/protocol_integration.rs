@@ -2141,3 +2141,40 @@ async fn attach_retry_posts_project_and_card_and_parses_cleared() {
         json!({ "project": "proj-1", "card": "card:empty" })
     );
 }
+
+#[tokio::test]
+async fn agent_config_get_diff_endpoint_roundtrips_ok_payload_g69() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let n = socket.read(&mut buf).await.expect("read");
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("GET /api/agent-config/diff HTTP/1.1"));
+        let body = serde_json::to_string(&json!({
+            "ok": true,
+            "diff": "--- a/CLAUDE.md\n+++ b/CLAUDE.md\n+sync line\n",
+            "changed": true,
+            "items": [{ "target": "claude", "changed": true }]
+        }))
+        .expect("json");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(resp.as_bytes()).await.expect("write");
+    });
+
+    let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").expect("cfg");
+    let client = DeskClient::new(cfg).expect("client");
+    let diff = client
+        .get_agent_config_diff(None)
+        .await
+        .expect("get_agent_config_diff must succeed");
+    assert!(diff.ok);
+    assert!(diff.changed);
+    assert!(diff.diff.contains("+sync line"));
+    server.await.expect("server join");
+}

@@ -182,6 +182,50 @@ fn sample_plan_json(approval_status: &str) -> Value {
 }
 
 fn route_fixture(method: &str, target: &str, body: Option<&Value>) -> (u16, Value) {
+    if method == "POST" && target == "/api/bots/hill-climb-runs" {
+        let skill_id = body
+            .and_then(|v| v.get("skillId"))
+            .and_then(Value::as_str)
+            .unwrap_or("ops-audit");
+        let max_rounds = body
+            .and_then(|v| v.get("maxRounds"))
+            .and_then(Value::as_u64)
+            .unwrap_or(3);
+        return (
+            200,
+            json!({
+                "exitCode": 0,
+                "run": {
+                    "runId": "hc-start-1",
+                    "skillId": skill_id,
+                    "skillVersion": "1.0.1",
+                    "verdict": "PASS",
+                    "baselineScore": 0.70,
+                    "bestScore": 0.92,
+                    "skillLift": 0.22,
+                    "roundsExecuted": 1,
+                    "maxRounds": max_rounds,
+                    "hardMaxRoundsCap": 3,
+                    "cumulativeRoundsUsed": 1,
+                    "paidLlmCalls": 0,
+                    "benchmarkSha256": "deadbeef1234",
+                    "blindAbWinner": "candidate",
+                    "requiresOwnerApprovalToSwapPin": true,
+                    "updatedAt": "2026-12-07T00:00:00Z",
+                    "rounds": [{
+                        "roundNumber": 1,
+                        "candidateLabel": "candidate_revision_round_1",
+                        "incumbentScore": 0.70,
+                        "candidateScore": 0.92,
+                        "scoreDelta": 0.22,
+                        "accepted": true,
+                        "reason": "strict_improvement:0.7000->0.9200",
+                        "estimatedCostUsd": 0.0
+                    }]
+                }
+            }),
+        );
+    }
     if method == "GET" && target.starts_with("/api/bots/health-summary") {
         return (
             200,
@@ -617,4 +661,92 @@ fn hill_climb_verdicts_and_trigger_dtos_normalize_and_roundtrip() {
     assert_eq!(runs_resp.passing_runs, 1);
     assert_eq!(runs_resp.escalated_runs, 1);
     assert_eq!(runs_resp.runs.len(), 1);
+}
+
+#[tokio::test]
+async fn client_start_hill_climb_run_posts_payload_and_surfaces_errors() {
+    let state = Arc::new(Mutex::new(MockHealthStudioState::default()));
+    let base_url = spawn_mock_server(state.clone()).await;
+    let client =
+        DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).expect("config")).expect("client");
+
+    let req = StartHillClimbRequest {
+        skill_id: Some("ops-audit".to_string()),
+        skill_path: Some("skill-eval-loop/inputs/base/SKILL.md".to_string()),
+        benchmark_path: Some("skill-eval-loop/inputs/bench.json".to_string()),
+        seal_path: Some("skill-eval-loop/inputs/bench.seal.json".to_string()),
+        traces_path: Some("skill-eval-loop/inputs/traces.json".to_string()),
+        candidate_paths: vec!["skill-eval-loop/inputs/cand1/SKILL.md".to_string()],
+        max_rounds: Some(2),
+    };
+    let started = client
+        .start_hill_climb_run(&req)
+        .await
+        .expect("start hill climb run");
+    assert_eq!(started.exit_code, 0);
+    assert_eq!(started.run.skill_id, "ops-audit");
+    assert_eq!(started.run.normalized_verdict(), "PASS");
+    assert_eq!(started.run.max_rounds, 2);
+    assert_eq!(started.run.paid_llm_calls, 0);
+    assert!(started.run.requires_owner_approval_to_swap_pin);
+
+    {
+        let st = state.lock().await;
+        let last = st.requests.last().expect("recorded request");
+        assert_eq!(last.method, "POST");
+        assert_eq!(last.target, "/api/bots/hill-climb-runs");
+        assert_eq!(
+            last.auth.as_deref(),
+            Some("Bearer install-token-health-studio-test")
+        );
+        let body = last.body.as_ref().expect("json body");
+        assert_eq!(body["skillId"], "ops-audit");
+        assert_eq!(body["skillPath"], "skill-eval-loop/inputs/base/SKILL.md");
+        assert_eq!(body["benchmarkPath"], "skill-eval-loop/inputs/bench.json");
+        assert_eq!(body["sealPath"], "skill-eval-loop/inputs/bench.seal.json");
+        assert_eq!(body["tracesPath"], "skill-eval-loop/inputs/traces.json");
+        assert_eq!(
+            body["candidatePaths"],
+            json!(["skill-eval-loop/inputs/cand1/SKILL.md"])
+        );
+        assert_eq!(body["maxRounds"], 2);
+    }
+
+    {
+        let mut st = state.lock().await;
+        st.force_status = Some((
+            403,
+            json!({ "error": { "code": "owner_approval_required", "message": "desktop owner required" } }),
+        ));
+    }
+    let err = client
+        .start_hill_climb_run(&req)
+        .await
+        .expect_err("non-owner must fail");
+    match err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 403);
+            assert!(message.contains("owner_approval_required"));
+        }
+        other => panic!("expected Http 403 error, got {other:?}"),
+    }
+
+    {
+        let mut st = state.lock().await;
+        st.force_status = Some((
+            400,
+            json!({ "error": { "code": "missing_hill_climb_inputs", "message": "missing inputs" } }),
+        ));
+    }
+    let err = client
+        .start_hill_climb_run(&req)
+        .await
+        .expect_err("missing inputs must fail");
+    match err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 400);
+            assert!(message.contains("missing_hill_climb_inputs"));
+        }
+        other => panic!("expected Http 400 error, got {other:?}"),
+    }
 }

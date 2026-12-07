@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { StartSessionRequest, StartSessionResponse } from "./api";
+import { MessageDeliveryStatus, StartSessionRequest, StartSessionResponse } from "./api";
 import { CheckRounds } from "./checks";
 import { AutonomyLevel, Id, ReasoningEffort } from "./common";
 import { InboxItemStatus } from "./entities/inbox";
@@ -20,7 +20,7 @@ export const HomeWorkCardRef = z.object({
   projectId: Id,
   projectName: z.string().min(1).max(200),
   sessionId: Id,
-  status: z.enum(["sent", "queued", "steered"]),
+  status: MessageDeliveryStatus,
   title: z.string().min(1).max(200),
 });
 export type HomeWorkCardRef = z.infer<typeof HomeWorkCardRef>;
@@ -37,7 +37,7 @@ export type RoleMessageRequestInit = z.input<typeof RoleMessageRequest>;
 
 export const RoleMessageResponse = z.object({
   sessionId: Id,
-  status: z.enum(["sent", "queued", "steered"]),
+  status: MessageDeliveryStatus,
   workCard: HomeWorkCardRef.optional(),
 });
 export type RoleMessageResponse = z.infer<typeof RoleMessageResponse>;

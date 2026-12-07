@@ -642,6 +642,15 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Err(msg) = validate_usage_settings_payload(&body) {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_usage_settings",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -670,6 +679,108 @@ pub async fn handle(
         return Some(handle_remote_image_fetch(id, ctx).await);
     }
     None
+}
+
+fn require_non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a str, String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{ctx}.{key} must be a non-empty string"))
+}
+
+fn validate_percent_range(val: &Value, label: &str) -> Result<(), String> {
+    match val.as_i64() {
+        Some(pct) if (1..=100).contains(&pct) => Ok(()),
+        _ => Err(format!("{label} must be an integer between 1 and 100")),
+    }
+}
+
+fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "usage settings body must be a JSON object".to_string())?;
+    if let Some(tz) = obj.get("timezone").filter(|v| !v.is_null()) {
+        let s = tz.as_str().ok_or("timezone must be a string or null")?;
+        if s.trim().len() > 128 {
+            return Err("timezone exceeds maximum length".to_string());
+        }
+    }
+    if let Some(rw) = obj.get("rateLimitWarnPercent").filter(|v| !v.is_null()) {
+        validate_percent_range(rw, "rateLimitWarnPercent")?;
+    }
+    if let Some(budgets_val) = obj.get("budgets").filter(|v| !v.is_null()) {
+        let budgets = budgets_val.as_array().ok_or("budgets must be an array")?;
+        let mut seen = std::collections::HashSet::new();
+        for (ix, entry) in budgets.iter().enumerate() {
+            let ctx = format!("budgets[{ix}]");
+            let b = entry
+                .as_object()
+                .ok_or_else(|| format!("{ctx} must be an object"))?;
+            let id = require_non_empty_str(b, "id", &ctx)?;
+            if !seen.insert(id.to_string()) {
+                return Err(format!("duplicate budget id '{id}'"));
+            }
+            if let Some(pid) = b.get("projectId").filter(|v| !v.is_null())
+                && pid
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Err(format!(
+                    "{ctx}.projectId must be a non-empty string or null"
+                ));
+            }
+            if !matches!(
+                b.get("period").and_then(Value::as_str),
+                Some("daily" | "monthly")
+            ) {
+                return Err(format!("{ctx}.period must be daily or monthly"));
+            }
+            let limit = b.get("limitUsd").and_then(Value::as_f64).unwrap_or(-1.0);
+            if !limit.is_finite() || limit <= 0.0 {
+                return Err(format!("{ctx}.limitUsd must be greater than 0"));
+            }
+            if let Some(warn) = b.get("warnAtPercent").filter(|v| !v.is_null()) {
+                validate_percent_range(warn, &format!("{ctx}.warnAtPercent"))?;
+            }
+            if let Some(en) = b.get("enabled").filter(|v| !v.is_null())
+                && !en.is_boolean()
+            {
+                return Err(format!("{ctx}.enabled must be a boolean"));
+            }
+        }
+    }
+    if let Some(prices_val) = obj.get("prices").filter(|v| !v.is_null()) {
+        let prices = prices_val.as_array().ok_or("prices must be an array")?;
+        for (ix, entry) in prices.iter().enumerate() {
+            let ctx = format!("prices[{ix}]");
+            let p = entry
+                .as_object()
+                .ok_or_else(|| format!("{ctx} must be an object"))?;
+            require_non_empty_str(p, "provider", &ctx)?;
+            require_non_empty_str(p, "model", &ctx)?;
+            for field in [
+                "inputPerMTok",
+                "outputPerMTok",
+                "cacheReadPerMTok",
+                "cacheWritePerMTok",
+            ] {
+                if let Some(val) = p.get(field).filter(|v| !v.is_null()) {
+                    let rate = val.as_f64().unwrap_or(-1.0);
+                    if !rate.is_finite() || rate < 0.0 {
+                        return Err(format!("{ctx}.{field} must be non-negative"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn handle_triage_route(
@@ -966,162 +1077,21 @@ async fn handle_automations(
         };
     }
 
-    if path == "/automations/import" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let items = match crate::automation_engine::extract_import_items(&body) {
-            Ok(v) => v,
-            Err(msg) => {
-                return Some(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    &msg,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-        };
-        let res = run_db(ctx.db, move |db| db.import_automations(&items)).await;
-        return Some(match res {
-            Ok(imported) => {
-                if let Some(ref server_state) = ctx.server_state {
-                    crate::event_hub::sync_db_events_and_notify(ctx.db, &server_state.batch4_state)
-                        .await;
-                }
-                json_response_opts(
-                    StatusCode::CREATED,
-                    &json!({
-                        "ok": true,
-                        "count": imported.len(),
-                        "imported": imported,
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
-            }
-            Err(err) => db_error_response(err, &b1),
-        });
-    }
-    if path == "/automations/import/preview" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let items = match crate::automation_engine::extract_import_items(&body) {
-            Ok(v) => v,
-            Err(msg) => {
-                return Some(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    &msg,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-        };
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "count": items.len(),
-                "items": items,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if path == "/automations/import/link" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let raw_url = body
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if !raw_url.starts_with("https://") {
-            return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Automation import link must use https://",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        if let Err(msg) = validate_ssrf_remote_image_url(raw_url) {
-            return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                &msg,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        if let Some(bundle) = body.get("bundle") {
-            let items = match crate::automation_engine::extract_import_items(bundle) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        &msg,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-            };
-            let res = run_db(ctx.db, move |db| db.import_automations(&items)).await;
-            return Some(match res {
-                Ok(imported) => json_response_opts(
-                    StatusCode::CREATED,
-                    &json!({
-                        "ok": true,
-                        "url": raw_url,
-                        "count": imported.len(),
-                        "imported": imported,
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        return Some(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Remote link import requires a verified bundle payload",
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if path == "/automations/reload" && *method == Method::POST {
-        let res = run_db(ctx.db, |db| {
-            let list = db.list_automations()?;
-            let mut active = 0usize;
-            for auto in list {
-                if !auto.enabled {
-                    continue;
-                }
-                let pid = auto
-                    .target
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if !db.is_automation_paused(&auto.id, pid)? {
-                    active += 1;
-                }
-            }
-            Ok(active)
-        })
+        let res = run_db(
+            ctx.db,
+            crate::automation_engine::build_automation_list_response,
+        )
         .await;
         return Some(match res {
-            Ok(active_count) => json_response_opts(
+            Ok((active_count, automations)) => json_response_opts(
                 StatusCode::OK,
-                &json!({ "ok": true, "activeCount": active_count }),
+                &json!({
+                    "ok": true,
+                    "activeCount": active_count,
+                    "automations": automations,
+                    "errors": [],
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
@@ -1373,6 +1343,8 @@ async fn handle_automations(
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
+                let context = body.get("context").filter(|v| !v.is_null()).cloned();
                 if let Some(ref server_state) = ctx.server_state {
                     let runtime = crate::automation_engine::AutomationRuntime {
                         db: Arc::clone(ctx.db),
@@ -1380,33 +1352,70 @@ async fn handle_automations(
                         realtime: Arc::clone(&server_state.batch4_state),
                         data_dir: ctx.data_dir.to_path_buf(),
                     };
+                    use crate::automation_engine::{AutomationExecuteError, ManualRunOutcome};
                     return Some(
-                        match crate::automation_engine::execute_automation_run(
+                        match crate::automation_engine::execute_manual_automation_run(
                             &runtime,
                             &id,
                             pid.as_deref(),
-                            "manual",
-                            None,
-                            None,
+                            conflict.as_ref(),
                             force,
+                            context.as_ref(),
                         )
                         .await
                         {
-                            Ok(run) => {
+                            Ok(ManualRunOutcome::Started(run)) => {
                                 json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp)
                             }
-                            Err(crate::automation_engine::AutomationExecuteError::Paused) => {
-                                json_error_opts(
-                                    StatusCode::CONFLICT,
-                                    "automation_paused",
-                                    "Automation or project automations are paused",
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                )
-                            }
-                            Err(crate::automation_engine::AutomationExecuteError::Db(err)) => {
-                                db_error_response(err, &b1)
-                            }
+                            Ok(ManualRunOutcome::Skipped(run)) => json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "status": "skipped", "run": run }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Ok(ManualRunOutcome::Queued {
+                                run,
+                                session_id,
+                                behind,
+                            }) => json_response_opts(
+                                StatusCode::OK,
+                                &json!({
+                                    "status": "queued",
+                                    "run": run,
+                                    "sessionId": session_id,
+                                    "behind": behind,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Ok(ManualRunOutcome::Joined { session_id }) => json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "status": "joined", "sessionId": session_id }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Conflict(existing)) => json_response_opts(
+                                StatusCode::CONFLICT,
+                                &json!({
+                                    "error": {
+                                        "code": "automation_run_conflict",
+                                        "message": "Automation already has an active run",
+                                        "existing": existing,
+                                    },
+                                    "status": "conflict",
+                                    "existing": existing,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Paused) => json_error_opts(
+                                StatusCode::CONFLICT,
+                                "automation_paused",
+                                "Automation or project automations are paused",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Db(err)) => db_error_response(err, &b1),
                         },
                     );
                 }

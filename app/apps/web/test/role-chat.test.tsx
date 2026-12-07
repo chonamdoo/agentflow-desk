@@ -1,3 +1,4 @@
+import { SessionSnapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
@@ -5,6 +6,7 @@ import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
 /** Browser speech recognition, installed before the voice engines load (they look it up once). */
@@ -191,5 +193,92 @@ describe("RoleChat before the role session exists", () => {
     });
     expect(screen.queryByRole("button", { name: "답변 멈추기" })).toBeNull();
     expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
+  });
+
+  it("loads Home and PM role conversations when server snapshot returns turn kind 'messages'", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const template =
+      baseSnap.sessions.find((x) => x.role === "orchestrator") ?? baseSnap.sessions[0];
+    if (!template) throw new Error("expected mock session");
+    const orchSession = {
+      ...template,
+      id: "s-orch-live",
+      projectId: null,
+      role: "orchestrator" as const,
+      title: "Home",
+      status: "running" as const,
+      rootThreadId: "s-orch-live",
+      archivedAt: null,
+    };
+    const getSessionSnapshot = vi.fn(async (id: string) =>
+      SessionSnapshot.parse({
+        session: { ...orchSession, id, rootThreadId: id },
+        threads: [
+          {
+            id,
+            sessionId: id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: "2026-12-07T12:00:00.000Z",
+          },
+        ],
+        turns: [
+          {
+            id: "t-live-1",
+            threadId: id,
+            sessionId: id,
+            status: "running",
+            startedAt: "2026-12-07T12:00:00.000Z",
+            completedAt: null,
+            error: null,
+            kind: "messages",
+          },
+        ],
+        items: [
+          {
+            sessionId: id,
+            threadId: id,
+            turnId: "t-live-1",
+            position: 1,
+            item: {
+              id: "i-live-1",
+              kind: "user_message",
+              status: "completed",
+              input: { text: "First home message saved", attachments: [] },
+            },
+            createdAt: "2026-12-07T12:00:00.000Z",
+            updatedAt: "2026-12-07T12:00:00.000Z",
+          },
+        ],
+        approvals: [],
+        seq: 1,
+        earlierTurns: 0,
+        hasMoreTurns: false,
+      }),
+    );
+    const liveClient: CodeDenClient = {
+      ...base,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        sessions: [orchSession, ...baseSnap.sessions.filter((x) => x.role === "agent")],
+        roleSessions: { orchestrator: orchSession.id, pms: {} },
+      }),
+      getSessionSnapshot,
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      liveClient,
+    );
+    await waitFor(() => expect(getSessionSnapshot).toHaveBeenCalled());
+    await waitFor(() => {
+      const state = useTranscriptsStore.getState().byId[orchSession.id];
+      expect(state?.turns["t-live-1"]?.kind).toBe("work");
+      expect(state?.items["i-live-1"]?.item.kind).toBe("user_message");
+    });
+    expect(screen.queryByText("Couldn't load this session")).toBeNull();
   });
 });

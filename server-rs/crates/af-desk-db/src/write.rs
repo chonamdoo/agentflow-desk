@@ -1569,63 +1569,31 @@ impl DeskDb {
         spec: AutomationRunSpec<'_>,
     ) -> Result<AutomationRunRecord, DbError> {
         let auto = self.get_automation(spec.automation_id)?;
-        let run_id = new_uuid();
-        let now = now_iso();
+        let (run_id, now) = (new_uuid(), now_iso());
         let finished_at = matches!(
             spec.status,
             "completed" | "failed" | "cancelled" | "skipped"
         )
         .then(|| now.clone());
         let started_by = if spec.triggered_by == "manual" {
-            r#"{"kind":"human"}"#
+            r#"{"kind":"user"}"#
         } else {
             r#"{"kind":"automation"}"#
         };
-        let rid = run_id.clone();
         let pid = spec.project_id.map(ToString::to_string);
-        let trig = spec.triggered_by.to_string();
-        let st = spec.status.to_string();
-        let sid = spec.session_id.map(ToString::to_string);
-        let skip = spec.skip_reason.map(ToString::to_string);
+        let scope_json = json!({ "projectId": pid }).to_string();
         let work_key = spec
             .work_key_override
             .map(ToString::to_string)
             .or(auto.work_key)
-            .unwrap_or_else(|| format!("auto-{}", auto.id));
+            .unwrap_or_else(|| format!("automation:{}", auto.id));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute(
-                    "INSERT INTO automation_runs (
-                        id, automation_id, project_id, status, triggered_by, started_by,
-                        purpose, work_key, scope, skip_reason, session_id, started_at, finished_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{\"kind\":\"repo\"}', ?9, ?10, ?11, ?12)",
-                    params![
-                        rid,
-                        auto.id,
-                        pid,
-                        st,
-                        trig,
-                        started_by,
-                        auto.name,
-                        work_key,
-                        skip,
-                        sid,
-                        now,
-                        finished_at,
-                    ],
+                    "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, skip_reason, session_id, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![run_id, auto.id, pid, spec.status, spec.triggered_by, started_by, auto.name, work_key, scope_json, spec.skip_reason, spec.session_id, now, finished_at],
                 )?;
-                let _ = append_event_on_conn(
-                    tx,
-                    sid.as_deref(),
-                    "automation.run.started",
-                    &json!({
-                        "runId": rid,
-                        "automationId": auto.id,
-                        "status": st,
-                        "triggeredBy": trig,
-                        "sessionId": sid,
-                    }),
-                )?;
+                let _ = append_event_on_conn(tx, spec.session_id, "automation.run.started", &json!({ "runId": run_id, "automationId": auto.id, "status": spec.status, "triggeredBy": spec.triggered_by, "sessionId": spec.session_id }))?;
                 Ok(())
             })
         })?;
@@ -1641,35 +1609,21 @@ impl DeskDb {
         finished: bool,
     ) -> Result<AutomationRunRecord, DbError> {
         let _ = self.get_automation_run(run_id)?;
-        let now = now_iso();
-        let finished_at = finished.then(|| now.clone());
-        let rid = run_id.to_string();
-        let st = status.to_string();
-        let sid = session_id.map(ToString::to_string);
+        let finished_at = finished.then(now_iso);
         let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute(
-                    "UPDATE automation_runs
-                     SET status = ?1,
-                         session_id = COALESCE(?2, session_id),
-                         error = COALESCE(?3, error),
-                         finished_at = COALESCE(?4, finished_at)
-                     WHERE id = ?5",
-                    params![st, sid, err_json, finished_at, rid],
+                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
+                    params![status, session_id, err_json, finished_at, run_id],
                 )?;
-                let event_type = match st.as_str() {
+                let ev = match status {
                     "completed" => "automation.run.completed",
                     "failed" => "automation.run.failed",
                     "cancelled" => "automation.run.cancelled",
                     _ => "automation.run.updated",
                 };
-                let _ = append_event_on_conn(
-                    tx,
-                    sid.as_deref(),
-                    event_type,
-                    &json!({ "runId": rid, "status": st, "sessionId": sid }),
-                )?;
+                let _ = append_event_on_conn(tx, session_id, ev, &json!({ "runId": run_id, "status": status, "sessionId": session_id }))?;
                 Ok(())
             })
         })?;
@@ -1681,41 +1635,19 @@ impl DeskDb {
         automation_id: &str,
         project_id: Option<&str>,
     ) -> Result<bool, DbError> {
-        let aid = automation_id.to_string();
-        let pid = project_id.map(ToString::to_string);
         self.with_conn(|conn| {
-            if let Some(ref project) = pid {
-                let project_enabled: Option<i64> = conn
-                    .query_row(
-                        "SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1",
-                        [project],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if project_enabled == Some(0) {
+            if let Some(project) = project_id {
+                let pe: Option<i64> = conn.query_row("SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1", [project], |r| r.get(0)).optional()?;
+                if pe == Some(0) {
                     return Ok(true);
                 }
-                let scoped_paused: Option<i64> = conn
-                    .query_row(
-                        "SELECT paused FROM automation_schedules
-                         WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1",
-                        params![aid, project],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if scoped_paused.unwrap_or(0) != 0 {
+                let sp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, project], |r| r.get(0)).optional()?;
+                if sp.unwrap_or(0) != 0 {
                     return Ok(true);
                 }
             }
-            let global_paused: Option<i64> = conn
-                .query_row(
-                    "SELECT paused FROM automation_schedules
-                     WHERE automation_id = ?1 AND project_id = '_global' LIMIT 1",
-                    [&aid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(global_paused.unwrap_or(0) != 0)
+            let gp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = '_global' LIMIT 1", [automation_id], |r| r.get(0)).optional()?;
+            Ok(gp.unwrap_or(0) != 0)
         })
     }
 
@@ -1724,31 +1656,15 @@ impl DeskDb {
         automation_id: &str,
         project_id: Option<&str>,
     ) -> Result<bool, DbError> {
-        let aid = automation_id.to_string();
-        let pid = project_id.map(ToString::to_string);
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut candidates = Vec::new();
-                if let Some(ref project) = pid {
-                    candidates.push(project.clone());
-                }
+                let mut candidates = project_id.map(ToString::to_string).into_iter().collect::<Vec<_>>();
                 candidates.push("_global".to_string());
                 for scope in candidates {
-                    let skip_at: Option<Option<String>> = tx
-                        .query_row(
-                            "SELECT skip_at FROM automation_schedules
-                             WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1",
-                            params![aid, scope],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
+                    let skip_at: Option<Option<String>> = tx.query_row("SELECT skip_at FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, scope], |r| r.get(0)).optional()?;
                     if skip_at.flatten().is_some() {
-                        tx.execute(
-                            "UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1
-                             WHERE automation_id = ?2 AND project_id = ?3",
-                            params![now, aid, scope],
-                        )?;
+                        tx.execute("UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1 WHERE automation_id = ?2 AND project_id = ?3", params![now, automation_id, scope])?;
                         return Ok(true);
                     }
                 }
@@ -1775,6 +1691,26 @@ impl DeskDb {
         })
     }
 
+    pub fn find_active_automation_runs(
+        &self,
+        automation_id: &str,
+        work_key: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<AutomationRunRecord>, DbError> {
+        Ok(self
+            .list_scheduled_runs(200)?
+            .into_iter()
+            .filter(|r| {
+                matches!(r.status.as_str(), "queued" | "running")
+                    && (r.automation_id == automation_id || r.work_key == work_key)
+                    && match (project_id, r.project_id.as_deref()) {
+                        (Some(want), Some(actual)) => want == actual,
+                        _ => true,
+                    }
+            })
+            .collect())
+    }
+
     pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         self.with_conn(|conn| {
@@ -1790,138 +1726,44 @@ impl DeskDb {
     }
 
     pub fn import_automations(&self, items: &[Value]) -> Result<Vec<AutomationRecord>, DbError> {
-        if items.is_empty() {
+        if items.is_empty() || items.len() > 200 {
             return Err(DbError::InvalidInput {
                 code: "invalid_request",
-                message: "At least one automation item is required for import".to_string(),
+                message: "Import requires 1 to 200 automation items".to_string(),
             });
         }
-        if items.len() > 200 {
-            return Err(DbError::InvalidInput {
-                code: "invalid_request",
-                message: "Cannot import more than 200 automations at once".to_string(),
-            });
-        }
-        let mut prepared = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter().enumerate() {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| DbError::InvalidInput {
-                    code: "invalid_request",
-                    message: format!("Automation item #{idx} is missing a non-empty name"),
-                })?
-                .to_string();
-            let trigger = item
-                .get("trigger")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "manual" }));
-            crate::validation::validate_schedule_payload_dates(&trigger)?;
-            crate::validation::validate_schedule_payload_dates(item)?;
-            let action = item.get("action").cloned().unwrap_or_else(|| json!({}));
-            let target = item.get("target").cloned().unwrap_or_else(|| json!({}));
-            let guards = item.get("guards").cloned().unwrap_or_else(|| json!({}));
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let enabled = item
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let work_key = item
-                .get("workKey")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let id = new_uuid();
-            prepared.push((
-                id,
-                name,
-                description,
-                enabled,
-                trigger,
-                action,
-                target,
-                guards,
-                work_key,
-            ));
-        }
-
         let now = now_iso();
-        let created_ids: Vec<String> = prepared.iter().map(|p| p.0.clone()).collect();
+        let mut created_ids = Vec::with_capacity(items.len());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                for (id, name, description, enabled, trigger, action, target, guards, work_key) in
-                    &prepared
-                {
-                    let trig_s =
-                        serde_json::to_string(trigger).unwrap_or_else(|_| "{}".to_string());
-                    let act_s = serde_json::to_string(action).unwrap_or_else(|_| "{}".to_string());
-                    let tgt_s = serde_json::to_string(target).unwrap_or_else(|_| "{}".to_string());
-                    let grd_s = serde_json::to_string(guards).unwrap_or_else(|_| "{}".to_string());
+                for (idx, item) in items.iter().enumerate() {
+                    let name = item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| DbError::InvalidInput { code: "invalid_request", message: format!("Automation item #{idx} is missing a non-empty name") })?;
+                    let trigger = item.get("trigger").cloned().unwrap_or_else(|| json!({ "type": "manual" }));
+                    crate::validation::validate_schedule_payload_dates(&trigger)?;
+                    crate::validation::validate_schedule_payload_dates(item)?;
+                    let id = new_uuid();
+                    let desc = item.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let work_key = item.get("workKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let empty = json!({});
                     tx.execute(
-                        "INSERT INTO automations (
-                            id, name, description, enabled, source, trigger, action, target,
-                            guards, work_key, created_at, updated_at
-                        ) VALUES (?1, ?2, ?3, ?4, 'imported', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            id,
-                            name,
-                            description,
-                            i64::from(*enabled),
-                            trig_s,
-                            act_s,
-                            tgt_s,
-                            grd_s,
-                            work_key,
-                            now,
-                            now,
-                        ],
+                        "INSERT INTO automations (id, name, description, enabled, source, trigger, action, target, guards, work_key, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'imported', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![id, name, desc, i64::from(enabled), serde_json::to_string(&trigger)?, serde_json::to_string(item.get("action").unwrap_or(&empty))?, serde_json::to_string(item.get("target").unwrap_or(&empty))?, serde_json::to_string(item.get("guards").unwrap_or(&empty))?, work_key, now, now],
                     )?;
+                    created_ids.push(id);
                 }
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "automation.imported",
-                    &json!({ "count": prepared.len(), "ids": created_ids }),
-                )?;
+                let _ = append_event_on_conn(tx, None, "automation.imported", &json!({ "count": created_ids.len(), "ids": created_ids }))?;
                 Ok(())
             })
         })?;
-
-        let mut records = Vec::with_capacity(created_ids.len());
-        for id in &created_ids {
-            records.push(self.get_automation(id)?);
-        }
-        Ok(records)
+        created_ids
+            .iter()
+            .map(|id| self.get_automation(id))
+            .collect()
     }
 
     pub fn cancel_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
-        let _ = self.get_automation_run(run_id)?;
-        let now = now_iso();
-        let rid = run_id.to_string();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE automation_runs SET status = 'cancelled', finished_at = ?1 WHERE id = ?2",
-                    params![now, rid],
-                )?;
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "automation.run.cancelled",
-                    &json!({ "runId": rid }),
-                )?;
-                Ok(())
-            })
-        })?;
-        self.get_automation_run(run_id)
+        self.update_automation_run_state(run_id, "cancelled", None, None, true)
     }
 
     pub fn get_project_automation_settings(&self, project_id: &str) -> Result<Value, DbError> {

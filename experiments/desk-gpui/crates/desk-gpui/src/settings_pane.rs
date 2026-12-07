@@ -159,7 +159,7 @@ impl Default for SettingsPaneCallbacks {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShortcutGroup {
+pub(crate) enum ShortcutGroup {
     General,
     Navigation,
     Panels,
@@ -184,111 +184,133 @@ impl ShortcutGroup {
     }
 }
 
-struct ShortcutCheatsheetEntry {
-    group: ShortcutGroup,
-    label_ko: &'static str,
-    mods: ShortcutMods,
-    key: &'static str,
+pub(crate) struct ShortcutCheatsheetEntry {
+    pub(crate) group: ShortcutGroup,
+    pub(crate) label_ko: &'static str,
+    pub(crate) mods: ShortcutMods,
+    pub(crate) key: &'static str,
+    pub(crate) binding_keystroke: Option<&'static str>,
 }
 
-const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
+pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
-        label_ko: "검색 · 명령 팔레트",
+        label_ko: "전체 검색 · 명령 팔레트",
         mods: ShortcutMods::PRIMARY,
         key: "K",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::General,
-        label_ko: "단축키 도움말",
-        mods: ShortcutMods {
-            primary: false,
-            ctrl: false,
-            alt: false,
-            shift: true,
-        },
-        key: "?",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::General,
-        label_ko: "라이트 · 다크 테마 전환",
-        mods: ShortcutMods::PRIMARY_SHIFT,
-        key: "T",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::General,
-        label_ko: "설정 열기",
-        mods: ShortcutMods::PRIMARY,
-        key: ",",
+        binding_keystroke: Some("secondary-k"),
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "새 작업 시작",
         mods: ShortcutMods::PRIMARY,
         key: "N",
+        binding_keystroke: Some("secondary-n"),
     },
     ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Navigation,
-        label_ko: "총괄(Orchestrator)로 이동",
-        mods: ShortcutMods {
-            primary: false,
-            ctrl: false,
-            alt: true,
-            shift: false,
-        },
-        key: "O",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Navigation,
-        label_ko: "수신함으로 이동",
-        mods: ShortcutMods {
-            primary: false,
-            ctrl: false,
-            alt: true,
-            shift: false,
-        },
-        key: "I",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Navigation,
-        label_ko: "패널 번호 전환",
+        group: ShortcutGroup::General,
+        label_ko: "설정 열기",
         mods: ShortcutMods::PRIMARY,
-        key: "1–6",
+        key: ",",
+        binding_keystroke: Some("secondary-,"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "라이트 · 다크 테마 전환",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "T",
+        binding_keystroke: Some("secondary-shift-t"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "창 닫기",
+        mods: ShortcutMods::PRIMARY,
+        key: "W",
+        binding_keystroke: Some("secondary-w"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "앱 종료",
+        mods: ShortcutMods::PRIMARY,
+        key: "Q",
+        binding_keystroke: Some("secondary-q"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "사이드바 작업 목록",
+        mods: ShortcutMods::PRIMARY,
+        key: "1",
+        binding_keystroke: Some("secondary-1"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "대화 스레드",
+        mods: ShortcutMods::PRIMARY,
+        key: "2",
+        binding_keystroke: Some("secondary-2"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "홈 · 총괄",
+        mods: ShortcutMods::PRIMARY,
+        key: "3",
+        binding_keystroke: Some("secondary-3"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "우측 변경사항",
+        mods: ShortcutMods::PRIMARY,
+        key: "4",
+        binding_keystroke: Some("secondary-4"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "수신함 · 확인 필요",
+        mods: ShortcutMods::PRIMARY,
+        key: "5",
+        binding_keystroke: Some("secondary-5"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "봇 목록",
+        mods: ShortcutMods::PRIMARY,
+        key: "6",
+        binding_keystroke: Some("secondary-6"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "이전 프로젝트",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "↑",
+        binding_keystroke: Some("secondary-shift-up"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "다음 프로젝트",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "↓",
+        binding_keystroke: Some("secondary-shift-down"),
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Panels,
         label_ko: "사이드바 토글",
         mods: ShortcutMods::PRIMARY,
         key: "\\",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Panels,
-        label_ko: "우측 변경사항 패널 토글",
-        mods: ShortcutMods::PRIMARY,
-        key: "B",
+        binding_keystroke: Some("secondary-\\"),
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Panels,
         label_ko: "웹 콘솔 열기",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "W",
+        binding_keystroke: Some("secondary-shift-w"),
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Panels,
         label_ko: "대화 내 찾기",
         mods: ShortcutMods::PRIMARY,
         key: "F",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Composer,
-        label_ko: "작성기에 포커스",
-        mods: ShortcutMods {
-            primary: false,
-            ctrl: false,
-            alt: false,
-            shift: false,
-        },
-        key: "/",
+        binding_keystroke: Some("secondary-f"),
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Composer,
@@ -300,6 +322,7 @@ const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
             shift: false,
         },
         key: "Enter",
+        binding_keystroke: None,
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Composer,
@@ -311,30 +334,7 @@ const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
             shift: true,
         },
         key: "Shift+Enter",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Composer,
-        label_ko: "실행 중인 턴 중지",
-        mods: ShortcutMods::PRIMARY,
-        key: ".",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Composer,
-        label_ko: "음성 받아쓰기 시작 · 중지",
-        mods: ShortcutMods::PRIMARY_SHIFT,
-        key: "M",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Composer,
-        label_ko: "파일 첨부",
-        mods: ShortcutMods::PRIMARY,
-        key: "U",
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Composer,
-        label_ko: "전체 긴급 중지",
-        mods: ShortcutMods::HALT,
-        key: ".",
+        binding_keystroke: None,
     },
 ];
 

@@ -150,6 +150,7 @@ impl InboxPort for DbInboxPort {
                     InboxKind::ReadyToMerge => "pr_review",
                     InboxKind::Held { .. } => "conflict",
                     InboxKind::LoopPaused { .. } => "message",
+                    InboxKind::SpecApproval => "spec_approval",
                 };
                 let priority = match notice.priority {
                     InboxPriority::High => "high",
@@ -258,6 +259,7 @@ pub struct PassReport {
     pub duplicates_skipped: usize,
     pub cleanup_events: usize,
     pub builds_started: usize,
+    pub spec_requests: usize,
     pub runs_adopted: usize,
     pub runs_completed: usize,
     pub published_prs: usize,
@@ -299,6 +301,7 @@ struct PassProgress {
     duplicates_skipped: usize,
     cleanup_events: usize,
     builds_started: usize,
+    spec_requests: usize,
     runs_adopted: usize,
     runs_completed: usize,
     published_prs: usize,
@@ -380,6 +383,7 @@ impl PassProgress {
             duplicates_skipped: self.duplicates_skipped,
             cleanup_events: self.cleanup_events,
             builds_started: self.builds_started,
+            spec_requests: self.spec_requests,
             runs_adopted: self.runs_adopted,
             runs_completed: self.runs_completed,
             published_prs: self.published_prs,
@@ -2422,6 +2426,25 @@ impl FactorySupervisor {
                 recompute_loop_counts(ctx.loop_state, items);
             }
         }
+        for item in items.iter_mut() {
+            if item.state.is_spec_pending() && !ctx.limits.spec_approval {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                let _ = self
+                    .apply_row_event(
+                        ctx,
+                        item,
+                        ItemEvent::SpecDecided {
+                            decision: af_factory_core::SpecDecision::Approve,
+                            by: "auto".to_string(),
+                            feedback: None,
+                            decided_at: ctx.now_rfc3339.to_string(),
+                        },
+                    )
+                    .await?;
+            }
+        }
         let Some(board) = board else {
             return Ok(StartCallResult::Continued);
         };
@@ -2464,7 +2487,9 @@ impl FactorySupervisor {
         }
         let mut throttled = initial_start_throttled;
         for idx in 0..items.len() {
-            if matches!(items[idx].state.data, StageData::Building { run: None, .. }) {
+            if matches!(items[idx].state.data, StageData::Building { run: None, .. })
+                && !items[idx].state.is_spec_blocking_build()
+            {
                 match self
                     .process_unattached_or_queued(ctx, &mut items[idx], board, throttled)
                     .await?
@@ -2853,7 +2878,10 @@ impl FactorySupervisor {
                             }
                         }
                     }
-                    Effect::AfStart { .. } | Effect::AfPublish { .. } | Effect::AfAbort { .. } => {}
+                    Effect::AfStart { .. }
+                    | Effect::AfPublish { .. }
+                    | Effect::AfAbort { .. }
+                    | Effect::RequestSpec { .. } => {}
                 }
             }
         }
@@ -3070,7 +3098,7 @@ impl FactorySupervisor {
             StageData::Building {
                 request_id,
                 run: None,
-            } => (request_id.clone(), false),
+            } if !row.state.is_spec_blocking_build() => (request_id.clone(), false),
             _ => return Ok(StartCallResult::Continued),
         };
         let origin = row.state.origin();
@@ -3151,6 +3179,25 @@ impl FactorySupervisor {
                     )
                     .await?;
                 }
+            }
+            return Ok(StartCallResult::Continued);
+        }
+
+        if is_queued && find_planned_spec_request(&row.state, ctx) {
+            if let Some(report) = self.mid_pass_stop(ctx).await? {
+                return Ok(StartCallResult::Stopped(report));
+            }
+            if self
+                .apply_row_event(
+                    ctx,
+                    row,
+                    ItemEvent::SpecRequested {
+                        requested_at: ctx.now_rfc3339.to_string(),
+                    },
+                )
+                .await?
+            {
+                ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
             }
             return Ok(StartCallResult::Continued);
         }
@@ -3383,6 +3430,25 @@ impl FactorySupervisor {
                 }
             }
             let Some(board) = board_snapshot.as_ref() else {
+                if ctx.limits.spec_approval && find_planned_spec_request(&items[idx].state, ctx) {
+                    if let Some(report) = self.mid_pass_stop(ctx).await? {
+                        return Ok(Some(report));
+                    }
+                    if self
+                        .apply_row_event(
+                            ctx,
+                            &mut items[idx],
+                            ItemEvent::SpecRequested {
+                                requested_at: ctx.now_rfc3339.to_string(),
+                            },
+                        )
+                        .await?
+                    {
+                        ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
+                        recompute_loop_counts(ctx.loop_state, items);
+                    }
+                    continue;
+                }
                 break;
             };
             match self
@@ -3835,6 +3901,16 @@ fn build_inbox_notice(
             format!("공장 루프 일시 정지: {reason:?}"),
             Some(format!("이슈 #{}", item.issue.number)),
         ),
+        InboxKind::SpecApproval => (
+            format!(
+                "계획 승인 필요: #{} {}",
+                item.issue.number, item.issue.title
+            ),
+            Some(
+                "구현을 시작하기 전에 작업 계획을 검토하고 승인하거나 수정 요청을 보내세요."
+                    .to_string(),
+            ),
+        ),
     };
     InboxNotice {
         project_id: project_id.to_string(),
@@ -4094,6 +4170,17 @@ fn format_timestamp_rfc3339(ts: Timestamp) -> String {
     DateTime::<Utc>::from_timestamp(ts, 0)
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
         .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn find_planned_spec_request(state: &ItemState, ctx: &PassWorkCtx<'_>) -> bool {
+    let obs = Observations {
+        now: ctx.now,
+        board_run: None,
+        ..Observations::default()
+    };
+    plan_factory_effects(state, ctx.loop_state, ctx.limits, &obs)
+        .into_iter()
+        .any(|eff| matches!(eff, Effect::RequestSpec { .. }))
 }
 
 fn find_planned_start(
@@ -4723,6 +4810,7 @@ mod tests {
             last_request_id: Some("req-12".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Ready {
                 run: "run-12".to_string(),
                 done_sha: "abc123def456".to_string(),
@@ -4761,6 +4849,7 @@ mod tests {
             last_request_id: Some("req-13".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-13".to_string(),
                 run: Some("run-13".to_string()),
@@ -5124,6 +5213,7 @@ mod tests {
             last_request_id: Some("req-42".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Held {
                 reason: HeldReason::IssueClosed,
                 previous: Box::new(af_factory_core::HeldPreviousStage::Ready {
@@ -6130,6 +6220,7 @@ mod tests {
             last_request_id: None,
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data,
         };
         let pr = PrRef {
@@ -6613,6 +6704,7 @@ mod tests {
                 last_request_id: Some(format!("req-{num}")),
                 protected_touched: false,
                 retry_count: 0,
+                spec_approval: None,
                 data: StageData::Verifying {
                     substage: VerifySubstage::Ci,
                     run: format!("run-{num}"),
@@ -6869,6 +6961,7 @@ mod tests {
             last_request_id: Some("req-701".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-701".to_string(),
@@ -6984,6 +7077,7 @@ mod tests {
             last_request_id: Some("req-901".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-901".to_string(),
                 run: Some("run-901".to_string()),
@@ -7170,6 +7264,7 @@ mod tests {
             last_request_id: Some("req-910".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-910".to_string(),
                 run: None,
@@ -7374,6 +7469,7 @@ mod tests {
             last_request_id: Some("req-920".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-920".to_string(),
                 run: Some("run-920".to_string()),
@@ -7393,6 +7489,7 @@ mod tests {
             last_request_id: Some("req-921".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-921".to_string(),
@@ -7775,6 +7872,7 @@ mod tests {
             last_request_id: Some("req-930".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-930".to_string(),
                 run: Some("run-930".to_string()),
@@ -7789,6 +7887,7 @@ mod tests {
             last_request_id: Some("req-931".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 run: "run-931".to_string(),
@@ -8044,6 +8143,7 @@ mod tests {
             last_request_id: Some("req-940".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-940".to_string(),
                 run: Some("run-940".to_string()),
@@ -8175,6 +8275,7 @@ mod tests {
             last_request_id: Some("req-950".to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Building {
                 request_id: "req-950".to_string(),
                 run: Some("run-950".to_string()),

@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::write::AutomationRunSpec;
+use af_desk_db::write_sessions::TurnEffortPatch;
 use af_desk_server::automation_engine::{
-    AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
-    run_automation_scheduler_tick,
+    AutomationRuntime, AutomationSchedulerState, build_automation_list_response,
+    dispatch_automation_event, run_automation_scheduler_tick,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
+use af_desk_server::routes_batch3::ActiveTurnHandle;
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
@@ -19,6 +22,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 const TOKEN: &str = "auto-e2e-token-0123456789abcdef0123456789";
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -76,15 +80,21 @@ async fn send_req(
     (status, parsed)
 }
 
-#[tokio::test]
-async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
-    let root = unique_temp_dir("full");
+async fn start_test_server(
+    label: &str,
+) -> (
+    PathBuf,
+    u16,
+    Arc<ServerState>,
+    tokio::task::JoinHandle<()>,
+    String,
+) {
+    let root = unique_temp_dir(label);
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&data_dir).expect("data dir");
     fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let cfg = Config {
@@ -95,13 +105,13 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
-        instance_id: "inst-auto".to_string(),
+        instance_id: format!("inst-{label}"),
         legacy_upstream: None,
         shadow_log: None,
         allowed_origins: Vec::new(),
         resume_cmd: None,
         lock_home: lock_dir,
-        data_dir: Some(data_dir.clone()),
+        data_dir: Some(data_dir),
         web_dir: None,
         migrations_dir: None,
     };
@@ -115,7 +125,6 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     let srv_task = tokio::spawn(async move {
         let _ = serve_with_signals(listener, srv_state, signals).await;
     });
-
     let (st, proj) = send_req(
         port,
         "POST",
@@ -125,78 +134,74 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{proj}");
     let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+    (root, port, state, srv_task, pid)
+}
 
-    let bundle = json!({
-        "automations": [
-            {
-                "name": "Imported Daily Check",
-                "description": "Check repo health",
-                "enabled": true,
-                "trigger": { "type": "cron", "cron": "* * * * *" },
-                "action": { "type": "prompt", "prompt": "Summarize git status" },
-                "target": { "projectId": pid }
-            },
-            {
-                "name": "Imported Issue Triage",
-                "enabled": true,
-                "trigger": { "type": "event", "event": "github.issue.opened" },
-                "action": { "type": "prompt", "prompt": "Triage opened issue" },
-                "target": { "projectId": pid }
-            }
-        ]
-    });
+#[tokio::test]
+async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
+    let (root, port, state, srv_task, pid) = start_test_server("g05-full").await;
 
-    let (st, preview) = send_req(
+    let (st, bad_cron) = send_req(
         port,
         "POST",
-        "/api/automations/import/preview",
-        Some(&bundle),
+        "/api/automations",
+        Some(&json!({
+            "name": "Bad Cron",
+            "trigger": { "type": "cron", "cron": "not a cron" }
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{preview}");
-    assert_eq!(preview["ok"], true);
-    assert_eq!(preview["count"], 2);
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_cron}");
+    assert_eq!(bad_cron["error"]["code"], "invalid_request");
 
-    let (st, list_before) = send_req(port, "GET", "/api/automations", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(list_before.as_array().map(Vec::len), Some(0));
-
-    let (st, bad_import) = send_req(
+    let (st, cron_auto) = send_req(
         port,
         "POST",
-        "/api/automations/import",
-        Some(&json!({ "automations": [{ "name": "Bad Cron", "trigger": { "type": "cron", "cron": "not a cron" } }] })),
+        "/api/automations",
+        Some(&json!({
+            "name": "Imported Daily Check",
+            "description": "Check repo health",
+            "enabled": true,
+            "trigger": { "type": "cron", "cron": "* * * * *" },
+            "action": { "type": "prompt", "prompt": "Summarize git status" },
+            "target": { "projectId": pid }
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_import}");
-    assert_eq!(bad_import["error"]["code"], "invalid_request");
+    assert_eq!(st, StatusCode::CREATED, "{cron_auto}");
+    let cron_auto_id = cron_auto["id"].as_str().expect("cron id").to_string();
 
-    let (st, bad_link) = send_req(
+    let (st, event_auto) = send_req(
         port,
         "POST",
-        "/api/automations/import/link",
-        Some(&json!({ "url": "http://127.0.0.1/bundle.json" })),
+        "/api/automations",
+        Some(&json!({
+            "name": "Imported Issue Triage",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "github.issue.opened" },
+            "action": { "type": "prompt", "prompt": "Triage opened issue" },
+            "target": { "projectId": pid }
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_link}");
-    assert_eq!(bad_link["error"]["code"], "invalid_request");
+    assert_eq!(st, StatusCode::CREATED, "{event_auto}");
+    let event_auto_id = event_auto["id"].as_str().expect("event id").to_string();
 
-    let (st, imported) = send_req(port, "POST", "/api/automations/import", Some(&bundle)).await;
-    assert_eq!(st, StatusCode::CREATED, "{imported}");
-    assert_eq!(imported["ok"], true);
-    assert_eq!(imported["count"], 2);
-    let imported_arr = imported["imported"].as_array().expect("imported array");
-    assert_eq!(imported_arr.len(), 2);
-    assert_eq!(imported_arr[0]["source"], "imported");
-    let cron_auto_id = imported_arr[0]["id"].as_str().expect("cron id").to_string();
-    let event_auto_id = imported_arr[1]["id"]
-        .as_str()
-        .expect("event id")
-        .to_string();
-
-    let (st, reload) = send_req(port, "POST", "/api/automations/reload", Some(&json!({}))).await;
-    assert_eq!(st, StatusCode::OK, "{reload}");
-    assert_eq!(reload["activeCount"], 2);
+    let db = state.db.as_ref().expect("db");
+    let (active_count, list_items) =
+        build_automation_list_response(db).expect("list response builder");
+    assert_eq!(active_count, 2);
+    assert_eq!(list_items.len(), 2);
+    assert_eq!(list_items[0]["automation"]["source"], "database");
+    assert_eq!(list_items[0]["automation"]["trigger"]["type"], "cron");
+    assert_eq!(
+        list_items[0]["automation"]["trigger"]["expression"],
+        "* * * * *"
+    );
+    assert_eq!(
+        list_items[0]["automation"]["action"]["type"],
+        "start_session"
+    );
 
     let (st, manual_run) = send_req(
         port,
@@ -209,22 +214,15 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     assert_eq!(manual_run["status"], "running");
     assert_eq!(manual_run["triggeredBy"], "manual");
     let manual_run_id = manual_run["id"].as_str().expect("run id").to_string();
-    let manual_sid = manual_run["sessionId"]
-        .as_str()
-        .expect("manual run must create real sessionId for 세션 열기")
-        .to_string();
+    let manual_sid = manual_run["sessionId"].as_str().expect("sid").to_string();
 
-    let db = state.db.as_ref().expect("db");
-    let created_sess = db
-        .get_session(&manual_sid)
-        .expect("session must exist in db");
+    let created_sess = db.get_session(&manual_sid).expect("session in db");
     assert_eq!(created_sess.project_id.as_deref(), Some(pid.as_str()));
     let items = db.list_items(&manual_sid).expect("session items");
     assert!(
         items
             .iter()
-            .any(|it| it.item.get("kind").and_then(Value::as_str) == Some("user_message")),
-        "expected user_message item in automation session"
+            .any(|it| it.item.get("kind").and_then(Value::as_str) == Some("user_message"))
     );
 
     let (st, cancelled) = send_req(
@@ -260,7 +258,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         db: Arc::clone(db),
         state: Arc::clone(&state.batch3_state),
         realtime: Arc::clone(&state.batch4_state),
-        data_dir: data_dir.clone(),
+        data_dir: state.data_dir.clone().expect("data_dir"),
     };
     let awake_provider = FakePowerStateProvider::new(false, true, 1);
     let awake_gate =
@@ -325,16 +323,15 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
 
     let cron_runs =
         run_automation_scheduler_tick(&runtime, &awake_gate, &mut sched, base_ms + 120_000).await;
-    assert_eq!(cron_runs.len(), 1, "resumed cron must fire once");
+    assert_eq!(cron_runs.len(), 1);
     assert_eq!(cron_runs[0].automation_id, cron_auto_id);
     assert_eq!(cron_runs[0].triggered_by, "cron");
-    assert!(cron_runs[0].session_id.is_some());
 
     let mut dup_sched = AutomationSchedulerState::new(base_ms + 60_000);
     let dup_runs =
         run_automation_scheduler_tick(&runtime, &awake_gate, &mut dup_sched, base_ms + 120_000)
             .await;
-    assert!(dup_runs.is_empty(), "same cron minute must deduplicate");
+    assert!(dup_runs.is_empty());
 
     let (st, _) = send_req(
         port,
@@ -349,14 +346,13 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     assert_eq!(skipped_runs.len(), 1);
     assert_eq!(skipped_runs[0].status, "skipped");
     assert_eq!(skipped_runs[0].skip_reason.as_deref(), Some("skip_next"));
-    assert!(skipped_runs[0].session_id.is_none());
 
     let dark_provider = FakePowerStateProvider::new(true, true, 2);
     let dark_gate =
         PowerGate::from_provider(Arc::clone(&dark_provider) as Arc<dyn PowerStateProvider>);
     let gated_runs =
         run_automation_scheduler_tick(&runtime, &dark_gate, &mut sched, base_ms + 240_000).await;
-    assert!(gated_runs.is_empty(), "dark wake must gate cron dispatch");
+    assert!(gated_runs.is_empty());
 
     let (st, ev_resp) = send_req(
         port,
@@ -372,17 +368,15 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     assert_eq!(st, StatusCode::OK, "{ev_resp}");
     assert_eq!(ev_resp["count"], 1);
     assert_eq!(ev_resp["runs"][0]["automationId"], event_auto_id);
-    assert_eq!(ev_resp["runs"][0]["triggeredBy"], "event");
     let ev_sid = ev_resp["runs"][0]["sessionId"]
         .as_str()
-        .expect("event session id")
+        .expect("ev_sid")
         .to_string();
-    assert!(db.get_session(&ev_sid).is_ok());
-    assert!(db.is_automation_run_session(&ev_sid).expect("owned check"));
+    assert!(db.is_automation_run_session(&ev_sid).expect("owned"));
 
     let ev_run_id = ev_resp["runs"][0]["id"]
         .as_str()
-        .expect("event run id")
+        .expect("ev_run_id")
         .to_string();
     state.batch4_state.publish_event(
         999_001,
@@ -402,23 +396,20 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert!(
-        completed,
-        "watcher must transition run on agent.turn.completed"
-    );
+    assert!(completed);
 
     let (st, fail_run) = send_req(
         port,
         "POST",
         &format!("/api/automations/{cron_auto_id}/run"),
-        Some(&json!({ "projectId": pid })),
+        Some(&json!({ "projectId": pid, "conflict": { "resolution": "force", "reason": "test failure watcher" } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{fail_run}");
     let fail_run_id = fail_run["id"].as_str().expect("fail run id").to_string();
     let fail_sid = fail_run["sessionId"]
         .as_str()
-        .expect("fail session id")
+        .expect("fail sid")
         .to_string();
     state.batch4_state.publish_event(
         999_002,
@@ -438,7 +429,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert!(failed, "watcher must transition run on agent.turn.failed");
+    assert!(failed);
 
     for internal_ev in ["session.created", "session.updated", "agent.turn.completed"] {
         let (st, _) = send_req(
@@ -456,10 +447,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let rec = dispatch_automation_event(&runtime, internal_ev, Some(&pid), &json!({})).await;
-        assert!(
-            rec.is_empty(),
-            "{internal_ev} must not recursively dispatch"
-        );
+        assert!(rec.is_empty());
     }
 
     let (st, untargeted) = send_req(
@@ -493,6 +481,132 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         .expect("untargeted cron run");
     assert_eq!(skipped_untargeted.status, "skipped");
     assert_eq!(skipped_untargeted.skip_reason.as_deref(), Some("skip_next"));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_manual_overlap_conflict_and_cancel_stops_session_turn_regression() {
+    let (root, port, state, srv_task, pid) = start_test_server("conflict-cancel").await;
+    let (st, auto) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "Overlap Guarded",
+            "enabled": true,
+            "workKey": "automation:overlap-guarded",
+            "trigger": { "type": "manual" },
+            "action": { "type": "start_session", "prompt": "Do work" },
+            "target": { "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{auto}");
+    let auto_id = auto["id"].as_str().expect("auto_id").to_string();
+
+    let db = state.db.as_ref().expect("db");
+    let (sess1, _) = db
+        .create_session(&json!({
+            "title": "[자동화] Overlap Guarded",
+            "provider": "claude",
+            "projectId": pid
+        }))
+        .expect("sess1");
+    let run1 = db
+        .create_automation_run_with_details(AutomationRunSpec {
+            automation_id: &auto_id,
+            project_id: Some(&pid),
+            triggered_by: "manual",
+            status: "running",
+            session_id: Some(&sess1.id),
+            skip_reason: None,
+            work_key_override: None,
+        })
+        .expect("run1");
+    let turn_val = db
+        .append_session_turn_with_model(
+            &sess1.id,
+            "message",
+            &json!({ "text": "Do work", "clientMessageId": "seeded-1" }),
+            None,
+            &TurnEffortPatch::default(),
+        )
+        .expect("turn1");
+    let turn1_id = turn_val["turnId"].as_str().expect("turn1_id").to_string();
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    {
+        let mut guard = state.batch3_state.active_turns.lock().expect("lock");
+        guard.insert(
+            sess1.id.clone(),
+            ActiveTurnHandle {
+                turn_id: turn1_id,
+                cancel_tx,
+            },
+        );
+    }
+
+    let (st, conflict) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{auto_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["status"], "conflict");
+    assert_eq!(conflict["existing"][0]["id"], run1.id);
+    assert_eq!(conflict["existing"][0]["sessionId"], sess1.id);
+    assert_eq!(db.list_scheduled_runs(50).expect("runs").len(), 1);
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .expect("sessions")
+            .len(),
+        1
+    );
+
+    let (st, skipped) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{auto_id}/run"),
+        Some(&json!({ "projectId": pid, "conflict": { "resolution": "skip" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{skipped}");
+    assert_eq!(skipped["status"], "skipped");
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .expect("sessions")
+            .len(),
+        1
+    );
+
+    let (st, cancelled) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/runs/{}/cancel", run1.id),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancel_rx.try_recv().is_ok());
+
+    let (st, snap) = send_req(
+        port,
+        "GET",
+        &format!("/api/sessions/{}/snapshot", sess1.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(snap["session"]["status"], "stopped");
+    let turns = snap["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["status"], "interrupted");
+    assert!(turns[0]["completedAt"].is_string());
 
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();

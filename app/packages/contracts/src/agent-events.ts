@@ -84,11 +84,28 @@ export const ThreadStartedEvent = z.object({
 export const TurnKind = z.enum(["work", "compact"]);
 export type TurnKind = z.infer<typeof TurnKind>;
 
+const WORK_TURN_KIND_ALIASES = new Set([
+  "messages",
+  "message",
+  "send",
+  "steer",
+  "respond",
+  "interrupt",
+  "stop",
+  "resume_recovery",
+  "normal",
+]);
+
+export const WireTurnKind = z.preprocess(
+  (value) => (typeof value === "string" && WORK_TURN_KIND_ALIASES.has(value) ? "work" : value),
+  TurnKind,
+);
+
 export const TurnStartedEvent = z.object({
   type: z.literal("turn.started"),
   ...turnScoped,
   /** Absent: `work`. The runner marks the turn a compaction starts (`session.compact`). */
-  kind: TurnKind.optional(),
+  kind: WireTurnKind.optional(),
 });
 
 /**

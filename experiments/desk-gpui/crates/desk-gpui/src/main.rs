@@ -105,9 +105,9 @@ use crate::backend::{
     resolve_connection_sync,
 };
 use crate::banners::{
-    REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
-    render_host_mode_banner, render_remote_attach_card, render_remote_local_only_badge,
-    render_vm_runtime_notice,
+    REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
+    render_disconnect_banner, render_host_mode_banner, render_remote_attach_card,
+    render_remote_local_only_badge, render_surface_capability_banner, render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
 use crate::bot_import_views::AddBotImportHandlers;
@@ -213,10 +213,12 @@ actions!(
     [
         FocusTasks,
         FocusThread,
+        FocusHome,
         FocusDiff,
         FocusInbox,
         FocusBots,
         FocusSearch,
+        OpenSettings,
         ToggleSidebar,
         ToggleTheme,
         OpenWebUi,
@@ -1953,6 +1955,7 @@ pub struct DeskApp {
     archived_project_ids: HashSet<String>,
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
+    capabilities: Option<desk_protocol::Capabilities>,
     ensured_orchestrator: bool,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
@@ -2305,6 +2308,7 @@ impl DeskApp {
         let task_workflows_project_slot = workflow_target_project_slot.clone();
         let task_schedule_tx = backend.ui_tx.clone();
         let task_health_studio_tx = backend.ui_tx.clone();
+        let task_open_search_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -2409,6 +2413,9 @@ impl DeskApp {
             );
             pane.set_on_select_health_studio(Arc::new(move || {
                 let _ = task_health_studio_tx.try_send(BackendMsg::SelectHealthStudio);
+            }));
+            pane.set_on_open_search(Arc::new(move || {
+                let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
             }));
             pane
         });
@@ -3613,6 +3620,7 @@ impl DeskApp {
         let backend_hs_refresh = backend.clone();
         let backend_hs_create = backend.clone();
         let backend_hs_decide = backend.clone();
+        let backend_hs_hill_climb = backend.clone();
         let health_studio_pane = cx.new(|cx| {
             HealthStudioPane::new(
                 ThemeMode::Dark,
@@ -3625,6 +3633,9 @@ impl DeskApp {
                     }),
                     on_decide_repro_plan: Arc::new(move |plan_id, decision| {
                         backend_hs_decide.decide_oncall_repro_plan(plan_id, decision);
+                    }),
+                    on_start_hill_climb: Arc::new(move |req| {
+                        backend_hs_hill_climb.start_hill_climb_run(req);
                     }),
                 },
                 cx,
@@ -3750,9 +3761,13 @@ impl DeskApp {
                     on_search: Arc::new(move |request_gen, query, append| {
                         backend_search.search_transcripts(request_gen, query, append);
                     }),
-                    on_jump: Arc::new(move |session_id, _thread_id, _anchor_item_id| {
+                    on_jump: Arc::new(move |session_id, thread_id, anchor_item_id| {
                         let _ = search_jump_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
-                        let _ = search_jump_tx.try_send(BackendMsg::SelectSession(session_id));
+                        let _ = search_jump_tx.try_send(BackendMsg::JumpToSearchHit {
+                            session_id,
+                            thread_id,
+                            anchor_item_id,
+                        });
                     }),
                     on_close: Arc::new(move || {
                         let _ = search_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
@@ -3965,6 +3980,7 @@ impl DeskApp {
             archived_project_ids: HashSet::new(),
             active_project_id: None,
             orchestrator_session_id: None,
+            capabilities: None,
             ensured_orchestrator: false,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
@@ -5679,6 +5695,7 @@ impl DeskApp {
                         }
                     }
                     ConnectionState::Disconnected => {
+                        self.ensured_orchestrator = false;
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
                         self.factory_stop
@@ -6215,6 +6232,20 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::JumpToSearchHit {
+                session_id,
+                thread_id,
+                anchor_item_id,
+            } => {
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.request_jump_to_item(session_id.clone(), thread_id, anchor_item_id);
+                });
+                let _ = self
+                    .backend
+                    .ui_tx
+                    .try_send(BackendMsg::SelectSession(session_id));
+                cx.notify();
+            }
             BackendMsg::SelectSession(sid) => {
                 self.new_task_draft_mode = false;
                 *self.draft_project_slot.lock().expect("draft_project") = None;
@@ -6434,6 +6465,15 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
+            BackendMsg::OpenGlobalSearch => {
+                self.show_global_search_modal = true;
+                self.pending_global_search_focus = true;
+                let mode = self.theme_mode;
+                self.global_search_modal.update(cx, |m, cx| {
+                    m.set_theme_mode(mode, cx);
+                });
+                cx.notify();
+            }
             BackendMsg::HealthStudioLoaded {
                 request_gen,
                 snapshot,
@@ -6452,6 +6492,12 @@ impl DeskApp {
             BackendMsg::OncallReproPlanDecided(result) => {
                 self.health_studio_pane.update(cx, |pane, cx| {
                     pane.apply_plan_decided(result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::HillClimbRunStarted(result) => {
+                self.health_studio_pane.update(cx, |pane, cx| {
+                    pane.apply_hill_climb_started(result, cx);
                 });
                 cx.notify();
             }
@@ -6883,6 +6929,7 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = payload.status;
                             pane.session_archived = effective_archived;
+                            pane.set_item_thread_ids(payload.item_thread_ids);
                             pane.set_items(session_id.clone(), payload.items);
                             pane.sync_last_user_prompt(payload.last_user_prompt);
                             pane.apply_ordered_work_items(
@@ -10973,10 +11020,10 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(resolve_orchestrator_session_id);
-        let runner_connected = state
+        self.capabilities = state
             .snapshot
             .as_ref()
-            .is_some_and(|snap| snap.runner.state == desk_protocol::RunnerState::Connected);
+            .and_then(|snap| snap.capabilities.clone());
 
         self.projects = project_overviews;
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
@@ -11127,11 +11174,12 @@ impl DeskApp {
                     self.clear_active_session_surfaces(session_slot, cx);
                 }
             }
-            if self.orchestrator_session_id.is_none()
-                && runner_connected
-                && self.surface_state.can_start_work()
-                && !self.ensured_orchestrator
-            {
+            if should_auto_ensure_orchestrator(
+                state.snapshot.is_some(),
+                self.orchestrator_session_id.as_deref(),
+                self.surface_state.can_start_work(),
+                self.ensured_orchestrator,
+            ) {
                 self.ensured_orchestrator = true;
                 self.backend.ensure_orchestrator();
             }
@@ -15698,6 +15746,14 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
+        let unavailable_caps = collect_unavailable_capabilities(
+            self.capabilities.as_ref(),
+            surface_capabilities_for_mode(self.center_mode, self.project_tab),
+        );
+        if let Some(cap_banner) = render_surface_capability_banner(palette, &unavailable_caps) {
+            workspace_col = workspace_col.child(cap_banner);
+        }
+
         if let Some(err) = self.server_error.clone() {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
@@ -15901,6 +15957,12 @@ impl Render for DeskApp {
                 this.project_tab = ProjectTab::Chat;
                 this.switch_session_submode(target, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FocusHome, window, cx| {
+                this.switch_session_submode(CenterMode::Home, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.navigate_to_settings(None, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
                 if !matches!(
                     this.center_mode,
@@ -16095,14 +16157,55 @@ impl Render for DeskApp {
     }
 }
 
+pub fn should_auto_ensure_orchestrator(
+    has_snapshot: bool,
+    orchestrator_session_id: Option<&str>,
+    can_start_work: bool,
+    already_ensured: bool,
+) -> bool {
+    has_snapshot && orchestrator_session_id.is_none() && can_start_work && !already_ensured
+}
+
+pub fn surface_capabilities_for_mode(
+    mode: CenterMode,
+    project_tab: ProjectTab,
+) -> &'static [desk_protocol::CapabilityId] {
+    use desk_protocol::CapabilityId as C;
+    match mode {
+        CenterMode::HealthStudio => &[C::OncallRepro],
+        CenterMode::Automations => &[
+            C::AutomationsImport,
+            C::AutomationsStarter,
+            C::AutomationsTemplates,
+            C::AutomationsUpcoming,
+            C::AutomationsPowerGate,
+        ],
+        CenterMode::Connections => &[C::ChannelsDelivery, C::ConnectorsRuntime],
+        CenterMode::FactoryIncidents => &[C::FactorySetType, C::FactoryFollowUps],
+        CenterMode::Bots => &[
+            C::BotsBrowser,
+            C::BotsComputerControl,
+            C::BotsTemplates,
+            C::BotsWorkflowDefinitions,
+        ],
+        CenterMode::AgentConfig => &[C::AgentConfigDiff],
+        CenterMode::Project if project_tab == ProjectTab::Qa => {
+            &[C::QaHeadlessBrowser, C::QaMobileTooling]
+        }
+        _ => &[],
+    }
+}
+
 pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let base = vec![
         KeyBinding::new("secondary-1", FocusTasks, None),
         KeyBinding::new("secondary-2", FocusThread, None),
+        KeyBinding::new("secondary-3", FocusHome, None),
         KeyBinding::new("secondary-4", FocusDiff, None),
         KeyBinding::new("secondary-5", FocusInbox, None),
         KeyBinding::new("secondary-6", FocusBots, None),
         KeyBinding::new("secondary-k", FocusSearch, None),
+        KeyBinding::new("secondary-,", OpenSettings, None),
         KeyBinding::new("secondary-\\", ToggleSidebar, None),
         KeyBinding::new("secondary-shift-t", ToggleTheme, None),
         KeyBinding::new("secondary-shift-w", OpenWebUi, None),
@@ -19866,5 +19969,147 @@ mod tests {
         assert_eq!(nav_from_home.last_workspace_mode, CenterMode::Project);
         assert_eq!(nav_from_home.project_tab, ProjectTab::TasksPr);
         assert_eq!(nav_from_home.active_project_id.as_deref(), Some("proj-2"));
+    }
+
+    #[test]
+    fn home_boot_auto_ensures_orchestrator_without_connected_runner_g02() {
+        assert!(should_auto_ensure_orchestrator(true, None, true, false));
+        assert!(!should_auto_ensure_orchestrator(false, None, true, false));
+        assert!(!should_auto_ensure_orchestrator(
+            true,
+            Some("orch-1"),
+            true,
+            false
+        ));
+        assert!(!should_auto_ensure_orchestrator(true, None, false, false));
+        assert!(!should_auto_ensure_orchestrator(true, None, true, true));
+    }
+
+    #[test]
+    fn settings_shortcuts_ssot_matches_live_app_keybindings_g77() {
+        let bindings = build_app_keybindings();
+        let live_keystrokes: std::collections::HashSet<String> = bindings
+            .iter()
+            .map(|b| {
+                b.keystrokes()
+                    .iter()
+                    .map(|ks| ks.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+
+        let normalize = |spec: &str| -> String {
+            gpui::Keystroke::parse(spec)
+                .expect("valid keystroke spec")
+                .unparse()
+        };
+
+        let listed_keystrokes: std::collections::HashSet<String> = settings_pane::SHORTCUT_ENTRIES
+            .iter()
+            .filter_map(|entry| entry.binding_keystroke)
+            .map(normalize)
+            .collect();
+
+        for entry in settings_pane::SHORTCUT_ENTRIES {
+            if let Some(spec) = entry.binding_keystroke {
+                let norm = normalize(spec);
+                assert!(
+                    live_keystrokes.contains(&norm),
+                    "Settings shortcut '{}' ({spec} -> {norm}) is NOT bound in build_app_keybindings()",
+                    entry.label_ko
+                );
+            }
+        }
+
+        let alt_f4 = normalize("alt-f4");
+        for binding in &bindings {
+            if binding.predicate().is_none() {
+                let norm = binding
+                    .keystrokes()
+                    .iter()
+                    .map(|ks| ks.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if norm == alt_f4 {
+                    continue;
+                }
+                assert!(
+                    listed_keystrokes.contains(&norm),
+                    "Live global keybinding '{norm}' is missing from settings_pane::SHORTCUT_ENTRIES"
+                );
+            }
+        }
+
+        assert!(listed_keystrokes.contains(&normalize("secondary-3")));
+        assert!(listed_keystrokes.contains(&normalize("secondary-,")));
+        assert!(listed_keystrokes.contains(&normalize("secondary-k")));
+    }
+
+    #[test]
+    fn surface_capabilities_read_snapshot_and_report_unavailable_honestly_g28_g69() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            CapabilityId::OncallRepro.id().to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        items.insert(
+            CapabilityId::AgentConfigDiff.id().to_string(),
+            CapabilityState::Available,
+        );
+        items.insert(
+            CapabilityId::AutomationsImport.id().to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            },
+        );
+        let caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items,
+        };
+
+        let hs_missing = collect_unavailable_capabilities(
+            Some(&caps),
+            surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat),
+        );
+        assert_eq!(hs_missing.len(), 1);
+        assert_eq!(hs_missing[0].id, CapabilityId::OncallRepro);
+        assert_eq!(hs_missing[0].reason_ko, "비활성화됨");
+        assert!(
+            render_surface_capability_banner(ThemePalette::for_mode(ThemeMode::Dark), &hs_missing)
+                .is_some()
+        );
+
+        let ac_missing = collect_unavailable_capabilities(
+            Some(&caps),
+            surface_capabilities_for_mode(CenterMode::AgentConfig, ProjectTab::Chat),
+        );
+        assert!(ac_missing.is_empty());
+        assert!(
+            render_surface_capability_banner(ThemePalette::for_mode(ThemeMode::Dark), &ac_missing)
+                .is_none()
+        );
+
+        let auto_missing = collect_unavailable_capabilities(
+            Some(&caps),
+            surface_capabilities_for_mode(CenterMode::Automations, ProjectTab::Chat),
+        );
+        assert_eq!(auto_missing.len(), 1);
+        assert_eq!(auto_missing[0].id, CapabilityId::AutomationsImport);
+        assert_eq!(auto_missing[0].reason_ko, "미지원 기능");
+
+        assert!(
+            collect_unavailable_capabilities(
+                None,
+                surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat)
+            )
+            .is_empty()
+        );
     }
 }
