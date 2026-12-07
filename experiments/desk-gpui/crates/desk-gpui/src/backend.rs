@@ -119,6 +119,7 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub items: Vec<ThreadItemView>,
+    pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
@@ -205,6 +206,11 @@ pub enum BackendMsg {
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
     SelectSession(String),
+    JumpToSearchHit {
+        session_id: String,
+        thread_id: String,
+        anchor_item_id: String,
+    },
     SelectProject(String),
     NavigateHome,
     NavigateConfirm,
@@ -1599,6 +1605,15 @@ impl BackendController {
                         let id = rec.item.id().unwrap_or("item").to_string();
                         Some((id, sanitize_user_prompt(&u.input.text)))
                     });
+                    let mut item_thread_ids = HashMap::new();
+                    for rec in &snap.items {
+                        if let Some(id) = rec.item.id()
+                            && !rec.thread_id.is_empty()
+                        {
+                            item_thread_ids.insert(id.to_string(), rec.thread_id.clone());
+                            item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
+                        }
+                    }
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
@@ -1613,6 +1628,7 @@ impl BackendController {
                         title,
                         status,
                         items: views,
+                        item_thread_ids,
                         raw_item_count,
                         work_items,
                         seq,
