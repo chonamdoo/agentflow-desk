@@ -4093,6 +4093,20 @@ fn corroborated_by_ignores_session_and_same_model_family_variants() {
     );
     assert_eq!(same_generic_version_effort.dual_agreed_findings, 0);
 
+    let compact_family_alias = corroborate_dual_submissions(
+        &make_sub("claude-code", "claude35-sonnet", "s1"),
+        &make_sub("anthropic", "opus-4-6", "s2"),
+        0,
+    );
+    assert_eq!(compact_family_alias.dual_agreed_findings, 0);
+
+    let compact_gemini_alias = corroborate_dual_submissions(
+        &make_sub("agy", "gemini25-pro", "s1"),
+        &make_sub("google", "gemini-2.5-flash", "s2"),
+        0,
+    );
+    assert_eq!(compact_gemini_alias.dual_agreed_findings, 0);
+
     let distinct_families = corroborate_dual_submissions(
         &make_sub("anthropic", "claude-opus-4-6", "s1"),
         &make_sub("openai", "gpt-5.4", "s2"),

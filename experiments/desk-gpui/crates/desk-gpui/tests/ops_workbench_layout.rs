@@ -354,6 +354,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 updated_at: "2026-11-30T00:00:00Z".to_string(),
             }],
             vec![GithubPrRecord {
+                id: Some("p1:42".to_string()),
                 project_id: "p1".to_string(),
                 number: 42,
                 title: "Add P4 ops & workbench GPUI panes".to_string(),
@@ -361,6 +362,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 url: "https://github.com/local/p1/pull/42".to_string(),
                 head_branch: "feat/ops-workbench".to_string(),
                 base_branch: "main".to_string(),
+                head_sha: Some("abc123def".to_string()),
                 checks: None,
                 session_id: Some("sess-1".to_string()),
                 author: Some("namdoo".to_string()),
