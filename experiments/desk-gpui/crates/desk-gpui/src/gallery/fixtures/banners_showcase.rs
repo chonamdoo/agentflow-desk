@@ -39,14 +39,16 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         vec![
             render_disconnect_banner(&c, p, || {}),
             render_host_mode_banner(&h, true, p, || {}),
-            render_abort_request_banner(&a, true, p, |_, _| {}),
+            render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
                 "봇 화면",
                 "vm-prod-01",
                 HostMode::Normal,
                 p,
             )),
-            Some(div().flex().child(render_remote_local_only_badge(p))),
+            Some(inset_card(
+                div().flex().child(render_remote_local_only_badge(p)),
+            )),
         ]
     })
 }
@@ -73,14 +75,14 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
     stack_view(fx, "gallery-banners-blocked", move |p| {
         vec![
             render_host_mode_banner(&h, false, p, || {}),
-            render_abort_request_banner(&a, true, p, |_, _| {}),
+            render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
                 "PM 화면",
                 "vm-prod-01",
                 HostMode::Quarantine,
                 p,
             )),
-            Some(render_remote_attach_card(&prog, p, || {})),
+            Some(inset_card(render_remote_attach_card(&prog, p, || {}))),
         ]
     })
 }
@@ -114,9 +116,9 @@ fn busy(fx: &mut FixtureCx) -> GalleryView {
     stack_view(fx, "gallery-banners-busy", move |p| {
         vec![
             render_host_mode_banner(&h, true, p, || {}),
-            render_abort_request_banner(&r, true, p, |_, _| {}),
-            render_abort_request_banner(&d, true, p, |_, _| {}),
-            Some(render_remote_attach_card(&prog, p, || {})),
+            render_abort_request_banner(&r, true, p, |_, _| {}).map(inset_card),
+            render_abort_request_banner(&d, true, p, |_, _| {}).map(inset_card),
+            Some(inset_card(render_remote_attach_card(&prog, p, || {}))),
         ]
     })
 }
@@ -144,7 +146,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         vec![
             render_disconnect_banner(&c, p, || {}),
             render_host_mode_banner(&h, true, p, || {}),
-            render_abort_request_banner(&a, true, p, |_, _| {}),
+            render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
                 "홈 화면",
                 "vm-very-long-destination-host-01.tailnet.ts.net",
@@ -153,6 +155,15 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             )),
         ]
     })
+}
+
+fn inset_card(el: Div) -> Div {
+    div()
+        .w_full()
+        .px(px(space::S4U))
+        .flex()
+        .flex_col()
+        .child(el)
 }
 
 fn stack_view(

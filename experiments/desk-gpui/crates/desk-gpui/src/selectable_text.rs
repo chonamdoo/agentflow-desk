@@ -11,7 +11,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, size,
 };
 
-use crate::theme::{ThemeMode, ThemePalette, radius, transparent};
+use crate::theme::{ThemeMode, ThemePalette, radius, space, transparent};
 
 pub type SharedChatTextSelection = Rc<RefCell<ChatTextSelection>>;
 
@@ -731,8 +731,7 @@ pub fn context_menu_disabled_item(
         )
         .child(
             div()
-                .pl(px(26.0))
-                .pr(px(9.0))
+                .px(px(space::legacy::PX9))
                 .pb(px(7.0))
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))

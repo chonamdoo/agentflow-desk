@@ -77,7 +77,8 @@ impl Render for WorkflowProgressPreview {
             .child(
                 div()
                     .flex_1()
-                    .p(px(space::S5U))
+                    .px(px(space::S3U))
+                    .py(px(space::S5U))
                     .text_color(rgb(palette.fg2))
                     .child("작업 대화 본문 영역"),
             );

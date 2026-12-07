@@ -1,10 +1,12 @@
-use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui::{
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
+};
 
 use super::registry::{DEFAULT_VIEWPORTS, Frame};
 use super::rules::{RULES, Rule};
 use super::runner::{TREE_UNAVAILABLE, UNAVAILABLE, render_view, run_in_hidden_window};
 use super::tree;
-use crate::theme::{ThemeMode, space};
+use crate::theme::{ThemeMode, border, space};
 
 const CRUSH_TEXT: &str = "프로젝트 제거";
 const CLIP_TEXT: &str = "프로젝트 제거 확인";
@@ -30,6 +32,11 @@ pub const PLANTED: &[Planted] = &[
         rule: Rule::TextClipped,
         bad: clipped_bad,
         good: clipped_good,
+    },
+    Planted {
+        rule: Rule::SharedInset,
+        bad: shared_inset_bad,
+        good: shared_inset_good,
     },
 ];
 
@@ -101,6 +108,87 @@ fn clipped_good() -> AnyElement {
                 .flex()
                 .whitespace_nowrap()
                 .child(CLIP_TEXT),
+        )
+        .into_any_element()
+}
+
+fn shared_inset_bad() -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(space::S1U))
+                .py(px(space::S2U))
+                .border_b_1()
+                .child("공유 여백 머리말")
+                .child(
+                    div()
+                        .id("selftest-header-action")
+                        .px(px(space::S2U))
+                        .child("닫기"),
+                ),
+        )
+        .child(div().w_full().border_b_1().h(px(border::HAIRLINE)))
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 본문 행"),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 하단 행"),
+        )
+        .into_any_element()
+}
+
+fn shared_inset_good() -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(space::S3_5U))
+                .py(px(space::S2U))
+                .border_b_1()
+                .child("공유 여백 머리말")
+                .child(
+                    div()
+                        .id("selftest-header-action")
+                        .px(px(space::S2U))
+                        .child("닫기"),
+                ),
+        )
+        .child(div().w_full().border_b_1().h(px(border::HAIRLINE)))
+        .child(div().w_full().border_1().h(px(space::S0_5U)))
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 본문 행"),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(space::S3_5U))
+                .py(px(space::S3U))
+                .child("공유 여백 하단 행"),
         )
         .into_any_element()
 }
@@ -228,10 +316,10 @@ mod tests {
 
     #[test]
     fn a_rule_dropped_from_the_list_is_reported() {
-        let rules = [Rule::WindowOverflow, Rule::TextCrush];
+        let rules = [Rule::WindowOverflow, Rule::TextCrush, Rule::TextClipped];
         assert_eq!(
             coverage_gaps(&rules, PLANTED),
-            vec!["L03 text-clipped is planted but not in the rule list".to_string()]
+            vec!["L09 shared-inset is planted but not in the rule list".to_string()]
         );
     }
 

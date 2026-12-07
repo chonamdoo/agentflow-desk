@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, radius};
+use crate::theme::{ThemePalette, radius, space};
 
 const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바이더 모델만 변경 가능";
 const UNAVAILABLE_PROVIDER_NOTICE_KO: &str = "이 세션의 프로바이더를 현재 사용할 수 없습니다.";
@@ -715,8 +715,7 @@ pub fn render_model_picker_popover(
             };
             card = card.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(10.0))
+                    .py(px(space::S2_5U))
                     .text_size(px(11.5))
                     .text_color(rgb(palette.fg3))
                     .child(empty_notice),

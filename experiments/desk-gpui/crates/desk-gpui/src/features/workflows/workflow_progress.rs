@@ -478,7 +478,8 @@ pub(crate) fn detail(
                 .flex()
                 .items_center()
                 .justify_between()
-                .p(px(space::S2U))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
                 .child(
                     div()
                         .min_w_0()

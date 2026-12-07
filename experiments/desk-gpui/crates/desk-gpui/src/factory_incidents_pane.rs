@@ -2598,7 +2598,7 @@ impl FactoryIncidentsPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(18.0))
+                .px(px(space::S5U))
                 .py(px(space::legacy::PX11))
                 .bg(rgb(palette.surface_card))
                 .border_b_1()

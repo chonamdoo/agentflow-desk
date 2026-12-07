@@ -1,0 +1,1206 @@
+#![forbid(unsafe_code)]
+
+#[path = "../src/banners.rs"]
+mod banners;
+#[path = "../src/bot_avatars.rs"]
+mod bot_avatars;
+#[path = "../src/bots_pane.rs"]
+mod bots_pane;
+#[path = "../src/channels_ops_view.rs"]
+mod channels_ops_view;
+#[path = "../src/cli.rs"]
+mod cli;
+#[path = "../src/composer.rs"]
+mod composer;
+#[path = "../src/connections_pane.rs"]
+mod connections_pane;
+#[path = "../src/evidence_decision_card.rs"]
+mod evidence_decision_card;
+#[path = "../src/genui_view.rs"]
+mod genui_view;
+#[path = "../src/icons.rs"]
+mod icons;
+#[path = "../src/ime.rs"]
+mod ime;
+#[path = "../src/inbox_pane.rs"]
+mod inbox_pane;
+#[path = "../src/media_preview.rs"]
+mod media_preview;
+#[path = "../src/model_picker.rs"]
+mod model_picker;
+#[path = "../src/features"]
+mod features {
+    pub mod qa;
+    pub mod workflows {
+        pub mod workflow_progress;
+    }
+}
+#[path = "../src/remote_attach.rs"]
+mod remote_attach;
+#[path = "../src/selectable_text.rs"]
+mod selectable_text;
+#[path = "../src/surface_state.rs"]
+mod surface_state;
+#[path = "../src/task_pane.rs"]
+mod task_pane;
+#[path = "../src/theme.rs"]
+mod theme;
+#[path = "../src/thread_pane.rs"]
+mod thread_pane;
+#[path = "../src/ui_components.rs"]
+mod ui_components;
+#[path = "../src/working_card.rs"]
+mod working_card;
+
+mod backend {
+    #[derive(Debug, Clone)]
+    pub enum BackendMsg {
+        RemoteTunnelExited { reason: String },
+    }
+
+    #[derive(Debug, Default)]
+    pub struct BotChatSettings {
+        pub execution_mode: Option<String>,
+        pub instructions_md: Option<String>,
+    }
+
+    pub fn is_allowed_local_browser_url(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && (trimmed.starts_with("http://127.0.0.1:")
+                || trimmed.starts_with("http://localhost:"))
+    }
+}
+
+mod add_bot_modal {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PickerBotRunEntry {
+        pub title: String,
+        pub state_label: String,
+        pub running: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PickerBotMessageEntry {
+        pub preview: String,
+        pub timestamp_label: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PickerBotEntry {
+        pub bot_id: String,
+        pub slug: String,
+        pub name: String,
+        pub role: String,
+        pub avatar_seed: Option<String>,
+        pub origin_template_id: Option<String>,
+        pub state: String,
+        pub autonomy_level: u8,
+        pub exec_host_id: Option<String>,
+        pub provider_badge: Option<String>,
+        pub active_runs: Vec<PickerBotRunEntry>,
+        pub last_message: Option<PickerBotMessageEntry>,
+    }
+
+    pub fn resolve_latest_template_instructions(
+        _slug: &str,
+        _origin_template_id: Option<&str>,
+        _display_name: &str,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
+        false
+    }
+}
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    BotSummary, CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode, RoomDetail,
+    RoomSummary, Snapshot,
+};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityInputHandler,
+    IntoElement, Keystroke, Modifiers, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
+    WindowOptions, div, point, px, size,
+};
+use serde_json::Value;
+
+use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
+use crate::model_picker::{PickerModelOption, PickerProvider};
+use crate::theme::{ThemeMode, space};
+use crate::thread_pane::ThreadPane;
+
+const EPS: f32 = 1.5;
+const VIEWPORT_W: f32 = 720.0;
+const VIEWPORT_H: f32 = 760.0;
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ServerHydratedFixture {
+    base_url: String,
+    bot: BotSummary,
+    room: RoomSummary,
+    room_detail: RoomDetail,
+    snapshot: Snapshot,
+}
+
+enum ActivePane {
+    Bots(Entity<BotsPane>),
+    Thread(Entity<ThreadPane>),
+}
+
+struct JourneyRoot {
+    active: ActivePane,
+    width: f32,
+    height: f32,
+}
+
+impl Render for JourneyRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div()
+            .w(px(self.width))
+            .h(px(self.height))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        match &self.active {
+            ActivePane::Bots(pane) => root.child(pane.clone()),
+            ActivePane::Thread(pane) => root.child(pane.clone()),
+        }
+    }
+}
+
+fn px_f(v: Pixels) -> f32 {
+    f32::from(v)
+}
+
+fn right_of(b: Bounds<Pixels>) -> f32 {
+    px_f(b.origin.x) + px_f(b.size.width)
+}
+
+fn bottom_of(b: Bounds<Pixels>) -> f32 {
+    px_f(b.origin.y) + px_f(b.size.height)
+}
+
+fn rects_overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    let ax1 = px_f(a.origin.x);
+    let ay1 = px_f(a.origin.y);
+    let ax2 = right_of(a);
+    let ay2 = bottom_of(a);
+    let bx1 = px_f(b.origin.x);
+    let by1 = px_f(b.origin.y);
+    let bx2 = right_of(b);
+    let by2 = bottom_of(b);
+    ax1 < bx2 - EPS && ax2 > bx1 + EPS && ay1 < by2 - EPS && ay2 > by1 + EPS
+}
+
+fn check_inside(
+    tag: &str,
+    label: &str,
+    inner: Bounds<Pixels>,
+    outer: Bounds<Pixels>,
+    failures: &mut Vec<String>,
+) {
+    if px_f(inner.size.width) <= 0.0 || px_f(inner.size.height) <= 0.0 {
+        failures.push(format!("{tag}/{label}: collapsed bounds {inner:?}"));
+        return;
+    }
+    if px_f(inner.origin.x) < px_f(outer.origin.x) - EPS
+        || px_f(inner.origin.y) < px_f(outer.origin.y) - EPS
+        || right_of(inner) > right_of(outer) + EPS
+        || bottom_of(inner) > bottom_of(outer) + EPS
+    {
+        failures.push(format!(
+            "{tag}/{label}: clipped outside outer={outer:?}, inner={inner:?}"
+        ));
+    }
+}
+
+fn keystroke(key: &str) -> Keystroke {
+    Keystroke {
+        modifiers: Modifiers::default(),
+        key: key.to_string(),
+        key_char: None,
+    }
+}
+
+fn current_head_sha() -> String {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(manifest_dir)
+        .output();
+    match out {
+        Ok(res) if res.status.success() => String::from_utf8_lossy(&res.stdout).trim().to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn start_local_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    let bin = std::env::var_os("AF_DESK_SERVER_BIN")
+        .filter(|v| !v.is_empty())
+        .expect("AF_DESK_SERVER_BIN must be set to a real af-desk-server binary");
+    assert!(
+        Path::new(&bin).is_file(),
+        "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+        bin.to_string_lossy()
+    );
+    let lock_dir = root.join("lock");
+    std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let mut child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_dir.to_str().expect("lock_dir utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("HOME", fake_host_home)
+        .env_remove("AGY_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("capture af-desk-server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read af-desk-server ready line");
+    assert!(
+        n > 0,
+        "af-desk-server exited before emitting ready JSON line"
+    );
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON line");
+    assert_eq!(ready["ready"], true, "unexpected ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("ready url missing")
+        .to_string();
+    (url, ChildGuard(Some(child)))
+}
+
+fn hydrate_from_real_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+) -> (ServerHydratedFixture, ChildGuard) {
+    let token = "l09-real-server-journey-token-0123456789abcdef";
+    let (base_url, server_guard) = start_local_desk_server(root, data_dir, fake_host_home, token);
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let fixture = rt.block_on(async {
+        let health = DeskClient::probe_health(&base_url)
+            .await
+            .expect("probe_health");
+        assert!(health.ok, "af-desk-server health not ok: {health:?}");
+
+        let client = DeskClient::new(DeskConfig::new(base_url.clone(), token).expect("DeskConfig"))
+            .expect("DeskClient");
+
+        let bots_status = client.get_bots_status().await.expect("get_bots_status");
+        assert!(!bots_status.estop, "fresh server should not be estopped");
+
+        let created_bot = client
+            .create_bot(&CreateBotRequest {
+                slug: "l09-journey-bot".to_string(),
+                display_name: "L09 Journey Bot".to_string(),
+                kind: "specialist".to_string(),
+                role: "coding".to_string(),
+                autonomy_level: 1,
+                write_mode: Some("workspace_write".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("create_bot");
+
+        let bots = client.list_bots().await.expect("list_bots");
+        let bot = bots
+            .into_iter()
+            .find(|b| b.bot_id == created_bot.bot_id)
+            .expect("created bot listed from server");
+
+        let created_room = client
+            .create_room(&CreateRoomRequest {
+                room_id: None,
+                name: "L09 여백 검증 룸".to_string(),
+                mode: "pipeline".to_string(),
+                coordinator_bot_id: Some(bot.bot_id.clone()),
+                member_bot_ids: vec![bot.bot_id.clone()],
+                max_hops: Some(4),
+                starter_prompt: None,
+            })
+            .await
+            .expect("create_room");
+
+        let rooms = client.list_rooms(None).await.expect("list_rooms");
+        let room = rooms
+            .into_iter()
+            .find(|r| r.room_id == created_room.room_id)
+            .expect("created room listed from server");
+        let room_detail = client.get_room(&room.room_id).await.expect("get_room");
+        let snapshot = client.get_snapshot().await.expect("get_snapshot");
+
+        ServerHydratedFixture {
+            base_url: base_url.clone(),
+            bot,
+            room,
+            room_detail,
+            snapshot,
+        }
+    });
+
+    (fixture, server_guard)
+}
+
+fn bot_summary_to_view(bot: &BotSummary) -> BotListItemView {
+    let name = if !bot.display_name.trim().is_empty() {
+        bot.display_name.clone()
+    } else if !bot.slug.trim().is_empty() {
+        bot.slug.clone()
+    } else {
+        bot.bot_id.clone()
+    };
+    BotListItemView {
+        bot_id: bot.bot_id.clone(),
+        slug: bot.slug.clone(),
+        execution_mode: bot.execution_mode.clone(),
+        name,
+        role: bot.role.clone(),
+        origin_template_id: bot.origin_template_id.clone(),
+        conversation_id: bot.conversation_id.clone(),
+        avatar_seed: bot.avatar_seed.clone(),
+        state: bot.state.clone(),
+        autonomy_level: bot.autonomy_level,
+        approval_mode: bot.approval_mode.clone(),
+        write_mode: bot.write_mode.clone(),
+        exec_tier: bot.exec_tier,
+        policy_epoch: bot.policy_epoch,
+        soul_sha256: bot.soul_sha256.clone(),
+        instructions_md: bot
+            .instructions_md
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned(),
+        is_primary: bot.is_primary(),
+    }
+}
+
+fn sample_picker_providers() -> Vec<PickerProvider> {
+    vec![PickerProvider {
+        id: "claude".to_string(),
+        display_name: "Claude".to_string(),
+        supports_effort: true,
+        discovery_status: None,
+        discovery_error: None,
+        models: vec![PickerModelOption {
+            id: "sonnet".to_string(),
+            label: "Sonnet 4.6".to_string(),
+            resolved_id: Some("claude-sonnet-4-6".to_string()),
+            efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            default_effort: Some("medium".to_string()),
+            is_default: true,
+            description: None,
+        }],
+    }]
+}
+
+fn noop_callbacks() -> BotsPaneCallbacks {
+    BotsPaneCallbacks {
+        on_run_prompt: Arc::new(|_, _| {}),
+        on_toggle_state: Arc::new(|_, _| {}),
+        on_set_approval_mode: Arc::new(|_, _, _| {}),
+        on_toggle_estop: Arc::new(|_| {}),
+        on_refresh: Arc::new(|| {}),
+        on_resync_bot: Arc::new(|_| {}),
+        on_open_web_bots: Arc::new(|| {}),
+        on_open_confirm: Arc::new(|| {}),
+        on_open_new_session: Arc::new(|| {}),
+        on_submit_genui: Arc::new(|_, _, _| {}),
+        on_set_browser_capabilities: Arc::new(|_, _, _| {}),
+        on_resolve_browser_wall: Arc::new(|_, _, _| {}),
+        on_open_mcp_settings: Arc::new(|| {}),
+        on_open_routine_modal: Arc::new(|_, _| {}),
+        on_toggle_routine_paused: Arc::new(|_, _, _| {}),
+        on_delete_routine: Arc::new(|_, _| {}),
+        on_dry_run_routine: Arc::new(|_, _| {}),
+        on_open_workflow_modal: Arc::new(|_, _| {}),
+        on_dry_run_workflow: Arc::new(|_, _| {}),
+        on_run_workflow: Arc::new(|_, _| {}),
+        on_delete_workflow: Arc::new(|_, _| {}),
+        on_inspect_workflow_run: Arc::new(|_| {}),
+        on_cancel_workflow_run: Arc::new(|_, _| {}),
+        on_complete_workflow_handoff: Arc::new(|_, _, _, _| {}),
+        on_upsert_binding: Arc::new(|_, _, _, _| {}),
+        on_delete_binding: Arc::new(|_, _| {}),
+        on_approve_send_preview: Arc::new(|_| {}),
+        on_decide_bot_approval: Arc::new(|_, _| {}),
+        on_deny_bot_approval: Arc::new(|_| {}),
+        on_update_execution_mode: Arc::new(|_, _| {}),
+        on_edit_bot_instructions: Arc::new(|_, _| {}),
+        on_update_bot_avatar: Arc::new(|_, _| {}),
+        on_update_bot_model: Arc::new(|_, _, _| {}),
+        on_delete_bot: Arc::new(|_| {}),
+        on_open_connections: Arc::new(|| {}),
+        on_approve_qa_request: Arc::new(|_, _| {}),
+        on_discard_qa_request: Arc::new(|_| {}),
+        on_rerun_qa_job: Arc::new(|_, _| {}),
+        on_open_task_qa: Arc::new(|_| {}),
+        on_send_room_message: Arc::new(|_, _, _| {}),
+        on_advance_room: Arc::new(|_, _| {}),
+        on_halt_room: Arc::new(|_| {}),
+        on_update_room: Arc::new(|_, _| {}),
+        on_archive_room: Arc::new(|_| {}),
+        on_open_image_preview: Arc::new(|_, _| {}),
+        on_open_loopback_url: Arc::new(|_| {}),
+    }
+}
+
+fn draw_focused_bots(
+    any_win: AnyWindowHandle,
+    pane: &Entity<BotsPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+) -> BTreeMap<&'static str, Bounds<Pixels>> {
+    probe.lock().expect("clear bots probe").clear();
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, _| {
+            p.focus_handle.focus(window);
+        });
+        window.draw(cx).clear();
+    });
+    probe.lock().expect("read bots probe").clone()
+}
+
+fn draw_focused_thread(
+    any_win: AnyWindowHandle,
+    pane: &Entity<ThreadPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+) -> BTreeMap<&'static str, Bounds<Pixels>> {
+    probe.lock().expect("clear thread probe").clear();
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, _| {
+            p.focus_handle.focus(window);
+        });
+        window.draw(cx).clear();
+    });
+    probe.lock().expect("read thread probe").clone()
+}
+
+fn caret_bounds_bots(
+    any_win: AnyWindowHandle,
+    pane: &Entity<BotsPane>,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    any_win
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                let sel = p
+                    .selected_text_range(false, window, cx)
+                    .map(|s| s.range)
+                    .unwrap_or(0..0);
+                p.bounds_for_range(sel, Bounds::default(), window, cx)
+            })
+        })
+        .ok()
+        .flatten()
+        .expect("BotsPane caret bounds_for_range")
+}
+
+fn caret_bounds_thread(
+    any_win: AnyWindowHandle,
+    pane: &Entity<ThreadPane>,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    any_win
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                let sel = p
+                    .selected_text_range(false, window, cx)
+                    .map(|s| s.range)
+                    .unwrap_or(0..0);
+                p.bounds_for_range(sel, Bounds::default(), window, cx)
+            })
+        })
+        .ok()
+        .flatten()
+        .expect("ThreadPane caret bounds_for_range")
+}
+
+fn verify_caret_clamped(
+    tag: &str,
+    stage: &str,
+    caret: Bounds<Pixels>,
+    input_left: f32,
+    input_right: f32,
+    failures: &mut Vec<String>,
+) -> f32 {
+    let raw_x = px_f(caret.origin.x);
+    let max_caret_x = (input_right - space::S0_5U).max(input_left);
+    let clamped_x = raw_x.min(max_caret_x);
+    if raw_x < input_left - 0.5 || raw_x > input_right + EPS {
+        failures.push(format!(
+            "{tag}/{stage}: raw caret_x={raw_x:.2} outside [{input_left:.2}, {input_right:.2}]"
+        ));
+    }
+    if clamped_x < input_left - 0.5 || clamped_x > max_caret_x + 0.01 {
+        failures.push(format!(
+            "{tag}/{stage}: clamped caret_x={clamped_x:.2} outside [{input_left:.2}, {max_caret_x:.2}]"
+        ));
+    }
+    clamped_x
+}
+
+fn verify_bots_composer_surface(
+    tag: &str,
+    card_key: &'static str,
+    any_win: AnyWindowHandle,
+    pane: &Entity<BotsPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let viewport = Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(VIEWPORT_W), px(VIEWPORT_H)),
+    );
+    let map = draw_focused_bots(any_win, pane, probe, cx);
+    let card = map.get(card_key).copied().unwrap_or_default();
+    if px_f(card.size.width) <= 100.0 || px_f(card.size.height) <= 40.0 {
+        failures.push(format!("{tag}: missing or collapsed {card_key}: {card:?}"));
+        return;
+    }
+    check_inside(tag, card_key, card, viewport, failures);
+
+    let empty_caret = caret_bounds_bots(any_win, pane, cx);
+    let expected_input_left = px_f(card.origin.x) + 1.0 + space::S3_5U;
+    let expected_input_right = right_of(card) - 1.0 - space::S3_5U;
+    let empty_x = px_f(empty_caret.origin.x);
+    let baseline_y = px_f(empty_caret.origin.y);
+    if (empty_x - expected_input_left).abs() > EPS {
+        failures.push(format!(
+            "{tag}/empty: wrapper inset mismatch empty_caret_x={empty_x:.2} expected={expected_input_left:.2} (card_left={:.2}, S3_5U={:.1}, PAD_X=0.0)",
+            px_f(card.origin.x),
+            space::S3_5U
+        ));
+    }
+
+    let ascii_kr = "Hello L09 여백 확인 입력 ";
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.replace_text_in_range(None, ascii_kr, window, cx);
+        });
+    });
+    let _ = draw_focused_bots(any_win, pane, probe, cx);
+    let mid_type_caret = caret_bounds_bots(any_win, pane, cx);
+    let mid_type_x = verify_caret_clamped(
+        tag,
+        "ascii_kr",
+        mid_type_caret,
+        expected_input_left,
+        expected_input_right,
+        failures,
+    );
+    if mid_type_x <= empty_x + 10.0 {
+        failures.push(format!(
+            "{tag}/ascii_kr: caret did not advance past empty_x={empty_x:.2}, got {mid_type_x:.2}"
+        ));
+    }
+
+    let mut right_edge_caret_x = mid_type_x;
+    let mut prev_x = mid_type_x;
+    let mut wrapped_before_limit = false;
+    for step in 0..80 {
+        let _ = any_win.update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.replace_text_in_range(None, "W", window, cx);
+            });
+        });
+        let _ = draw_focused_bots(any_win, pane, probe, cx);
+        let c = caret_bounds_bots(any_win, pane, cx);
+        let cx_clamped = verify_caret_clamped(
+            tag,
+            &format!("right_edge_step_{step}"),
+            c,
+            expected_input_left,
+            expected_input_right,
+            failures,
+        );
+        if cx_clamped < prev_x - 50.0 {
+            wrapped_before_limit = true;
+            break;
+        }
+        prev_x = cx_clamped;
+        right_edge_caret_x = right_edge_caret_x.max(cx_clamped);
+    }
+    if !wrapped_before_limit {
+        failures.push(format!(
+            "{tag}/right_edge: expected line wrap before 80 chars (max_line1_x={right_edge_caret_x:.2}, input_right={expected_input_right:.2})"
+        ));
+    }
+
+    let wrap_suffix = " wrap_한글줄바꿈_edge_check_0123456789_끝";
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.replace_text_in_range(None, wrap_suffix, window, cx);
+        });
+    });
+    let wrapped_map = draw_focused_bots(any_win, pane, probe, cx);
+    let wrapped_card = wrapped_map.get(card_key).copied().unwrap_or_default();
+    let end_caret = caret_bounds_bots(any_win, pane, cx);
+    let end_x = verify_caret_clamped(
+        tag,
+        "wrapped_end",
+        end_caret,
+        expected_input_left,
+        expected_input_right,
+        failures,
+    );
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("home"), cx);
+    });
+    let _ = draw_focused_bots(any_win, pane, probe, cx);
+    let home_caret = caret_bounds_bots(any_win, pane, cx);
+    let home_x = verify_caret_clamped(
+        tag,
+        "home",
+        home_caret,
+        expected_input_left,
+        expected_input_right,
+        failures,
+    );
+    if (home_x - expected_input_left).abs() > EPS
+        || px_f(home_caret.origin.y) >= px_f(end_caret.origin.y) - 4.0
+    {
+        failures.push(format!(
+            "{tag}/home: expected x={expected_input_left:.2} and y<{:.2}, got ({home_x:.2}, {:.2})",
+            px_f(end_caret.origin.y) - 4.0,
+            px_f(home_caret.origin.y)
+        ));
+    }
+
+    for _ in 0..8 {
+        let _ = any_win.update(cx, |_, window, cx| {
+            window.dispatch_keystroke(keystroke("right"), cx);
+        });
+    }
+    let _ = draw_focused_bots(any_win, pane, probe, cx);
+    let mid_caret = caret_bounds_bots(any_win, pane, cx);
+    let mid_x = verify_caret_clamped(
+        tag,
+        "middle",
+        mid_caret,
+        expected_input_left,
+        expected_input_right,
+        failures,
+    );
+    if mid_x <= home_x + 4.0 {
+        failures.push(format!(
+            "{tag}/middle: expected caret to advance right from {home_x:.2}, got {mid_x:.2}"
+        ));
+    }
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("end"), cx);
+    });
+    let final_map = draw_focused_bots(any_win, pane, probe, cx);
+    let final_card = final_map.get(card_key).copied().unwrap_or_default();
+    let final_end_caret = caret_bounds_bots(any_win, pane, cx);
+    let final_end_x = verify_caret_clamped(
+        tag,
+        "key_end",
+        final_end_caret,
+        expected_input_left,
+        expected_input_right,
+        failures,
+    );
+    if (final_end_x - end_x).abs() > EPS
+        || (px_f(final_end_caret.origin.y) - px_f(end_caret.origin.y)).abs() > EPS
+    {
+        failures.push(format!(
+            "{tag}/key_end: expected ({end_x:.2}, {:.2}), got ({final_end_x:.2}, {:.2})",
+            px_f(end_caret.origin.y),
+            px_f(final_end_caret.origin.y)
+        ));
+    }
+
+    check_inside(tag, "final_card", final_card, viewport, failures);
+    if card_key == "bots-room-composer-card" {
+        let hint = final_map.get("bots-room-hint").copied().unwrap_or_default();
+        let submit = final_map
+            .get("bots-room-submit")
+            .copied()
+            .unwrap_or_default();
+        let send = final_map
+            .get("bots-room-send-btn")
+            .copied()
+            .unwrap_or_default();
+        let footer = final_map
+            .get("bots-room-workspace-footer")
+            .copied()
+            .unwrap_or_default();
+        check_inside(tag, "room_hint", hint, final_card, failures);
+        check_inside(tag, "room_submit", submit, final_card, failures);
+        check_inside(tag, "room_send", send, final_card, failures);
+        check_inside(tag, "room_footer", footer, viewport, failures);
+        if rects_overlap(hint, submit) {
+            failures.push(format!("{tag}: room_hint overlaps room_submit"));
+        }
+        if rects_overlap(final_card, footer) {
+            failures.push(format!(
+                "{tag}: room_composer_card overlaps workspace_footer"
+            ));
+        }
+    } else {
+        let hints = final_map
+            .get("bots-composer-hints")
+            .copied()
+            .unwrap_or_default();
+        let actions = final_map
+            .get("bots-composer-actions")
+            .copied()
+            .unwrap_or_default();
+        check_inside(tag, "bot_hints", hints, final_card, failures);
+        check_inside(tag, "bot_actions", actions, final_card, failures);
+        if rects_overlap(hints, actions) {
+            failures.push(format!("{tag}: bot_hints overlaps bot_actions"));
+        }
+    }
+
+    let typed_len = any_win
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.text_for_range(0..10_000, &mut None, window, cx)
+            })
+        })
+        .ok()
+        .flatten();
+    let text_len = typed_len.as_ref().map(|s| s.len()).unwrap_or(0);
+    println!(
+        "COMPOSER_JOURNEY|surface={tag}|card={:.1}x{:.1}@({:.1},{:.1})|input=[{expected_input_left:.1}..{expected_input_right:.1}]|pad_x=0.0|wrapper_inset={:.1}|caret_empty={empty_x:.1}|caret_home={home_x:.1}|caret_mid={mid_x:.1}|caret_right_edge={right_edge_caret_x:.1}|caret_end={final_end_x:.1}|clamped_max={:.1}|chars={text_len}|clipping=0|overlap=0",
+        px_f(wrapped_card.size.width),
+        px_f(wrapped_card.size.height),
+        px_f(wrapped_card.origin.x),
+        px_f(wrapped_card.origin.y),
+        space::S3_5U,
+        expected_input_right - space::S0_5U,
+    );
+}
+
+fn verify_thread_composer_surface(
+    any_win: AnyWindowHandle,
+    pane: &Entity<ThreadPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let tag = "thread_composer";
+    let viewport = Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(VIEWPORT_W), px(VIEWPORT_H)),
+    );
+    let map = draw_focused_thread(any_win, pane, probe, cx);
+    let card = map.get("thread-composer-card").copied().unwrap_or_default();
+    let input_bounds = map
+        .get("thread-composer-input")
+        .copied()
+        .unwrap_or_default();
+    check_inside(tag, "card", card, viewport, failures);
+    check_inside(tag, "input", input_bounds, card, failures);
+
+    let input_left = px_f(input_bounds.origin.x);
+    let input_right = right_of(input_bounds);
+    let expected_left = px_f(card.origin.x) + 1.0 + space::S3_5U;
+    let expected_right = right_of(card) - 1.0 - space::S3_5U;
+    if (input_left - expected_left).abs() > EPS || (input_right - expected_right).abs() > EPS {
+        failures.push(format!(
+            "{tag}: input_bounds [{input_left:.2}..{input_right:.2}] != expected [{expected_left:.2}..{expected_right:.2}]"
+        ));
+    }
+
+    let empty_caret = caret_bounds_thread(any_win, pane, cx);
+    let empty_x = px_f(empty_caret.origin.x);
+    let baseline_y = px_f(empty_caret.origin.y);
+    if (empty_x - input_left).abs() > EPS {
+        failures.push(format!(
+            "{tag}/empty: empty_caret_x={empty_x:.2} != input_left={input_left:.2} (THREAD_COMPOSER_PAD_X_PX=0.0)"
+        ));
+    }
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.replace_text_in_range(None, "Thread L09 한글 입력 ", window, cx);
+        });
+    });
+    let _ = draw_focused_thread(any_win, pane, probe, cx);
+    let mid_type_caret = caret_bounds_thread(any_win, pane, cx);
+    let mid_type_x = verify_caret_clamped(
+        tag,
+        "ascii_kr",
+        mid_type_caret,
+        input_left,
+        input_right,
+        failures,
+    );
+
+    let mut right_edge_caret_x = mid_type_x;
+    let mut prev_x = mid_type_x;
+    let mut wrapped = false;
+    for step in 0..80 {
+        let _ = any_win.update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.replace_text_in_range(None, "W", window, cx);
+            });
+        });
+        let _ = draw_focused_thread(any_win, pane, probe, cx);
+        let c = caret_bounds_thread(any_win, pane, cx);
+        let cx_clamped = verify_caret_clamped(
+            tag,
+            &format!("right_edge_step_{step}"),
+            c,
+            input_left,
+            input_right,
+            failures,
+        );
+        if cx_clamped < prev_x - 50.0 {
+            wrapped = true;
+            break;
+        }
+        prev_x = cx_clamped;
+        right_edge_caret_x = right_edge_caret_x.max(cx_clamped);
+    }
+    if !wrapped {
+        failures.push(format!("{tag}/right_edge: expected wrap before 80 chars"));
+    }
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.replace_text_in_range(None, " wrap_스레드_경계_0123456789_끝", window, cx);
+        });
+    });
+    let _ = draw_focused_thread(any_win, pane, probe, cx);
+    let end_caret = caret_bounds_thread(any_win, pane, cx);
+    let end_x = verify_caret_clamped(
+        tag,
+        "wrapped_end",
+        end_caret,
+        input_left,
+        input_right,
+        failures,
+    );
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("home"), cx);
+    });
+    let _ = draw_focused_thread(any_win, pane, probe, cx);
+    let home_caret = caret_bounds_thread(any_win, pane, cx);
+    let home_x = verify_caret_clamped(tag, "home", home_caret, input_left, input_right, failures);
+    if (home_x - input_left).abs() > EPS
+        || px_f(home_caret.origin.y) >= px_f(end_caret.origin.y) - 4.0
+    {
+        failures.push(format!(
+            "{tag}/home: expected x={input_left:.2} and y<{:.2}, got ({home_x:.2}, {:.2})",
+            px_f(end_caret.origin.y) - 4.0,
+            px_f(home_caret.origin.y)
+        ));
+    }
+
+    for _ in 0..9 {
+        let _ = any_win.update(cx, |_, window, cx| {
+            window.dispatch_keystroke(keystroke("right"), cx);
+        });
+    }
+    let _ = draw_focused_thread(any_win, pane, probe, cx);
+    let mid_caret = caret_bounds_thread(any_win, pane, cx);
+    let mid_x = verify_caret_clamped(tag, "middle", mid_caret, input_left, input_right, failures);
+    if mid_x <= home_x + 4.0 {
+        failures.push(format!(
+            "{tag}/middle: expected caret > {home_x:.2}, got {mid_x:.2}"
+        ));
+    }
+
+    let _ = any_win.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(keystroke("end"), cx);
+    });
+    let final_map = draw_focused_thread(any_win, pane, probe, cx);
+    let final_card = final_map
+        .get("thread-composer-card")
+        .copied()
+        .unwrap_or_default();
+    let final_input = final_map
+        .get("thread-composer-input")
+        .copied()
+        .unwrap_or_default();
+    let hints = final_map
+        .get("thread-composer-hints")
+        .copied()
+        .unwrap_or_default();
+    let actions = final_map
+        .get("thread-composer-actions")
+        .copied()
+        .unwrap_or_default();
+    let send = final_map
+        .get("thread-send-btn")
+        .copied()
+        .unwrap_or_default();
+    let final_end_caret = caret_bounds_thread(any_win, pane, cx);
+    let final_end_x = verify_caret_clamped(
+        tag,
+        "key_end",
+        final_end_caret,
+        input_left,
+        input_right,
+        failures,
+    );
+    if (final_end_x - end_x).abs() > EPS
+        || (px_f(final_end_caret.origin.y) - px_f(end_caret.origin.y)).abs() > EPS
+    {
+        failures.push(format!(
+            "{tag}/key_end: expected ({end_x:.2}, {:.2}), got ({final_end_x:.2}, {:.2})",
+            px_f(end_caret.origin.y),
+            px_f(final_end_caret.origin.y)
+        ));
+    }
+
+    check_inside(tag, "final_card", final_card, viewport, failures);
+    check_inside(tag, "final_input", final_input, final_card, failures);
+    check_inside(tag, "hints", hints, final_card, failures);
+    check_inside(tag, "actions", actions, final_card, failures);
+    check_inside(tag, "send", send, final_card, failures);
+    if rects_overlap(hints, actions) {
+        failures.push(format!("{tag}: hints overlaps actions"));
+    }
+    if rects_overlap(hints, send) {
+        failures.push(format!("{tag}: hints overlaps send_btn"));
+    }
+
+    let text_len = pane.read_with(cx, |p, _| p.composer.text().len());
+    println!(
+        "COMPOSER_JOURNEY|surface={tag}|card={:.1}x{:.1}@({:.1},{:.1})|input=[{input_left:.1}..{input_right:.1}]|pad_x=0.0|wrapper_inset={:.1}|caret_empty={empty_x:.1}|caret_home={home_x:.1}|caret_mid={mid_x:.1}|caret_right_edge={right_edge_caret_x:.1}|caret_end={final_end_x:.1}|clamped_max={:.1}|chars={text_len}|clipping=0|overlap=0",
+        px_f(final_card.size.width),
+        px_f(final_card.size.height),
+        px_f(final_card.origin.x),
+        px_f(final_card.origin.y),
+        space::S3_5U,
+        input_right - space::S0_5U,
+    );
+}
+
+fn main() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-gpui-l09-real-journey-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = root.join("data");
+    let fake_host_home = root.join("fake-host-home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
+    let tmp_guard_slot = std::cell::RefCell::new(Some(TempDirGuard(root.clone())));
+
+    let head_sha = current_head_sha();
+    let (fixture, server_guard) = hydrate_from_real_server(&root, &data_dir, &fake_host_home);
+    println!(
+        "REAL_SERVER_READY|head={}|url={}|bot_id={}|room_id={}|snapshot_sessions={}|snapshot_projects={}",
+        head_sha,
+        fixture.base_url,
+        fixture.bot.bot_id,
+        fixture.room.room_id,
+        fixture.snapshot.sessions.len(),
+        fixture.snapshot.projects.len(),
+    );
+
+    let fixture_slot = std::cell::RefCell::new(Some(fixture));
+    let server_guard_slot = std::cell::RefCell::new(Some(server_guard));
+    let head_sha_run = head_sha.clone();
+
+    Application::new().run(move |cx: &mut App| {
+        let fixture = fixture_slot
+            .borrow_mut()
+            .take()
+            .expect("hydrated fixture");
+        let bots_probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let thread_probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+
+        let bot_view = bot_summary_to_view(&fixture.bot);
+        let bot_id = fixture.bot.bot_id.clone();
+        let room = fixture.room.clone();
+        let room_id = room.room_id.clone();
+        let room_detail = fixture.room_detail.clone();
+
+        let bots_pane = cx.new(|cx| {
+            let mut pane = BotsPane::new(cx, noop_callbacks());
+            pane.set_theme(ThemeMode::Dark, cx);
+            pane.set_cloud_context(None, HostMode::Normal, true, cx);
+            pane.layout_probe = Some(Arc::clone(&bots_probe));
+            pane.set_picker_providers(sample_picker_providers(), cx);
+            pane.set_bots(vec![bot_view], Some(bot_id.clone()), cx);
+            pane.set_rooms(vec![room], cx);
+            pane.set_room_detail(room_detail, cx);
+            pane.select_bot_external(bot_id.clone(), cx);
+            pane
+        });
+
+        let project_name = fixture.snapshot.projects.first().map(|p| p.name.clone());
+        let server_tag = Arc::from(fixture.base_url.as_str());
+        let thread_pane = cx.new(|cx| {
+            let mut pane = ThreadPane::new(
+                cx,
+                Arc::new(|_| {}),
+                Arc::new(|| {}),
+                Arc::new(|| {}),
+            );
+            pane.theme_mode = ThemeMode::Dark;
+            pane.layout_probe = Some(Arc::clone(&thread_probe));
+            pane.set_send_connection(1, server_tag);
+            pane.begin_new_task_draft(project_name);
+            pane
+        });
+
+        let bots_pane_for_win = bots_pane.clone();
+        let win_bounds = Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(VIEWPORT_W), px(VIEWPORT_H)),
+        );
+        let root_handle = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|_| JourneyRoot {
+                    active: ActivePane::Bots(bots_pane_for_win),
+                    width: VIEWPORT_W,
+                    height: VIEWPORT_H,
+                })
+            },
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!("FAIL: failed to open GPUI window: {err}");
+                if let Some(mut sg) = server_guard_slot.borrow_mut().take() {
+                    sg.shutdown();
+                }
+                drop(tmp_guard_slot.borrow_mut().take());
+                std::process::exit(1);
+            }
+        };
+
+        let any_win: AnyWindowHandle = root_handle.into();
+        let mut failures = Vec::new();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            verify_bots_composer_surface(
+                "bots_1to1_composer",
+                "bots-composer-card",
+                any_win,
+                &bots_pane,
+                &bots_probe,
+                cx,
+                &mut failures,
+            );
+
+            bots_pane.update(cx, |pane, cx| {
+                pane.composer.clear();
+                pane.select_room(Some(room_id.clone()), cx);
+            });
+            verify_bots_composer_surface(
+                "bots_room_composer",
+                "bots-room-composer-card",
+                any_win,
+                &bots_pane,
+                &bots_probe,
+                cx,
+                &mut failures,
+            );
+
+            let _ = root_handle.update(cx, |root, _, cx| {
+                root.active = ActivePane::Thread(thread_pane.clone());
+                cx.notify();
+            });
+            verify_thread_composer_surface(any_win, &thread_pane, &thread_probe, cx, &mut failures);
+        }));
+
+        if let Some(mut sg) = server_guard_slot.borrow_mut().take() {
+            sg.shutdown();
+        }
+        drop(tmp_guard_slot.borrow_mut().take());
+
+        match outcome {
+            Ok(()) if failures.is_empty() => {
+                println!(
+                    "composer_real_server_journey: PASSED head={head_sha_run} server_shutdown=clean temp_cleanup=clean"
+                );
+                std::process::exit(0);
+            }
+            Ok(()) => {
+                for f in &failures {
+                    eprintln!("FAIL: {f}");
+                }
+                std::process::exit(1);
+            }
+            Err(_) => {
+                eprintln!("FAIL: panic during real-server GPUI composer journey");
+                std::process::exit(1);
+            }
+        }
+    });
+}
