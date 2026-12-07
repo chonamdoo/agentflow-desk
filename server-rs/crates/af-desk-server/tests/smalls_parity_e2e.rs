@@ -310,6 +310,18 @@ async fn images_connection_test_e2e_covers_engines_artifacts_and_negative_inputs
     assert_eq!(body_dry["engine"], "gemini");
     assert!(body_dry.get("artifact").is_none());
 
+    let (engines_st, engines_body) =
+        send_req(h.port(), TOKEN, "GET", "/api/images/engines", None).await;
+    assert_eq!(engines_st, StatusCode::OK);
+    let advertised_openai_model = engines_body["engines"]
+        .as_array()
+        .expect("engines")
+        .iter()
+        .find(|e| e["id"] == "openai")
+        .and_then(|e| e["defaultModel"].as_str())
+        .expect("openai defaultModel")
+        .to_string();
+
     let (status_oai, body_oai) = send_req(
         h.port(),
         TOKEN,
@@ -321,6 +333,11 @@ async fn images_connection_test_e2e_covers_engines_artifacts_and_negative_inputs
     assert_eq!(status_oai, StatusCode::OK, "openai resp: {body_oai}");
     assert_eq!(body_oai["ok"], true);
     assert_eq!(body_oai["engine"], "openai");
+    assert_eq!(
+        body_oai["model"].as_str(),
+        Some(advertised_openai_model.as_str()),
+        "generated model must match advertised OpenAI defaultModel"
+    );
     let art_id = body_oai["artifact"]["id"].as_str().expect("artifact id");
     let (art_status, art_bytes) =
         fetch_raw(h.port(), TOKEN, &format!("/api/artifacts/{art_id}")).await;
@@ -377,6 +394,74 @@ fi
     assert_eq!(status_cdx, StatusCode::OK, "codex resp: {body_cdx}");
     assert_eq!(body_cdx["ok"], true);
     assert_eq!(body_cdx["engine"], "codex");
+
+    fs::write(
+        h.data_dir.join("settings.json"),
+        json!({
+            "imageGeneration": {
+                "dailyCap": 5,
+                "projects": {
+                    "proj-a": { "dailyCap": 1 },
+                    "proj-b": { "dailyCap": 1 },
+                    "proj-c": { "dailyCap": 4 }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("settings");
+
+    let (st_a1, body_a1) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai","projectId":"proj-a","generate":true}"#),
+    )
+    .await;
+    assert_eq!(st_a1, StatusCode::OK);
+    assert_eq!(body_a1["ok"], true, "proj-a 1st should pass: {body_a1}");
+
+    let (st_b1, body_b1) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai","projectId":"proj-b","generate":true}"#),
+    )
+    .await;
+    assert_eq!(st_b1, StatusCode::OK);
+    assert_eq!(
+        body_b1["ok"], true,
+        "proj-b unused dailyCap=1 must not be exhausted by proj-a: {body_b1}"
+    );
+
+    let (st_a2, body_a2) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai","projectId":"proj-a","generate":true}"#),
+    )
+    .await;
+    assert_eq!(st_a2, StatusCode::OK);
+    assert_eq!(body_a2["ok"], false);
+    assert_eq!(body_a2["error"]["code"], "daily_cap_exceeded");
+
+    let (st_c1, body_c1) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(r#"{"engine":"openai","projectId":"proj-c","generate":true}"#),
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK);
+    assert_eq!(
+        body_c1["ok"], false,
+        "global dailyCap=5 already exceeded: {body_c1}"
+    );
+    assert_eq!(body_c1["error"]["code"], "daily_cap_exceeded");
 
     fs::write(
         h.data_dir.join("settings.json"),
@@ -457,7 +542,7 @@ exit 0
     let h_fail = Harness::start("claude-sdk-fail").await;
     write_executable(
         &h_fail.discovery_bin.join("npm"),
-        "#!/bin/sh\necho 'network registry unreachable' >&2\nexit 1\n",
+        "#!/bin/sh\necho 'npm error code E503' >&2\necho 'npm error 503 Service Unavailable - GET https://registry.npmjs.org/@anthropic-ai%2fclaude-agent-sdk' >&2\necho 'npm error A complete log of this run can be found in: /tmp/2026-12-08T00_00_00_000Z-debug-0.log' >&2\nexit 1\n",
     );
     let _ = send_req(
         h_fail.port(),
@@ -480,7 +565,7 @@ exit 0
     assert!(
         failed["error"]
             .as_str()
-            .is_some_and(|m| m.contains("network registry unreachable")),
+            .is_some_and(|m| m.contains("503 Service Unavailable") && m.contains("E503")),
         "failed payload={failed}"
     );
     h_fail.shutdown().await;
