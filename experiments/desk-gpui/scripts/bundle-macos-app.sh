@@ -10,6 +10,7 @@ BIN_SRC="$ROOT_DIR/target/release/desk-gpui"
 SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-desk-server"
 SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/release/desk-skills"
 SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skills"
+SKILL_EVAL_LOOP_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skill-eval-loop"
 ICON_SVG="$ROOT_DIR/assets/app-icon-macos.svg"
 APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -32,6 +33,7 @@ fi
 
 cargo build --release --manifest-path "$MANIFEST"
 cargo build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
+cargo build --release --manifest-path "$SERVER_MANIFEST" --offline --locked -p af-desk-tools --bin af-skill-eval-loop
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$RESOURCES_DIR/bin"
@@ -47,6 +49,8 @@ if [ -f "$SKILLS_CLI_BIN_SRC" ]; then
   cp "$SKILLS_CLI_BIN_SRC" "$RESOURCES_DIR/bin/af-skills"
   chmod +x "$RESOURCES_DIR/bin/af-skills"
 fi
+cp "$SKILL_EVAL_LOOP_BIN_SRC" "$RESOURCES_DIR/bin/af-skill-eval-loop"
+chmod +x "$RESOURCES_DIR/bin/af-skill-eval-loop"
 
 TMP_ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT
