@@ -1,5 +1,7 @@
 pub mod bot_approvals;
+pub mod bot_skills_tone;
 pub mod bot_templates;
+pub mod bot_workflows;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
@@ -8,6 +10,7 @@ pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
 pub mod qa_summary_turn;
+pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
 
@@ -42,6 +45,7 @@ pub struct ActiveTurnHandle {
 pub struct ActiveRoomRunHandle {
     pub run_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub activity_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 #[derive(Default)]
@@ -922,6 +926,11 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/bots/tickets/issue"
         || trimmed == "/bots/tickets/dispatch")
         && let Some(resp) = mobile_parity::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed.starts_with("/bots/")
+        && let Some(resp) = bot_skills_tone::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }

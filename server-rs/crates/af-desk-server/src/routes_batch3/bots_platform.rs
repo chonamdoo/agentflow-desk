@@ -1783,7 +1783,7 @@ fn browser_ops_missing_dependency_response(ctx: &Batch3Context<'_>) -> Response<
     )
 }
 
-fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
+pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
         state: Arc::clone(ctx.state),
@@ -2384,6 +2384,10 @@ async fn handle_rooms_route(
         };
     }
 
+    if let Some(resp) = crate::routes_batch3::room_summary::handle(method, sub, ctx).await {
+        return Some(resp);
+    }
+
     let rest = sub.strip_prefix("/rooms/")?;
     if !rest.contains('/') {
         let rid = rest.to_string();
@@ -2618,10 +2622,11 @@ async fn handle_rooms_route(
                 Ok(v) => {
                     pin_saved_attachments(ctx.db, &room_id, &saved_attachments).await;
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    let queued_only = v["queued"].as_bool() == Some(true);
                     let steered_in_flight = v["steered"].as_bool() == Some(true)
                         && has_active_room_run(ctx.state, &room_id);
                     let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
-                    if should_spawn && !steered_in_flight && has_members {
+                    if should_spawn && !queued_only && !steered_in_flight && has_members {
                         let trigger_content = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
@@ -4144,21 +4149,12 @@ pub async fn handle(
             && segs[3] == "complete"
             && *method == Method::POST
         {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let output = body.get("output").cloned().unwrap_or(body);
-            let rid = segs[0].to_string();
-            let hid = segs[2].to_string();
-            let res = run_db(ctx.db, move |db| {
-                db.complete_workflow_handoff(&rid, &hid, &output)
-            })
-            .await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(
+                crate::routes_batch3::bot_workflows::handle_workflow_handoff_complete(
+                    segs[0], segs[2], ctx,
+                )
+                .await,
+            );
         }
     }
 
@@ -6054,31 +6050,11 @@ async fn handle_bot_subroute(
         }
     }
 
-    if tail == "workflows" {
-        if *method == Method::GET {
-            let bid = bot_id.clone();
-            let res = run_db(ctx.db, move |db| db.list_workflow_runs(Some(&bid))).await;
-            return Some(match res {
-                Ok(workflows) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "botId": bot_id, "workflows": workflows, "items": workflows }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        if *method == Method::POST {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let res = run_db(ctx.db, move |db| db.create_workflow_run(&bot_id, &body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
+    if tail == "workflows" || tail.starts_with("workflows/") {
+        return crate::routes_batch3::bot_workflows::handle_bot_workflows_subroute(
+            method, &bot_id, tail, ctx,
+        )
+        .await;
     }
 
     if tail == "library" && *method == Method::GET {

@@ -122,3 +122,7 @@ harness = false
 [[test]]
 name = "remote_attach_real_server"
 harness = false
+
+[[test]]
+name = "review_slots_layout"
+harness = false
