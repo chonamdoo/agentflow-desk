@@ -433,7 +433,7 @@ pub struct ChannelsOpsView {
     biometric_challenge: Option<BiometricChallengeResponse>,
     email_preview_result: Option<InboundEmailPreviewResponse>,
     inbound_test_result: Option<InboundTestResponse>,
-    loading: bool,
+    pub loading: bool,
     busy: bool,
     error_message: Option<String>,
     status_banner: Option<String>,
@@ -581,6 +581,30 @@ impl ChannelsOpsView {
     pub fn set_tickets_load_state(&mut self, state: TicketsLoadState, cx: &mut Context<Self>) {
         self.tickets_state = state;
         cx.notify();
+    }
+
+    pub fn pairings(&self) -> &[ChannelPairingRecord] {
+        &self.pairings
+    }
+
+    pub fn pending_pairings(&self) -> &[ChannelPairingRecord] {
+        &self.pending_pairings
+    }
+
+    pub fn tickets(&self) -> &[ChannelActionTicket] {
+        &self.tickets
+    }
+
+    pub fn tickets_load_state(&self) -> &TicketsLoadState {
+        &self.tickets_state
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    pub fn ticket_record_id_text(&self) -> &str {
+        self.ticket_record_id.text()
     }
 
     fn current_client(&self) -> Result<DeskClient, String> {
@@ -1038,7 +1062,7 @@ impl ChannelsOpsView {
         }
         let provider = PAIRING_PROVIDERS[self.ticket_provider_idx % PAIRING_PROVIDERS.len()];
         let req = match build_ticket_create_request(TicketCreateInput {
-            record_id: self.ticket_record_id.text(),
+            record_id: self.ticket_record_id_text(),
             provider,
             channel_id: self.ticket_channel_id.text(),
             project: self.ticket_project.text(),
@@ -1678,7 +1702,7 @@ impl ChannelsOpsView {
             );
         root = root.child(request_card);
 
-        if !self.pending_pairings.is_empty() {
+        if !self.pending_pairings().is_empty() {
             let mut pending_card = card_surface(palette)
                 .w_full()
                 .p(px(16.0))
@@ -1691,9 +1715,12 @@ impl ChannelsOpsView {
                         .text_size(px(13.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
-                        .child(format!("로컬 확인 대기 ({})", self.pending_pairings.len())),
+                        .child(format!(
+                            "로컬 확인 대기 ({})",
+                            self.pending_pairings().len()
+                        )),
                 );
-            for (ix, item) in self.pending_pairings.iter().enumerate() {
+            for (ix, item) in self.pending_pairings().iter().enumerate() {
                 let pid = item.effective_id().to_string();
                 let pid_confirm = pid.clone();
                 let scopes = item.effective_scopes().join(", ");
@@ -1790,9 +1817,9 @@ impl ChannelsOpsView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
-                    .child(format!("페어링된 채널 ({})", self.pairings.len())),
+                    .child(format!("페어링된 채널 ({})", self.pairings().len())),
             );
-        if self.pairings.is_empty() {
+        if self.pairings().is_empty() {
             paired_card = paired_card.child(
                 well_surface(palette)
                     .w_full()
@@ -1939,8 +1966,8 @@ impl ChannelsOpsView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(tickets_queue_heading(
-                                self.tickets.len(),
-                                &self.tickets_state,
+                                self.tickets().len(),
+                                self.tickets_load_state(),
                             )),
                     )
                     .child(render_small_pill(
@@ -1982,8 +2009,8 @@ impl ChannelsOpsView {
             );
         }
 
-        if self.tickets.is_empty() {
-            match &self.tickets_state {
+        if self.tickets().is_empty() {
+            match self.tickets_load_state() {
                 TicketsLoadState::Loaded => {
                     queue_card = queue_card.child(
                         well_surface(palette)
@@ -2742,7 +2769,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S3_5U));
 
-        if let Some(err) = self.error_message.as_deref() {
+        if let Some(err) = self.error_message() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             col = col.child(
                 div()
