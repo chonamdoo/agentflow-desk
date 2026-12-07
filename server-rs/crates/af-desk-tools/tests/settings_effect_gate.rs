@@ -70,12 +70,20 @@ pub fn default_settings_json() -> Value {
 struct Holder {
     #[cfg(test)]
     hook: Option<bool>,
+    #[cfg(test)]
+    map: std::collections::HashMap<String, usize>,
 }
 
 pub fn make_holder() -> Holder {
+    #[cfg(test)]
+    if false {
+        let _x = 1;
+    }
     Holder {
         #[cfg(test)]
         hook: None,
+        #[cfg(test)]
+        map: std::collections::HashMap::new(),
     }
 }
 
@@ -316,7 +324,15 @@ fn disable_to_fail_test_only_decoy_and_item_level_cfg_test_rejected() {
 pub fn decoy() -> &'static str {
     let _c = '"';
     let _s = "apply_alpha";
+    #[cfg(test)]
+    if false {
+        let _nested = "apply_alpha";
+    }
     "}"
+}
+
+pub fn live_after_stmt() -> bool {
+    true
 }
 
 #[cfg(test)]
