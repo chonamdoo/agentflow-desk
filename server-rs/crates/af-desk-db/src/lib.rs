@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod af_delegations;
+pub mod bot_approvals;
 pub mod bot_browser_db;
 pub mod bot_home_skills;
 pub mod bot_policy;
@@ -47,6 +48,9 @@ pub use af_delegations::{
     AF_DELEGATION_STATUS_RUNNING, AF_DELEGATION_STATUS_SUBMITTED, AfDelegationRecord,
     CreateAfDelegationInput, UpdateAfDelegationStatusInput, is_terminal_af_delegation_status,
     is_valid_af_delegation_status,
+};
+pub use bot_approvals::{
+    AttachPendingApprovalMetaInput, BotApprovalCardsResult, DenyBotApprovalInput,
 };
 pub use bot_skill_health::{
     BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,

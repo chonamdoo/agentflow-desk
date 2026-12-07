@@ -9,13 +9,17 @@ use af_skill_bundle::auto_resolve::{
     MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill,
     detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills_with_budget,
 };
-use af_skill_bundle::fs_no_follow::{append_line_no_follow, read_utf8_no_follow_ancestors};
+use af_skill_bundle::fs_no_follow::{
+    append_line_no_follow, ensure_dir_chain_no_follow, open_regular_no_follow,
+    read_utf8_no_follow_ancestors,
+};
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::Read as _;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -106,6 +110,10 @@ const DIFF_CONTEXT_LINES: usize = 3;
 
 /// Default prompt byte cap for auto-loaded stack skills injected into a Desk session turn.
 pub const MAX_AUTO_SKILLS_PROMPT_BYTES: usize = 24_576;
+/// Prompt byte cap for lazy 1-line staged skill index sections.
+pub const MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES: usize = 4_096;
+/// Subdirectory under `<data_dir>` where signature-verified read-only skills are staged.
+pub const READONLY_STAGED_SKILLS_DIR_NAME: &str = "skills-readonly";
 /// Header marker used for the host-injected auto-loaded stack skills prompt section.
 pub const AUTO_SKILLS_SECTION_HEADER: &str = "[Auto-Loaded Stack Skills]";
 /// Header marker used for the compact pinned-ref reminder on unchanged resumed turns.
@@ -113,6 +121,16 @@ pub const AUTO_SKILLS_REMINDER_HEADER: &str = "[Active Stack Skills Reminder]";
 /// Maximum byte length of the compact pinned-ref reminder on unchanged resumed turns.
 pub const MAX_RESUMED_SKILL_REMINDER_BYTES: usize = 512;
 const MAX_SESSION_RECEIPT_LOG_READ_BYTES: u64 = 512 * 1024;
+const STAGED_SKILL_DESCRIPTION_MAX_BYTES: usize = 320;
+const STAGED_RELEASE_MARKER_FILE: &str = ".release-sha256";
+const STAGED_INDEX_INSTRUCTION_LINE: &str = "Read the staged SKILL.md (and any relative reference/*.md files inside its directory) when your task matches its description.";
+
+/// Delivery mode for host-selected stack skills in a session turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillDeliveryMode {
+    StagedIndex { skills_root: PathBuf },
+    InlineBody,
+}
 
 /// Caller-configurable policy controlling automatic stack-aware skill injection for a session turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,8 +231,13 @@ fn format_auto_skills_prompt_section(
         }
         let skills_left = skill_count.saturating_sub(idx).max(1);
         let fair_share = remaining.saturating_sub(header.len()) / skills_left;
+        let is_owner_pin = loaded_receipt
+            .get(idx)
+            .is_some_and(|entry| entry.source == "owner_pin");
         let min_share = if is_mandatory_skill_for_task(&skill.id, resolution.task_kind) {
             skill.instructions_md.len().min(6_144)
+        } else if is_owner_pin {
+            skill.instructions_md.len()
         } else {
             512
         };
@@ -266,6 +289,510 @@ fn format_auto_skills_prompt_section(
     out.push_str(&bodies);
     debug_assert!(out.len() <= byte_budget);
     (out, included_indices, any_body_truncated)
+}
+
+fn is_macos_root_dir_alias(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn ensure_dir_no_symlinks_from_root(path: &Path) -> Result<(), AgentInstructionsError> {
+    if path.as_os_str().is_empty() {
+        return Err(AgentInstructionsError::Io(
+            "Empty directory path".to_string(),
+        ));
+    }
+    let components: Vec<std::path::Component<'_>> = path.components().collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(AgentInstructionsError::SymlinkRejected(
+                    path.display().to_string(),
+                ));
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                cur.push(std::path::Component::RootDir.as_os_str());
+                continue;
+            }
+            std::path::Component::Normal(seg) => cur.push(seg),
+        }
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !is_last && is_macos_root_dir_alias(&cur) {
+                        continue;
+                    }
+                    return Err(AgentInstructionsError::SymlinkRejected(
+                        cur.display().to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(AgentInstructionsError::NotRegularFile(
+                        cur.display().to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|io_err| {
+                    AgentInstructionsError::Io(format!("{}: {io_err}", cur.display()))
+                })?;
+            }
+            Err(err) => {
+                return Err(AgentInstructionsError::Io(format!(
+                    "{}: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_staged_dir_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
+fn map_bundle_fs_error(err: af_skill_bundle::SkillBundleError) -> AgentInstructionsError {
+    if err.code() == "symlink_rejected" {
+        AgentInstructionsError::SymlinkRejected(err.to_string())
+    } else if err.code() == "non_regular_file" || err.code() == "not_a_directory" {
+        AgentInstructionsError::NotRegularFile(err.to_string())
+    } else {
+        AgentInstructionsError::Io(err.to_string())
+    }
+}
+
+fn staged_file_matches_readonly(
+    path: &Path,
+    expected_bytes: &[u8],
+) -> Result<bool, AgentInstructionsError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(AgentInstructionsError::Io(format!(
+                "{}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(AgentInstructionsError::SymlinkRejected(
+            path.display().to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(AgentInstructionsError::NotRegularFile(
+            path.display().to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o777) != 0o444 {
+            return Ok(false);
+        }
+    }
+    if meta.len() != expected_bytes.len() as u64 {
+        return Ok(false);
+    }
+    let (mut file, opened_meta) = open_regular_no_follow(path).map_err(map_bundle_fs_error)?;
+    if opened_meta.len() != expected_bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = Vec::with_capacity(expected_bytes.len().min(64 * 1024));
+    file.read_to_end(&mut buf)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", path.display())))?;
+    Ok(buf.as_slice() == expected_bytes)
+}
+
+fn write_readonly_file_atomic(
+    parent_dir: &Path,
+    leaf_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, AgentInstructionsError> {
+    if !is_safe_staged_dir_segment(leaf_name) {
+        return Err(AgentInstructionsError::Io(format!(
+            "Unsafe staged file name: {leaf_name}"
+        )));
+    }
+    let parent_meta = fs::symlink_metadata(parent_dir)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", parent_dir.display())))?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(AgentInstructionsError::SymlinkRejected(
+            parent_dir.display().to_string(),
+        ));
+    }
+    if !parent_meta.is_dir() {
+        return Err(AgentInstructionsError::NotRegularFile(
+            parent_dir.display().to_string(),
+        ));
+    }
+    let dest = parent_dir.join(leaf_name);
+    if let Ok(dest_meta) = fs::symlink_metadata(&dest) {
+        if dest_meta.file_type().is_symlink() {
+            return Err(AgentInstructionsError::SymlinkRejected(
+                dest.display().to_string(),
+            ));
+        }
+        if !dest_meta.is_file() {
+            return Err(AgentInstructionsError::NotRegularFile(
+                dest.display().to_string(),
+            ));
+        }
+    }
+    let tmp_path = parent_dir.join(format!(".tmp-{leaf_name}-{}", Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", tmp_path.display())))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AgentInstructionsError::Io(format!(
+            "{}: {err}",
+            tmp_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o444)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AgentInstructionsError::Io(format!(
+                "{}: {err}",
+                tmp_path.display()
+            )));
+        }
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AgentInstructionsError::Io(format!(
+            "{}: {err}",
+            dest.display()
+        )));
+    }
+    Ok(dest)
+}
+
+fn stage_release_tree_readonly(
+    release_dir: &Path,
+    files: &[(&str, &[u8])],
+    release_sha256: &str,
+) -> Result<(), AgentInstructionsError> {
+    let marker_path = release_dir.join(STAGED_RELEASE_MARKER_FILE);
+    let marker_bytes = release_sha256.as_bytes();
+    let mut all_valid = staged_file_matches_readonly(&marker_path, marker_bytes)?;
+    if all_valid {
+        for &(rel_path, expected_bytes) in files {
+            if !is_safe_staged_rel_path(rel_path) {
+                return Err(AgentInstructionsError::Io(format!(
+                    "Unsafe staged skill path: {rel_path}"
+                )));
+            }
+            let target_path = walk_staged_existing_parent_no_follow(release_dir, rel_path)?;
+            let Some(target_path) = target_path else {
+                all_valid = false;
+                break;
+            };
+            if !staged_file_matches_readonly(&target_path, expected_bytes)? {
+                all_valid = false;
+                break;
+            }
+        }
+    }
+    if all_valid {
+        return Ok(());
+    }
+
+    for &(rel_path, expected_bytes) in files {
+        if !is_safe_staged_rel_path(rel_path) {
+            return Err(AgentInstructionsError::Io(format!(
+                "Unsafe staged skill path: {rel_path}"
+            )));
+        }
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        let parent_dir = if segments.len() > 1 {
+            ensure_dir_chain_no_follow(release_dir, &segments[..segments.len() - 1].join("/"))
+                .map_err(map_bundle_fs_error)?
+        } else {
+            release_dir.to_path_buf()
+        };
+        let leaf = segments[segments.len() - 1];
+        let dest = parent_dir.join(leaf);
+        if !staged_file_matches_readonly(&dest, expected_bytes)? {
+            write_readonly_file_atomic(&parent_dir, leaf, expected_bytes)?;
+        }
+    }
+    if !staged_file_matches_readonly(&marker_path, marker_bytes)? {
+        write_readonly_file_atomic(release_dir, STAGED_RELEASE_MARKER_FILE, marker_bytes)?;
+    }
+    Ok(())
+}
+
+fn is_safe_staged_rel_path(rel_path: &str) -> bool {
+    !rel_path.is_empty()
+        && !rel_path.starts_with('/')
+        && !rel_path.ends_with('/')
+        && !rel_path.contains('\\')
+        && !rel_path.contains('\0')
+        && rel_path.split('/').all(is_safe_staged_dir_segment)
+}
+
+fn walk_staged_existing_parent_no_follow(
+    release_dir: &Path,
+    rel_path: &str,
+) -> Result<Option<PathBuf>, AgentInstructionsError> {
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let mut cur = release_dir.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let is_last = idx + 1 == segments.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AgentInstructionsError::SymlinkRejected(
+                        cur.display().to_string(),
+                    ));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(AgentInstructionsError::NotRegularFile(
+                        cur.display().to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(AgentInstructionsError::Io(format!(
+                    "{}: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Stages all non-revoked signature-verified embedded skill releases under `<data_dir>/skills-readonly/` with `0o444` permissions and tamper recovery.
+pub fn ensure_readonly_staged_skills_dir(
+    data_dir: &Path,
+) -> Result<PathBuf, AgentInstructionsError> {
+    ensure_dir_no_symlinks_from_root(data_dir)?;
+    let skills_root = data_dir.join(READONLY_STAGED_SKILLS_DIR_NAME);
+    match fs::symlink_metadata(&skills_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AgentInstructionsError::SymlinkRejected(
+                    skills_root.display().to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(AgentInstructionsError::NotRegularFile(
+                    skills_root.display().to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir(&skills_root).map_err(|io_err| {
+                AgentInstructionsError::Io(format!("{}: {io_err}", skills_root.display()))
+            })?;
+        }
+        Err(err) => {
+            return Err(AgentInstructionsError::Io(format!(
+                "{}: {err}",
+                skills_root.display()
+            )));
+        }
+    }
+    let canonical_root = fs::canonicalize(&skills_root)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", skills_root.display())))?;
+    let releases =
+        reviewed_releases().map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
+    for release in releases {
+        if release.release.revoked || release.release.purged {
+            continue;
+        }
+        if !is_safe_staged_dir_segment(&release.id)
+            || !is_safe_staged_dir_segment(&release.release.version)
+        {
+            return Err(AgentInstructionsError::Io(format!(
+                "Unsafe staged release identifier: {}@{}",
+                release.id, release.release.version
+            )));
+        }
+        let release_dir =
+            canonical_root.join(format!("{}@{}", release.id, release.release.version));
+        match fs::symlink_metadata(&release_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AgentInstructionsError::SymlinkRejected(
+                        release_dir.display().to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(AgentInstructionsError::NotRegularFile(
+                        release_dir.display().to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&release_dir).map_err(|io_err| {
+                    AgentInstructionsError::Io(format!("{}: {io_err}", release_dir.display()))
+                })?;
+            }
+            Err(err) => {
+                return Err(AgentInstructionsError::Io(format!(
+                    "{}: {err}",
+                    release_dir.display()
+                )));
+            }
+        }
+        let fallback_files = [("SKILL.md", release.raw_skill_md)];
+        let files_slice: &[(&str, &[u8])] = if release.files.is_empty() {
+            &fallback_files
+        } else {
+            &release.files
+        };
+        stage_release_tree_readonly(&release_dir, files_slice, &release.release.tree.sha256)?;
+    }
+    Ok(canonical_root)
+}
+
+fn normalize_staged_skill_description(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let redacted = af_redact::redact_sensitive_text_untruncated(&cleaned);
+    if redacted.len() <= STAGED_SKILL_DESCRIPTION_MAX_BYTES {
+        return redacted;
+    }
+    let suffix = "...";
+    let avail = STAGED_SKILL_DESCRIPTION_MAX_BYTES.saturating_sub(suffix.len());
+    let mut end = avail;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &redacted[..end])
+}
+
+/// Formats auto-loaded skills as a compact `<= 4,096 B` 1-line index pointing into read-only staged `SKILL.md` files while preserving host-pinned receipts.
+pub fn format_auto_skills_index_section(
+    resolution: &AutoSkillResolution,
+    loaded_receipt: &[LoadedSkillReceiptEntry],
+    skills_root: &Path,
+    byte_budget: usize,
+) -> (String, Vec<usize>, bool) {
+    let effective_budget = byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES);
+    if effective_budget == 0 || resolution.skills.is_empty() {
+        return (String::new(), Vec::new(), false);
+    }
+    let stacks_text = if resolution.detected_stacks.is_empty() {
+        "none (core baseline)".to_string()
+    } else {
+        resolution
+            .detected_stacks
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let prefix = format!(
+        "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {stacks_text}\nTask kind: {}\nLoaded receipt (host-pinned slug@sha256):",
+        resolution.task_kind.as_str()
+    );
+    let instruction_block = format!("\n\n{STAGED_INDEX_INSTRUCTION_LINE}");
+    if prefix.len().saturating_add(instruction_block.len()) >= effective_budget {
+        return (String::new(), Vec::new(), true);
+    }
+
+    let mut receipt_block = String::new();
+    let mut index_block = String::new();
+    let mut included_indices = Vec::new();
+    let mut any_truncated = false;
+    let canonical_root =
+        fs::canonicalize(skills_root).unwrap_or_else(|_| skills_root.to_path_buf());
+
+    for (idx, skill) in resolution.skills.iter().enumerate() {
+        let Some(receipt_entry) = loaded_receipt.get(idx) else {
+            break;
+        };
+        let receipt_line = format!(
+            "\n- {} ({})",
+            receipt_entry.pinned_ref, receipt_entry.source
+        );
+        let skill_dir = canonical_root.join(format!("{}@{}", skill.id, skill.version));
+        let staged_skill_md = fs::canonicalize(&skill_dir)
+            .unwrap_or(skill_dir)
+            .join("SKILL.md");
+        let desc = normalize_staged_skill_description(&skill.description);
+        let index_line = if desc.is_empty() {
+            format!(
+                "\n- {} ({}) -> {}",
+                skill.id,
+                skill.pinned_ref(),
+                staged_skill_md.display()
+            )
+        } else {
+            format!(
+                "\n- {} ({}): {} -> {}",
+                skill.id,
+                skill.pinned_ref(),
+                desc,
+                staged_skill_md.display()
+            )
+        };
+        let next_total = prefix
+            .len()
+            .saturating_add(receipt_block.len())
+            .saturating_add(receipt_line.len())
+            .saturating_add(instruction_block.len())
+            .saturating_add(index_block.len())
+            .saturating_add(index_line.len());
+        if next_total > effective_budget {
+            any_truncated = true;
+            break;
+        }
+        receipt_block.push_str(&receipt_line);
+        index_block.push_str(&index_line);
+        included_indices.push(idx);
+    }
+
+    if included_indices.is_empty() {
+        return (String::new(), Vec::new(), any_truncated);
+    }
+
+    let out = format!("{prefix}{receipt_block}{instruction_block}{index_block}");
+    debug_assert!(out.len() <= effective_budget);
+    (out, included_indices, any_truncated)
 }
 
 /// Formats auto-loaded skills in MCP compact mode: mandatory skills stay inline in full while non-mandatory skills emit compact `<<<skill-mcp …>>>` index entries.
@@ -498,6 +1025,23 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
     policy: &AutoSkillsPolicy,
     class_b_off: bool,
 ) -> Option<AutoSkillsInjection> {
+    resolve_workspace_auto_skills_injection_with_mode(
+        data_dir,
+        workspace_dir,
+        policy,
+        class_b_off,
+        &SkillDeliveryMode::InlineBody,
+    )
+}
+
+/// Resolves stack-matched embedded skills using the selected `SkillDeliveryMode` (`StagedIndex` or `InlineBody`) and Class B toggle.
+pub fn resolve_workspace_auto_skills_injection_with_mode(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+    delivery_mode: &SkillDeliveryMode,
+) -> Option<AutoSkillsInjection> {
     if class_b_off {
         return None;
     }
@@ -521,10 +1065,9 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
     let mut candidate_receipts: Vec<LoadedSkillReceiptEntry> = Vec::new();
 
     if has_mandatory
-        && let Some(mandatory_release) = releases
-            .iter()
-            .rev()
-            .find(|r| !r.release.revoked && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+        && let Some(mandatory_release) = releases.iter().rev().find(|r| {
+            !r.release.revoked && !r.release.purged && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        })
     {
         seen_ids.insert(mandatory_release.id.clone());
         let explicitly_pinned = policy
@@ -568,7 +1111,7 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         let resolved = if let Some(found) = releases
             .iter()
             .rev()
-            .find(|r| !r.release.revoked && r.id == pin)
+            .find(|r| !r.release.revoked && !r.release.purged && r.id == pin)
         {
             ResolvedAutoSkill {
                 id: found.id.clone(),
@@ -594,13 +1137,17 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         candidate_skills.push(resolved);
     }
 
+    let candidate_byte_budget = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { .. } => 0,
+        SkillDeliveryMode::InlineBody => policy.byte_budget,
+    };
     let (detected_stacks, mut truncated_by_budget) = if policy.enabled {
         match resolve_auto_skills_with_budget(
             workspace_dir,
             policy.task_kind,
             policy.query_hint.as_deref(),
             clamped_max,
-            policy.byte_budget,
+            candidate_byte_budget,
         ) {
             Ok(auto) => {
                 let target_cap = clamped_max.max(candidate_skills.len());
@@ -629,19 +1176,33 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         return None;
     }
 
+    let effective_budget = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { .. } => {
+            policy.byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES)
+        }
+        SkillDeliveryMode::InlineBody => policy.byte_budget,
+    };
     let candidate_resolution = AutoSkillResolution {
         task_kind: policy.task_kind,
         detected_stacks: detected_stacks.clone(),
         skills: candidate_skills,
         total_body_bytes: 0,
-        byte_budget: policy.byte_budget,
+        byte_budget: effective_budget,
         truncated_by_budget,
     };
-    let (prompt_section, included_indices, body_truncated) = format_auto_skills_prompt_section(
-        &candidate_resolution,
-        &candidate_receipts,
-        policy.byte_budget,
-    );
+    let (prompt_section, included_indices, body_truncated) = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { skills_root } => format_auto_skills_index_section(
+            &candidate_resolution,
+            &candidate_receipts,
+            skills_root,
+            policy.byte_budget,
+        ),
+        SkillDeliveryMode::InlineBody => format_auto_skills_prompt_section(
+            &candidate_resolution,
+            &candidate_receipts,
+            policy.byte_budget,
+        ),
+    };
     if included_indices.is_empty() {
         return None;
     }
@@ -664,7 +1225,7 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         detected_stacks,
         skills: included_skills,
         total_body_bytes,
-        byte_budget: policy.byte_budget,
+        byte_budget: effective_budget,
         truncated_by_budget,
     };
 
@@ -1857,12 +2418,25 @@ struct ConfigFileEntrySpec<'a> {
     is_default: bool,
 }
 
+fn regular_file_size_bytes(path: &Path) -> u64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
 fn build_config_file_entry(spec: ConfigFileEntrySpec<'_>) -> Value {
     let exists = is_regular_non_symlink_file(spec.full_path);
     let modified_at = if exists {
         modified_at_iso(spec.full_path)
     } else {
         None
+    };
+    let size_bytes = if exists {
+        regular_file_size_bytes(spec.full_path)
+    } else {
+        0
     };
     json!({
         "root": spec.root,
@@ -1877,11 +2451,350 @@ fn build_config_file_entry(spec: ConfigFileEntrySpec<'_>) -> Value {
         "isDefault": spec.is_default,
         "absolutePath": spec.full_path.display().to_string(),
         "projectId": spec.project_id,
+        "sizeBytes": size_bytes,
         "modifiedAt": modified_at,
     })
 }
 
-/// Discovers the primary unified `INSTRUCTIONS.md` file, secondary legacy CLI files, and `autoMemoryDir`.
+fn parse_frontmatter_fields(
+    path: &Path,
+    guard_dir: Option<&Path>,
+) -> (Option<String>, Option<String>) {
+    let Some(raw) = read_regular_utf8_guarded(path, guard_dir) else {
+        return (None, None);
+    };
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (None, None);
+    }
+    let mut name = None;
+    let mut description = None;
+    for line in lines.take(40) {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k.trim() {
+                "name" if name.is_none() => name = Some(val.to_string()),
+                "description" if description.is_none() => description = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (name, description)
+}
+
+struct NativeScanSpec<'a> {
+    dir: &'a Path,
+    root: &'a str,
+    provider: &'a str,
+    scope: &'a str,
+    project_id: Option<&'a str>,
+    rel_prefix: &'a str,
+}
+
+fn collect_native_skill_files(
+    spec: NativeScanSpec<'_>,
+    seen: &mut BTreeSet<(String, String, String)>,
+    out: &mut Vec<Value>,
+) {
+    if is_symlink_path(spec.dir).unwrap_or(true) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(spec.dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for entry_path in paths {
+        if is_symlink_path(&entry_path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if dir_name.starts_with('.') || dir_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+            continue;
+        }
+        let skill_md = entry_path.join("SKILL.md");
+        if !is_regular_non_symlink_file(&skill_md) {
+            continue;
+        }
+        let (fm_name, fm_desc) = parse_frontmatter_fields(&skill_md, Some(&entry_path));
+        let skill_name = fm_name.unwrap_or_else(|| dir_name.to_string());
+        if skill_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+            continue;
+        }
+        let rel_path = format!("{}/{dir_name}/SKILL.md", spec.rel_prefix);
+        let dedup_key = (
+            spec.root.to_string(),
+            spec.project_id.unwrap_or_default().to_string(),
+            rel_path.clone(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let mut entry = build_config_file_entry(ConfigFileEntrySpec {
+            root: spec.root,
+            rel_path: &rel_path,
+            role: "skill",
+            provider: spec.provider,
+            scope: spec.scope,
+            kind: "skill",
+            name: &skill_name,
+            description: fm_desc.as_deref().unwrap_or(""),
+            full_path: &skill_md,
+            project_id: spec.project_id,
+            is_default: false,
+        });
+        if fm_desc.is_none()
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.remove("description");
+        }
+        out.push(entry);
+    }
+}
+
+fn collect_native_subagent_files(spec: NativeScanSpec<'_>, ext: &str, out: &mut Vec<Value>) {
+    if is_symlink_path(spec.dir).unwrap_or(true) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(spec.dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for entry_path in paths {
+        if !is_regular_non_symlink_file(&entry_path) {
+            continue;
+        }
+        let Some(file_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(&format!(".{ext}")) else {
+            continue;
+        };
+        if stem.is_empty() || file_name.starts_with('.') {
+            continue;
+        }
+        let (fm_name, fm_desc) = if ext == "md" {
+            parse_frontmatter_fields(&entry_path, Some(spec.dir))
+        } else {
+            (None, None)
+        };
+        let sub_name = fm_name.unwrap_or_else(|| stem.to_string());
+        let rel_path = format!("{}/{file_name}", spec.rel_prefix);
+        let mut entry = build_config_file_entry(ConfigFileEntrySpec {
+            root: spec.root,
+            rel_path: &rel_path,
+            role: "subagent",
+            provider: spec.provider,
+            scope: spec.scope,
+            kind: "subagent",
+            name: &sub_name,
+            description: fm_desc.as_deref().unwrap_or(""),
+            full_path: &entry_path,
+            project_id: spec.project_id,
+            is_default: false,
+        });
+        if fm_desc.is_none()
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.remove("description");
+        }
+        out.push(entry);
+    }
+}
+
+fn collect_claude_rule_files_recursive(
+    base_dir: &Path,
+    cur_dir: &Path,
+    project_id: Option<&str>,
+    out: &mut Vec<Value>,
+) {
+    if is_symlink_path(cur_dir).unwrap_or(true) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cur_dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for entry_path in paths {
+        if is_symlink_path(&entry_path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_claude_rule_files_recursive(base_dir, &entry_path, project_id, out);
+        } else if meta.is_file()
+            && entry_path.extension().and_then(|s| s.to_str()) == Some("md")
+            && let Ok(rel_sub) = entry_path.strip_prefix(base_dir)
+        {
+            let rel_path = format!(".claude/rules/{}", rel_sub.display());
+            let name = entry_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_path);
+            let mut entry = build_config_file_entry(ConfigFileEntrySpec {
+                root: "project",
+                rel_path: &rel_path,
+                role: "rule",
+                provider: "claude",
+                scope: "project",
+                kind: "rule",
+                name,
+                description: "",
+                full_path: &entry_path,
+                project_id,
+                is_default: false,
+            });
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("description");
+            }
+            out.push(entry);
+        }
+    }
+}
+
+fn collect_auto_memory_files(auto_mem_dir: &Path, project_id: Option<&str>, out: &mut Vec<Value>) {
+    if is_symlink_path(auto_mem_dir).unwrap_or(true) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(auto_mem_dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for entry_path in paths {
+        if !is_regular_non_symlink_file(&entry_path) {
+            continue;
+        }
+        if entry_path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(file_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let mut entry = build_config_file_entry(ConfigFileEntrySpec {
+            root: "auto_memory",
+            rel_path: file_name,
+            role: "auto_memory",
+            provider: "claude",
+            scope: "local",
+            kind: "auto_memory",
+            name: file_name,
+            description: "",
+            full_path: &entry_path,
+            project_id,
+            is_default: false,
+        });
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("description");
+        }
+        out.push(entry);
+    }
+}
+
+fn discover_native_skill_file_entries(
+    home: &Path,
+    project_dir: Option<&Path>,
+    clean_pid: Option<&str>,
+) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let user_claude_skills = home.join(".claude").join("skills");
+    let user_codex_skills = home.join(".codex").join("skills");
+    let user_agy_skills = home.join(".gemini").join("antigravity-cli").join("skills");
+    for (dir, root, provider, scope, pid, rel_prefix) in [
+        (
+            user_claude_skills.as_path(),
+            "home",
+            SupportedProvider::Claude.id(),
+            "user",
+            None,
+            ".claude/skills",
+        ),
+        (
+            user_codex_skills.as_path(),
+            "home",
+            SupportedProvider::Codex.id(),
+            "user",
+            None,
+            ".codex/skills",
+        ),
+        (
+            user_agy_skills.as_path(),
+            "home",
+            SupportedProvider::Agy.id(),
+            "user",
+            None,
+            ".gemini/antigravity-cli/skills",
+        ),
+    ] {
+        collect_native_skill_files(
+            NativeScanSpec {
+                dir,
+                root,
+                provider,
+                scope,
+                project_id: pid,
+                rel_prefix,
+            },
+            &mut seen,
+            &mut out,
+        );
+    }
+    if let Some(proj_dir) = project_dir {
+        let proj_claude_skills = proj_dir.join(".claude").join("skills");
+        let proj_agents_skills = proj_dir.join(".agents").join("skills");
+        for (dir, provider, rel_prefix) in [
+            (
+                proj_claude_skills.as_path(),
+                SupportedProvider::Claude.id(),
+                ".claude/skills",
+            ),
+            (
+                proj_agents_skills.as_path(),
+                SupportedProvider::Codex.id(),
+                ".agents/skills",
+            ),
+        ] {
+            collect_native_skill_files(
+                NativeScanSpec {
+                    dir,
+                    root: "project",
+                    provider,
+                    scope: "project",
+                    project_id: clean_pid,
+                    rel_prefix,
+                },
+                &mut seen,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// Discovers the primary unified `INSTRUCTIONS.md` file, secondary legacy CLI files, skills, subagents, rules, and `autoMemoryDir`.
 pub fn discover_agent_config_files(
     data_dir: &Path,
     home: &Path,
@@ -1973,29 +2886,195 @@ pub fn discover_agent_config_files(
         }
     }
 
+    files.extend(discover_native_skill_file_entries(
+        home,
+        project_dir,
+        clean_pid,
+    ));
+    let user_claude_agents = home.join(".claude").join("agents");
+    let user_codex_agents = home.join(".codex").join("agents");
+    for (dir, provider, rel_prefix, ext) in [
+        (
+            user_claude_agents.as_path(),
+            SupportedProvider::Claude.id(),
+            ".claude/agents",
+            "md",
+        ),
+        (
+            user_codex_agents.as_path(),
+            SupportedProvider::Codex.id(),
+            ".codex/agents",
+            "toml",
+        ),
+    ] {
+        collect_native_subagent_files(
+            NativeScanSpec {
+                dir,
+                root: "home",
+                provider,
+                scope: "user",
+                project_id: None,
+                rel_prefix,
+            },
+            ext,
+            &mut files,
+        );
+    }
+    if let Some(proj_dir) = project_dir {
+        let proj_claude_agents = proj_dir.join(".claude").join("agents");
+        let proj_codex_agents = proj_dir.join(".codex").join("agents");
+        for (dir, provider, rel_prefix, ext) in [
+            (
+                proj_claude_agents.as_path(),
+                SupportedProvider::Claude.id(),
+                ".claude/agents",
+                "md",
+            ),
+            (
+                proj_codex_agents.as_path(),
+                SupportedProvider::Codex.id(),
+                ".codex/agents",
+                "toml",
+            ),
+        ] {
+            collect_native_subagent_files(
+                NativeScanSpec {
+                    dir,
+                    root: "project",
+                    provider,
+                    scope: "project",
+                    project_id: clean_pid,
+                    rel_prefix,
+                },
+                ext,
+                &mut files,
+            );
+        }
+        collect_claude_rule_files_recursive(
+            &proj_dir.join(".claude").join("rules"),
+            &proj_dir.join(".claude").join("rules"),
+            clean_pid,
+            &mut files,
+        );
+    }
+
     let auto_memory_dir = resolve_auto_memory_dir(home, project_dir);
+    if let Some(ref mem_dir) = auto_memory_dir {
+        collect_auto_memory_files(Path::new(mem_dir), clean_pid, &mut files);
+    }
     json!({
         "files": files,
         "autoMemoryDir": auto_memory_dir,
     })
 }
 
-fn push_hooks_from_settings_file(path: &Path, guard_dir: &Path, scope: &str, out: &mut Vec<Value>) {
-    let Some(raw) = read_regular_utf8_guarded(path, Some(guard_dir)) else {
-        return;
+fn normalize_hook_handler(raw: &Value) -> Value {
+    if let Some(obj) = raw.as_object() {
+        let mut out = obj.clone();
+        let has_type = out
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_type {
+            out.insert("type".to_string(), Value::String("command".to_string()));
+        }
+        Value::Object(out)
+    } else {
+        json!({ "type": "command" })
+    }
+}
+
+fn push_hooks_source_and_entries(
+    path: &Path,
+    guard_dir: &Path,
+    scope: &str,
+    project_id: Option<&str>,
+    sources: &mut Vec<Value>,
+    hooks: &mut Vec<Value>,
+    disabled_by: &mut Option<String>,
+) {
+    let file_str = path.display().to_string();
+    let raw = match read_regular_utf8_guarded_outcome(path, Some(guard_dir)) {
+        GuardedReadOutcome::Present(text) => text,
+        GuardedReadOutcome::NotFound => {
+            sources.push(json!({
+                "provider": "claude",
+                "scope": scope,
+                "projectId": project_id,
+                "file": file_str,
+                "exists": false,
+                "disableAllHooks": false,
+            }));
+            return;
+        }
+        GuardedReadOutcome::Rejected => {
+            sources.push(json!({
+                "provider": "claude",
+                "scope": scope,
+                "projectId": project_id,
+                "file": file_str,
+                "exists": path.exists(),
+                "disableAllHooks": false,
+                "error": format!("Cannot read {} (symlink or file limit rejected)", path.display()),
+            }));
+            return;
+        }
     };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
-        return;
+
+    let root = match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => {
+            sources.push(json!({
+                "provider": "claude",
+                "scope": scope,
+                "projectId": project_id,
+                "file": file_str,
+                "exists": true,
+                "disableAllHooks": false,
+                "error": format!("Expected JSON object in {}", path.display()),
+            }));
+            return;
+        }
+        Err(err) => {
+            sources.push(json!({
+                "provider": "claude",
+                "scope": scope,
+                "projectId": project_id,
+                "file": file_str,
+                "exists": true,
+                "disableAllHooks": false,
+                "error": format!("Invalid JSON in {}: {err}", path.display()),
+            }));
+            return;
+        }
     };
+
+    let explicit_disable = root.get("disableAllHooks").and_then(Value::as_bool);
+    if explicit_disable == Some(true) {
+        *disabled_by = Some(file_str.clone());
+    } else if explicit_disable == Some(false) {
+        *disabled_by = None;
+    }
+
+    sources.push(json!({
+        "provider": "claude",
+        "scope": scope,
+        "projectId": project_id,
+        "file": file_str,
+        "exists": true,
+        "disableAllHooks": explicit_disable == Some(true),
+    }));
+
     let Some(Value::Object(hooks_map)) = root.get("hooks") else {
         return;
     };
-    let file_str = path.display().to_string();
-    for (event, entries) in hooks_map {
+    let mut events: Vec<(&String, &Value)> = hooks_map.iter().collect();
+    events.sort_by(|a, b| a.0.cmp(b.0));
+    for (event, entries) in events {
         let Some(groups) = entries.as_array() else {
             continue;
         };
-        for group in groups {
+        for (group_index, group) in groups.iter().enumerate() {
             let matcher = group
                 .get("matcher")
                 .and_then(Value::as_str)
@@ -2007,244 +3086,457 @@ fn push_hooks_from_settings_file(path: &Path, guard_dir: &Path, scope: &str, out
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if let Some(nested) = group.get("hooks").and_then(Value::as_array) {
-                for hook in nested {
-                    let command = hook
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
+                for (handler_index, hook) in nested.iter().enumerate() {
+                    let handler = normalize_hook_handler(hook);
                     let enabled = hook
                         .get("enabled")
                         .and_then(Value::as_bool)
                         .unwrap_or(group_enabled);
-                    out.push(json!({
+                    hooks.push(json!({
                         "provider": "claude",
                         "scope": scope,
+                        "projectId": project_id,
+                        "file": file_str,
                         "event": event,
                         "matcher": matcher,
-                        "command": command,
-                        "file": file_str,
+                        "handler": handler,
                         "enabled": enabled,
+                        "groupIndex": group_index,
+                        "handlerIndex": handler_index,
                     }));
                 }
             } else {
-                let command = group
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                out.push(json!({
+                let handler = normalize_hook_handler(group);
+                hooks.push(json!({
                     "provider": "claude",
                     "scope": scope,
+                    "projectId": project_id,
+                    "file": file_str,
                     "event": event,
                     "matcher": matcher,
-                    "command": command,
-                    "file": file_str,
+                    "handler": handler,
                     "enabled": group_enabled,
+                    "groupIndex": group_index,
+                    "handlerIndex": 0,
                 }));
             }
         }
     }
+}
+
+/// Discovers read-only hooks and their source settings metadata (`sources`, `hooks`, `disabledBy`).
+pub fn discover_hooks_with_sources(
+    home: &Path,
+    project_dir: Option<&Path>,
+    local_project_dir: Option<&Path>,
+    project_id: Option<&str>,
+) -> Value {
+    let mut sources = Vec::new();
+    let mut hooks = Vec::new();
+    let mut disabled_by: Option<String> = None;
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let user_claude = home.join(".claude");
+    push_hooks_source_and_entries(
+        &user_claude.join("settings.json"),
+        &user_claude,
+        "user",
+        None,
+        &mut sources,
+        &mut hooks,
+        &mut disabled_by,
+    );
+    if let Some(proj_dir) = project_dir {
+        let proj_claude = proj_dir.join(".claude");
+        push_hooks_source_and_entries(
+            &proj_claude.join("settings.json"),
+            &proj_claude,
+            "project",
+            clean_pid,
+            &mut sources,
+            &mut hooks,
+            &mut disabled_by,
+        );
+    }
+    if let Some(local_dir) = local_project_dir.or(project_dir) {
+        let local_claude = local_dir.join(".claude");
+        push_hooks_source_and_entries(
+            &local_claude.join("settings.local.json"),
+            &local_claude,
+            "local",
+            clean_pid,
+            &mut sources,
+            &mut hooks,
+            &mut disabled_by,
+        );
+    }
+    json!({
+        "sources": sources,
+        "hooks": hooks,
+        "disabledBy": disabled_by,
+    })
 }
 
 /// Discovers read-only hooks configured in user and optional project Claude settings files.
 pub fn discover_hooks_readonly(home: &Path, project_dir: Option<&Path>) -> Vec<Value> {
-    let mut hooks = Vec::new();
+    discover_hooks_with_sources(home, project_dir, project_dir, None)
+        .get("hooks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn read_claude_skill_override(
+    home: &Path,
+    project_dir: Option<&Path>,
+    skill_name: &str,
+) -> (bool, Option<&'static str>, Option<String>) {
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(proj) = project_dir {
+        let proj_claude = proj.join(".claude");
+        candidates.push((proj_claude.join("settings.local.json"), proj_claude.clone()));
+        candidates.push((proj_claude.join("settings.json"), proj_claude));
+    }
     let user_claude = home.join(".claude");
-    push_hooks_from_settings_file(
-        &user_claude.join("settings.json"),
-        &user_claude,
-        "user",
-        &mut hooks,
-    );
-    if let Some(proj_dir) = project_dir {
-        let proj_claude = proj_dir.join(".claude");
-        push_hooks_from_settings_file(
-            &proj_claude.join("settings.json"),
-            &proj_claude,
-            "project",
-            &mut hooks,
-        );
-        push_hooks_from_settings_file(
-            &proj_claude.join("settings.local.json"),
-            &proj_claude,
-            "local",
-            &mut hooks,
-        );
+    candidates.push((user_claude.join("settings.json"), user_claude));
+
+    for (settings_path, guard_dir) in candidates {
+        let Some(raw) = read_regular_utf8_guarded(&settings_path, Some(&guard_dir)) else {
+            continue;
+        };
+        let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(val) = root
+            .get("skillOverrides")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(skill_name))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let file_str = Some(settings_path.display().to_string());
+        match val.trim() {
+            "off" => return (false, None, file_str),
+            "name-only" => return (true, Some("name-only"), file_str),
+            "user-invocable-only" => return (true, Some("user-invocable-only"), file_str),
+            "on" => return (true, None, file_str),
+            _ => {}
+        }
     }
-    hooks
+    (true, None, None)
 }
 
-fn collect_skill_dir_entries(
-    skills_dir: &Path,
-    provider: &str,
-    visibility: &str,
-    seen: &mut BTreeSet<(String, String, String)>,
-    out: &mut Vec<Value>,
-) {
-    if is_symlink_path(skills_dir).unwrap_or(true) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(skills_dir) else {
-        return;
+fn read_codex_skill_override(
+    home: &Path,
+    skill_name: &str,
+    abs_path: &str,
+) -> (bool, Option<String>) {
+    let codex_dir = home.join(".codex");
+    let config_path = codex_dir.join("config.toml");
+    let Some(raw) = read_regular_utf8_guarded(&config_path, Some(&codex_dir)) else {
+        return (true, None);
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for entry_path in paths {
-        if is_symlink_path(&entry_path).unwrap_or(true) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-            continue;
-        };
-        let Some(file_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if file_name.starts_with('.') {
-            continue;
-        }
-        if meta.is_dir() {
-            let skill_md = entry_path.join("SKILL.md");
-            let manifest_yaml = entry_path.join("manifest.yaml");
-            let entry_file = if is_regular_non_symlink_file(&skill_md) {
-                skill_md
-            } else if is_regular_non_symlink_file(&manifest_yaml) {
-                manifest_yaml
-            } else {
-                continue;
-            };
-            let key = (
-                file_name.to_string(),
-                provider.to_string(),
-                visibility.to_string(),
-            );
-            if seen.insert(key) {
-                out.push(json!({
-                    "name": file_name,
-                    "provider": provider,
-                    "enabled": true,
-                    "visibility": visibility,
-                    "path": entry_file.display().to_string(),
-                }));
-            }
-        } else if meta.is_file()
-            && file_name.ends_with(".md")
-            && let Some(stem) = file_name.strip_suffix(".md")
-            && !stem.is_empty()
+    let mut in_entry = false;
+    let mut entry_name: Option<String> = None;
+    let mut entry_path: Option<String> = None;
+    let mut entry_enabled: Option<bool> = None;
+    let mut matched_enabled: Option<bool> = None;
+
+    let flush_entry = |name: &Option<String>,
+                       path: &Option<String>,
+                       enabled: Option<bool>,
+                       out: &mut Option<bool>| {
+        let path_matches = path.as_deref() == Some(abs_path);
+        let name_matches = name.as_deref() == Some(skill_name);
+        if (path_matches || name_matches)
+            && let Some(en) = enabled
         {
-            let key = (
-                stem.to_string(),
-                provider.to_string(),
-                visibility.to_string(),
-            );
-            if seen.insert(key) {
-                out.push(json!({
-                    "name": stem,
-                    "provider": provider,
-                    "enabled": true,
-                    "visibility": visibility,
-                    "path": entry_path.display().to_string(),
-                }));
+            *out = Some(en);
+        }
+    };
+
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_entry {
+                flush_entry(
+                    &entry_name,
+                    &entry_path,
+                    entry_enabled,
+                    &mut matched_enabled,
+                );
+            }
+            in_entry = line == "[[skills.config]]";
+            entry_name = None;
+            entry_path = None;
+            entry_enabled = None;
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "name" => entry_name = Some(val.to_string()),
+                "path" => entry_path = Some(val.to_string()),
+                "enabled" => {
+                    if val == "true" {
+                        entry_enabled = Some(true);
+                    } else if val == "false" {
+                        entry_enabled = Some(false);
+                    }
+                }
+                _ => {}
             }
         }
     }
+    if in_entry {
+        flush_entry(
+            &entry_name,
+            &entry_path,
+            entry_enabled,
+            &mut matched_enabled,
+        );
+    }
+
+    match matched_enabled {
+        Some(en) => (en, Some(config_path.display().to_string())),
+        None => (true, None),
+    }
 }
 
-fn collect_cached_release_skills(
-    cache_root: &Path,
-    seen: &mut BTreeSet<(String, String, String)>,
+/// Discovers native provider skills and evaluates `skillOverrides` / Codex `[[skills.config]]` state.
+pub fn discover_agent_skills_with_overrides(
+    home: &Path,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+) -> Vec<Value> {
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let file_entries = discover_native_skill_file_entries(home, project_dir, clean_pid);
+    let mut skills = Vec::with_capacity(file_entries.len());
+    for file_entry in file_entries {
+        let provider = file_entry
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("claude");
+        let scope = file_entry
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+        let name = file_entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if name.is_empty() || name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+            continue;
+        }
+        let abs_path = file_entry
+            .get("absolutePath")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (enabled, visibility, set_in) = match SupportedProvider::from_id(provider) {
+            Ok(SupportedProvider::Claude) => read_claude_skill_override(home, project_dir, name),
+            Ok(SupportedProvider::Codex) => {
+                let (en, si) = read_codex_skill_override(home, name, abs_path);
+                (en, None, si)
+            }
+            _ => (true, None, None),
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("provider".to_string(), Value::String(provider.to_string()));
+        obj.insert("scope".to_string(), Value::String(scope.to_string()));
+        obj.insert("name".to_string(), Value::String(name.to_string()));
+        if let Some(desc) = file_entry.get("description").and_then(Value::as_str) {
+            obj.insert("description".to_string(), Value::String(desc.to_string()));
+        }
+        obj.insert("file".to_string(), file_entry);
+        obj.insert("enabled".to_string(), Value::Bool(enabled));
+        if let Some(vis) = visibility {
+            obj.insert("visibility".to_string(), Value::String(vis.to_string()));
+        }
+        obj.insert(
+            "setIn".to_string(),
+            set_in.map(Value::String).unwrap_or(Value::Null),
+        );
+        skills.push(Value::Object(obj));
+    }
+    skills
+}
+
+/// Discovers read-only native skills, excluding hidden mandatory internal skills.
+pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> Vec<Value> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    discover_agent_skills_with_overrides(&home, project_dir, None)
+}
+
+fn normalize_mcp_entry_spec(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    let explicit_type = obj.get("type").and_then(Value::as_str).map(str::trim);
+    let kind = match explicit_type {
+        Some("stdio" | "http" | "sse") => explicit_type.unwrap_or("stdio"),
+        _ if obj
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            "stdio"
+        }
+        _ if obj
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            "http"
+        }
+        _ => return None,
+    };
+    let mut out = obj.clone();
+    out.insert("type".to_string(), Value::String(kind.to_string()));
+    if kind == "stdio" {
+        let cmd = out.get("command").and_then(Value::as_str)?.trim();
+        if cmd.is_empty() {
+            return None;
+        }
+    } else {
+        let url = out.get("url").and_then(Value::as_str)?.trim();
+        if url.is_empty() {
+            return None;
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn push_mcp_map_entries(
+    map: &serde_json::Map<String, Value>,
+    provider: &str,
+    scope: &str,
+    file_str: &str,
+    project_id: Option<&str>,
+    seen: &mut HashSet<(String, String, String)>,
     out: &mut Vec<Value>,
 ) {
-    if is_symlink_path(cache_root).unwrap_or(true) {
-        return;
-    }
-    let releases_dir = cache_root.join("releases");
-    if !is_symlink_path(&releases_dir).unwrap_or(true)
-        && let Ok(names) = fs::read_dir(&releases_dir)
-    {
-        let mut skill_dirs: Vec<PathBuf> = names.flatten().map(|entry| entry.path()).collect();
-        skill_dirs.sort();
-        for skill_dir in skill_dirs {
-            if is_symlink_path(&skill_dir).unwrap_or(true) || !skill_dir.is_dir() {
-                continue;
-            }
-            let Some(skill_name) = skill_dir.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if skill_name.starts_with('.') {
-                continue;
-            }
-            let Ok(versions) = fs::read_dir(&skill_dir) else {
-                continue;
-            };
-            let mut version_paths: Vec<PathBuf> =
-                versions.flatten().map(|entry| entry.path()).collect();
-            version_paths.sort();
-            if let Some(latest) = version_paths
-                .into_iter()
-                .rev()
-                .find(|p| !is_symlink_path(p).unwrap_or(true))
-            {
-                let key = (
-                    skill_name.to_string(),
-                    "agentflow".to_string(),
-                    "managed".to_string(),
-                );
-                if seen.insert(key) {
-                    out.push(json!({
-                        "name": skill_name,
-                        "provider": "agentflow",
-                        "enabled": true,
-                        "visibility": "managed",
-                        "path": latest.display().to_string(),
-                    }));
-                }
-            }
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for name in keys {
+        let Some(raw_spec) = map.get(name) else {
+            continue;
+        };
+        let Some(spec) = normalize_mcp_entry_spec(raw_spec) else {
+            continue;
+        };
+        let key = (provider.to_string(), scope.to_string(), name.clone());
+        if !seen.insert(key) {
+            continue;
         }
+        out.push(json!({
+            "provider": provider,
+            "scope": scope,
+            "name": name,
+            "spec": spec,
+            "file": file_str,
+            "projectId": project_id,
+        }));
     }
-    collect_skill_dir_entries(cache_root, "agentflow", "managed", seen, out);
 }
 
-/// Discovers read-only skills from AgentFlow skill cache and optional project skill directories.
-pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> Vec<Value> {
-    let mut seen = BTreeSet::new();
-    let mut skills = Vec::new();
-    collect_cached_release_skills(&data_dir.join("skills-cache"), &mut seen, &mut skills);
-    collect_skill_dir_entries(
-        &data_dir.join("skills"),
-        "agentflow",
-        "user",
-        &mut seen,
-        &mut skills,
-    );
+fn discover_loaded_mcp_entries(
+    data_dir: &Path,
+    home: &Path,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+    norm_provider: &str,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+
     if let Some(proj_dir) = project_dir {
-        let af_dir = proj_dir.join(".agent-flow");
-        if !is_symlink_path(&af_dir).unwrap_or(true) {
-            collect_skill_dir_entries(
-                &af_dir.join("skills"),
-                "agentflow",
-                "project",
-                &mut seen,
-                &mut skills,
-            );
-        }
-        let claude_dir = proj_dir.join(".claude");
-        if !is_symlink_path(&claude_dir).unwrap_or(true) {
-            collect_skill_dir_entries(
-                &claude_dir.join("skills"),
+        let mcp_json = proj_dir.join(".mcp.json");
+        if let Some(raw) = read_regular_utf8_guarded(&mcp_json, Some(proj_dir))
+            && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
+            && let Some(Value::Object(servers)) =
+                root.get("mcpServers").or_else(|| root.get("servers"))
+        {
+            push_mcp_map_entries(
+                servers,
                 "claude",
                 "project",
+                &mcp_json.display().to_string(),
+                clean_pid,
                 &mut seen,
-                &mut skills,
+                &mut out,
             );
         }
     }
-    skills.retain(|item| {
-        item.get("name").and_then(Value::as_str) != Some(MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+
+    let claude_json = home.join(".claude.json");
+    if let Some(raw) = read_regular_utf8_guarded(&claude_json, Some(home))
+        && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
+    {
+        let file_str = claude_json.display().to_string();
+        if let Some(Value::Object(servers)) = root.get("mcpServers") {
+            push_mcp_map_entries(
+                servers, "claude", "user", &file_str, None, &mut seen, &mut out,
+            );
+        }
+        if let Some(proj_dir) = project_dir {
+            let proj_key = proj_dir.display().to_string();
+            if let Some(Value::Object(proj_servers)) = root
+                .get("projects")
+                .and_then(|p| p.get(&proj_key))
+                .and_then(|p| p.get("mcpServers"))
+            {
+                push_mcp_map_entries(
+                    proj_servers,
+                    "claude",
+                    "local",
+                    &file_str,
+                    clean_pid,
+                    &mut seen,
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    let stored_mcp = data_dir.join("agent-config-mcp.json");
+    if let Some(raw) = read_regular_utf8_guarded(&stored_mcp, Some(data_dir))
+        && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
+        && let Some(Value::Object(servers)) = root.get("servers")
+    {
+        let fallback_provider =
+            if SupportedProvider::from_id(norm_provider) == Ok(SupportedProvider::Codex) {
+                SupportedProvider::Codex.id()
+            } else {
+                SupportedProvider::Claude.id()
+            };
+        push_mcp_map_entries(
+            servers,
+            fallback_provider,
+            "user",
+            &stored_mcp.display().to_string(),
+            None,
+            &mut seen,
+            &mut out,
+        );
+    }
+
+    out.retain(|entry| {
+        let ep = entry
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        ep == "codeden" || ep == norm_provider
     });
-    skills
+    out
 }
 
 fn normalize_provider_filter(provider: &str) -> String {
@@ -2254,17 +3546,32 @@ fn normalize_provider_filter(provider: &str) -> String {
     }
 }
 
-/// Builds the actual loaded configuration snapshot (`files`, `hooks`, `skills`, `mcpServers`) for a session.
-pub fn discover_loaded_session_config(
+/// Builds the actual loaded configuration snapshot (`cwd`, `memory`, `skills`, `subagents`, `mcpServers`, `hooks`) for a session.
+pub fn discover_loaded_session_config_with_context(
     data_dir: &Path,
     home: &Path,
     project_dir: Option<&Path>,
+    project_id: Option<&str>,
     session_id: &str,
+    session_cwd: Option<&str>,
     provider: &str,
-    mcp_servers: Value,
 ) -> Value {
     let norm_provider = normalize_provider_filter(provider);
-    let mut files = Vec::new();
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let effective_cwd_path = session_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| project_dir.map(Path::to_path_buf))
+        .unwrap_or_else(|| home.to_path_buf());
+    let effective_cwd = effective_cwd_path.display().to_string();
+    let hooks_project_dir = if session_cwd.is_some_and(|s| !s.trim().is_empty()) {
+        Some(effective_cwd_path.as_path())
+    } else {
+        project_dir
+    };
+    let mut memory = Vec::new();
+    let mut subagents = Vec::new();
 
     let (style_settings, style_prompt) = load_active_response_style(data_dir);
     if style_prompt.is_some() {
@@ -2276,19 +3583,20 @@ pub fn discover_loaded_session_config(
             format!("기본 응답 말투 · {preset_label} (Claude · Codex · Antigravity 자동 주입)")
         };
         let settings_path = data_dir.join("settings.json");
-        files.push(json!({
+        memory.push(json!({
             "root": "agentflow",
             "path": "settings.json#responseStyle",
             "role": "response_style",
             "provider": "all",
             "scope": "user",
-            "kind": "response_style",
+            "kind": "instructions",
             "name": style_name,
             "description": style_description,
             "exists": false,
             "isDefault": style_settings.preset != "custom",
             "absolutePath": settings_path.display().to_string(),
             "projectId": Value::Null,
+            "sizeBytes": 0,
             "modifiedAt": modified_at_iso(&settings_path),
         }));
     }
@@ -2297,7 +3605,7 @@ pub fn discover_loaded_session_config(
     let global_has_content = read_regular_utf8_guarded(&global_path, Some(data_dir))
         .is_some_and(|raw| !raw.trim().is_empty());
     if global_has_content {
-        files.push(build_config_file_entry(ConfigFileEntrySpec {
+        memory.push(build_config_file_entry(ConfigFileEntrySpec {
             root: "agentflow",
             rel_path: AGENTFLOW_INSTRUCTIONS_FILENAME,
             role: "primary",
@@ -2312,7 +3620,7 @@ pub fn discover_loaded_session_config(
         }));
     }
 
-    let discovered = discover_agent_config_files(data_dir, home, project_dir, None);
+    let discovered = discover_agent_config_files(data_dir, home, project_dir, clean_pid);
     if let Some(entries) = discovered.get("files").and_then(Value::as_array) {
         for entry in entries {
             if entry.get("exists").and_then(Value::as_bool) != Some(true) {
@@ -2330,11 +3638,20 @@ pub fn discover_loaded_session_config(
                 .get("root")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let entry_kind = entry
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if entry_root == "agentflow" && entry_scope == "user" {
                 continue;
             }
-            if entry_provider == "all" || entry_provider == norm_provider {
-                files.push(entry.clone());
+            if !(entry_provider == "all" || entry_provider == norm_provider) {
+                continue;
+            }
+            match entry_kind {
+                "memory" | "rule" | "auto_memory" | "instructions" => memory.push(entry.clone()),
+                "subagent" => subagents.push(entry.clone()),
+                _ => {}
             }
         }
     }
@@ -2347,7 +3664,7 @@ pub fn discover_loaded_session_config(
             let cli_md = home.join(sync.user_dir).join(sync.file_name);
             if is_regular_non_symlink_file(&cli_md) {
                 let description = format!("사용자 {} 지침", desc.display_name);
-                files.push(build_config_file_entry(ConfigFileEntrySpec {
+                memory.push(build_config_file_entry(ConfigFileEntrySpec {
                     root: desc.id,
                     rel_path: sync.file_name,
                     role: "legacy",
@@ -2364,36 +3681,51 @@ pub fn discover_loaded_session_config(
         }
     }
 
-    let hooks: Vec<Value> = discover_hooks_readonly(home, project_dir)
+    let skills: Vec<Value> = discover_agent_skills_with_overrides(home, project_dir, clean_pid)
         .into_iter()
-        .filter(|item| {
-            let hp = item
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            hp == "all" || hp == norm_provider
-        })
+        .filter(|item| item.get("provider").and_then(Value::as_str) == Some(norm_provider.as_str()))
         .collect();
 
-    let skills: Vec<Value> = discover_skills_readonly(data_dir, project_dir)
-        .into_iter()
-        .filter(|item| {
-            let sp = item
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            sp == "agentflow" || sp == "all" || sp == norm_provider
-        })
-        .collect();
+    let hooks = if SupportedProvider::from_id(&norm_provider) == Ok(SupportedProvider::Claude) {
+        discover_hooks_with_sources(home, hooks_project_dir, project_dir, clean_pid)
+    } else {
+        Value::Null
+    };
+
+    let mcp_entries =
+        discover_loaded_mcp_entries(data_dir, home, project_dir, clean_pid, &norm_provider);
 
     json!({
         "sessionId": session_id,
         "provider": provider,
-        "mcpServers": mcp_servers,
-        "files": files,
-        "hooks": hooks,
+        "cwd": effective_cwd,
+        "memory": memory,
+        "files": memory,
         "skills": skills,
+        "subagents": subagents,
+        "mcpServers": mcp_entries,
+        "hooks": hooks,
     })
+}
+
+/// Builds the loaded configuration snapshot for a session without an explicit `projectId` or `cwd` override.
+pub fn discover_loaded_session_config(
+    data_dir: &Path,
+    home: &Path,
+    project_dir: Option<&Path>,
+    session_id: &str,
+    provider: &str,
+    _mcp_servers: Value,
+) -> Value {
+    discover_loaded_session_config_with_context(
+        data_dir,
+        home,
+        project_dir,
+        None,
+        session_id,
+        None,
+        provider,
+    )
 }
 
 #[cfg(test)]
@@ -2695,21 +4027,15 @@ mod tests {
         let project_dir = root.join("proj");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
         fs::create_dir_all(
             project_dir
-                .join(".agent-flow")
+                .join(".claude")
                 .join("skills")
                 .join("lint-check"),
         )
         .unwrap();
-        fs::create_dir_all(
-            data_dir
-                .join("skills-cache")
-                .join("releases")
-                .join("release-audit")
-                .join("1.0.0"),
-        )
-        .unwrap();
+        fs::create_dir_all(home.join(".claude").join("skills").join("release-audit")).unwrap();
 
         fs::write(global_instructions_path(&data_dir), "Global rule").unwrap();
         fs::write(project_instructions_path(&project_dir), "Project rule").unwrap();
@@ -2720,11 +4046,19 @@ mod tests {
         .unwrap();
         fs::write(
             project_dir
-                .join(".agent-flow")
+                .join(".claude")
                 .join("skills")
                 .join("lint-check")
                 .join("SKILL.md"),
-            "# lint-check",
+            "---\nname: lint-check\ndescription: Lint check\n---\n# lint-check",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude")
+                .join("skills")
+                .join("release-audit")
+                .join("SKILL.md"),
+            "---\nname: release-audit\ndescription: Release audit\n---\n# release-audit",
         )
         .unwrap();
 
@@ -2738,22 +4072,29 @@ mod tests {
         assert_eq!(files[0]["scope"], "project");
         assert_eq!(files[0]["exists"], true);
         assert!(
+            files
+                .iter()
+                .any(|f| f["kind"] == "skill" && f["name"] == "lint-check")
+        );
+        assert!(
             files_resp["autoMemoryDir"]
                 .as_str()
                 .unwrap()
                 .contains("memory")
         );
 
-        let loaded = discover_loaded_session_config(
+        let loaded = discover_loaded_session_config_with_context(
             &data_dir,
             &home,
             Some(&project_dir),
+            Some("p1"),
             "sess-1",
+            None,
             "claude",
-            json!([]),
         );
-        assert!(loaded["files"].as_array().unwrap().len() >= 2);
-        assert_eq!(loaded["hooks"].as_array().unwrap().len(), 1);
+        assert!(loaded["memory"].as_array().unwrap().len() >= 2);
+        assert_eq!(loaded["hooks"]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(loaded["hooks"]["sources"].as_array().unwrap().len(), 3);
         assert_eq!(loaded["skills"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&root);
@@ -3259,6 +4600,253 @@ mod tests {
             true,
         );
         assert!(review_bypassed.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_readonly_staged_skills_dir_enforces_0444_idempotency_tamper_recovery_and_symlink_fail_closed()
+     {
+        let root = temp_dir("staged-skills-dir");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage skills");
+        assert!(staged_root.is_dir());
+
+        let releases = reviewed_releases().expect("reviewed releases");
+        let mandatory = releases
+            .iter()
+            .rev()
+            .find(|r| {
+                !r.release.revoked && !r.release.purged && r.id == "coding-and-review-principles"
+            })
+            .expect("mandatory release");
+        let staged_dir =
+            staged_root.join(format!("{}@{}", mandatory.id, mandatory.release.version));
+        let staged_skill = staged_dir.join("SKILL.md");
+        assert!(staged_skill.is_file());
+        assert_eq!(fs::read(&staged_skill).unwrap(), mandatory.raw_skill_md);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&staged_skill)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o444);
+        }
+
+        let multi_file = releases
+            .iter()
+            .rev()
+            .find(|r| !r.release.revoked && !r.release.purged && r.files.len() > 1);
+        if let Some(multi) = multi_file {
+            let multi_dir = staged_root.join(format!("{}@{}", multi.id, multi.release.version));
+            for &(rel, expected) in &multi.files {
+                let p = multi_dir.join(rel);
+                assert!(p.is_file(), "missing companion {rel}");
+                assert_eq!(fs::read(&p).unwrap(), expected);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o444);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_skill, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(&staged_skill, b"TAMPERED_PAYLOAD").unwrap();
+            let recovered_root =
+                ensure_readonly_staged_skills_dir(&data_dir).expect("recover tamper");
+            assert_eq!(recovered_root, staged_root);
+            assert_eq!(fs::read(&staged_skill).unwrap(), mandatory.raw_skill_md);
+            let recovered_mode = fs::symlink_metadata(&staged_skill)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(recovered_mode, 0o444);
+        }
+
+        let staged_again = ensure_readonly_staged_skills_dir(&data_dir).expect("idempotent");
+        assert_eq!(staged_again, staged_root);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let evil_target = root.join("evil");
+            fs::create_dir_all(&evil_target).unwrap();
+            fs::remove_file(&staged_skill).unwrap();
+            symlink(evil_target.join("leak.md"), &staged_skill).unwrap();
+            let err = ensure_readonly_staged_skills_dir(&data_dir).unwrap_err();
+            assert!(
+                matches!(err, AgentInstructionsError::SymlinkRejected(_)),
+                "expected SymlinkRejected for leaf symlink, got {err:?}"
+            );
+
+            let symlink_data = root.join("sym-data");
+            symlink(&data_dir, &symlink_data).unwrap();
+            let err_root = ensure_readonly_staged_skills_dir(&symlink_data).unwrap_err();
+            assert!(
+                matches!(err_root, AgentInstructionsError::SymlinkRejected(_)),
+                "expected SymlinkRejected for data_dir symlink, got {err_root:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_index_mode_stays_under_4kib_without_truncation_and_inline_mode_protects_owner_pin() {
+        let root = temp_dir("staged-index-and-owner-pin");
+        let data_dir = root.join("data");
+        let rust_ws = root.join("rust-ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&rust_ws).unwrap();
+        fs::write(rust_ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(rust_ws.join("src_lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage");
+        let policy = AutoSkillsPolicy {
+            task_kind: AutoSkillTaskKind::Coding,
+            pinned_skill_ids: vec!["security-audit".to_string()],
+            ..AutoSkillsPolicy::default()
+        };
+
+        let staged = resolve_workspace_auto_skills_injection_with_mode(
+            &data_dir,
+            &rust_ws,
+            &policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root.clone(),
+            },
+        )
+        .expect("staged injection");
+        assert!(staged.prompt_section.len() <= MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES);
+        assert!(staged.prompt_section.contains(AUTO_SKILLS_SECTION_HEADER));
+        assert!(
+            staged
+                .prompt_section
+                .contains("Loaded receipt (host-pinned slug@sha256):")
+        );
+        assert!(
+            !staged
+                .prompt_section
+                .contains("[truncated to prompt budget]")
+        );
+        assert!(
+            !staged
+                .prompt_section
+                .contains("Single Responsibility Principle (SRP)")
+        );
+        assert!(
+            staged
+                .prompt_section
+                .contains(&staged_root.display().to_string())
+        );
+        assert!(!staged.resolution.truncated_by_budget);
+
+        let bypassed = resolve_workspace_auto_skills_injection_with_mode(
+            &data_dir,
+            &rust_ws,
+            &policy,
+            true,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root,
+            },
+        );
+        assert!(bypassed.is_none());
+
+        let long_pin_body =
+            "PINNED_RULE_START\n".to_string() + &"x".repeat(16_000) + "\nPINNED_RULE_END";
+        let custom_resolution = AutoSkillResolution {
+            task_kind: AutoSkillTaskKind::Coding,
+            detected_stacks: vec![af_skill_bundle::auto_resolve::WorkspaceStack::Rust],
+            skills: vec![
+                ResolvedAutoSkill {
+                    id: "coding-and-review-principles".to_string(),
+                    version: "1.1.0".to_string(),
+                    name: "coding-and-review-principles".to_string(),
+                    description: "Mandatory coding".to_string(),
+                    sha256: "a".repeat(64),
+                    score: u32::MAX,
+                    reasons: vec!["mandatory:coding".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: 5_000,
+                    instructions_md: "M".repeat(5_000),
+                },
+                ResolvedAutoSkill {
+                    id: "custom-long-pin".to_string(),
+                    version: "1.0.0".to_string(),
+                    name: "custom-long-pin".to_string(),
+                    description: "Owner pinned".to_string(),
+                    sha256: "b".repeat(64),
+                    score: u32::MAX,
+                    reasons: vec!["owner_pin".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: long_pin_body.len(),
+                    instructions_md: long_pin_body,
+                },
+                ResolvedAutoSkill {
+                    id: "auto-stack-1".to_string(),
+                    version: "1.0.0".to_string(),
+                    name: "auto-stack-1".to_string(),
+                    description: "Stack 1".to_string(),
+                    sha256: "c".repeat(64),
+                    score: 100,
+                    reasons: vec!["stack".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: 6_000,
+                    instructions_md: "S1".repeat(3_000),
+                },
+                ResolvedAutoSkill {
+                    id: "auto-stack-2".to_string(),
+                    version: "1.0.0".to_string(),
+                    name: "auto-stack-2".to_string(),
+                    description: "Stack 2".to_string(),
+                    sha256: "d".repeat(64),
+                    score: 90,
+                    reasons: vec!["stack".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: 6_000,
+                    instructions_md: "S2".repeat(3_000),
+                },
+            ],
+            total_body_bytes: 33_000,
+            byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,
+            truncated_by_budget: false,
+        };
+        let receipts = vec![
+            LoadedSkillReceiptEntry::from_resolved(
+                &custom_resolution.skills[0],
+                "host_pre_turn_injection",
+            ),
+            LoadedSkillReceiptEntry::from_resolved(&custom_resolution.skills[1], "owner_pin"),
+            LoadedSkillReceiptEntry::from_resolved(
+                &custom_resolution.skills[2],
+                "host_pre_turn_injection",
+            ),
+            LoadedSkillReceiptEntry::from_resolved(
+                &custom_resolution.skills[3],
+                "host_pre_turn_injection",
+            ),
+        ];
+        let (inline_section, _, _) = format_auto_skills_prompt_section(
+            &custom_resolution,
+            &receipts,
+            MAX_AUTO_SKILLS_PROMPT_BYTES,
+        );
+        assert!(
+            inline_section.contains("PINNED_RULE_END"),
+            "owner_pin must not be starved by fair_share against auto-stack skills"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
