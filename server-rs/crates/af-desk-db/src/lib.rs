@@ -22,6 +22,7 @@ pub mod qa_nodes_leases;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+pub mod room_summary;
 pub mod rooms;
 pub mod self_improvement;
 pub mod session_lifecycle;

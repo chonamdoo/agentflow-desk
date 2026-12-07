@@ -1,0 +1,546 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "room-summary-e2e-token-0123456789";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Fixture {
+    server: RunningServer,
+    root: PathBuf,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let root = std::env::temp_dir().join(format!("room-summary-e2e-{}", uuid::Uuid::new_v4()));
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&lock_home).expect("create lock dir");
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(root.join("data")),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "room-summary-e2e".to_string(),
+                instance_id: "room-summary-e2e".to_string(),
+                attach_port: None,
+                headless_host: false,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("start server");
+        let cli = root.join("fake-room-summary-provider.sh");
+        write_fake_provider(&cli);
+        server.set_test_provider_bin(Some(cli));
+        Self { server, root }
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let port = self.server.port();
+        let socket = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("HTTP handshake");
+        tokio::spawn(conn);
+        let payload = if body.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::from(body.to_string())
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Full::new(payload))
+            .expect("request");
+        let response = sender.send_request(request).await.expect("HTTP response");
+        let status = response.status();
+        let raw = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        let value = serde_json::from_slice(&raw).expect("JSON response");
+        (status, value)
+    }
+
+    async fn create_two_bots(&self) {
+        let (st_a, bot_a) = self
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId": "bot-a",
+                    "slug": "bot-codex",
+                    "displayName": "코덱스 설계봇",
+                    "role": "planner",
+                    "agentHarness": "codex",
+                    "model": "codex-test-model",
+                    "instructionsMd": "Draft concise designs."
+                }),
+            )
+            .await;
+        assert_eq!(st_a, StatusCode::CREATED, "{bot_a}");
+
+        let (st_b, bot_b) = self
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId": "bot-b",
+                    "slug": "bot-claude",
+                    "displayName": "클로드 리뷰봇",
+                    "role": "reviewer",
+                    "agentHarness": "claude",
+                    "model": "claude-test-model",
+                    "instructionsMd": "Review proposals."
+                }),
+            )
+            .await;
+        assert_eq!(st_b, StatusCode::CREATED, "{bot_b}");
+    }
+
+    async fn wait_for_room_condition<F>(&self, room_id: &str, desc: &str, pred: F) -> Value
+    where
+        F: Fn(&Value) -> bool,
+    {
+        let mut last = Value::Null;
+        let res = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, room) = self
+                    .request(Method::GET, &format!("/api/rooms/{room_id}"), Value::Null)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{room}");
+                if pred(&room) {
+                    return room;
+                }
+                last = room;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        match res {
+            Ok(room) => room,
+            Err(_) => panic!("room {room_id} timed out waiting for {desc}; last={last}"),
+        }
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(self.root);
+    }
+}
+
+fn write_fake_provider(path: &Path) {
+    fs::write(
+        path,
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}
+count=0
+if [ -f "$root/count" ]; then
+    read -r count < "$root/count"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$root/count"
+
+provider="codex"
+prompt=""
+prev=""
+for arg in "$@"; do
+    if [ "$arg" = "--tools" ]; then
+        provider="claude"
+    fi
+    if [ "$prev" = "-p" ]; then
+        prompt="$arg"
+    fi
+    prev="$arg"
+done
+if [ "$provider" = "codex" ]; then
+    for arg do prompt="$arg"; done
+fi
+
+case "$prompt" in
+    *"NEW_CHAIN_STARTER_RUN"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-starter-$count\",\"last_agent_message\":\"FRESH_CHAIN_STARTED_OK\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-starter-$count\",\"result\":\"FRESH_CHAIN_REVIEW_OK\"}"
+        fi
+        exit 0
+        ;;
+    *"DRAIN_QUEUED_FOLLOWUP"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-drain-$count\",\"last_agent_message\":\"QUEUED_DRAIN_CODEX_OK\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-drain-$count\",\"result\":\"QUEUED_DRAIN_CLAUDE_OK\"}"
+        fi
+        exit 0
+        ;;
+    *"HOLD_FOR_QUEUE_TEST"*)
+        printf '%s\n' "ready" > "$root/holding"
+        i=0
+        while [ ! -f "$root/release" ] && [ "$i" -lt 80 ]; do
+            /bin/sleep 0.05
+            i=$((i + 1))
+        done
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-hold-$count\",\"last_agent_message\":\"HOLD_CHAIN_DONE\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-hold-$count\",\"result\":\"HOLD_CHAIN_REVIEW_DONE\"}"
+        fi
+        exit 0
+        ;;
+    *"PASS_BOT_A_TEST"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-pass-$count\",\"last_agent_message\":\"(pass): already covered upstream\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-pass-$count\",\"result\":\"BOT_B_SUBSTANTIVE_FINDING: Memory budget verified.\"}"
+        fi
+        exit 0
+        ;;
+esac
+
+if [ "$provider" = "codex" ]; then
+    printf '%s\n' "{\"thread_id\":\"t-gen-$count\",\"last_agent_message\":\"GENERIC_CODEX_REPLY\"}"
+else
+    printf '%s\n' "{\"session_id\":\"s-gen-$count\",\"result\":\"GENERIC_CLAUDE_REPLY\"}"
+fi
+exit 0
+"#,
+    )
+    .expect("write fake provider");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[tokio::test]
+async fn room_summary_pass_queue_and_new_chain_e2e() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+
+    let (st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId": "room-summary-1",
+                "name": "요약 테스트 룸",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a", "bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, empty_sum) = fixture
+        .request(
+            Method::GET,
+            "/api/bots/rooms/room-summary-1/summary",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{empty_sum}");
+    assert_eq!(empty_sum["isEmpty"], json!(true));
+    assert!(
+        empty_sum["starterSuggestions"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "{empty_sum}"
+    );
+
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-summary-1/messages",
+            json!({ "content": "PASS_BOT_A_TEST check findings" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+
+    let done = fixture
+        .wait_for_room_condition("room-summary-1", "COMPLETED with pass", |r| {
+            r["state"].as_str() == Some("COMPLETED")
+        })
+        .await;
+    assert_eq!(done["passCount"].as_u64(), Some(1), "{done}");
+    let msgs = done["messages"].as_array().expect("messages");
+    assert!(
+        msgs.iter()
+            .any(|m| m["status"].as_str() == Some("passed") && m["senderBotId"] == "bot-a"),
+        "expected passed status on bot-a message: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("BOT_B_SUBSTANTIVE_FINDING"))),
+        "{msgs:?}"
+    );
+
+    let (st, sum_resp) = fixture
+        .request(
+            Method::GET,
+            "/api/rooms/room-summary-1/summary",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sum_resp}");
+    assert_eq!(sum_resp["isEmpty"], json!(false));
+    assert_eq!(sum_resp["passCount"].as_u64(), Some(1));
+    let summary_text = sum_resp["summary"].as_str().expect("summary text");
+    assert!(
+        summary_text.contains("BOT_B_SUBSTANTIVE_FINDING"),
+        "{summary_text}"
+    );
+    assert!(
+        !summary_text.contains("already covered upstream"),
+        "pass turn leaked into summary: {summary_text}"
+    );
+
+    let (st, active_send) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/messages",
+            json!({ "content": "HOLD_FOR_QUEUE_TEST first turn" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{active_send}");
+
+    let hold_file = fixture.root.join("holding");
+    tokio::time::timeout(TIMEOUT, async {
+        while !hold_file.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("provider started holding");
+
+    let (st, conflict_chain) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/chains",
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict_chain}");
+    assert_eq!(conflict_chain["error"]["code"], "room_turn_running");
+
+    let (st, bad_q) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/queue",
+            json!({ "content": "   " }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_q}");
+    assert_eq!(bad_q["error"]["code"], "invalid_request");
+
+    let (st, q_cancel) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/messages",
+            json!({ "content": "CANCEL_ME_QUEUED", "sendMode": "queue" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{q_cancel}");
+    assert_eq!(q_cancel["queued"], json!(true), "{q_cancel}");
+    let cancel_qid = q_cancel["queueItem"]["queueId"]
+        .as_str()
+        .expect("queueId")
+        .to_string();
+
+    let (st, q_keep) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/messages",
+            json!({ "content": "DRAIN_QUEUED_FOLLOWUP", "sendMode": "queue" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{q_keep}");
+    assert_eq!(q_keep["queuedCount"].as_u64(), Some(2), "{q_keep}");
+
+    let (st, del_miss) = fixture
+        .request(
+            Method::DELETE,
+            "/api/bots/rooms/room-summary-1/queue/rq_missing",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{del_miss}");
+    assert_eq!(del_miss["error"]["code"], "queue_item_not_found");
+
+    let (st, del_ok) = fixture
+        .request(
+            Method::DELETE,
+            &format!("/api/bots/rooms/room-summary-1/queue/{cancel_qid}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_ok}");
+    assert_eq!(del_ok["queue"].as_array().map(Vec::len), Some(1));
+
+    fs::write(fixture.root.join("release"), b"go").expect("release holding turn");
+
+    let drained = fixture
+        .wait_for_room_condition("room-summary-1", "queued followup drained", |r| {
+            r["state"].as_str() == Some("COMPLETED")
+                && r["queuedCount"].as_u64() == Some(0)
+                && r["messages"].as_array().is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("QUEUED_DRAIN_CLAUDE_OK"))
+                    })
+                })
+        })
+        .await;
+    assert!(
+        !drained["messages"]
+            .as_array()
+            .expect("msgs")
+            .iter()
+            .any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("CANCEL_ME_QUEUED"))
+            }),
+        "canceled item should not execute"
+    );
+
+    let prev_chain_id = drained["activeChainId"]
+        .as_str()
+        .expect("activeChainId")
+        .to_string();
+
+    let (st, new_chain) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-summary-1/summary-chain",
+            json!({
+                "note": "Focus only on rollout checks next.",
+                "prompt": "NEW_CHAIN_STARTER_RUN"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{new_chain}");
+    assert_eq!(
+        new_chain["previousChainId"].as_str(),
+        Some(prev_chain_id.as_str())
+    );
+    let new_cid = new_chain["newChainId"]
+        .as_str()
+        .expect("newChainId")
+        .to_string();
+    assert_ne!(new_cid, prev_chain_id);
+    assert!(
+        new_chain["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Focus only on rollout checks next.")),
+        "{new_chain}"
+    );
+
+    let after_chain = fixture
+        .wait_for_room_condition("room-summary-1", "new chain starter completed", |r| {
+            r["state"].as_str() == Some("COMPLETED")
+                && r["activeChainId"].as_str() == Some(new_cid.as_str())
+                && r["messages"].as_array().is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("FRESH_CHAIN_REVIEW_OK"))
+                    })
+                })
+        })
+        .await;
+    assert!(
+        after_chain["messages"]
+            .as_array()
+            .expect("msgs")
+            .iter()
+            .any(|m| {
+                m["authorRef"].as_str() == Some("summary")
+                    && m["status"].as_str() == Some("summary")
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("이전 체인 컨텍스트 요약"))
+            }),
+        "{after_chain}"
+    );
+
+    for idx in 0..50 {
+        let (st_q, q_res) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/rooms/room-summary-1/queue",
+                json!({ "content": format!("Overflow item {idx}") }),
+            )
+            .await;
+        assert_eq!(st_q, StatusCode::OK, "idx {idx}: {q_res}");
+    }
+    let (st_full, q_full) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/queue",
+            json!({ "content": "Overflow item 51" }),
+        )
+        .await;
+    assert_eq!(st_full, StatusCode::CONFLICT, "{q_full}");
+    assert_eq!(q_full["error"]["code"], "room_queue_full");
+
+    let (st_arc, arc_resp) = fixture
+        .request(Method::POST, "/api/rooms/room-summary-1/archive", json!({}))
+        .await;
+    assert_eq!(st_arc, StatusCode::OK, "{arc_resp}");
+
+    let (st_q_arch, q_arch) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/queue",
+            json!({ "content": "blocked" }),
+        )
+        .await;
+    assert_eq!(
+        st_q_arch,
+        StatusCode::CONFLICT,
+        "{q_q_arch}",
+        q_q_arch = q_arch
+    );
+    assert_eq!(q_arch["error"]["code"], "room_not_active");
+
+    let (st_c_arch, c_arch) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-summary-1/chains",
+            json!({}),
+        )
+        .await;
+    assert_eq!(st_c_arch, StatusCode::CONFLICT, "{c_arch}");
+    assert_eq!(c_arch["error"]["code"], "room_archived");
+
+    fixture.finish().await;
+}

@@ -365,6 +365,32 @@ struct ParsedRoomResponse {
     handoff_brief: Option<String>,
     control: Option<RoomControlAction>,
     action_proposal: Option<ActionProposalSpec>,
+    is_pass: bool,
+}
+
+pub(crate) fn parse_room_pass_signal(raw: &str) -> Option<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in ["(pass)", "[pass]", "<pass/>", "<pass />"] {
+        if lower == marker {
+            return Some(None);
+        }
+        if lower.starts_with(marker) {
+            let rest = trimmed[marker.len()..].trim();
+            let reason = rest.trim_start_matches(':').trim_start_matches('-').trim();
+            if rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with('-')
+                || trimmed[marker.len()..].starts_with(char::is_whitespace)
+            {
+                return Some((!reason.is_empty()).then(|| reason.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn extract_tag_attr(tag_inner: &str, attr: &str) -> Option<String> {
@@ -468,13 +494,20 @@ fn strip_self_closing_tag(
 
 fn parse_room_response(raw: &str, routing: BotRouting) -> ParsedRoomResponse {
     if routing != BotRouting::ResponseTags {
+        let pass_opt = parse_room_pass_signal(raw);
+        let content = match pass_opt {
+            Some(Some(ref reason)) => reason.clone(),
+            Some(None) => "(pass)".to_string(),
+            None => raw.trim().to_string(),
+        };
         return ParsedRoomResponse {
-            content: raw.trim().to_string(),
+            content,
             handoff_summary: None,
             handoff_to: None,
             handoff_brief: None,
             control: None,
             action_proposal: None,
+            is_pass: pass_opt.is_some(),
         };
     }
     let masked = mask_non_mention_regions(raw);
@@ -519,7 +552,15 @@ fn parse_room_response(raw: &str, routing: BotRouting) -> ParsedRoomResponse {
     });
 
     let trimmed = after_control.trim();
-    let content = if !trimmed.is_empty() {
+    let pass_opt = if handoff_to.is_none() && control.is_none() && action_proposal.is_none() {
+        parse_room_pass_signal(trimmed)
+    } else {
+        None
+    };
+    let is_pass = pass_opt.is_some();
+    let content = if let Some(reason_opt) = pass_opt {
+        reason_opt.unwrap_or_else(|| "(pass)".to_string())
+    } else if !trimmed.is_empty() {
         trimmed.to_string()
     } else if let Some(summary) = handoff_summary.as_ref() {
         summary.clone()
@@ -541,6 +582,7 @@ fn parse_room_response(raw: &str, routing: BotRouting) -> ParsedRoomResponse {
         handoff_brief,
         control,
         action_proposal,
+        is_pass,
     }
 }
 
@@ -576,13 +618,25 @@ fn parse_routed_room_response(raw: &str, routing_call: Option<RoutingCall>) -> P
         }
         None => (None, None, None),
     };
+    let pass_opt = if handoff_to.is_none() && control.is_none() && route.action_proposal.is_none() {
+        parse_room_pass_signal(&content)
+    } else {
+        None
+    };
+    let is_pass = pass_opt.is_some();
+    let final_content = match pass_opt {
+        Some(Some(reason)) => reason,
+        Some(None) => "(pass)".to_string(),
+        None => content,
+    };
     ParsedRoomResponse {
-        content,
+        content: final_content,
         handoff_summary: route.summary,
         handoff_to,
         handoff_brief,
         control,
         action_proposal: route.action_proposal,
+        is_pass,
     }
 }
 
@@ -594,13 +648,20 @@ fn parse_room_response_for_provider(
     let Ok(routing) =
         SupportedProvider::from_id(provider_id).map(|p| p.descriptor().capabilities.bot_routing)
     else {
+        let pass_opt = parse_room_pass_signal(raw_text);
+        let content = match pass_opt {
+            Some(Some(ref r)) => r.clone(),
+            Some(None) => "(pass)".to_string(),
+            None => raw_text.trim().to_string(),
+        };
         return ParsedRoomResponse {
-            content: raw_text.trim().to_string(),
+            content,
             handoff_summary: None,
             handoff_to: None,
             handoff_brief: None,
             control: None,
             action_proposal: None,
+            is_pass: pass_opt.is_some(),
         };
     };
     match routing {
@@ -2682,6 +2743,10 @@ fn persist_chain_checkpoint_from_room(db: &DeskDb, chain_id: &str, room_messages
         if msg["chainId"].as_str() != Some(chain_id) {
             continue;
         }
+        let msg_status = msg["status"].as_str().unwrap_or("");
+        if msg_status == "passed" {
+            continue;
+        }
         let seq = msg["seqOrder"].as_i64().unwrap_or(-1);
         if seq <= after_seq {
             continue;
@@ -3533,7 +3598,11 @@ async fn execute_room_chain(
                     provider: Some(provider),
                     model,
                     handoff_summary: safe_summary,
-                    status: "done".to_string(),
+                    status: if parsed.is_pass {
+                        "passed".to_string()
+                    } else {
+                        "done".to_string()
+                    },
                     tool_events,
                     tokens_used: commit_tokens_delta,
                     duration_ms: Some(elapsed_ms),
@@ -3722,6 +3791,105 @@ async fn execute_room_chain(
                                     );
                                 }
                             }
+                        }
+                        let rid_queue = req.room_id.clone();
+                        if let Ok(Some((queued_item, reopened))) = run_db(&runtime.db, move |db| {
+                            db.pop_next_p4_room_queued_item_and_open_turn(&rid_queue)
+                        })
+                        .await
+                        {
+                            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                            expected_chain_id = reopened
+                                .pointer("/room/activeChainId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            trigger_message_id = reopened
+                                .pointer("/message/messageId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let q_content = queued_item
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Continue the discussion.")
+                                .to_string();
+                            let q_target = queued_item
+                                .get("targetBotId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let q_rt = parse_persisted_reply_target(queued_item.get("replyTarget"));
+                            match q_rt {
+                                RoomReplyTarget::Bot(target_id)
+                                    if active_members.iter().any(|id| id == &target_id) =>
+                                {
+                                    targeted_single = true;
+                                    sequential_targets = None;
+                                    current_bot_id = target_id;
+                                    initial_task_prompt = q_content;
+                                    effective_max_hops = usize::try_from(initial_snapshot.max_hops)
+                                        .unwrap_or(MAX_EXECUTION_HOPS)
+                                        .clamp(1, MAX_EXECUTION_HOPS);
+                                }
+                                RoomReplyTarget::All => {
+                                    targeted_single = false;
+                                    sequential_targets = Some(active_members.clone());
+                                    current_bot_id = active_members[0].clone();
+                                    initial_task_prompt = q_content;
+                                    effective_max_hops = active_members.len().max(1);
+                                }
+                                _ => {
+                                    let (mentioned_bots, cleaned_task) =
+                                        resolve_room_mentioned_bots(&q_content, &active_bots);
+                                    if mentioned_bots.len() == 1 {
+                                        targeted_single = true;
+                                        sequential_targets = None;
+                                        current_bot_id = mentioned_bots[0]["botId"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        initial_task_prompt = cleaned_task;
+                                        effective_max_hops =
+                                            usize::try_from(initial_snapshot.max_hops)
+                                                .unwrap_or(MAX_EXECUTION_HOPS)
+                                                .clamp(1, MAX_EXECUTION_HOPS);
+                                    } else if mentioned_bots.len() >= 2 {
+                                        let subset: Vec<String> = mentioned_bots
+                                            .iter()
+                                            .filter_map(|b| {
+                                                b["botId"].as_str().map(ToString::to_string)
+                                            })
+                                            .collect();
+                                        targeted_single = false;
+                                        current_bot_id = subset[0].clone();
+                                        effective_max_hops = subset.len().max(1);
+                                        sequential_targets = Some(subset);
+                                        initial_task_prompt = cleaned_task;
+                                    } else {
+                                        targeted_single = false;
+                                        sequential_targets = None;
+                                        current_bot_id = q_target
+                                            .filter(|id| active_members.iter().any(|m| m == id))
+                                            .unwrap_or_else(|| {
+                                                if snapshot.mode == "coordinator"
+                                                    && let Some(coord) =
+                                                        snapshot.coordinator_bot_id.as_deref()
+                                                    && active_members.iter().any(|id| id == coord)
+                                                {
+                                                    coord.to_string()
+                                                } else {
+                                                    active_members[0].clone()
+                                                }
+                                            });
+                                        initial_task_prompt = q_content;
+                                        effective_max_hops =
+                                            usize::try_from(initial_snapshot.max_hops)
+                                                .unwrap_or(MAX_EXECUTION_HOPS)
+                                                .clamp(1, MAX_EXECUTION_HOPS);
+                                    }
+                                }
+                            }
+                            turns_executed = 0;
+                            local_visits.clear();
+                            continue;
                         }
                         return;
                     }
@@ -4520,6 +4688,7 @@ mod tests {
                         handoff_brief: None,
                         control: None,
                         action_proposal: None,
+                        is_pass: false,
                     };
                     let plain_next = decide_next_transition(&TransitionContext {
                         snapshot: &snap,
@@ -5080,6 +5249,7 @@ mod tests {
             handoff_brief: Some("skip b".to_string()),
             control: Some(RoomControlAction::Complete),
             action_proposal: None,
+            is_pass: false,
         };
         let step1 = decide_next_transition(&TransitionContext {
             snapshot: &snap,

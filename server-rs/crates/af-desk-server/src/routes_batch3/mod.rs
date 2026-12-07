@@ -3,6 +3,7 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod qa_summary_turn;
+pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
 
