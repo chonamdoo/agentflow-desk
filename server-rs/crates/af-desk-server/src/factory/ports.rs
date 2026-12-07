@@ -30,6 +30,8 @@ pub enum PortError {
     ParseError(String),
     #[error("resource not found: {0}")]
     NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("port io error: {0}")]
