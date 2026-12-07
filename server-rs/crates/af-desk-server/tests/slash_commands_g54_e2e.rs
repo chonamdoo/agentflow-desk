@@ -319,6 +319,32 @@ async fn home_commands_skill_pinning_and_side_chat_work_end_to_end() {
         "expected data_dir skill in project commands: {proj_cmd_json}"
     );
 
+    let (proj_files_st, proj_files_json) = harness
+        .request(
+            Method::GET,
+            &format!("/api/projects/{project_id}/files"),
+            None,
+        )
+        .await;
+    assert_eq!(proj_files_st, StatusCode::OK);
+    let file_entries = proj_files_json["entries"]
+        .as_array()
+        .expect("project file entries");
+    assert!(
+        file_entries
+            .iter()
+            .any(|e| e["path"] == ".agents" && e["kind"] == "dir" && e["sizeBytes"].is_number()),
+        "directories in /files must emit kind='dir' and sizeBytes: {proj_files_json}"
+    );
+    assert!(
+        file_entries.iter().any(|e| {
+            e["path"] == ".claude/commands/project-check.md"
+                && e["kind"] == "file"
+                && e["sizeBytes"].is_number()
+        }),
+        "files in /files must emit kind='file' and sizeBytes: {proj_files_json}"
+    );
+
     let (orch_st, orch_json) = harness
         .request(
             Method::POST,

@@ -40,6 +40,7 @@ pub struct SlashCommandEntry {
 pub struct FolderFileEntry {
     pub path: String,
     pub kind: &'static str,
+    #[serde(rename = "sizeBytes")]
     pub size: u64,
 }
 
@@ -271,7 +272,7 @@ pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static st
             }
             entries.push(FolderFileEntry {
                 path: rel.clone(),
-                kind: "directory",
+                kind: "dir",
                 size: 0,
             });
         }
