@@ -38,6 +38,13 @@ describe("host mode contracts", () => {
       canResume: false,
       instanceId: "inst-def456",
     });
+    roundTrip(HostStatusResponse, {
+      mode: "quarantine",
+      headlessHost: true,
+      canResume: false,
+      instanceId: "inst-q789",
+      reason: "ledger_hash_mismatch",
+    });
     expect(
       HostStatusResponse.safeParse({
         mode: "boot-hold",

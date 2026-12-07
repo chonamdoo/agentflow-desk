@@ -5,6 +5,8 @@ pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
+pub mod mobile_crypto;
+pub mod mobile_parity;
 pub mod qa_summary_turn;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
@@ -81,6 +83,7 @@ pub struct Batch3State {
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
+    pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
 }
 
 impl Batch3State {
@@ -342,6 +345,7 @@ pub struct Batch3Context<'a> {
     pub port: u16,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
+    pub bearer_token: Option<&'a str>,
     pub raw_query: Option<&'a str>,
     pub body: &'a [u8],
 }
@@ -359,7 +363,7 @@ impl<'a> Batch3Context<'a> {
             actor: self.actor,
             origin: None,
             peer_ip: None,
-            bearer_token: None,
+            bearer_token: self.bearer_token,
             tailscale_ingress_host: None,
             tailscale_authenticated: false,
             data_dir: self.data_dir,
@@ -902,6 +906,16 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/conflicts"
         || trimmed.starts_with("/conflicts/"))
         && let Some(resp) = sessions_inbox_orch::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if (trimmed == "/mobile/devices"
+        || trimmed == "/bots/estop"
+        || trimmed == "/bots/estop/release-challenge"
+        || trimmed == "/bots/tickets/biometric-challenge"
+        || trimmed == "/bots/tickets/issue"
+        || trimmed == "/bots/tickets/dispatch")
+        && let Some(resp) = mobile_parity::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }
