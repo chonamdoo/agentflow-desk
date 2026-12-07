@@ -87,7 +87,7 @@ impl ImageEngineKind {
         match self {
             Self::Codex => "gpt-image-1",
             Self::Gemini => "gemini-2.5-flash-image",
-            Self::OpenAi => "gpt-image-2",
+            Self::OpenAi => "gpt-image-1",
         }
     }
 }
@@ -407,11 +407,13 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             .unwrap_or("auto")
             .to_string()
     });
-    let daily_cap = proj_ig
-        .and_then(|o| o.get("dailyCap"))
+    let global_cap = ig
+        .and_then(|m| m.get("dailyCap"))
         .and_then(Value::as_u64)
-        .or_else(|| ig.and_then(|m| m.get("dailyCap")).and_then(Value::as_u64))
         .unwrap_or(50);
+    let project_cap = proj_ig
+        .and_then(|o| o.get("dailyCap"))
+        .and_then(Value::as_u64);
 
     let probe_env = b2_probe_env(ctx);
     let statuses = evaluate_all_image_engines(ctx.data_dir, &probe_env, &accounts);
@@ -445,14 +447,40 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let used_today = artifacts
+    let global_used_today = artifacts
         .iter()
         .filter(|art| {
             art.kind.eq_ignore_ascii_case("image")
                 && artifact_local_date(&art.created_at).as_deref() == Some(today.as_str())
         })
         .count() as u64;
-    if used_today >= daily_cap {
+    if let (Some(pid), Some(pcap)) = (req.project_id.as_deref(), project_cap) {
+        let project_used_today = artifacts
+            .iter()
+            .filter(|art| {
+                art.kind.eq_ignore_ascii_case("image")
+                    && artifact_local_date(&art.created_at).as_deref() == Some(today.as_str())
+                    && art.project_id.as_deref().map(str::trim) == Some(pid)
+            })
+            .count() as u64;
+        if project_used_today >= pcap {
+            return b2_ok(
+                ctx,
+                &json!({
+                    "ok": false,
+                    "engine": engine.id(),
+                    "durationMs": started.elapsed().as_millis() as u64,
+                    "error": {
+                        "code": "daily_cap_exceeded",
+                        "message": format!(
+                            "Daily project image cap reached ({project_used_today}/{pcap})"
+                        ),
+                    }
+                }),
+            );
+        }
+    }
+    if global_used_today >= global_cap {
         return b2_ok(
             ctx,
             &json!({
@@ -461,7 +489,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                 "durationMs": started.elapsed().as_millis() as u64,
                 "error": {
                     "code": "daily_cap_exceeded",
-                    "message": format!("Daily image cap reached ({used_today}/{daily_cap})"),
+                    "message": format!("Daily image cap reached ({global_used_today}/{global_cap})"),
                 }
             }),
         );
@@ -1163,44 +1191,60 @@ async fn run_claude_sdk_install(
     let stderr = child.stderr.take();
     let state_out = Arc::clone(state);
     let out_task = tokio::spawn(async move {
+        let mut last_out = String::new();
         if let Some(s) = stdout {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
-                if !trimmed.is_empty()
-                    && let Ok(mut rt) = state_out.claude_sdk.lock()
-                {
-                    rt.progress = Some(trimmed.chars().take(160).collect());
+                if !trimmed.is_empty() {
+                    let clipped: String = trimmed.chars().take(160).collect();
+                    if let Ok(mut rt) = state_out.claude_sdk.lock() {
+                        rt.progress = Some(clipped.clone());
+                    }
+                    last_out = clipped;
                 }
             }
         }
+        last_out
     });
     let err_task = tokio::spawn(async move {
-        let mut last_err = String::new();
+        let mut primary_lines: Vec<String> = Vec::new();
+        let mut log_line = String::new();
         if let Some(s) = stderr {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    last_err = trimmed.chars().take(240).collect();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains("A complete log of this run can be found in:") {
+                    log_line = trimmed.chars().take(240).collect();
+                } else if primary_lines.len() < 8 {
+                    primary_lines.push(trimmed.chars().take(200).collect());
                 }
             }
         }
-        last_err
+        if !primary_lines.is_empty() {
+            primary_lines.join(" | ").chars().take(400).collect()
+        } else {
+            log_line
+        }
     });
 
     let status = tokio::time::timeout(Duration::from_secs(300), child.wait())
         .await
         .map_err(|_| "Timed out installing Claude SDK".to_string())?
         .map_err(|e| format!("Failed waiting for npm installer: {e}"))?;
-    let _ = out_task.await;
-    let stderr_tail = err_task.await.unwrap_or_default();
+    let stdout_tail = out_task.await.unwrap_or_default();
+    let stderr_summary = err_task.await.unwrap_or_default();
 
     if !status.success() {
-        return Err(if stderr_tail.is_empty() {
-            format!("npm install exited with status {status}")
+        return Err(if !stderr_summary.is_empty() {
+            stderr_summary
+        } else if !stdout_tail.is_empty() {
+            stdout_tail
         } else {
-            stderr_tail
+            format!("npm install exited with status {status}")
         });
     }
     if installed_claude_sdk_version(deps_dir).as_deref() != Some(CLAUDE_SDK_VERSION) {

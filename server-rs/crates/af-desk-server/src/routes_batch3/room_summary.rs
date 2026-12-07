@@ -1,0 +1,414 @@
+use af_desk_db::rooms::attach_room_workspace_fields;
+use af_redact::redact_sensitive_text_untruncated;
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+
+use crate::auth::try_decode_uri_component;
+use crate::event_hub::sync_db_events_and_notify;
+use crate::room_runner::{
+    RoomReplyTarget, RoomRunRequest, cancel_active_room_run, has_blocking_active_room_run,
+    spawn_room_run,
+};
+use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bots_platform::room_runner_runtime;
+use crate::routes_wave0::json_response_opts;
+
+const SUMMARY_MAX_MESSAGES: usize = 16;
+const SUMMARY_LINE_MAX_CHARS: usize = 220;
+
+fn clip_summary_line(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        return compact;
+    }
+    let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn starter_suggestions_for_room(mode: &str, member_count: usize) -> Vec<Value> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "standup" => vec![
+            json!({
+                "id": "standup-sync",
+                "title": "스탠드업 현황 공유",
+                "prompt": "각자 현재 진행 상황, 막힌 점, 다음 작업 한 가지를 짧게 공유해 주세요.",
+            }),
+            json!({
+                "id": "standup-risks",
+                "title": "오늘의 주요 리스크 점검",
+                "prompt": "릴리즈나 일정에 영향을 줄 수 있는 블로커와 확인 필요 사항을 정리해 주세요.",
+            }),
+            json!({
+                "id": "standup-handoff",
+                "title": "검증·QA 인계 준비",
+                "prompt": "바로 검증 가능한 변경과 테스트 확인 포인트를 멤버별로 요약해 주세요.",
+            }),
+        ],
+        "coordinator" => vec![
+            json!({
+                "id": "coord-plan",
+                "title": "아키텍처·작업 분배",
+                "prompt": format!("참여 멤버 {}명의 역할을 나눠 구현 계획과 검증 기준을 세워 주세요.", member_count.max(1)),
+            }),
+            json!({
+                "id": "coord-review",
+                "title": "변경 사항 교차 리뷰",
+                "prompt": "현재 변경의 엣지 케이스, 회귀 위험, 누락된 테스트를 관점별로 검토해 주세요.",
+            }),
+            json!({
+                "id": "coord-research",
+                "title": "리서치·근거 정리",
+                "prompt": "핵심 가설과 확인된 사실, 남은 미확인 질문을 구분해 요약해 주세요.",
+            }),
+        ],
+        _ => vec![
+            json!({
+                "id": "pipe-draft",
+                "title": "단계별 초안·검토 이어달리기",
+                "prompt": "첫 단계에서 초안을 작성하고 다음 멤버가 반례와 보완점을 이어서 검토해 주세요.",
+            }),
+            json!({
+                "id": "pipe-audit",
+                "title": "보안·품질 점검",
+                "prompt": "보안 경계, 오류 처리, 회귀 테스트 포인트를 순서대로 점검해 주세요.",
+            }),
+            json!({
+                "id": "pipe-decision",
+                "title": "실행안 결정 및 제안",
+                "prompt": "장단점을 비교해 추천안 1가지를 고르고 다음 실행 액션을 제안해 주세요.",
+            }),
+        ],
+    }
+}
+
+fn build_chain_summary_payload(
+    room: &Value,
+    checkpoint_summary: Option<&str>,
+    note: Option<&str>,
+    install_token: &str,
+) -> (String, String) {
+    let messages = room
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let start_after_summary = messages
+        .iter()
+        .rposition(|m| m.get("status").and_then(Value::as_str) == Some("summary"))
+        .map(|ix| ix + 1)
+        .unwrap_or(0);
+    let relevant: Vec<&Value> = messages[start_after_summary..]
+        .iter()
+        .filter(|m| {
+            let status = m.get("status").and_then(Value::as_str).unwrap_or("");
+            status != "passed" && status != "summary"
+        })
+        .collect();
+
+    let tail_start = relevant.len().saturating_sub(SUMMARY_MAX_MESSAGES);
+    let mut bullets = Vec::new();
+    for msg in &relevant[tail_start..] {
+        let sender = msg
+            .get("senderBotId")
+            .and_then(Value::as_str)
+            .or_else(|| msg.get("senderRole").and_then(Value::as_str))
+            .unwrap_or("participant");
+        let raw_text = msg
+            .get("handoffSummary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| msg.get("content").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        if raw_text.is_empty() {
+            continue;
+        }
+        let mut clean = redact_sensitive_text_untruncated(raw_text);
+        if !install_token.trim().is_empty() {
+            clean = clean.replace(install_token, "[REDACTED]");
+        }
+        bullets.push(format!(
+            "- **{sender}**: {}",
+            clip_summary_line(&clean, SUMMARY_LINE_MAX_CHARS)
+        ));
+    }
+
+    let mut sections = vec!["## 이전 체인 컨텍스트 요약".to_string()];
+    if let Some(cp) = checkpoint_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut clean_cp = redact_sensitive_text_untruncated(cp);
+        if !install_token.trim().is_empty() {
+            clean_cp = clean_cp.replace(install_token, "[REDACTED]");
+        }
+        sections.push(format!("### 누적 요약\n\n{clean_cp}"));
+    }
+    if !bullets.is_empty() {
+        sections.push(format!(
+            "### 최근 핵심 발언 ({}건)\n\n{}",
+            bullets.len(),
+            bullets.join("\n")
+        ));
+    } else if checkpoint_summary.is_none() {
+        sections.push("_이전 체인에 요약할 대화가 없습니다._".to_string());
+    }
+    if let Some(extra) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_note = redact_sensitive_text_untruncated(extra);
+        sections.push(format!("### 새 체인 방향\n\n{clean_note}"));
+    }
+    let headline = format!("이전 체인 요약 ({}건 반영)", bullets.len());
+    (sections.join("\n\n"), headline)
+}
+
+async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let rid = room_id.to_string();
+    let token = ctx.install_token.to_string();
+    let res = run_db(ctx.db, move |db| {
+        let room = db.get_p4_room(&rid)?;
+        let cp = room
+            .get("activeChainId")
+            .and_then(Value::as_str)
+            .and_then(|cid| db.get_prompt_checkpoint("chain", cid).ok().flatten());
+        let (summary_text, _) = build_chain_summary_payload(
+            &room,
+            cp.as_ref().map(|c| c.summary.as_str()),
+            None,
+            &token,
+        );
+        let mode = room
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("pipeline");
+        let member_count = room.get("memberCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let msg_count = room
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        Ok(json!({
+            "roomId": rid,
+            "name": room.get("name"),
+            "mode": mode,
+            "state": room.get("state"),
+            "activeChainId": room.get("activeChainId"),
+            "summary": summary_text,
+            "messageCount": msg_count,
+            "passCount": room.get("passCount").and_then(Value::as_u64).unwrap_or(0),
+            "queuedCount": room.get("queuedCount").and_then(Value::as_u64).unwrap_or(0),
+            "queuedMessages": room.get("queuedMessages").cloned().unwrap_or_else(|| json!([])),
+            "isEmpty": msg_count == 0,
+            "starterSuggestions": starter_suggestions_for_room(mode, member_count),
+        }))
+    })
+    .await;
+    match res {
+        Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+async fn handle_summarize_new_chain(
+    ctx: &Batch3Context<'_>,
+    room_id: &str,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let stop_active = body
+        .get("stopActive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let note = body
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let starter_prompt = body
+        .get("prompt")
+        .or_else(|| body.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if !stop_active && has_blocking_active_room_run(ctx.db, ctx.state, room_id).await {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "room_turn_running",
+            "Stop or wait for the running room turn before summarizing into a new chain",
+        );
+    }
+    if stop_active {
+        cancel_active_room_run(ctx.state, room_id);
+    }
+
+    let rid = room_id.to_string();
+    let token = ctx.install_token.to_string();
+    let starter_c = starter_prompt.clone();
+    let res = run_db(ctx.db, move |db| {
+        let room = db.get_p4_room(&rid)?;
+        let cp = room
+            .get("activeChainId")
+            .and_then(Value::as_str)
+            .and_then(|cid| db.get_prompt_checkpoint("chain", cid).ok().flatten());
+        let (summary_text, headline) = build_chain_summary_payload(
+            &room,
+            cp.as_ref().map(|c| c.summary.as_str()),
+            note.as_deref(),
+            &token,
+        );
+        db.summarize_p4_room_to_new_chain(
+            &rid,
+            &summary_text,
+            &headline,
+            starter_c.as_deref(),
+            stop_active,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(mut payload) => {
+            if let Some(room_val) = payload.get_mut("room") {
+                attach_room_workspace_fields(room_val, ctx.data_dir);
+            }
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            let has_members = payload
+                .pointer("/room/members")
+                .and_then(Value::as_array)
+                .is_some_and(|m| !m.is_empty());
+            if let Some(prompt_text) = starter_prompt
+                && has_members
+            {
+                let chain_id = payload
+                    .get("newChainId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let trigger_id = payload
+                    .get("triggerMessageId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                spawn_room_run(
+                    room_runner_runtime(ctx),
+                    RoomRunRequest {
+                        room_id: room_id.to_string(),
+                        chain_id,
+                        trigger_message_id: trigger_id,
+                        trigger_content: prompt_text,
+                        explicit_target_bot_id: None,
+                        reply_target: RoomReplyTarget::Auto,
+                        deep_drill: false,
+                        attachments: Vec::new(),
+                        owner_initiated: crate::triangulation::is_triangulation_owner_actor(
+                            ctx.actor,
+                        ),
+                    },
+                );
+            }
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+async fn handle_room_queue(
+    method: &Method,
+    ctx: &Batch3Context<'_>,
+    room_id: &str,
+    queue_id: Option<&str>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    match (method, queue_id) {
+        (&Method::GET, None) => {
+            let rid = room_id.to_string();
+            let res = run_db(ctx.db, move |db| {
+                let queue = db.list_p4_room_queue(&rid)?;
+                Ok(json!({ "roomId": rid, "queue": queue }))
+            })
+            .await;
+            Some(match res {
+                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            })
+        }
+        (&Method::POST, None) => {
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let rid = room_id.to_string();
+            let res = run_db(ctx.db, move |db| db.enqueue_p4_room_queue(&rid, &body)).await;
+            Some(match res {
+                Ok(mut v) => {
+                    if let Some(room_val) = v.get_mut("room") {
+                        attach_room_workspace_fields(room_val, ctx.data_dir);
+                    }
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            })
+        }
+        (&Method::DELETE, Some(qid)) if !qid.trim().is_empty() => {
+            let rid = room_id.to_string();
+            let qid_owned = try_decode_uri_component(qid);
+            let res = run_db(ctx.db, move |db| {
+                db.delete_p4_room_queued_item(&rid, &qid_owned)
+            })
+            .await;
+            Some(match res {
+                Ok(mut v) => {
+                    if let Some(room_val) = v.get_mut("room") {
+                        attach_room_workspace_fields(room_val, ctx.data_dir);
+                    }
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) async fn handle(
+    method: &Method,
+    sub_path: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let rest = sub_path.strip_prefix("/rooms/")?;
+    let (raw_rid, tail) = rest.split_once('/')?;
+    if raw_rid.is_empty() {
+        return None;
+    }
+    let room_id = try_decode_uri_component(raw_rid);
+    if room_id.trim().is_empty() {
+        return Some(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid room id",
+        ));
+    }
+    match (method, tail) {
+        (&Method::GET, "summary") => Some(handle_get_summary(ctx, &room_id).await),
+        (&Method::POST, "chains" | "summary-chain") => {
+            Some(handle_summarize_new_chain(ctx, &room_id).await)
+        }
+        (_, "queue") => handle_room_queue(method, ctx, &room_id, None).await,
+        (&Method::DELETE, q_rest) if q_rest.starts_with("queue/") => {
+            let qid = q_rest.strip_prefix("queue/")?;
+            if qid.contains('/') {
+                return None;
+            }
+            handle_room_queue(method, ctx, &room_id, Some(qid)).await
+        }
+        _ => None,
+    }
+}
