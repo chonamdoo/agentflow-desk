@@ -1405,3 +1405,253 @@ async fn routine_power_gate_defers_queued_and_post_prepare_without_chat_failure(
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_policies_e2e_enforces_overlap_quiet_first_chat_and_workflow() {
+    let root = temp_dir("g27-policies-e2e");
+    let inv_log = root.join("invocations.jsonl");
+    let fake_cli = root.join("fake-codex-g27.sh");
+    write_fake_cli(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             last=\"\"\n\
+             for arg in \"$@\"; do last=\"$arg\"; done\n\
+             case \"$last\" in\n\
+               *\"SLOW_QUEUE_PROMPT\"*|*\"SLOW_ALLOW_PROMPT\"*)\n\
+                 /bin/sleep 0.35\n\
+                 ;;\n\
+             esac\n\
+             printf 'call:argc=%d:arg1=%s\\n' \"$#\" \"${{1:-}}\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"thread_id\":\"g27-e2e\",\"last_agent_message\":\"g27 ok\"}}'\n",
+            inv_log.display()
+        ),
+    );
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+
+    let bot_id = create_codex_bot(port, "G27 Policy E2E Bot").await;
+
+    let queue_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "rt-queue-wf",
+            "title": "Queue + Workflow",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "overlapPolicy": "queue",
+            "workflowId": "wf-e2e-queue",
+            "deepDrill": false,
+            "paused": false,
+            "promptMd": "SLOW_QUEUE_PROMPT"
+        }),
+    )
+    .await;
+
+    let (st1, r1) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{queue_rid}/run"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED);
+    assert_eq!(r1["state"], "RUNNING");
+    assert_eq!(r1["workflowId"], "wf-e2e-queue");
+    let wf_run1 = r1["workflowRunId"]
+        .as_str()
+        .expect("workflowRunId")
+        .to_string();
+
+    let (st2, r2) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{queue_rid}/run"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED);
+    assert_eq!(r2["state"], "QUEUED");
+    let r2_id = r2["runId"].as_str().expect("r2 runId").to_string();
+    let wf_run2 = r2["workflowRunId"]
+        .as_str()
+        .expect("r2 workflowRunId")
+        .to_string();
+
+    wait_for_run_terminal_state(port, &bot_id, r1["runId"].as_str().expect("r1"), "DONE").await;
+    wait_for_run_terminal_state(port, &bot_id, &r2_id, "DONE").await;
+    let q_lines = read_invocation_lines(&inv_log);
+    assert_eq!(
+        q_lines.len(),
+        2,
+        "unexpected queue invocations: {q_lines:?}"
+    );
+
+    let wf_body = get_auth_ok(port, &format!("/api/bots/{bot_id}/workflows")).await;
+    let wf_runs = wf_body["workflows"].as_array().expect("workflows");
+    assert_eq!(
+        wf_runs
+            .iter()
+            .find(|w| w["workflowRunId"] == wf_run1)
+            .and_then(|w| w["status"].as_str()),
+        Some("SUCCEEDED")
+    );
+    assert_eq!(
+        wf_runs
+            .iter()
+            .find(|w| w["workflowRunId"] == wf_run2)
+            .and_then(|w| w["status"].as_str()),
+        Some("SUCCEEDED")
+    );
+
+    let allow_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "rt-allow-concurrent",
+            "title": "Run Anyway",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "overlapPolicy": "run_anyway",
+            "deepDrill": false,
+            "paused": false,
+            "promptMd": "SLOW_ALLOW_PROMPT"
+        }),
+    )
+    .await;
+    let (sa1, a1) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{allow_rid}/run"),
+        json!({}),
+    )
+    .await;
+    let (sa2, a2) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{allow_rid}/run"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(sa1, StatusCode::CREATED);
+    assert_eq!(sa2, StatusCode::CREATED);
+    assert_eq!(a1["state"], "RUNNING");
+    assert_eq!(a2["state"], "RUNNING");
+    wait_for_run_terminal_state(port, &bot_id, a1["runId"].as_str().expect("a1"), "DONE").await;
+    wait_for_run_terminal_state(port, &bot_id, a2["runId"].as_str().expect("a2"), "DONE").await;
+    let a_lines = read_invocation_lines(&inv_log);
+    assert_eq!(
+        a_lines.len(),
+        4,
+        "unexpected allow invocations: {a_lines:?}"
+    );
+
+    let fc_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "rt-first-chat-live",
+            "title": "First Chat Live",
+            "scheduleMode": "first_chat",
+            "workflowId": "wf-first-chat-live",
+            "deepDrill": false,
+            "paused": false,
+            "promptMd": "FIRST_CHAT_TRIGGER_PROMPT"
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let runs_before = get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter(|r| r["routineId"] == fc_rid)
+        .count();
+    assert_eq!(runs_before, 0);
+
+    let (chat_st, _) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/messages"),
+        json!({ "content": "first hello" }),
+    )
+    .await;
+    assert_eq!(chat_st, StatusCode::CREATED);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let runs = get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+            .as_array()
+            .expect("runs")
+            .clone();
+        if let Some(fc_run) = runs
+            .iter()
+            .find(|r| r["routineId"] == fc_rid && r["state"] == "DONE")
+        {
+            assert_eq!(fc_run["state"], "DONE");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for first_chat routine trigger: {runs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let (chat2_st, _) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/messages"),
+        json!({ "content": "second hello" }),
+    )
+    .await;
+    assert_eq!(chat2_st, StatusCode::CREATED);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let fc_count = get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter(|r| r["routineId"] == fc_rid)
+        .count();
+    assert_eq!(fc_count, 1, "first_chat routine must fire at most once");
+
+    let wf_after_fc = get_auth_ok(port, &format!("/api/bots/{bot_id}/workflows")).await;
+    assert!(
+        wf_after_fc["workflows"]
+            .as_array()
+            .expect("workflows")
+            .iter()
+            .any(|w| w["workflowId"] == "wf-first-chat-live" && w["status"] == "SUCCEEDED"),
+        "expected SUCCEEDED workflow run for first_chat routine: {wf_after_fc}"
+    );
+
+    let quiet_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "rt-quiet-window",
+            "title": "Quiet Hours E2E",
+            "scheduleMode": "daily",
+            "timeOfDay": "23:30",
+            "timezone": "Asia/Seoul",
+            "quietHours": { "start": "22:00", "end": "07:00", "timezone": "Asia/Seoul" },
+            "critical": false,
+            "paused": false,
+            "promptMd": "QUIET_WINDOW_PROMPT"
+        }),
+    )
+    .await;
+    let (dry_st, dry_quiet) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{quiet_rid}/run"),
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(dry_st, StatusCode::OK);
+    assert!(dry_run_has_code(
+        &dry_quiet,
+        "warnings",
+        "next_slot_in_quiet_hours"
+    ));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
