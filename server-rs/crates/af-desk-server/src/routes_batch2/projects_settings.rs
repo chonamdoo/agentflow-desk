@@ -28,16 +28,8 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        if let Some(val) = body.get("noCommentPolicy")
-            && !val.is_boolean()
-        {
-            return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_no_comment_policy",
-                "Field 'noCommentPolicy' must be a boolean",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+        if let Some(resp) = validate_project_bool_fields(&body, ctx) {
+            return Some(resp);
         }
         let res = run_db(ctx.db, move |db| db.create_project(&body)).await;
         return Some(match res {
@@ -56,9 +48,10 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let Some(url) = body
+        let Some(raw_url) = body
             .get("url")
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
             return Some(json_error_opts(
@@ -69,46 +62,40 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         };
-        let target_dir = body
-            .get("targetDir")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ctx.data_dir.join("clones").join(new_uuid()));
-        if !target_dir.exists() {
-            if let Some(parent) = target_dir.parent() {
-                let _ = fs::create_dir_all(parent);
+        let resolved_url = match resolve_git_clone_target(raw_url) {
+            Ok(url) => url,
+            Err(msg) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
             }
-            let mut git_cmd = Command::new("git");
-            crate::publish_credential::strip_publish_credential_env(&mut git_cmd);
-            let out = git_cmd
-                .args(["clone", "--", url, &target_dir.display().to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await;
-            match out {
-                Ok(res) if res.status.success() => {}
-                Ok(res) => {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_GATEWAY,
-                        "git_clone_failed",
-                        &String::from_utf8_lossy(&res.stderr),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                Err(err) => {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_GATEWAY,
-                        "git_clone_failed",
-                        &err.to_string(),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
+        };
+        let target_dir = match resolve_clone_target_dir(&body, &resolved_url, ctx.data_dir) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
             }
+        };
+        if let Err((status, code, msg)) =
+            run_non_interactive_git_clone(&resolved_url, &target_dir).await
+        {
+            return Some(json_error_opts(
+                status,
+                code,
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
         }
         return Some(json_response_opts(
             StatusCode::CREATED,
@@ -232,16 +219,8 @@ pub async fn handle(
                             ));
                         }
                     }
-                    if let Some(val) = body.get("noCommentPolicy")
-                        && !val.is_boolean()
-                    {
-                        return Some(json_error_opts(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_no_comment_policy",
-                            "Field 'noCommentPolicy' must be a boolean",
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
+                    if let Some(resp) = validate_project_bool_fields(&body, ctx) {
+                        return Some(resp);
                     }
                     let res = run_db(ctx.db, move |db| db.update_project(&id, &body)).await;
                     return Some(match res {
@@ -524,4 +503,194 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+fn validate_project_bool_fields(
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    for (field, code) in [
+        ("noCommentPolicy", "invalid_no_comment_policy"),
+        ("agentCiEnv", "invalid_agent_ci_env"),
+    ] {
+        if let Some(val) = body.get(field)
+            && !val.is_boolean()
+        {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                code,
+                &format!("Field '{field}' must be a boolean"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    }
+    None
+}
+
+fn is_slug_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn parse_owner_repo_shorthand(value: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = value.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    let repo_clean = repo.strip_suffix(".git").unwrap_or(repo);
+    if !is_slug_segment(owner)
+        || !is_slug_segment(repo)
+        || repo_clean.is_empty()
+        || repo_clean == "."
+        || repo_clean == ".."
+    {
+        return None;
+    }
+    Some((owner, repo_clean))
+}
+
+fn has_non_empty_repo_tail(rest: &str) -> bool {
+    let trimmed = rest.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or("");
+    let repo_name = last.strip_suffix(".git").unwrap_or(last);
+    !repo_name.is_empty() && repo_name != "." && repo_name != ".."
+}
+
+fn resolve_git_clone_target(raw: &str) -> Result<String, &'static str> {
+    if raw.contains('\0') {
+        return Err("Clone url must not contain NUL bytes");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
+        return Err("Clone url must be non-empty, have no whitespace, and not start with '-'");
+    }
+    if let Some((owner, repo_clean)) = parse_owner_repo_shorthand(trimmed) {
+        return Ok(format!("https://github.com/{owner}/{repo_clean}.git"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("ssh://"))
+        .or_else(|| lower.strip_prefix("file://"))
+        && has_non_empty_repo_tail(rest)
+    {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(after_at) = trimmed.strip_prefix("git@")
+        && let Some((host, path)) = after_at.split_once(':')
+        && !host.is_empty()
+        && !host.contains('/')
+        && has_non_empty_repo_tail(path)
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err("Clone url must be https://, http://, ssh://, file://, git@host:path, or owner/repo")
+}
+
+fn parse_optional_clone_path<'a>(
+    body: &'a Value,
+    key: &str,
+) -> Result<Option<&'a str>, &'static str> {
+    let Some(val) = body.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err("Clone target path must be a string");
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') || trimmed.starts_with('-') {
+        return Err("Clone target path is invalid");
+    }
+    Ok(Some(trimmed))
+}
+
+fn derive_repo_folder_name(resolved_url: &str) -> String {
+    let trimmed = resolved_url.trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or("");
+    let clean = last.strip_suffix(".git").unwrap_or(last);
+    if clean.is_empty() || clean == "." || clean == ".." || clean.contains(['/', '\\', '\0']) {
+        return new_uuid();
+    }
+    clean.to_string()
+}
+
+fn resolve_clone_target_dir(
+    body: &Value,
+    resolved_url: &str,
+    data_dir: &Path,
+) -> Result<PathBuf, &'static str> {
+    if let Some(target) = parse_optional_clone_path(body, "targetDir")? {
+        return Ok(PathBuf::from(target));
+    }
+    if let Some(path) = parse_optional_clone_path(body, "path")? {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(parent) = parse_optional_clone_path(body, "parentDir")? {
+        return Ok(PathBuf::from(parent).join(derive_repo_folder_name(resolved_url)));
+    }
+    Ok(data_dir.join("clones").join(new_uuid()))
+}
+
+async fn run_non_interactive_git_clone(
+    url: &str,
+    target_dir: &Path,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    if target_dir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut git_cmd = Command::new("git");
+    crate::publish_credential::strip_publish_credential_env(&mut git_cmd);
+    git_cmd
+        .env("CI", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        git_cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let out = git_cmd
+        .args(["clone", "--", url, &target_dir.display().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    match out {
+        Ok(res) if res.status.success() => Ok(()),
+        Ok(res) => {
+            let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                let stdout = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                if stdout.is_empty() {
+                    "git clone failed".to_string()
+                } else {
+                    stdout
+                }
+            } else {
+                stderr
+            };
+            Err((StatusCode::BAD_GATEWAY, "git_clone_failed", detail))
+        }
+        Err(err) => Err((StatusCode::BAD_GATEWAY, "git_clone_failed", err.to_string())),
+    }
 }
