@@ -931,7 +931,10 @@ fn eval_obj_init(
                 .filter(|_| f.len() == 4)
                 .and_then(|id| params.iter().position(|p| p == id))
             {
-                (spread_idx, state) = (Some(idx), InitSpec::NoMethod);
+                if spread_idx.is_some_and(|prev| prev != idx) {
+                    state = InitSpec::Unknown;
+                }
+                spread_idx = Some(idx);
             } else if let s @ (InitSpec::Methods(_) | InitSpec::Unknown) =
                 eval_init_spec(&f[3..], ctx, depth + 1)
             {
