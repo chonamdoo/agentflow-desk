@@ -646,6 +646,9 @@ pub(crate) fn parse_codex_output(
     let mut resume_token: Option<String> = None;
     let mut last_text: Option<String> = None;
     let mut tool_events = Vec::new();
+    let mut completed_item_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut started_fallback_items: Vec<Value> = Vec::new();
     for line in stdout.lines() {
         let candidate = line.trim();
         if candidate.is_empty() {
@@ -663,9 +666,23 @@ pub(crate) fn parse_codex_output(
         {
             resume_token = Some(tid);
         }
+        if val.get("type").and_then(Value::as_str) == Some("item.started")
+            && let Some(item) = val.get("item")
+        {
+            started_fallback_items.push(item.clone());
+            continue;
+        }
         if val.get("type").and_then(Value::as_str) == Some("item.completed")
             && let Some(item) = val.get("item")
         {
+            if let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                completed_item_ids.insert(id.to_string());
+            }
             if matches!(
                 item.get("type").and_then(Value::as_str),
                 Some("agent_message" | "assistant_message")
@@ -685,6 +702,16 @@ pub(crate) fn parse_codex_output(
             .or_else(|| non_empty_trimmed(val.get("result")))
         {
             last_text = Some(txt);
+        }
+    }
+    for item in started_fallback_items {
+        let already_completed = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|id| completed_item_ids.contains(id));
+        if !already_completed {
+            extract_codex_item_tool_event(&item, &mut tool_events);
         }
     }
     let fallback_text = if streamed_files

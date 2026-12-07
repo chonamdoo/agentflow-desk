@@ -1887,6 +1887,8 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
         Some("mcp_tool_call") => {
             let name = item
                 .get("tool")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("toolName"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("mcp_tool_call");
@@ -1895,7 +1897,9 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| summarize_tool_input(item.get("arguments")));
+                .unwrap_or_else(|| {
+                    summarize_tool_input(item.get("arguments").or_else(|| item.get("input")))
+                });
             push_activity_event(out, "tool", name, &detail);
         }
         Some("web_search") => {
@@ -1914,7 +1918,7 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
                 }
             }
         }
-        Some("tool_call" | "function_call" | "tool_use") => {
+        Some("tool_call" | "function_call" | "tool_use" | "custom_tool_call") => {
             extract_tool_entry_from_object(item, out);
         }
         _ => {}
@@ -11258,6 +11262,20 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(agy.tool_events[0]["kind"], "tool");
         assert_eq!(agy.tool_events[0]["name"], "read_file");
         assert_eq!(agy.tool_events[0]["detail"], "README.md");
+
+        let codex_started_fallback = concat!(
+            r#"{"type":"item.started","item":{"id":"s1","type":"mcp_tool_call","tool":"fetch_spec","arguments":{"path":"docs/spec.md"}}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"c1","type":"custom_tool_call","name":"apply_patch","arguments":{"path":"src/lib.rs"}}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"partial"}}"#
+        );
+        let codex_fb = super::parse_cli_output("codex", codex_started_fallback);
+        assert_eq!(codex_fb.tool_events.len(), 2);
+        assert_eq!(codex_fb.tool_events[0]["name"], "apply_patch");
+        assert_eq!(codex_fb.tool_events[0]["detail"], "src/lib.rs");
+        assert_eq!(codex_fb.tool_events[1]["name"], "fetch_spec");
+        assert_eq!(codex_fb.tool_events[1]["detail"], "docs/spec.md");
     }
 
     #[test]

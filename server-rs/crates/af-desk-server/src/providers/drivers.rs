@@ -1193,6 +1193,20 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                             evidence.output_text_bytes.saturating_add(txt.len() as u64);
                     }
                 }
+                Some("todo_list" | "plan") => {
+                    if let Some(txt) = extract_codex_item_text(item) {
+                        evidence.output_text_bytes =
+                            evidence.output_text_bytes.saturating_add(txt.len() as u64);
+                    }
+                    if let Some(items) = item.get("items").and_then(Value::as_array) {
+                        for entry in items {
+                            if let Some(txt) = non_empty_trimmed(entry.get("text")) {
+                                evidence.output_text_bytes =
+                                    evidence.output_text_bytes.saturating_add(txt.len() as u64);
+                            }
+                        }
+                    }
+                }
                 Some(
                     "command_execution" | "file_change" | "web_search" | "mcp_tool_call"
                     | "tool_call" | "function_call" | "custom_tool_call",
@@ -2973,6 +2987,73 @@ fn format_tool_activity_label(tool_name: &str, input: Option<&Value>) -> Option<
     }
 }
 
+fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<String> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("command_execution") => Some("명령 실행 중…".to_string()),
+        Some("file_change") => {
+            let first_path = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = first_path
+                && let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str())
+                && !name.is_empty()
+            {
+                return Some(format!("{name} 수정 중…"));
+            }
+            Some("코드 수정 중…".to_string())
+        }
+        Some("web_search") => Some("웹 검색 중…".to_string()),
+        Some("mcp_tool_call") => {
+            let tool = item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("toolName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let args = item.get("arguments").or_else(|| item.get("input"));
+            if let Some(name) = tool {
+                if let Some(mapped) = format_tool_activity_label(name, args) {
+                    return Some(mapped);
+                }
+                return Some(format!("{name} 실행 중…"));
+            }
+            Some("MCP 도구 실행 중…".to_string())
+        }
+        Some("tool_call" | "function_call" | "custom_tool_call") => {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("tool"))
+                .or_else(|| item.get("toolName"))
+                .or_else(|| item.get("function").and_then(|f| f.get("name")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let args = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .or_else(|| item.get("function").and_then(|f| f.get("arguments")));
+            if let Some(name) = name {
+                if let Some(mapped) = format_tool_activity_label(name, args) {
+                    return Some(mapped);
+                }
+                return Some(format!("{name} 실행 중…"));
+            }
+            Some("도구 실행 중…".to_string())
+        }
+        Some("reasoning") => Some("생각 중…".to_string()),
+        Some("todo_list") => Some("할 일 정리 중…".to_string()),
+        Some("plan") => Some("계획 정리 중…".to_string()),
+        Some("agent_message" | "assistant_message") => Some("답변 작성 중…".to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
     if let Some(arr) = value.as_array() {
         return arr.iter().rev().find_map(extract_live_tool_activity_label);
@@ -2992,13 +3073,10 @@ pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> 
             }
         }
     }
-    if let Some(item) = obj.get("item").and_then(Value::as_object) {
-        match item.get("type").and_then(Value::as_str) {
-            Some("command_execution") => return Some("명령 실행 중…".to_string()),
-            Some("file_change") => return Some("코드 수정 중…".to_string()),
-            Some("web_search") => return Some("웹 검색 중…".to_string()),
-            _ => {}
-        }
+    if let Some(item) = obj.get("item").and_then(Value::as_object)
+        && let Some(label) = codex_item_activity_label(item)
+    {
+        return Some(label);
     }
     None
 }
@@ -3187,6 +3265,58 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
         assert_eq!(tool_ev.tool_use_count, 2);
         assert_eq!(tool_ev.unknown_tool_or_block_count, 0);
         assert!(!tool_ev.is_side_effect_free());
+    }
+
+    #[test]
+    fn codex_jsonl_item_started_reasoning_mcp_todo_and_plan_emit_activity_without_unknown_blocks() {
+        let activity_sink: ActivityLabelSink = Arc::new(std::sync::Mutex::new(None));
+        let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(false),
+        ));
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+        tracker.activity_sink = Some(Arc::clone(&activity_sink));
+        tracker.evidence_sink = Some(Arc::clone(&evidence_sink));
+
+        let events = [
+            (
+                r#"{"type":"item.started","item":{"id":"r1","type":"reasoning","text":""}}"#,
+                "생각 중…",
+            ),
+            (
+                r#"{"type":"item.updated","item":{"id":"t1","type":"todo_list","items":[{"text":"Inspect repo","completed":false}]}}"#,
+                "할 일 정리 중…",
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"p1","type":"plan","text":"Step 1"}}"#,
+                "계획 정리 중…",
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"m1","type":"mcp_tool_call","server":"docs","tool":"search_docs","arguments":{"query":"codex"}}}"#,
+                "search_docs 실행 중…",
+            ),
+            (
+                r#"{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":"src/thread_pane.rs","kind":"update"}]}}"#,
+                "thread_pane.rs 수정 중…",
+            ),
+        ];
+
+        for (line, expected) in events {
+            tracker.feed_bytes(format!("{line}\n").as_bytes());
+            assert!(
+                tracker.take_activity_changed(),
+                "expected activity change for {line}"
+            );
+            assert_eq!(
+                activity_sink.lock().expect("activity").as_deref(),
+                Some(expected)
+            );
+        }
+        tracker.flush_remaining();
+
+        let ev = evidence_sink.lock().expect("evidence").clone();
+        assert_eq!(ev.unknown_tool_or_block_count, 0);
+        assert_eq!(ev.tool_use_count, 2);
+        assert!(ev.output_text_bytes > 0);
     }
 
     #[test]
