@@ -3906,112 +3906,20 @@ impl DeskDb {
     }
 
     pub fn upsert_connector(&self, input: &Value) -> Result<Value, DbError> {
-        let id = input
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let kind = input
-            .get("kind")
-            .and_then(Value::as_str)
-            .filter(|k| {
-                matches!(
-                    *k,
-                    "slack"
-                        | "telegram"
-                        | "discord"
-                        | "whatsapp"
-                        | "gmail"
-                        | "imap_smtp"
-                        | "x"
-                        | "threads"
-                        | "linkedin"
-                )
-            })
-            .unwrap_or("slack")
-            .to_string();
-        let label = input
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or(&kind)
-            .to_string();
-        let transport_mode = input
-            .get("transportMode")
-            .and_then(Value::as_str)
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "socket" | "polling" | "webhook" | "oauth_polling" | "imap_smtp" | "oauth_rest"
-                )
-            })
-            .unwrap_or("webhook")
-            .to_string();
-        let state = input
-            .get("state")
-            .and_then(Value::as_str)
-            .filter(|s| {
-                matches!(
-                    *s,
-                    "connected" | "reconnecting" | "paused" | "disconnected" | "error"
-                )
-            })
-            .unwrap_or("disconnected")
-            .to_string();
-        let cfg = serde_json::to_string(input.get("config").unwrap_or(&json!({})))?;
-        let allowlist = serde_json::to_string(input.get("allowlist").unwrap_or(&json!({})))?;
-        let now = now_millis();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO external_connectors (id, kind, label, transport_mode, state, \
-                     config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', ?7, ?8, ?8) \
-                     ON CONFLICT(id) DO UPDATE SET label = excluded.label, state = excluded.state, \
-                     config_json_nonsecret = excluded.config_json_nonsecret, allowlist_json = excluded.allowlist_json, updated_at = excluded.updated_at",
-                    params![id, kind, label, transport_mode, state, cfg, allowlist, now],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "connector.upserted",
-                    &json!({ "id": id, "kind": kind, "state": state }),
-                )?;
-                Ok(json!({
-                    "id": id,
-                    "kind": kind,
-                    "label": label,
-                    "transportMode": transport_mode,
-                    "state": state,
-                    "updatedAt": now
-                }))
-            })
-        })
+        let rec = self.upsert_connector_with_vault_meta(input, None, None, None)?;
+        let has_credentials = rec.vault_ref.is_some();
+        Ok(rec.to_status_json(has_credentials))
     }
 
     pub fn list_connectors(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, label, transport_mode, state, config_json_nonsecret, created_at, updated_at \
-                 FROM external_connectors ORDER BY created_at DESC",
-            )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let cfg_raw: String = r.get(5)?;
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "kind": r.get::<_, String>(1)?,
-                        "label": r.get::<_, String>(2)?,
-                        "transportMode": r.get::<_, String>(3)?,
-                        "state": r.get::<_, String>(4)?,
-                        "config": serde_json::from_str::<Value>(&cfg_raw).unwrap_or_else(|_| json!({})),
-                        "createdAt": r.get::<_, i64>(6)?,
-                        "updatedAt": r.get::<_, i64>(7)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        let rows = self.list_connectors_rich()?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let has_credentials = r.vault_ref.is_some();
+                r.to_status_json(has_credentials)
+            })
+            .collect())
     }
 
     pub fn delete_connector(&self, id: &str) -> Result<bool, DbError> {
@@ -4074,13 +3982,33 @@ impl DeskDb {
                         now
                     ],
                 )?;
+                let conn_meta: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT kind, label FROM external_connectors WHERE id = ?1",
+                        [connector_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let created_ms: i64 = tx
+                    .query_row(
+                        "SELECT created_at FROM bot_channel_bindings WHERE bot_id = ?1 AND connector_id = ?2",
+                        params![canonical_bot_id, connector_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(now);
+                let created_iso = crate::connectors::millis_to_iso_utc(created_ms);
+                let updated_iso = crate::connectors::millis_to_iso_utc(now);
                 Ok(json!({
                     "botId": canonical_bot_id,
                     "connectorId": connector_id,
+                    "kind": conn_meta.as_ref().map(|(k, _)| k),
+                    "label": conn_meta.as_ref().map(|(_, l)| l),
                     "mode": checked_mode,
                     "ownerOnlyChat": owner_only,
                     "allowlist": normalized_allowlist,
-                    "updatedAt": now
+                    "createdAt": created_iso,
+                    "updatedAt": updated_iso
                 }))
             })
         })

@@ -1,0 +1,1325 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault, VAULT_FILE_NAME};
+use chrono::DateTime;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const TOKEN: &str = "channels-connectors-p3-token-0123456789abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-conn-p3-{label}-{}-{}-{nanos}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("mkdir temp root");
+    root
+}
+
+async fn spawn_test_server(
+    root: &Path,
+    keystore: Arc<InMemoryKeyStore>,
+) -> (RunningServer, Arc<ServerVault>, PathBuf) {
+    let lock_home = root.join("home");
+    let data_dir = root.join("data");
+    let discovery_home = root.join("discovery-home");
+    let discovery_bin = root.join("discovery-bin");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&discovery_home).expect("discovery home");
+    fs::create_dir_all(&discovery_bin).expect("discovery bin");
+
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.7.14-conn-p3".to_string(),
+        instance_id: "conn-p3-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let server = spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+        .await
+        .expect("spawn server");
+    let vault = Arc::new(ServerVault::with_backends(
+        Some(data_dir.clone()),
+        keystore,
+        Arc::new(MapEnvLookup::empty()),
+    ));
+    let _ = vault.load_persisted();
+    server.replace_test_vault(Arc::clone(&vault));
+    (server, vault, data_dir)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body
+        .map(|v| serde_json::to_vec(&v).expect("encode json"))
+        .unwrap_or_default();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let cache_ctrl = resp
+        .headers()
+        .get(CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, cache_ctrl, parsed)
+}
+
+struct SeenRequest {
+    method: String,
+    path: String,
+    auth: String,
+    body: String,
+}
+
+struct MockUpstream {
+    addr: SocketAddr,
+    sent_messages: Arc<AtomicUsize>,
+    seen_requests: Arc<Mutex<Vec<SeenRequest>>>,
+}
+
+async fn spawn_mock_upstream() -> MockUpstream {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock upstream");
+    let addr = listener.local_addr().expect("mock addr");
+    let sent_messages = Arc::new(AtomicUsize::new(0));
+    let seen_requests = Arc::new(Mutex::new(Vec::new()));
+    let sent_clone = Arc::clone(&sent_messages);
+    let seen_clone = Arc::clone(&seen_requests);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let sent = Arc::clone(&sent_clone);
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let mut raw = Vec::new();
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_str = String::from_utf8_lossy(&raw[..pos]).to_string();
+                        let content_len: usize = header_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        if raw.len() >= body_start + content_len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let auth_header = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                seen.lock().expect("seen").push(SeenRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    auth: auth_header.clone(),
+                    body: body.to_string(),
+                });
+
+                let (status_line, resp_body) = match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth.test") => {
+                        if auth_header == "Bearer xoxb-valid-slack-token-001" {
+                            (
+                                "200 OK",
+                                json!({ "ok": true, "team": "AcmeOps", "user": "opsbot" })
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                json!({ "ok": false, "error": "invalid_auth" }).to_string(),
+                            )
+                        }
+                    }
+                    ("GET", p) if p.starts_with("/api/conversations.list") => (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "channels": [
+                                { "id": "C_ALLOWED", "name": "ops" },
+                                { "id": "C_BLOCKED", "name": "random" }
+                            ],
+                            "response_metadata": { "next_cursor": "cur_page_2" }
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/api/chat.postMessage") => {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({ "ok": true, "ts": "1733600000.000100", "channel": "C_ALLOWED" })
+                                .to_string(),
+                        )
+                    }
+                    ("POST", "/oauth/token") => {
+                        if body.contains("code=authcode-123") && body.contains("code_verifier=") {
+                            (
+                                "200 OK",
+                                json!({
+                                    "access_token": "ya29.synthetic-oauth-access-token",
+                                    "refresh_token": "1//synthetic-oauth-refresh-token",
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600,
+                                    "email": "owner@example.test"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "400 Bad Request",
+                                json!({ "error": "invalid_grant" }).to_string(),
+                            )
+                        }
+                    }
+                    ("GET", "/gmail/v1/users/me/profile") => {
+                        if auth_header == "Bearer ya29.synthetic-oauth-access-token" {
+                            (
+                                "200 OK",
+                                json!({ "emailAddress": "owner@example.test" }).to_string(),
+                            )
+                        } else {
+                            (
+                                "401 Unauthorized",
+                                json!({ "error": "unauthorized" }).to_string(),
+                            )
+                        }
+                    }
+                    _ => ("404 Not Found", json!({ "error": "not_found" }).to_string()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    MockUpstream {
+        addr,
+        sent_messages,
+        seen_requests,
+    }
+}
+
+#[tokio::test]
+async fn g07_connectors_crud_envelope_iso_timestamps_vault_modes_and_delete_cleanup() {
+    let root = temp_root("g07");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv1, vault1, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+
+    let mem_bot_token = "xoxb-synthetic-memory-only-secret-111";
+    let mem_app_token = "xapp-synthetic-memory-only-secret-222";
+    let (st, cc, created_mem) = http_req(
+        srv1.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-mem",
+            "kind": "slack",
+            "label": "Slack Memory",
+            "transportMode": "socket",
+            "accountLabel": "MemWorkspace",
+            "scopes": ["chat:write"],
+            "allowlist": {
+                "allowlistedSenders": ["U_OWNER"],
+                "allowlistedChannels": ["C_OPS"],
+                "ownerOnlyChat": true
+            },
+            "secrets": {
+                "botToken": mem_bot_token,
+                "appToken": mem_app_token
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "created_mem={created_mem}");
+    assert_eq!(cc.as_deref(), Some("no-store"));
+    assert_eq!(created_mem["connector"]["id"], "slack-mem");
+    assert_eq!(created_mem["connector"]["hasCredentials"], true);
+    assert_eq!(created_mem["connector"]["accountLabel"], "MemWorkspace");
+    assert_eq!(
+        created_mem["connector"]["configuredSecretKeys"],
+        json!(["appToken", "botToken"])
+    );
+    let updated_at = created_mem["connector"]["updatedAt"]
+        .as_str()
+        .expect("updatedAt must be ISO string");
+    DateTime::parse_from_rfc3339(updated_at).expect("valid RFC3339 updatedAt");
+    assert!(!created_mem.to_string().contains(mem_bot_token));
+    assert!(!created_mem.to_string().contains(mem_app_token));
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+
+    let rem_bot_token = "xoxb-synthetic-remembered-secret-333";
+    let (st, _, created_rem) = http_req(
+        srv1.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-rem",
+            "kind": "slack",
+            "label": "Slack Remember",
+            "rememberSecrets": true,
+            "secrets": { "botToken": rem_bot_token }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "created_rem={created_rem}");
+    assert_eq!(created_rem["connector"]["hasCredentials"], true);
+    let enc_path = data_dir.join(VAULT_FILE_NAME);
+    assert!(enc_path.exists());
+    let enc_raw = fs::read_to_string(&enc_path).expect("read encrypted vault");
+    assert!(!enc_raw.contains(rem_bot_token));
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let raw_cfg: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT config_json_nonsecret FROM external_connectors WHERE id = 'slack-rem'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query raw cfg");
+    assert!(!raw_cfg.contains(rem_bot_token));
+
+    let (st_bot, _, _) = http_req(
+        srv1.port(),
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-conn-g07",
+            "slug": "bot-conn-g07",
+            "displayName": "Connector Bot",
+            "agentHarness": "codex",
+            "subagentConfig": { "mode": "off" }
+        })),
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::CREATED);
+
+    let (st_bind, _, bind_resp) = http_req(
+        srv1.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-conn-g07/bindings/slack-rem",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_bind, StatusCode::OK, "bind_resp={bind_resp}");
+    assert_eq!(bind_resp["binding"]["connectorId"], "slack-rem");
+    assert_eq!(bind_resp["binding"]["kind"], "slack");
+    DateTime::parse_from_rfc3339(
+        bind_resp["binding"]["updatedAt"]
+            .as_str()
+            .expect("binding updatedAt ISO"),
+    )
+    .expect("valid binding RFC3339");
+
+    let (st_list, _, list_resp) = http_req(srv1.port(), Method::GET, "/api/connectors", None).await;
+    assert_eq!(st_list, StatusCode::OK, "list_resp={list_resp}");
+    assert_eq!(list_resp["gate"]["blocked"], false);
+    assert_eq!(list_resp["gate"]["hostMode"], "normal");
+    assert_eq!(list_resp["gate"]["estop"], false);
+    assert!(list_resp["mcpConnectors"].is_array());
+    assert!(list_resp["oauthConfiguredProviders"].is_array());
+    let connectors = list_resp["connectors"]
+        .as_array()
+        .expect("connectors array");
+    let rem_item = connectors
+        .iter()
+        .find(|c| c["id"] == "slack-rem")
+        .expect("slack-rem in list");
+    assert_eq!(rem_item["boundBotCount"], 1);
+    assert_eq!(rem_item["hasCredentials"], true);
+
+    for bad_url in [
+        "http://127.0.0.1:9999/api",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        let (st_ssrf, _, err) = http_req(
+            srv1.port(),
+            Method::POST,
+            "/api/connectors",
+            Some(json!({
+                "id": "ssrf-bad",
+                "kind": "slack",
+                "label": "Bad",
+                "apiBaseUrl": bad_url
+            })),
+        )
+        .await;
+        assert_eq!(st_ssrf, StatusCode::FORBIDDEN);
+        assert_eq!(err["error"]["code"], "ssrf_blocked");
+    }
+
+    let (st_bad_id, _, bad_id_err) = http_req(
+        srv1.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "../escape", "kind": "slack", "label": "Bad ID" })),
+    )
+    .await;
+    assert_eq!(st_bad_id, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_id_err["error"]["code"], "invalid_connector_id");
+
+    assert!(vault1.get_secret("connector.slack-mem").is_some());
+    assert!(vault1.get_secret("connector.slack-rem").is_some());
+    srv1.shutdown().await;
+
+    let (srv2, vault2, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let (st_after, _, list_after) =
+        http_req(srv2.port(), Method::GET, "/api/connectors", None).await;
+    assert_eq!(st_after, StatusCode::OK, "list_after={list_after}");
+    let after_arr = list_after["connectors"].as_array().expect("after array");
+    let mem_after = after_arr
+        .iter()
+        .find(|c| c["id"] == "slack-mem")
+        .expect("slack-mem after restart");
+    assert_eq!(mem_after["hasCredentials"], false);
+    assert!(mem_after["credentialFingerprint"].is_null());
+
+    let rem_after = after_arr
+        .iter()
+        .find(|c| c["id"] == "slack-rem")
+        .expect("slack-rem after restart");
+    assert_eq!(rem_after["hasCredentials"], true);
+    assert!(vault2.get_secret("connector.slack-rem").is_some());
+
+    let (st_del, _, del_resp) = http_req(
+        srv2.port(),
+        Method::DELETE,
+        "/api/connectors/slack-rem",
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "del_resp={del_resp}");
+    assert_eq!(del_resp["ok"], true);
+    assert!(vault2.get_secret("connector.slack-rem").is_none());
+
+    srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g08_connector_test_sync_and_oauth_pkce_against_real_local_upstream() {
+    let root = temp_root("g08-runtime");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let upstream = spawn_mock_upstream().await;
+    let (srv, vault, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-live",
+            "kind": "slack",
+            "label": "Slack Live",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "allowlist": {
+                "allowlistedSenders": [],
+                "allowlistedChannels": ["C_ALLOWED"],
+                "ownerOnlyChat": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st_missing, _, missing_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-live/test",
+        None,
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::OK);
+    assert_eq!(missing_res["ok"], false);
+
+    let (st_upd, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-live",
+            "kind": "slack",
+            "label": "Slack Live",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+        })),
+    )
+    .await;
+    assert_eq!(st_upd, StatusCode::CREATED);
+
+    let (st_test, _, test_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-live/test",
+        None,
+    )
+    .await;
+    assert_eq!(st_test, StatusCode::OK, "test_res={test_res}");
+    assert_eq!(test_res["ok"], true);
+    assert_eq!(test_res["accountLabel"], "AcmeOps");
+
+    let (st_sync, _, sync_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-live/sync",
+        None,
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::OK, "sync_res={sync_res}");
+    assert_eq!(sync_res["ok"], true);
+    assert_eq!(sync_res["fetchedCount"], 1);
+    assert_eq!(sync_res["rejectedCount"], 1);
+    assert_eq!(sync_res["cursor"]["nextPageToken"], "cur_page_2");
+
+    let (st_bad_tok, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-live",
+            "kind": "slack",
+            "label": "Slack Live",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-bad-secret-token-999" }
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_tok, StatusCode::CREATED);
+    let (st_fail_test, _, fail_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-live/test",
+        None,
+    )
+    .await;
+    assert_eq!(st_fail_test, StatusCode::OK);
+    assert_eq!(fail_res["ok"], false);
+    assert!(!fail_res.to_string().contains("xoxb-bad-secret-token-999"));
+
+    let (st_oauth_start, cc_start, start_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-primary/oauth/start",
+        Some(json!({
+            "kind": "gmail",
+            "label": "Gmail Primary",
+            "clientId": "google-client-id-1234",
+            "clientSecret": "google-client-secret-5678",
+            "mode": "paste_code",
+            "authorizeUrl": "http://connector.test.example/oauth/authorize",
+            "tokenUrl": "http://connector.test.example/oauth/token"
+        })),
+    )
+    .await;
+    assert_eq!(st_oauth_start, StatusCode::OK, "start_res={start_res}");
+    assert_eq!(cc_start.as_deref(), Some("no-store"));
+    let oauth_state = start_res["state"]
+        .as_str()
+        .expect("oauth state")
+        .to_string();
+    let auth_url = start_res["authorizeUrl"].as_str().expect("authorizeUrl");
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(auth_url.contains(&oauth_state));
+    DateTime::parse_from_rfc3339(start_res["expiresAt"].as_str().expect("expiresAt"))
+        .expect("valid expiresAt");
+    assert_eq!(
+        start_res["scopes"],
+        json!(["https://www.googleapis.com/auth/gmail.readonly"])
+    );
+
+    let (st_mismatch, _, mismatch_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-primary/oauth/complete",
+        Some(json!({
+            "state": oauth_state,
+            "redirectUrl": "http://127.0.0.1/oauth/callback?code=authcode-123&state=wrong-state"
+        })),
+    )
+    .await;
+    assert_eq!(st_mismatch, StatusCode::BAD_REQUEST);
+    assert_eq!(mismatch_err["error"]["code"], "oauth_state_mismatch");
+
+    let (st_complete, cc_comp, comp_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-primary/oauth/complete",
+        Some(json!({
+            "state": oauth_state,
+            "redirectUrl": format!("http://127.0.0.1/oauth/callback?code=authcode-123&state={oauth_state}")
+        })),
+    )
+    .await;
+    assert_eq!(st_complete, StatusCode::OK, "comp_res={comp_res}");
+    assert_eq!(cc_comp.as_deref(), Some("no-store"));
+    assert_eq!(comp_res["connector"]["id"], "gmail-primary");
+    assert_eq!(comp_res["connector"]["state"], "connected");
+    assert_eq!(comp_res["connector"]["hasCredentials"], true);
+    assert_eq!(comp_res["connector"]["accountLabel"], "owner@example.test");
+    assert!(
+        !comp_res
+            .to_string()
+            .contains("ya29.synthetic-oauth-access-token")
+    );
+    assert!(vault.get_secret("connector.gmail-primary").is_some());
+
+    let (st_replay, _, replay_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-primary/oauth/complete",
+        Some(json!({ "state": oauth_state, "code": "authcode-123" })),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::BAD_REQUEST);
+    assert_eq!(replay_err["error"]["code"], "invalid_oauth_state");
+
+    let (st_set_base, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "gmail-primary",
+            "kind": "gmail",
+            "label": "Gmail Primary",
+            "apiBaseUrl": "http://connector.test.example"
+        })),
+    )
+    .await;
+    assert_eq!(st_set_base, StatusCode::CREATED);
+
+    let (st_gmail_test, _, gmail_test_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-primary/test",
+        None,
+    )
+    .await;
+    assert_eq!(st_gmail_test, StatusCode::OK, "gmail_test={gmail_test_res}");
+    assert_eq!(gmail_test_res["ok"], true);
+    assert_eq!(gmail_test_res["accountLabel"], "owner@example.test");
+
+    let saw_oauth_exchange = {
+        let seen = upstream.seen_requests.lock().expect("seen");
+        seen.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/oauth/token"
+                && r.body.contains("code_verifier=")
+                && r.auth.is_empty()
+        })
+    };
+    assert!(saw_oauth_exchange);
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_gates() {
+    let root = temp_root("g08-send");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let upstream = spawn_mock_upstream().await;
+    let (srv, _, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-send",
+            "kind": "slack",
+            "label": "Slack Outbound",
+            "accountLabel": "AcmeOps",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    for (bot_id, mode) in [
+        ("bot-ro-send", "read_only"),
+        ("bot-allow-send", "send_with_approval"),
+    ] {
+        let (st_b, _, _) = http_req(
+            srv.port(),
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" }
+            })),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::CREATED);
+        let (st_bind, _, _) = http_req(
+            srv.port(),
+            Method::PUT,
+            &format!("/api/connectors/bots/{bot_id}/bindings/slack-send"),
+            Some(json!({ "mode": mode, "ownerOnlyChat": true })),
+        )
+        .await;
+        assert_eq!(st_bind, StatusCode::OK);
+    }
+
+    let preview_input = json!({
+        "connectorId": "slack-send",
+        "kind": "slack",
+        "accountLabel": "AcmeOps",
+        "recipientsOrTarget": ["C_ALLOWED"],
+        "bodyPreview": "Deploy summary ready for review.",
+        "attachmentCount": 0,
+        "attachmentSha256s": []
+    });
+
+    let (st_ro, _, ro_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-request",
+        Some(json!({
+            "botId": "bot-ro-send",
+            "runId": "run-ro-1",
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::FORBIDDEN);
+    assert_eq!(ro_err["error"]["code"], "binding_send_forbidden");
+
+    let (st_req, _, req_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-request",
+        Some(json!({
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_req, StatusCode::CREATED, "req_res={req_res}");
+    let approval_id = req_res["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    let policy_epoch = req_res["policyEpoch"].as_i64().expect("policyEpoch");
+    assert_eq!(
+        req_res["preview"]["payloadSha256"].as_str().map(str::len),
+        Some(64)
+    );
+
+    let (st_unapproved, _, unapproved_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "policyEpoch": policy_epoch,
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_unapproved, StatusCode::FORBIDDEN);
+    assert_eq!(unapproved_err["error"]["code"], "approval_not_approved");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&approval_id],
+        )?;
+        Ok(())
+    })
+    .expect("approve bot_approval");
+
+    let mut tampered = preview_input.clone();
+    tampered["bodyPreview"] = json!("TAMPERED PAYLOAD");
+    let (st_tamper, _, tamper_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "policyEpoch": policy_epoch,
+            "preview": tampered
+        })),
+    )
+    .await;
+    assert_eq!(st_tamper, StatusCode::CONFLICT);
+    assert_eq!(tamper_err["error"]["code"], "payload_hash_mismatch");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_epoch, _, epoch_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "policyEpoch": policy_epoch + 1,
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_epoch, StatusCode::CONFLICT);
+    assert_eq!(epoch_err["error"]["code"], "policy_epoch_mismatch");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_estop_on, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "reason": "test_gate" })),
+    )
+    .await;
+    assert_eq!(st_estop_on, StatusCode::OK);
+
+    let (st_gate_list, _, gate_list) =
+        http_req(srv.port(), Method::GET, "/api/connectors", None).await;
+    assert_eq!(st_gate_list, StatusCode::OK);
+    assert_eq!(gate_list["gate"]["blocked"], true);
+    assert_eq!(gate_list["gate"]["code"], "estop_active");
+    assert_eq!(gate_list["gate"]["estop"], true);
+
+    let (st_estop_blk, _, estop_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "policyEpoch": policy_epoch,
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_estop_blk, StatusCode::CONFLICT);
+    assert_eq!(estop_err["error"]["code"], "estop_active");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_estop_off, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st_estop_off, StatusCode::OK);
+
+    let (st_exec, _, exec_res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "policyEpoch": policy_epoch,
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_exec, StatusCode::OK, "exec_res={exec_res}");
+    assert_eq!(exec_res["ok"], true);
+    assert_eq!(exec_res["externalMessageId"], "1733600000.000100");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 1);
+
+    let (st_dup, _, dup_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": approval_id,
+            "botId": "bot-allow-send",
+            "runId": "run-send-1",
+            "policyEpoch": policy_epoch,
+            "preview": preview_input
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+    assert_eq!(dup_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 1);
+
+    let mut statuses = BTreeMap::new();
+    db.with_conn(|conn| {
+        let o_st: String = conn.query_row(
+            "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+            [&approval_id],
+            |r| r.get(0),
+        )?;
+        let b_st: String = conn.query_row(
+            "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+            [&approval_id],
+            |r| r.get(0),
+        )?;
+        statuses.insert("outbound", o_st);
+        statuses.insert("bot", b_st);
+        Ok(())
+    })
+    .expect("read statuses");
+    assert_eq!(statuses["outbound"], "executed");
+    assert_eq!(statuses["bot"], "consumed");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g07_g08_negative_rejection_codes_fail_closed() {
+    let root = temp_root("g07-g08-neg");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, _, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "neg-1",
+            "kind": "slack",
+            "label": "Neg",
+            "persistenceMode": "bogus"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_persistence_mode");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "neg-1",
+            "kind": "slack",
+            "label": "Neg",
+            "secrets": "not-an-object"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_secrets");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "neg-1",
+            "kind": "slack",
+            "label": "Neg",
+            "secrets": { "botToken": "   " }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "empty_secrets");
+
+    for path in [
+        "/api/connectors/does-not-exist/test",
+        "/api/connectors/does-not-exist/sync",
+        "/api/connectors/does-not-exist/send-request",
+    ] {
+        let (st, _, err) = http_req(srv.port(), Method::POST, path, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "path={path} err={err}");
+        assert_eq!(err["error"]["code"], "connector_not_found");
+    }
+
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "slack-nocreds", "kind": "slack", "label": "No Creds" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/sync",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "connector_credentials_missing");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/oauth/start",
+        Some(json!({ "kind": "slack", "mode": "paste_code" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "unsupported_oauth_kind");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-neg/oauth/start",
+        Some(json!({ "kind": "gmail", "mode": "invalid_mode", "clientId": "cid-1234" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_oauth_mode");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-neg/oauth/start",
+        Some(json!({ "kind": "gmail", "mode": "paste_code", "clientId": "ab" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "oauth_client_not_configured");
+
+    let (st, _, started) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-neg/oauth/start",
+        Some(json!({ "kind": "gmail", "mode": "paste_code", "clientId": "cid-expire-1234" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let expired_state = started["state"].as_str().expect("state").to_string();
+    srv.expire_test_oauth_sessions();
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-neg/oauth/complete",
+        Some(json!({ "state": expired_state, "code": "c1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "oauth_state_expired");
+
+    for i in 0..64 {
+        let (st, _, _) = http_req(
+            srv.port(),
+            Method::POST,
+            "/api/connectors/gmail-neg/oauth/start",
+            Some(json!({
+                "kind": "gmail",
+                "mode": "paste_code",
+                "clientId": format!("cid-cap-{i:04}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/gmail-neg/oauth/start",
+        Some(json!({ "kind": "gmail", "mode": "paste_code", "clientId": "cid-cap-over" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(err["error"]["code"], "too_many_oauth_sessions");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/send-request",
+        Some(json!({ "botId": "bot-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_run_id");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/send-request",
+        Some(json!({ "botId": "bot-1", "runId": "run-1", "preview": { "bodyPreview": "hi" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_send_preview");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/send-request",
+        Some(json!({
+            "botId": "bot-1",
+            "runId": "run-1",
+            "preview": {
+                "connectorId": "other-conn",
+                "kind": "slack",
+                "accountLabel": "Ops",
+                "recipientsOrTarget": ["C1"],
+                "bodyPreview": "hi"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "connector_id_mismatch");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/send-execute",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_approval_id");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/send-execute",
+        Some(json!({ "approvalId": "a1", "botId": "b1", "runId": "r1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_policy_epoch");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-nocreds/send-execute",
+        Some(json!({ "approvalId": "a1", "botId": "b1", "runId": "r1", "policyEpoch": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "missing_send_preview");
+
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-neg-send",
+            "slug": "bot-neg-send",
+            "displayName": "Bot Neg Send",
+            "agentHarness": "codex",
+            "subagentConfig": { "mode": "off" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "imap-neg",
+            "kind": "imap_smtp",
+            "label": "IMAP Neg",
+            "secrets": { "username": "u@example.test", "password": "pw", "imapHost": "imap.example.test" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-neg-send/bindings/imap-neg",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let imap_preview = json!({
+        "connectorId": "imap-neg",
+        "kind": "imap_smtp",
+        "accountLabel": "IMAP Neg",
+        "recipientsOrTarget": ["dest@example.test"],
+        "bodyPreview": "hello",
+        "attachmentCount": 0,
+        "attachmentSha256s": []
+    });
+    let (st, _, req_imap) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/imap-neg/send-request",
+        Some(json!({
+            "botId": "bot-neg-send",
+            "runId": "run-imap-1",
+            "preview": imap_preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid_imap = req_imap["approvalId"].as_str().expect("aid").to_string();
+    let epoch_imap = req_imap["policyEpoch"].as_i64().expect("epoch");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_imap],
+        )?;
+        Ok(())
+    })
+    .expect("approve imap");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/imap-neg/send-execute",
+        Some(json!({
+            "approvalId": aid_imap,
+            "botId": "bot-neg-send",
+            "runId": "run-wrong",
+            "policyEpoch": epoch_imap,
+            "preview": imap_preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "approval_scope_mismatch");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/imap-neg/send-execute",
+        Some(json!({
+            "approvalId": aid_imap,
+            "botId": "bot-neg-send",
+            "runId": "run-imap-1",
+            "policyEpoch": epoch_imap,
+            "preview": imap_preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "outbound_send_unsupported");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
+            [&aid_imap],
+        )?;
+        Ok(())
+    })
+    .expect("expire approval");
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/imap-neg/send-execute",
+        Some(json!({
+            "approvalId": aid_imap,
+            "botId": "bot-neg-send",
+            "runId": "run-imap-1",
+            "policyEpoch": epoch_imap,
+            "preview": imap_preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "approval_expired");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

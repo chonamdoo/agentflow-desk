@@ -700,6 +700,7 @@ impl ServerState {
         let _ = trust_anchors;
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
+        batch3_state.set_vault(Some(Arc::clone(&vault)));
         Ok(Self {
             config,
             auth,
@@ -977,6 +978,27 @@ impl RunningServer {
         provider: Option<Arc<dyn crate::power_gate::PowerStateProvider>>,
     ) {
         self.state.power_gate.set_test_provider(provider);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_connector_egress_override(
+        &self,
+        host_port: impl Into<String>,
+        addr: std::net::SocketAddr,
+    ) {
+        self.state
+            .batch3_state
+            .set_connector_egress_override(host_port, addr);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_test_vault(&self, vault: Arc<crate::vault::ServerVault>) {
+        self.state.batch3_state.set_vault(Some(vault));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expire_test_oauth_sessions(&self) {
+        self.state.batch3_state.expire_oauth_sessions();
     }
 
     #[cfg(any(test, feature = "test-support"))]

@@ -1,7 +1,9 @@
 use std::fmt::Write as _;
 
-use af_desk_db::write::sha256_lower_hex;
-use af_desk_db::{ConfirmChannelPairingInput, CreateChannelPairingRequestInput};
+use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use af_desk_db::{
+    ConfirmChannelPairingInput, CreateChannelPairingRequestInput, is_valid_connector_id,
+};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderValue};
 use http::{Method, StatusCode};
@@ -11,6 +13,11 @@ use serde_json::{Value, json};
 
 use crate::auth::IngressMode;
 use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch3::connectors_runtime::{
+    self, build_connector_gate_state, delete_connector_secrets, hydrate_connector_status,
+    oauth_configured_providers, parse_persistence_mode, require_connector_gate_open, resolve_vault,
+    store_connector_secrets,
+};
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::json_response_opts;
 
@@ -135,14 +142,21 @@ async fn handle_channels(
 
     match (method, sub) {
         (&Method::GET, "/connectors") => {
-            let res = run_db(ctx.db, |db| db.list_connectors()).await;
+            let vault = resolve_vault(ctx);
+            let res = run_db(ctx.db, |db| db.list_connectors_rich()).await;
             return Some(match res {
-                Ok(list) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "connectors": list }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(list) => {
+                    let hydrated: Vec<Value> = list
+                        .iter()
+                        .map(|rec| hydrate_connector_status(&vault, rec))
+                        .collect();
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "connectors": hydrated, "recentEvents": [] }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -402,41 +416,163 @@ async fn handle_channels(
         let provider = parts.next()?.to_string();
         let action = parts.next();
         if action.is_none() && *method == Method::PUT {
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let mut body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            if let Err(msg) =
-                check_opt_ssrf_url(&body, &["webhookUrl", "endpoint", "url", "baseUrl"])
-            {
-                return Some(ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg));
-            }
             if let Some(obj) = body.as_object_mut() {
                 obj.entry("id")
                     .or_insert_with(|| Value::String(provider.clone()));
                 obj.entry("kind").or_insert_with(|| Value::String(provider));
             }
-            let res = run_db(ctx.db, move |db| db.upsert_connector(&body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(upsert_connector_with_vault(body, StatusCode::OK, ctx).await);
         }
         if action.is_none() && *method == Method::DELETE {
-            let res = run_db(ctx.db, move |db| db.delete_connector(&provider)).await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let vault = resolve_vault(ctx);
+            let prov_del = provider.clone();
+            let res = run_db(ctx.db, move |db| db.delete_connector(&prov_del)).await;
             return Some(match res {
-                Ok(deleted) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": deleted }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(deleted) => {
+                    delete_connector_secrets(&vault, &provider);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": deleted }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
     }
 
     None
+}
+
+const CONNECTOR_SSRF_KEYS: &[&str] = &[
+    "apiBaseUrl",
+    "webhookUrl",
+    "endpoint",
+    "url",
+    "baseUrl",
+    "oauthAuthorizeUrl",
+    "oauthTokenUrl",
+];
+
+async fn upsert_connector_with_vault(
+    mut body: Value,
+    ok_status: StatusCode,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    if let Err(msg) = check_opt_ssrf_url(&body, CONNECTOR_SSRF_KEYS) {
+        return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
+    }
+    if let Some(cfg) = body.get("config")
+        && let Err(msg) = check_opt_ssrf_url(cfg, CONNECTOR_SSRF_KEYS)
+    {
+        return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
+    }
+    let persistence_mode = match parse_persistence_mode(&body) {
+        Ok(m) => m,
+        Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_persistence_mode", &msg),
+    };
+    let resolved_id = match body.get("id") {
+        None | Some(Value::Null) => new_uuid(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                new_uuid()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_connector_id",
+                "id must be a string",
+            );
+        }
+    };
+    if !is_valid_connector_id(&resolved_id) {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_connector_id",
+            "Connector id must contain only ASCII letters, digits, '.', '_', or '-'",
+        );
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("id".to_string(), Value::String(resolved_id.clone()));
+    }
+
+    let vault = resolve_vault(ctx);
+    let had_prior_secret = connectors_runtime::load_connector_secrets(&vault, &resolved_id);
+    let mut vault_warning = None;
+    let (vault_ref, fingerprint, configured_keys) = match body.get("secrets") {
+        Some(secrets_val) if !secrets_val.is_null() => {
+            match store_connector_secrets(&vault, &resolved_id, secrets_val, persistence_mode) {
+                Ok(meta) => {
+                    vault_warning = meta.warning;
+                    (
+                        Some(meta.vault_ref),
+                        Some(meta.fingerprint),
+                        Some(meta.configured_keys),
+                    )
+                }
+                Err((st, code, msg)) => return ctx.err(st, code, &msg),
+            }
+        }
+        _ => (None, None, None),
+    };
+
+    let vref = vault_ref.clone();
+    let fp = fingerprint.clone();
+    let keys = configured_keys.clone();
+    let res = run_db(ctx.db, move |db| {
+        db.upsert_connector_with_vault_meta(&body, vref.as_deref(), fp.as_deref(), keys.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(rec) => {
+            let status_json = hydrate_connector_status(&vault, &rec);
+            let mut envelope = json!({
+                "connector": status_json,
+                "id": rec.id,
+            });
+            if let Some(warning) = vault_warning {
+                envelope["vaultWarning"] = serde_json::to_value(warning).unwrap_or(Value::Null);
+            }
+            with_no_store(json_response_opts(
+                ok_status,
+                &envelope,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
+        Err(err) => {
+            if vault_ref.is_some() {
+                if let Some(prev) = had_prior_secret {
+                    let _ = store_connector_secrets(
+                        &vault,
+                        &resolved_id,
+                        &Value::Object(prev),
+                        persistence_mode,
+                    );
+                } else {
+                    delete_connector_secrets(&vault, &resolved_id);
+                }
+            }
+            db_error_response(err, &b1)
+        }
+    }
 }
 
 async fn handle_connectors(
@@ -449,38 +585,47 @@ async fn handle_connectors(
 
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
-            let res = run_db(ctx.db, |db| db.list_connectors()).await;
+            let vault = resolve_vault(ctx);
+            let gate = match build_connector_gate_state(ctx).await {
+                Ok(g) => g,
+                Err(resp) => return Some(resp),
+            };
+            let res = run_db(ctx.db, |db| {
+                let connectors = db.list_connectors_rich()?;
+                let mcp_connectors = db.list_mcp_connector_summaries()?;
+                Ok((connectors, mcp_connectors))
+            })
+            .await;
             return Some(match res {
-                Ok(list) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "connectors": list }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok((list, mcp_connectors)) => {
+                    let hydrated: Vec<Value> = list
+                        .iter()
+                        .map(|rec| hydrate_connector_status(&vault, rec))
+                        .collect();
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "connectors": hydrated,
+                            "gate": gate,
+                            "mcpConnectors": mcp_connectors,
+                            "oauthConfiguredProviders": oauth_configured_providers(),
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
         if *method == Method::POST {
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            if let Err(msg) =
-                check_opt_ssrf_url(&body, &["webhookUrl", "endpoint", "url", "baseUrl"])
-            {
-                return Some(ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg));
-            }
-            if let Some(cfg) = body.get("config")
-                && let Err(msg) =
-                    check_opt_ssrf_url(cfg, &["webhookUrl", "endpoint", "url", "baseUrl"])
-            {
-                return Some(ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg));
-            }
-            let res = run_db(ctx.db, move |db| db.upsert_connector(&body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(upsert_connector_with_vault(body, StatusCode::CREATED, ctx).await);
         }
     }
 
@@ -551,7 +696,13 @@ async fn handle_connectors(
             })
             .await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => {
+                    let mut resp = v.clone();
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("binding".to_string(), v);
+                    }
+                    json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -579,18 +730,58 @@ async fn handle_connectors(
     if let Some(rest) = sub.strip_prefix('/') {
         let mut parts = rest.splitn(2, '/');
         let cid = parts.next()?.to_string();
+        if cid.is_empty() {
+            return None;
+        }
         let action = parts.next();
         if action.is_none() && *method == Method::DELETE {
-            let res = run_db(ctx.db, move |db| db.delete_connector(&cid)).await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let vault = resolve_vault(ctx);
+            let cid_del = cid.clone();
+            let res = run_db(ctx.db, move |db| db.delete_connector(&cid_del)).await;
             return Some(match res {
-                Ok(deleted) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": deleted }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(deleted) => {
+                    delete_connector_secrets(&vault, &cid);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": deleted }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
+        }
+        if *method == Method::POST {
+            match action {
+                Some("test") => {
+                    return Some(connectors_runtime::handle_connector_test(&cid, ctx).await);
+                }
+                Some("sync") => {
+                    return Some(connectors_runtime::handle_connector_sync(&cid, ctx).await);
+                }
+                Some("oauth/start") => {
+                    return Some(connectors_runtime::handle_connector_oauth_start(&cid, ctx).await);
+                }
+                Some("oauth/complete") => {
+                    return Some(
+                        connectors_runtime::handle_connector_oauth_complete(&cid, ctx).await,
+                    );
+                }
+                Some("send-request") => {
+                    return Some(
+                        connectors_runtime::handle_connector_send_request(&cid, ctx).await,
+                    );
+                }
+                Some("send-execute") => {
+                    return Some(
+                        connectors_runtime::handle_connector_send_execute(&cid, ctx).await,
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
