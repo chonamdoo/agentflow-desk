@@ -64,7 +64,7 @@ mod working_card;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1862,6 +1862,7 @@ struct DeskApp {
     af_start_modal: Entity<AfStartTaskModal>,
     show_af_start_modal: bool,
     pending_af_start_focus: bool,
+    pending_af_start_open_tasks_pr: Arc<AtomicBool>,
     af_compositions_by_project: HashMap<String, desk_protocol::AfCompositionListResponse>,
     add_account_modal: Entity<AddAccountModal>,
     show_add_account_modal: bool,
@@ -3311,41 +3312,10 @@ impl DeskApp {
             )
         });
 
-        let backend_af_start_submit = backend.clone();
-        let backend_af_start_kit = backend.clone();
-        let backend_af_start_refresh_models = backend.clone();
-        let af_start_edit_tx = backend.ui_tx.clone();
-        let af_start_tasks_tx = backend.ui_tx.clone();
-        let af_start_close_tx = backend.ui_tx.clone();
-        let af_start_modal = cx.new(|cx| {
-            AfStartTaskModal::new(
-                cx,
-                AfStartModalCallbacks {
-                    on_submit: Arc::new(move |req| {
-                        backend_af_start_submit.start_af_run(req);
-                    }),
-                    on_open_workflow_editor: Arc::new(move |pid, select_id| {
-                        let _ = af_start_edit_tx.try_send(BackendMsg::CloseAfStartModal);
-                        let _ = af_start_edit_tx.try_send(BackendMsg::OpenAfWorkflowModal {
-                            project_id: pid,
-                            select_id,
-                        });
-                    }),
-                    on_install_kit: Arc::new(move |pid| {
-                        backend_af_start_kit.install_project_kit(pid);
-                    }),
-                    on_refresh_models: Arc::new(move |pid| {
-                        backend_af_start_refresh_models.refresh_provider_models(pid);
-                    }),
-                    on_open_tasks_pr: Arc::new(move || {
-                        let _ = af_start_tasks_tx.try_send(BackendMsg::CloseAfStartModal);
-                    }),
-                    on_close: Arc::new(move || {
-                        let _ = af_start_close_tx.try_send(BackendMsg::CloseAfStartModal);
-                    }),
-                },
-            )
-        });
+        let pending_af_start_open_tasks_pr = Arc::new(AtomicBool::new(false));
+        let af_start_callbacks =
+            build_af_start_modal_callbacks(&backend, &pending_af_start_open_tasks_pr);
+        let af_start_modal = cx.new(|cx| AfStartTaskModal::new(cx, af_start_callbacks));
 
         let backend_wiz_upsert = backend.clone();
         let backend_wiz_oauth_start = backend.clone();
@@ -3660,6 +3630,7 @@ impl DeskApp {
             af_start_modal,
             show_af_start_modal: false,
             pending_af_start_focus: false,
+            pending_af_start_open_tasks_pr,
             af_compositions_by_project: HashMap::new(),
             add_account_modal,
             show_add_account_modal: false,
@@ -5149,6 +5120,8 @@ impl DeskApp {
                 .update(cx, |m, _| m.state = Default::default());
             self.show_af_start_modal = false;
             self.pending_af_start_focus = false;
+            self.pending_af_start_open_tasks_pr
+                .store(false, Ordering::Release);
             self.af_start_modal
                 .update(cx, |m, _| m.state = Default::default());
             self.show_add_account_modal = false;
@@ -8565,6 +8538,8 @@ impl DeskApp {
                 let af_registry = self.provider_registry.clone();
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
+                self.pending_af_start_open_tasks_pr
+                    .store(false, Ordering::Release);
                 self.af_start_modal.update(cx, |modal, cx| {
                     modal.state.set_registry(af_registry);
                     modal.state.reset_for_project(
@@ -8591,10 +8566,34 @@ impl DeskApp {
             }
             BackendMsg::CloseAfStartModal => {
                 self.show_af_start_modal = false;
-                self.af_start_modal.update(cx, |modal, cx| {
+                let open_tasks_pr = self
+                    .pending_af_start_open_tasks_pr
+                    .swap(false, Ordering::AcqRel);
+                let modal_project_id = self.af_start_modal.update(cx, |modal, cx| {
                     modal.state.submitting = false;
                     cx.notify();
+                    modal.state.project_id.clone()
                 });
+                let modal_project_exists = !modal_project_id.trim().is_empty()
+                    && self.projects.iter().any(|p| p.id == modal_project_id);
+                let next_nav = resolve_af_start_close_navigation(
+                    open_tasks_pr,
+                    &modal_project_id,
+                    modal_project_exists,
+                    self.center_mode,
+                    self.last_workspace_mode,
+                    self.project_tab,
+                    self.active_project_id.as_deref(),
+                );
+                let project_changed = self.active_project_id != next_nav.active_project_id;
+                self.center_mode = next_nav.center_mode;
+                self.last_workspace_mode = next_nav.last_workspace_mode;
+                self.project_tab = next_nav.project_tab;
+                self.active_project_id = next_nav.active_project_id;
+                if project_changed {
+                    self.sync_self_improvement_project_scope();
+                    self.sync_sidebar_selection(cx);
+                }
                 self.schedule_workspace_focus();
                 cx.notify();
             }
@@ -8606,6 +8605,8 @@ impl DeskApp {
                 });
                 if should_close {
                     self.show_af_start_modal = false;
+                    self.pending_af_start_open_tasks_pr
+                        .store(false, Ordering::Release);
                     self.project_tab = ProjectTab::TasksPr;
                     self.action_notice = Some(("새 작업을 시작했습니다.".to_string(), false));
                     self.schedule_workspace_focus();
@@ -16456,6 +16457,94 @@ fn format_create_new_project_starter_prefill(
     }
 }
 
+fn dispatch_af_start_modal_close(
+    ui_tx: &async_channel::Sender<BackendMsg>,
+    open_tasks_pr_slot: &AtomicBool,
+    open_tasks_pr: bool,
+) {
+    open_tasks_pr_slot.store(open_tasks_pr, Ordering::Release);
+    let _ = ui_tx.try_send(BackendMsg::CloseAfStartModal);
+}
+
+fn build_af_start_modal_callbacks(
+    backend: &Arc<BackendController>,
+    pending_af_start_open_tasks_pr: &Arc<AtomicBool>,
+) -> AfStartModalCallbacks {
+    let backend_af_start_submit = backend.clone();
+    let backend_af_start_kit = backend.clone();
+    let backend_af_start_refresh_models = backend.clone();
+    let af_start_edit_tx = backend.ui_tx.clone();
+    let af_start_edit_flag = pending_af_start_open_tasks_pr.clone();
+    let af_start_tasks_tx = backend.ui_tx.clone();
+    let af_start_tasks_flag = pending_af_start_open_tasks_pr.clone();
+    let af_start_close_tx = backend.ui_tx.clone();
+    let af_start_close_flag = pending_af_start_open_tasks_pr.clone();
+    AfStartModalCallbacks {
+        on_submit: Arc::new(move |req| {
+            backend_af_start_submit.start_af_run(req);
+        }),
+        on_open_workflow_editor: Arc::new(move |pid, select_id| {
+            dispatch_af_start_modal_close(&af_start_edit_tx, &af_start_edit_flag, false);
+            let _ = af_start_edit_tx.try_send(BackendMsg::OpenAfWorkflowModal {
+                project_id: pid,
+                select_id,
+            });
+        }),
+        on_install_kit: Arc::new(move |pid| {
+            backend_af_start_kit.install_project_kit(pid);
+        }),
+        on_refresh_models: Arc::new(move |pid| {
+            backend_af_start_refresh_models.refresh_provider_models(pid);
+        }),
+        on_open_tasks_pr: Arc::new(move || {
+            dispatch_af_start_modal_close(&af_start_tasks_tx, &af_start_tasks_flag, true);
+        }),
+        on_close: Arc::new(move || {
+            dispatch_af_start_modal_close(&af_start_close_tx, &af_start_close_flag, false);
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AfStartCloseNavigation {
+    center_mode: CenterMode,
+    last_workspace_mode: CenterMode,
+    project_tab: ProjectTab,
+    active_project_id: Option<String>,
+}
+
+fn resolve_af_start_close_navigation(
+    open_tasks_pr: bool,
+    modal_project_id: &str,
+    modal_project_exists: bool,
+    current_center_mode: CenterMode,
+    current_last_workspace_mode: CenterMode,
+    current_project_tab: ProjectTab,
+    current_active_project_id: Option<&str>,
+) -> AfStartCloseNavigation {
+    if !open_tasks_pr {
+        return AfStartCloseNavigation {
+            center_mode: current_center_mode,
+            last_workspace_mode: current_last_workspace_mode,
+            project_tab: current_project_tab,
+            active_project_id: current_active_project_id.map(str::to_string),
+        };
+    }
+    let next_active_project_id = if !modal_project_id.trim().is_empty()
+        && (modal_project_exists || current_active_project_id == Some(modal_project_id))
+    {
+        Some(modal_project_id.to_string())
+    } else {
+        current_active_project_id.map(str::to_string)
+    };
+    AfStartCloseNavigation {
+        center_mode: CenterMode::Project,
+        last_workspace_mode: CenterMode::Project,
+        project_tab: ProjectTab::TasksPr,
+        active_project_id: next_active_project_id,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19373,5 +19462,100 @@ mod tests {
         let mut mismatched = af;
         mismatched.state_root_mismatch = Some(true);
         assert!(build_af_attach_blocked_by_task(&mismatched, &desk_projects).is_empty());
+    }
+
+    #[test]
+    fn af_start_refusal_open_tasks_pr_switches_to_tasks_pr_without_breaking_normal_close() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = Arc::new(BackendController::new(rt, tx));
+        let open_tasks_pr_slot = Arc::new(AtomicBool::new(false));
+        let callbacks = build_af_start_modal_callbacks(&backend, &open_tasks_pr_slot);
+
+        (callbacks.on_open_tasks_pr)();
+        assert!(matches!(
+            rx.try_recv().expect("close msg after open_tasks_pr"),
+            BackendMsg::CloseAfStartModal
+        ));
+        let nav_from_cta = resolve_af_start_close_navigation(
+            open_tasks_pr_slot.swap(false, Ordering::AcqRel),
+            "proj-1",
+            true,
+            CenterMode::Project,
+            CenterMode::Project,
+            ProjectTab::Chat,
+            Some("proj-1"),
+        );
+        assert_eq!(nav_from_cta.center_mode, CenterMode::Project);
+        assert_eq!(nav_from_cta.project_tab, ProjectTab::TasksPr);
+        assert_eq!(nav_from_cta.active_project_id.as_deref(), Some("proj-1"));
+
+        (callbacks.on_close)();
+        assert!(matches!(
+            rx.try_recv().expect("close msg after normal close"),
+            BackendMsg::CloseAfStartModal
+        ));
+        let nav_from_close = resolve_af_start_close_navigation(
+            open_tasks_pr_slot.swap(false, Ordering::AcqRel),
+            "proj-1",
+            true,
+            CenterMode::Project,
+            CenterMode::Project,
+            ProjectTab::Chat,
+            Some("proj-1"),
+        );
+        assert_eq!(nav_from_close.center_mode, CenterMode::Project);
+        assert_eq!(nav_from_close.project_tab, ProjectTab::Chat);
+        assert_eq!(nav_from_close.active_project_id.as_deref(), Some("proj-1"));
+
+        (callbacks.on_open_tasks_pr)();
+        assert!(matches!(
+            rx.try_recv()
+                .expect("close msg after cta before workflow edit"),
+            BackendMsg::CloseAfStartModal
+        ));
+        (callbacks.on_open_workflow_editor)("proj-1".to_string(), Some("flow-1".to_string()));
+        assert!(matches!(
+            rx.try_recv().expect("close msg after workflow edit"),
+            BackendMsg::CloseAfStartModal
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("open workflow msg"),
+            BackendMsg::OpenAfWorkflowModal { .. }
+        ));
+        let nav_from_edit = resolve_af_start_close_navigation(
+            open_tasks_pr_slot.swap(false, Ordering::AcqRel),
+            "proj-1",
+            true,
+            CenterMode::Project,
+            CenterMode::Project,
+            ProjectTab::Qa,
+            Some("proj-1"),
+        );
+        assert_eq!(nav_from_edit.project_tab, ProjectTab::Qa);
+
+        (callbacks.on_open_tasks_pr)();
+        assert!(matches!(
+            rx.try_recv().expect("close msg from home mode"),
+            BackendMsg::CloseAfStartModal
+        ));
+        let nav_from_home = resolve_af_start_close_navigation(
+            open_tasks_pr_slot.swap(false, Ordering::AcqRel),
+            "proj-2",
+            true,
+            CenterMode::Home,
+            CenterMode::Home,
+            ProjectTab::Chat,
+            Some("proj-1"),
+        );
+        assert_eq!(nav_from_home.center_mode, CenterMode::Project);
+        assert_eq!(nav_from_home.last_workspace_mode, CenterMode::Project);
+        assert_eq!(nav_from_home.project_tab, ProjectTab::TasksPr);
+        assert_eq!(nav_from_home.active_project_id.as_deref(), Some("proj-2"));
     }
 }

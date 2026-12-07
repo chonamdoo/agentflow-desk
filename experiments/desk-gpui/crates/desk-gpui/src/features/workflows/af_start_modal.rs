@@ -1982,6 +1982,23 @@ mod tests {
             state.refusal_banner.as_ref().unwrap().action_kind,
             StartRefusalActionKind::InstallKit
         );
+
+        let closed_blocked = state.apply_start_result(Ok(AfStartRunOutcome::Refused {
+            status: 409,
+            diagnostic: AfStartRefusalDiagnostic::KitUpgradeBlocked {
+                exit_code: 78,
+                message: "active runs present".to_string(),
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+        }));
+        assert!(!closed_blocked);
+        let blocked_banner = state.refusal_banner.as_ref().unwrap();
+        assert_eq!(
+            blocked_banner.action_kind,
+            StartRefusalActionKind::OpenTasksPr
+        );
+        assert_eq!(blocked_banner.action_label_ko, Some("작업 · PR 보기"));
     }
 
     fn sample_af_start_registry(include_fourth: bool) -> ProviderRegistry {
