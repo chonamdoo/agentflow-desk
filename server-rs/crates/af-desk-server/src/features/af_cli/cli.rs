@@ -458,35 +458,8 @@ pub async fn handle(
                 ),
             });
         }
-        if op == "project-add"
-            && let Ok(ref out) = res
-            && !out.timed_out
-            && out.code == Some(0)
-            && let Some(reg) = parse_project_add_registration(&out.stdout)
-        {
-            if let (Some(reg_id), Some(reg_path)) = (
-                reg.get("project")
-                    .and_then(|p| p.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string),
-                reg.get("project")
-                    .and_then(|p| p.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string),
-            ) {
-                let _ = run_db(ctx.db, move |db| {
-                    if db.get_project(&reg_id).is_err() {
-                        let _ = db.create_project(&json!({ "id": reg_id, "path": reg_path }));
-                    }
-                    Ok(())
-                })
-                .await;
-            }
-            return Some(af_result_response_with_extra(out, Some(&reg), ctx));
+        if op == "project-add" {
+            return Some(project_add_result_response(res, ctx).await);
         }
         if op == "start" {
             return Some(match res {
@@ -2344,6 +2317,169 @@ fn af_result_response(
     }
 }
 
+fn non_empty_trimmed_opt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn project_add_invoke_error_payload(err: &AfInvokeError, data_dir: &Path) -> (StatusCode, Value) {
+    let mut diag = json!({
+        "code": err.code,
+        "reason": err.message,
+        "remediationCommand": "af tools resolve",
+        "envVarHint": "AF_BIN",
+    });
+    if matches!(
+        err.code,
+        "tools_lock_missing"
+            | "tools_lock_invalid"
+            | "af_not_executable"
+            | "state_root_resolution_failed"
+    ) && let Some(obj) = diag.as_object_mut()
+    {
+        obj.insert(
+            "expectedLockPath".to_string(),
+            Value::String(data_dir.join("tools.lock.json").display().to_string()),
+        );
+    }
+    let payload = json!({
+        "error": {
+            "code": err.code,
+            "message": err.message,
+        },
+        "diagnostic": diag,
+    });
+    (StatusCode::BAD_GATEWAY, payload)
+}
+
+fn classify_project_add_refusal(
+    out: &AfInvokeResult,
+) -> Option<(StatusCode, &'static str, String, Value)> {
+    if out.timed_out {
+        return None;
+    }
+    let exit_code = out.code?;
+    if !matches!(exit_code, 2 | 78) {
+        return None;
+    }
+    let stdout_json = parse_stdout_refusal_json(&out.stdout);
+    let stdout_code = stdout_json
+        .as_ref()
+        .and_then(|v| v.get("refused").and_then(Value::as_str));
+    let stdout_msg = stdout_json
+        .as_ref()
+        .and_then(|v| v.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let lower_combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+
+    for (refusal_code, default_msg, remediation_cmd, env_var_hint) in [
+        (
+            "kit_upgrade_blocked",
+            "Project kit upgrade is blocked by active runs",
+            "af status --all",
+            None,
+        ),
+        (
+            "state_root_mismatch",
+            "Repository is registered under a different AgentFlow state root",
+            "af project add --rebind",
+            Some("AGENT_FLOW_STATE_ROOT"),
+        ),
+    ] {
+        let stderr_match = extract_stderr_prefixed_refusal(&out.stderr, refusal_code);
+        if stdout_code == Some(refusal_code)
+            || stderr_match.is_some()
+            || lower_combined.contains(refusal_code)
+        {
+            let message = stdout_msg
+                .clone()
+                .or_else(|| stderr_match.flatten())
+                .or_else(|| non_empty_trimmed_opt(&out.stderr))
+                .or_else(|| non_empty_trimmed_opt(&out.stdout))
+                .unwrap_or_else(|| default_msg.to_string());
+            let mut diag = json!({
+                "code": refusal_code,
+                "exitCode": exit_code,
+                "message": message,
+                "reason": message,
+                "remediationCommand": remediation_cmd,
+            });
+            if let Some(hint) = env_var_hint
+                && let Some(obj) = diag.as_object_mut()
+            {
+                obj.insert("envVarHint".to_string(), Value::String(hint.to_string()));
+            }
+            return Some((StatusCode::CONFLICT, refusal_code, message, diag));
+        }
+    }
+    None
+}
+
+async fn project_add_result_response(
+    res: Result<AfInvokeResult, AfInvokeError>,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    match res {
+        Ok(out) => {
+            if !out.timed_out
+                && out.code == Some(0)
+                && let Some(reg) = parse_project_add_registration(&out.stdout)
+            {
+                if let (Some(reg_id), Some(reg_path)) = (
+                    reg.get("project")
+                        .and_then(|p| p.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    reg.get("project")
+                        .and_then(|p| p.get("path"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                ) {
+                    let _ = run_db(ctx.db, move |db| {
+                        if db.get_project(&reg_id).is_err() {
+                            let _ = db.create_project(&json!({ "id": reg_id, "path": reg_path }));
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }
+                return af_result_response_with_extra(&out, Some(&reg), ctx);
+            }
+            if let Some((status, err_code, message, diagnostic)) =
+                classify_project_add_refusal(&out)
+            {
+                let payload = json!({
+                    "error": {
+                        "code": err_code,
+                        "message": message,
+                    },
+                    "diagnostic": diagnostic,
+                    "code": out.code,
+                    "stdout": out.stdout,
+                    "stderr": out.stderr,
+                    "timedOut": out.timed_out,
+                });
+                return json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp);
+            }
+            af_result_response_with_extra(&out, None, ctx)
+        }
+        Err(err) => {
+            let (status, payload) = project_add_invoke_error_payload(&err, ctx.data_dir);
+            json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+        }
+    }
+}
+
 fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Option<PathBuf> {
     if project_id.is_empty() {
         return None;
@@ -3468,5 +3604,69 @@ mod tests {
         assert_eq!(legacy_incidents[0]["data"]["summary"], "Legacy draft only");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_add_diagnostic_payload_and_refusal_classification_match_contract() {
+        let data_dir = std::path::Path::new("/tmp/af-desk-data");
+        let missing = super::AfInvokeError {
+            code: "tools_lock_missing",
+            message:
+                "Missing tools.lock.json at /tmp/af-desk-data/tools.lock.json and AF_BIN is not set"
+                    .to_string(),
+        };
+        let (status, payload) = super::project_add_invoke_error_payload(&missing, data_dir);
+        assert_eq!(status, http::StatusCode::BAD_GATEWAY);
+        assert_eq!(payload["error"]["code"], "tools_lock_missing");
+        assert_eq!(payload["diagnostic"]["code"], "tools_lock_missing");
+        assert_eq!(
+            payload["diagnostic"]["expectedLockPath"],
+            "/tmp/af-desk-data/tools.lock.json"
+        );
+        assert_eq!(
+            payload["diagnostic"]["remediationCommand"],
+            "af tools resolve"
+        );
+        assert_eq!(payload["diagnostic"]["envVarHint"], "AF_BIN");
+
+        let blocked = super::AfInvokeResult {
+            code: Some(78),
+            stdout: String::new(),
+            stderr: "af: kit_upgrade_blocked: active run run-1 exists\n".to_string(),
+            timed_out: false,
+            exe: "/usr/local/bin/af".to_string(),
+        };
+        let (b_status, b_code, b_msg, b_diag) =
+            super::classify_project_add_refusal(&blocked).expect("kit_upgrade_blocked");
+        assert_eq!(b_status, http::StatusCode::CONFLICT);
+        assert_eq!(b_code, "kit_upgrade_blocked");
+        assert_eq!(b_msg, "active run run-1 exists");
+        assert_eq!(b_diag["code"], "kit_upgrade_blocked");
+        assert_eq!(b_diag["exitCode"], 78);
+
+        let mismatch = super::AfInvokeResult {
+            code: Some(2),
+            stdout: r#"{"refused":"state_root_mismatch","message":"state root differs"}"#
+                .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+            exe: "/usr/local/bin/af".to_string(),
+        };
+        let (m_status, m_code, m_msg, m_diag) =
+            super::classify_project_add_refusal(&mismatch).expect("state_root_mismatch");
+        assert_eq!(m_status, http::StatusCode::CONFLICT);
+        assert_eq!(m_code, "state_root_mismatch");
+        assert_eq!(m_msg, "state root differs");
+        assert_eq!(m_diag["code"], "state_root_mismatch");
+        assert_eq!(m_diag["exitCode"], 2);
+
+        let v1 = super::AfInvokeResult {
+            code: Some(2),
+            stdout: String::new(),
+            stderr: "af: v1 registrations are present\n".to_string(),
+            timed_out: false,
+            exe: "/usr/local/bin/af".to_string(),
+        };
+        assert!(super::classify_project_add_refusal(&v1).is_none());
     }
 }

@@ -1,7 +1,7 @@
 import type { ProjectSource } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { FolderOpen, GitBranch, Info } from "lucide-react";
+import { Copy, FolderOpen, GitBranch, Info, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -14,13 +14,143 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
+import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
 import { NativeFolderField } from "./native-folder-field";
+
+interface ProjectAddRemediation {
+  code: string;
+  title: string;
+  description: string;
+  command: string;
+  envHint?: string;
+  lockPath?: string;
+  rawMessage: string;
+}
+
+function resolveProjectAddErrorCode(error: ApiRequestError): string {
+  if (
+    error.code === "tools_lock_missing" ||
+    error.code === "tools_lock_invalid" ||
+    error.code === "af_not_executable" ||
+    error.code === "state_root_resolution_failed" ||
+    error.code === "kit_upgrade_blocked" ||
+    error.code === "state_root_mismatch"
+  ) {
+    return error.code;
+  }
+  if (error.code === "af_failed") {
+    const combined = `${error.stderr ?? ""}\n${error.stdout ?? ""}\n${error.message}`.toLowerCase();
+    if (combined.includes("kit_upgrade_blocked")) return "kit_upgrade_blocked";
+    if (combined.includes("state_root_mismatch")) return "state_root_mismatch";
+    if (combined.includes("tools_lock_missing")) return "tools_lock_missing";
+    if (combined.includes("tools_lock_invalid")) return "tools_lock_invalid";
+    if (combined.includes("af_not_executable")) return "af_not_executable";
+  }
+  return error.code;
+}
+
+function classifyProjectAddRemediation(
+  error: unknown,
+  lang: "en" | "ko",
+): ProjectAddRemediation | null {
+  if (!(error instanceof ApiRequestError)) return null;
+  const code = resolveProjectAddErrorCode(error);
+  const lockMatch = error.message.match(/(?:at|in)\s+([^\s]+tools\.lock\.json)/);
+  const expectedLockPath = lockMatch?.[1];
+  const isKo = lang === "ko";
+
+  switch (code) {
+    case "tools_lock_missing":
+      return {
+        code,
+        title: isKo
+          ? "AgentFlow 실행 설정(tools.lock.json)이 없습니다"
+          : "AgentFlow tools.lock.json is missing",
+        description: isKo
+          ? "터미널에서 아래 명령으로 tools.lock.json을 생성하거나 AF_BIN 환경 변수를 설정한 뒤 다시 시도해 주세요."
+          : "Run the command below to generate tools.lock.json, or set AF_BIN and try again.",
+        command: "af tools resolve",
+        envHint: "AF_BIN",
+        lockPath: expectedLockPath ?? "tools.lock.json",
+        rawMessage: error.message,
+      };
+    case "tools_lock_invalid":
+      return {
+        code,
+        title: isKo
+          ? "tools.lock.json 또는 AF_BIN 설정이 올바르지 않습니다"
+          : "Invalid tools.lock.json or AF_BIN configuration",
+        description: isKo
+          ? "tools.lock.json 경로와 AF_BIN 설정을 확인한 뒤 아래 명령을 실행해 주세요."
+          : "Verify your tools.lock.json file and AF_BIN path, then run the command below.",
+        command: "af tools resolve",
+        envHint: "AF_BIN",
+        lockPath: expectedLockPath ?? "tools.lock.json",
+        rawMessage: error.message,
+      };
+    case "af_not_executable":
+      return {
+        code,
+        title: isKo
+          ? "등록된 af 실행 파일을 실행할 수 없습니다"
+          : "Locked af executable cannot be run",
+        description: isKo
+          ? "tools.lock.json에 지정된 실행 파일 권한을 확인하거나 af tools resolve / AF_BIN을 다시 설정해 주세요."
+          : "Check executable permissions for the locked binary, or re-run af tools resolve / set AF_BIN.",
+        command: "af tools resolve",
+        envHint: "AF_BIN",
+        lockPath: expectedLockPath ?? "tools.lock.json",
+        rawMessage: error.message,
+      };
+    case "state_root_resolution_failed":
+      return {
+        code,
+        title: isKo
+          ? "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다"
+          : "Failed to resolve AGENT_FLOW_STATE_ROOT",
+        description: isKo
+          ? "AGENT_FLOW_STATE_ROOT 절대 경로를 확인하거나 af tools resolve로 tools.lock.json을 다시 맞춰 주세요."
+          : "Verify AGENT_FLOW_STATE_ROOT is an absolute path, or re-resolve tools.lock.json.",
+        command: "af tools resolve",
+        envHint: "AF_BIN",
+        lockPath: expectedLockPath ?? "tools.lock.json",
+        rawMessage: error.message,
+      };
+    case "kit_upgrade_blocked":
+      return {
+        code,
+        title: isKo
+          ? "진행 중인 작업이 있어 프로젝트 구성을 업데이트할 수 없습니다"
+          : "Project kit upgrade is blocked by active runs",
+        description: isKo
+          ? "진행 중인 실행을 마치거나 중단한 뒤 다시 시도해 주세요."
+          : "Finish or abort active runs for this repository, then try adding the project again.",
+        command: "af status --all",
+        rawMessage: error.message,
+      };
+    case "state_root_mismatch":
+      return {
+        code,
+        title: isKo
+          ? "이 저장소는 다른 상태 경로에 등록되어 있습니다"
+          : "Repository belongs to a different AgentFlow state root",
+        description: isKo
+          ? "AGENT_FLOW_STATE_ROOT 환경을 맞추거나 아래 명령으로 저장소 연결을 다시 지정해 주세요."
+          : "Match AGENT_FLOW_STATE_ROOT or rebind this repository using the command below.",
+        command: "af project add --rebind",
+        envHint: "AGENT_FLOW_STATE_ROOT",
+        rawMessage: error.message,
+      };
+    default:
+      return null;
+  }
+}
 
 /** Pick a local folder (server-side picker) or clone a GitHub repo. Shared by setup and the sidebar. */
 export function ProjectSourcePicker({
@@ -31,7 +161,7 @@ export function ProjectSourcePicker({
   submitLabel?: string;
 }) {
   const client = useClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const resolvedSubmitLabel = submitLabel ?? t("addProject.submit");
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
@@ -40,6 +170,7 @@ export function ProjectSourcePicker({
     platform.capabilities.folderPicker ? null : false,
   );
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
+  const [remediation, setRemediation] = useState<ProjectAddRemediation | null>(null);
 
   useEffect(() => {
     if (!platform.capabilities.folderPicker) return;
@@ -69,11 +200,17 @@ export function ProjectSourcePicker({
       const { registration } = await client.afOp("project-add", { path });
       if (!registration) throw new Error("AgentFlow did not return project registration");
       if (registration.kit.action === "blocked") {
-        throw new Error("Kit upgrade is blocked: unresolved runs exist");
+        throw new ApiRequestError(
+          409,
+          "kit_upgrade_blocked",
+          "Kit upgrade is blocked: unresolved runs exist",
+        );
       }
       return registration;
     },
+    onMutate: () => setRemediation(null),
     onSuccess: ({ project, kit }) => {
+      setRemediation(null);
       const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
       toast.success(t("addProject.addedToast", { name }));
       toast.info(`Kit: ${kit.action}`);
@@ -86,7 +223,15 @@ export function ProjectSourcePicker({
         console.warn("Failed to ensure PM for added project", project.id, error);
       }
     },
-    onError: (e) => toast.error(t("addProject.addError"), { description: e.message }),
+    onError: (e) => {
+      const classified = classifyProjectAddRemediation(e, lang);
+      if (classified) {
+        setRemediation(classified);
+        return;
+      }
+      setRemediation(null);
+      toast.error(t("addProject.addError"), { description: e.message });
+    },
   });
   useEffect(() => {
     if (!projectedProjectId) return;
@@ -116,7 +261,10 @@ export function ProjectSourcePicker({
             key={id}
             type="button"
             aria-pressed={source === id}
-            onClick={() => setSource(id)}
+            onClick={() => {
+              setSource(id);
+              setRemediation(null);
+            }}
             className="pick transition-colors hover:bg-[var(--s2)]"
           >
             <Icon className="ic size-5" aria-hidden="true" />
@@ -130,7 +278,10 @@ export function ProjectSourcePicker({
           <div className="space-y-2" data-testid="remote-folder-field">
             <Input
               value={folder ?? ""}
-              onChange={(e) => setFolder(e.target.value.trim() || null)}
+              onChange={(e) => {
+                setFolder(e.target.value.trim() || null);
+                setRemediation(null);
+              }}
               placeholder={t("addProject.remoteFolderPlaceholder")}
               aria-label="Remote folder path"
               data-testid="remote-folder-path-input"
@@ -141,15 +292,30 @@ export function ProjectSourcePicker({
           </div>
         ) : platform.capabilities.folderPicker ? (
           isRemoteAttach === false ? (
-            <NativeFolderField value={folder} onChange={setFolder} />
+            <NativeFolderField
+              value={folder}
+              onChange={(next) => {
+                setFolder(next);
+                setRemediation(null);
+              }}
+            />
           ) : null
         ) : (
-          <FolderBrowser value={folder} onChange={setFolder} />
+          <FolderBrowser
+            value={folder}
+            onChange={(next) => {
+              setFolder(next);
+              setRemediation(null);
+            }}
+          />
         )
       ) : (
         <Input
           value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          onChange={(e) => {
+            setUrl(e.target.value);
+            setRemediation(null);
+          }}
           placeholder="https://github.com/owner/repo"
           className="font-mono text-[13px]"
           autoFocus
@@ -161,6 +327,63 @@ export function ProjectSourcePicker({
           <p className="t-2xs ink3 leading-relaxed">{t("addProject.info")}</p>
         </div>
       )}
+      {remediation ? (
+        <div
+          role="alert"
+          data-testid="project-add-remediation-alert"
+          data-remediation-code={remediation.code}
+          className="card space-y-2.5 p-3.5 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_28%,transparent)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <TriangleAlert
+              className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="t-ui font-semibold text-foreground">{remediation.title}</div>
+              <p className="t-2xs ink3 leading-relaxed">{remediation.description}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
+            <code className="font-mono text-xs text-foreground">{remediation.command}</code>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              aria-label="Copy remediation command"
+              onClick={() => void copyWithFeedback(remediation.command)}
+            >
+              <Copy className="size-3" aria-hidden="true" />
+              {lang === "ko" ? "복사" : "Copy"}
+            </Button>
+          </div>
+          {(remediation.lockPath || remediation.envHint) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 t-2xs ink3">
+              {remediation.lockPath ? (
+                <span>
+                  Lock: <code className="font-mono break-all">{remediation.lockPath}</code>
+                </span>
+              ) : null}
+              {remediation.envHint ? (
+                <span>
+                  Env: <code className="font-mono">{remediation.envHint}</code>
+                </span>
+              ) : null}
+            </div>
+          )}
+          <details
+            data-testid="project-add-remediation-details"
+            className="t-2xs text-muted-foreground"
+          >
+            <summary className="cursor-pointer select-none">
+              {lang === "ko" ? "상세 오류 보기" : "Details"}
+            </summary>
+            <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono">
+              {remediation.rawMessage}
+            </pre>
+          </details>
+        </div>
+      ) : null}
       <div className="flex items-center justify-end gap-3 pb-1">
         {pendingProjectId ? (
           <p role="status" className="text-sm text-muted-foreground">

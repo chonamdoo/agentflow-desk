@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AddProjectDialog, ProjectSourcePicker } from "@/components/setup/add-project-dialog";
-import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { ApiRequestError, ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { platform } from "@/lib/platform";
@@ -256,4 +256,122 @@ describe("ProjectSourcePicker", () => {
     expect(afOp).toHaveBeenCalledWith("project-add", { path: "/srv/repos/demo" });
     expect(listDirectory).not.toHaveBeenCalled();
   });
+
+  it.each([
+    {
+      name: "tools_lock_missing",
+      error: new ApiRequestError(
+        502,
+        "tools_lock_missing",
+        "Missing tools.lock.json at /tmp/desk-home/tools.lock.json and AF_BIN is not set",
+      ),
+      expectedCode: "tools_lock_missing",
+      expectedCommand: "af tools resolve",
+      expectedHint: "AF_BIN",
+      expectedLockText: "/tmp/desk-home/tools.lock.json",
+    },
+    {
+      name: "tools_lock_invalid",
+      error: new ApiRequestError(
+        502,
+        "tools_lock_invalid",
+        "Invalid JSON in /tmp/desk-home/tools.lock.json: expected value",
+      ),
+      expectedCode: "tools_lock_invalid",
+      expectedCommand: "af tools resolve",
+      expectedHint: "AF_BIN",
+      expectedLockText: "/tmp/desk-home/tools.lock.json",
+    },
+    {
+      name: "af_not_executable",
+      error: new ApiRequestError(
+        502,
+        "af_not_executable",
+        "Locked af path is not executable: /tmp/bin/af",
+      ),
+      expectedCode: "af_not_executable",
+      expectedCommand: "af tools resolve",
+      expectedHint: "AF_BIN",
+      expectedLockText: "tools.lock.json",
+    },
+    {
+      name: "kit_upgrade_blocked",
+      error: new ApiRequestError(409, "kit_upgrade_blocked", "Project kit upgrade is blocked"),
+      expectedCode: "kit_upgrade_blocked",
+      expectedCommand: "af status --all",
+      expectedHint: null,
+      expectedLockText: null,
+    },
+    {
+      name: "state_root_mismatch",
+      error: new ApiRequestError(
+        409,
+        "state_root_mismatch",
+        "Repository is registered under a different AgentFlow state root",
+      ),
+      expectedCode: "state_root_mismatch",
+      expectedCommand: "af project add --rebind",
+      expectedHint: "AGENT_FLOW_STATE_ROOT",
+      expectedLockText: null,
+    },
+  ])(
+    "renders inline remediation alert instead of generic toast for $name",
+    async ({ error, expectedCode, expectedCommand, expectedHint, expectedLockText }) => {
+      const mockClient = createMockClient();
+      const onCreated = vi.fn();
+      const client: CodeDenClient = {
+        ...mockClient,
+        kind: "http",
+        afOp: vi.fn(async () => {
+          throw error;
+        }),
+        listDirectory: vi.fn(async () => ({
+          path: "/work",
+          parent: null,
+          home: "/work",
+          roots: [],
+          truncated: false,
+          entries: [{ name: "repo", path: "/work/repo", hidden: false, isGitRepo: true }],
+        })),
+      };
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      useUiStore.getState().setAddProjectOpen(true);
+
+      render(
+        <ClientProvider client={client}>
+          <QueryClientProvider client={queryClient}>
+            <AddProjectDialog />
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+
+      const folderInput = await screen.findByLabelText("Folder path");
+      fireEvent.change(folderInput, { target: { value: "/work/repo" } });
+      const form = folderInput.closest("form");
+      if (!form) throw new Error("Expected form element");
+      fireEvent.submit(form);
+
+      const submitBtn = screen.getByTestId("add-project-submit");
+      await waitFor(() => expect((submitBtn as HTMLButtonElement).disabled).toBe(false));
+      await act(async () => fireEvent.click(submitBtn));
+
+      const alert = await screen.findByTestId("project-add-remediation-alert");
+      expect(alert.getAttribute("role")).toBe("alert");
+      expect(alert.getAttribute("data-remediation-code")).toBe(expectedCode);
+      expect(alert.textContent).toContain(expectedCommand);
+      if (expectedHint) {
+        expect(alert.textContent).toContain(expectedHint);
+      }
+      if (expectedLockText) {
+        expect(alert.textContent).toContain(expectedLockText);
+      }
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(useUiStore.getState().addProjectOpen).toBe(true);
+    },
+  );
 });
