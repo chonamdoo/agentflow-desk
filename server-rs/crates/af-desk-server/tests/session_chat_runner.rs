@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
+use af_desk_server::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
@@ -1037,7 +1038,16 @@ done
     let captured = fs::read_to_string(&captured_env_file).expect("read captured agy home");
     assert_eq!(captured.trim(), agy_profile.display().to_string());
     let args = fs::read_to_string(&captured_args_file).expect("read captured agy args");
-    assert_eq!(args.trim(), "acp --stdio --process-per-session");
+    let expected_skills_dir =
+        fs::canonicalize(root.join("data").join(READONLY_STAGED_SKILLS_DIR_NAME))
+            .expect("canonical staged skills dir");
+    assert_eq!(
+        args.trim(),
+        format!(
+            "acp --stdio --process-per-session --add-dir {}",
+            expected_skills_dir.display()
+        )
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
