@@ -574,10 +574,11 @@ export function toPackInstallPreview(
   raw: InstallIntentPreview,
   fallbackName: string,
 ): PackInstallPreview {
-  const blockers = raw.findings
+  const findings = Array.isArray(raw.findings) ? raw.findings : [];
+  const blockers = findings
     .filter((f) => f.severity === "blocker")
     .map((f) => `${f.code}: ${f.locator}`);
-  const warnings = raw.findings
+  const warnings = findings
     .filter((f) => f.severity !== "blocker")
     .map((f) => `${f.code}: ${f.locator}`);
   return {
@@ -590,11 +591,11 @@ export function toPackInstallPreview(
     routinesPaused: true,
     scriptsInert: true,
     enabledCapabilities: [],
-    skillsCount: raw.pack?.skills.length ?? 0,
+    skillsCount: Array.isArray(raw.pack?.skills) ? raw.pack.skills.length : 0,
     blockers,
     lossReport: {
-      droppedFields: raw.lossReport.droppedKeys,
-      droppedMultiAgentTopology: raw.lossReport.droppedMultiAgentTopology,
+      droppedFields: raw.lossReport?.droppedKeys ?? [],
+      droppedMultiAgentTopology: raw.lossReport?.droppedMultiAgentTopology ?? false,
       warnings,
     },
   };

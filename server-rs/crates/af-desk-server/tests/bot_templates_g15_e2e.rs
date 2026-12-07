@@ -183,15 +183,39 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     let (st, list) = req_json(p, "GET", "/api/bots/templates", None).await;
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(list["categories"].as_array().map(Vec::len), Some(7));
-    assert_eq!(list["templates"].as_array().map(Vec::len), Some(6));
+    assert_eq!(list["templates"].as_array().map(Vec::len), Some(35));
+    assert_eq!(list["rolePacks"].as_array().map(Vec::len), Some(6));
+    for (cat, expected) in [
+        ("coding", 7),
+        ("releases_ci", 4),
+        ("support_triage", 6),
+        ("planning_docs", 7),
+        ("ops", 4),
+        ("personal_assistant", 7),
+    ] {
+        let (cst, clist) = req_json(
+            p,
+            "GET",
+            &format!("/api/bots/templates?category={cat}"),
+            None,
+        )
+        .await;
+        assert_eq!(cst, StatusCode::OK, "{cat}: {clist}");
+        assert_eq!(
+            clist["templates"].as_array().map(Vec::len),
+            Some(expected),
+            "{cat}"
+        );
+    }
+
+    let (st, packs_resp) = req_json(p, "GET", "/api/bots/packs", None).await;
+    assert_eq!(st, StatusCode::OK, "{packs_resp}");
+    assert_eq!(packs_resp["packs"].as_array().map(Vec::len), Some(8));
 
     let (st, filtered) = req_json(p, "GET", "/api/bots/role-packs?category=coding", None).await;
     assert_eq!(st, StatusCode::OK, "{filtered}");
-    assert_eq!(filtered["rolePacks"].as_array().map(Vec::len), Some(1));
-    assert_eq!(
-        filtered["rolePacks"][0]["templateId"],
-        "tpl-pr-code-reviewer"
-    );
+    assert_eq!(filtered["rolePacks"].as_array().map(Vec::len), Some(3));
+    assert_eq!(filtered["rolePacks"][0]["packId"], "qa_engineer");
 
     let (st, missing) = req_json(
         p,
@@ -216,7 +240,7 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     let (st, prev_resp) = req_json(
         p,
         "POST",
-        "/api/bots/templates/tpl-pr-code-reviewer/preview",
+        "/api/bots/templates/pr_review/preview",
         Some(json!({ "packVersion": 1 })),
     )
     .await;
@@ -225,6 +249,7 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     assert_eq!(prev_resp["preview"]["forced"]["autonomyLevel"], 0);
     assert_eq!(prev_resp["preview"]["forced"]["routinesPaused"], true);
     assert_eq!(prev_resp["preview"]["forced"]["scriptsInert"], true);
+    assert!(prev_resp["preview"]["pack"]["skills"].is_array());
 
     let intent_id = prev_resp["preview"]["intentId"].as_str().expect("intentId");
     let preview_sha = prev_resp["preview"]["previewSha256"]
@@ -564,11 +589,21 @@ async fn g15_link_bundle_local_previews_blockers_and_draft() {
         p,
         "POST",
         "/api/bots/draft",
-        Some(json!({ "prompt": "PR 코드 리뷰를 도와주는 읽기 전용 봇을 만들어 줘" })),
+        Some(json!({ "text": "PR 코드 리뷰를 도와주는 읽기 전용 봇을 만들어 줘" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{ok_draft}");
     assert_eq!(ok_draft["draft"]["suggestedPermission"], 0);
+    assert!(
+        ok_draft["draft"]["suggestedTools"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(
+        ok_draft["draft"]["suggestedTriggers"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
     assert!(
         ok_draft["draft"]["displayName"]
             .as_str()
@@ -730,5 +765,325 @@ async fn g15_link_bundle_local_previews_blockers_and_draft() {
     }
 
     let _ = stop_mock.send(());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn bot_pack_approved_content_integrity() {
+    let h = Harness::start("pack-integrity").await;
+    let p = h.port();
+
+    let multi_yaml = "agents:\n  researcher:\n    role: 리서치 에이전트\n    goal: 자료 조사\n  writer:\n    role: 문서 에이전트\n    goal: 보고서 작성\n";
+    let (st, prev_a) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/bundle/preview",
+        Some(json!({
+            "fileName": "agents.yaml",
+            "rawText": multi_yaml,
+            "selectedAgentSlug": "researcher",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_a}");
+
+    let (st, prev_b) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/bundle/preview",
+        Some(json!({
+            "fileName": "agents.yaml",
+            "rawText": multi_yaml,
+            "selectedAgentSlug": "writer",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_b}");
+
+    let (st, prev_tpl_b) = req_json(
+        p,
+        "POST",
+        "/api/bots/templates/bug_investigation/preview",
+        Some(json!({ "packVersion": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev_tpl_b}");
+
+    let intent_a = prev_a["preview"]["intentId"].as_str().expect("intent_a");
+    let sha_a = prev_a["preview"]["previewSha256"].as_str().expect("sha_a");
+    let files_a = prev_a["files"].clone();
+    let epoch = prev_a["policyEpoch"].as_i64().expect("epoch");
+
+    let intent_b = prev_b["preview"]["intentId"].as_str().expect("intent_b");
+    let sha_b = prev_b["preview"]["previewSha256"].as_str().expect("sha_b");
+    let files_b = prev_b["files"].clone();
+    assert_ne!(
+        intent_a, intent_b,
+        "distinct selections must produce distinct intents"
+    );
+    assert_ne!(
+        sha_a, sha_b,
+        "distinct selections must produce distinct preview digests"
+    );
+
+    let tpl_intent_b = prev_tpl_b["preview"]["intentId"]
+        .as_str()
+        .expect("tpl_intent_b");
+    let tpl_sha_b = prev_tpl_b["preview"]["previewSha256"]
+        .as_str()
+        .expect("tpl_sha_b");
+    let tpl_files_b = prev_tpl_b["files"].clone();
+
+    let (st, appr_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": intent_a,
+            "payloadSha256": sha_a,
+            "policyEpoch": epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{appr_resp}");
+    let approval_a = appr_resp["approval"]["approvalId"]
+        .as_str()
+        .expect("approval_a");
+
+    let (st, approved) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{approval_a}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let (st, cross_same_bundle) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_b,
+            "previewSha256": sha_b,
+            "approvalId": approval_a,
+            "policyEpoch": epoch,
+            "files": files_b,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cross_same_bundle}");
+    assert_eq!(cross_same_bundle["error"]["code"], "intent_mismatch");
+
+    let (st, cross_tpl) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": tpl_intent_b,
+            "previewSha256": tpl_sha_b,
+            "approvalId": approval_a,
+            "policyEpoch": epoch,
+            "files": tpl_files_b,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cross_tpl}");
+    assert_eq!(cross_tpl["error"]["code"], "intent_mismatch");
+
+    let (st, cross_digest) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_a,
+            "previewSha256": tpl_sha_b,
+            "approvalId": approval_a,
+            "policyEpoch": epoch,
+            "files": tpl_files_b,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cross_digest}");
+    assert_eq!(cross_digest["error"]["code"], "preview_sha256_mismatch");
+
+    let (st, cross_content) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_a,
+            "previewSha256": sha_a,
+            "approvalId": approval_a,
+            "policyEpoch": epoch,
+            "files": tpl_files_b,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cross_content}");
+    assert_eq!(cross_content["error"]["code"], "bundle_tampered");
+
+    let (st, bots_before) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{bots_before}");
+    let count_before = bots_before["bots"].as_array().map(Vec::len).unwrap_or(0);
+
+    let (st, commit_a) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_a,
+            "previewSha256": sha_a,
+            "approvalId": approval_a,
+            "policyEpoch": epoch,
+            "files": files_a,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{commit_a}");
+    assert_eq!(commit_a["status"], "committed");
+
+    let (st, bots_after) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{bots_after}");
+    assert_eq!(
+        bots_after["bots"].as_array().map(Vec::len),
+        Some(count_before + 1)
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn bot_import_safety_guards() {
+    let h = Harness::start("import-safety").await;
+    let p = h.port();
+
+    let valid_md = h.root.join("valid-bot.md");
+    fs::write(&valid_md, "# Valid Bot\nSafe").expect("write valid");
+
+    for alias in [
+        "~/BOT.md",
+        "~/.ssh/id_rsa",
+        "/etc/passwd",
+        "/etc/bot.md",
+        "/tmp/.env",
+    ] {
+        let (st, resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(json!({ "path": alias })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected 403 for {alias}: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], "forbidden_local_path");
+    }
+
+    for sub in [".ssh", ".aws", ".gnupg", ".kube", "credentials"] {
+        let dir = h.root.join(sub);
+        fs::create_dir_all(&dir).expect("mkdir sensitive");
+        let file = dir.join("bot.md");
+        fs::write(&file, "# Secret").expect("write sensitive");
+        let (st, resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(json!({ "path": file.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {sub}: {resp}");
+        assert_eq!(resp["error"]["code"], "forbidden_local_path");
+    }
+
+    let env_file = h.root.join(".env");
+    fs::write(&env_file, "SECRET=1").expect("write .env");
+    let (st, env_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(json!({ "path": env_file.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{env_resp}");
+    assert_eq!(env_resp["error"]["code"], "forbidden_local_path");
+
+    #[cfg(unix)]
+    {
+        let leaf_link = h.root.join("leaf-link.md");
+        std::os::unix::fs::symlink(&valid_md, &leaf_link).expect("symlink leaf");
+        let (st, leaf_resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(json!({ "path": leaf_link.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{leaf_resp}");
+        assert_eq!(leaf_resp["error"]["code"], "invalid_local_file_type");
+
+        let aws_alias = h.root.join("harmless-alias");
+        std::os::unix::fs::symlink(h.root.join(".aws"), &aws_alias).expect("symlink .aws");
+        let (st, parent_resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(json!({ "path": aws_alias.join("bot.md").to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{parent_resp}");
+        assert_eq!(parent_resp["error"]["code"], "forbidden_local_path");
+    }
+
+    for bad_path in [
+        format!("{}/../valid-bot.md", h.root.display()),
+        format!("{}\\..\\valid-bot.md", h.root.display()),
+        format!("{}\\sub\\valid-bot.md", h.root.display()),
+        "relative\\bot.md".to_string(),
+    ] {
+        let (st, resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(json!({ "path": bad_path })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_path}: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], "invalid_path");
+    }
+
+    for unsafe_rel in [
+        "../escape.md",
+        "dir\\..\\evil.md",
+        "dir\\sub.md",
+        "/etc/passwd",
+    ] {
+        let (st, resp) = req_json(
+            p,
+            "POST",
+            "/api/bots/import/bundle/preview",
+            Some(json!({ "files": [{ "relPath": unsafe_rel, "contentUtf8": "# x" }] })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {unsafe_rel}: {resp}"
+        );
+        assert!(
+            resp["blockers"].as_array().is_some_and(|b| b
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("unsafe_rel_path")))),
+            "missing unsafe_rel_path blocker for {unsafe_rel}: {resp}"
+        );
+    }
+
     h.shutdown().await;
 }

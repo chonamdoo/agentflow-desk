@@ -1,19 +1,24 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path};
+use std::sync::LazyLock;
 
 use af_desk_db::bot_templates::{CommitPackInstallInput, UpsertInstallIntentInput};
 use af_desk_db::channel_pairings::ct_eq_hex_64;
-use af_desk_db::write::{now_millis, sha256_lower_hex};
+use af_desk_db::migrate::DbError;
+use af_desk_db::write::{now_millis, sha256_lower_hex, slugify};
+use af_redact::encode_base64;
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderValue};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
+use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::safe_connector_http_request;
@@ -23,79 +28,53 @@ const MAX_BYTES: usize = 524_288;
 const MAX_LOCAL_BYTES: u64 = 262_144;
 const MAX_FILES: usize = 32;
 
-type BuiltinRow = (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<(&'static str, &'static str)>,
-);
+enum Fail {
+    Api(StatusCode, &'static str, String),
+    Resp(Box<Response<Full<Bytes>>>),
+}
 
-const BUILTIN_TEMPLATES: &[BuiltinRow] = &[
-    (
-        "tpl-pr-code-reviewer",
-        "coding",
-        "PR 코드 리뷰 도우미",
-        "변경된 코드의 버그 위험, 테스트 누락, 계약 불일치를 읽기 전용으로 점검합니다.",
-        "방금 올린 PR diff에서 회귀 위험과 누락된 경계 조건을 정리해 줘.",
-        "code-review-checklist",
-        "코드 리뷰 체크리스트",
-        None,
-    ),
-    (
-        "tpl-release-ci-watch",
-        "releases_ci",
-        "릴리스·CI 점검 봇",
-        "빌드 실패 로그와 릴리스 체크리스트를 요약해 다음 조치를 제안합니다.",
-        "최근 실패한 CI 잡 로그의 핵심 원인과 재현 명령을 요약해 줘.",
-        "release-readiness-audit",
-        "릴리스 준비 점검",
-        Some(("github", "GitHub")),
-    ),
-    (
-        "tpl-support-triage",
-        "support_triage",
-        "고객 문의 분류 봇",
-        "유입된 문의의 우선순위와 담당 팀을 분류하고 답변 초안을 준비합니다.",
-        "오늘 들어온 결제·로그인 오류 문의를 긴급도 순으로 분류해 줘.",
-        "ticket-triage-matrix",
-        "문의 우선순위 분류",
-        Some(("email", "이메일 수신함")),
-    ),
-    (
-        "tpl-spec-doc-editor",
-        "planning_docs",
-        "기획·문서 정리 봇",
-        "회의록과 요구사항 메모를 의사결정 표와 실행 체크리스트로 정리합니다.",
-        "회의 메모에서 결정 사항과 담당자별 할 일을 표로 정리해 줘.",
-        "structured-brief-writer",
-        "구조화 기획서 작성",
-        None,
-    ),
-    (
-        "tpl-ops-incident-brief",
-        "ops",
-        "운영·장애 브리핑 봇",
-        "장애 타임라인과 로그 단서를 정리해 복구 점검표와 사후 회고 초안을 만듭니다.",
-        "최근 30분 에러 로그로 영향 범위와 즉시 확인할 점검 항목을 정리해 줘.",
-        "incident-timeline-brief",
-        "장애 타임라인 요약",
-        Some(("slack", "Slack 알림 채널")),
-    ),
-    (
-        "tpl-personal-inbox-assistant",
-        "personal_assistant",
-        "개인 비서·채널 요약 봇",
-        "할 일과 메시지 핵심을 하루 브리핑으로 요약하고 회신 초안을 준비합니다.",
-        "오늘 놓치면 안 되는 일정과 답장이 필요한 항목을 3줄로 정리해 줘.",
-        "daily-brief-digest",
-        "일일 핵심 브리핑",
-        Some(("telegram", "Telegram 개인 채널")),
-    ),
-];
+impl From<Box<Response<Full<Bytes>>>> for Fail {
+    fn from(r: Box<Response<Full<Bytes>>>) -> Self {
+        Self::Resp(r)
+    }
+}
+
+fn db_fail(err: DbError, b1: &Batch1Context<'_>) -> Fail {
+    Fail::Resp(Box::new(db_error_response(err, b1)))
+}
+
+fn api(st: StatusCode, code: &'static str, msg: impl Into<String>) -> Fail {
+    Fail::Api(st, code, msg.into())
+}
+
+fn bad(code: &'static str, msg: impl Into<String>) -> Fail {
+    api(StatusCode::BAD_REQUEST, code, msg)
+}
+
+fn forb(code: &'static str, msg: impl Into<String>) -> Fail {
+    api(StatusCode::FORBIDDEN, code, msg)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TplEntry {
+    listing: Value,
+    instructions_md: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogData {
+    categories: Value,
+    templates: Vec<TplEntry>,
+    role_packs: Vec<Value>,
+    scenario_packs: Vec<Value>,
+}
+
+static CATALOG: LazyLock<CatalogData> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("bot_templates_catalog.json"))
+        .expect("valid bot_templates_catalog.json")
+});
 
 #[derive(Clone)]
 struct BundleFile {
@@ -121,102 +100,56 @@ fn jstr<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn ok_no_store(ctx: &Batch3Context<'_>, status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
-    let mut resp = json_response_opts(status, body, ctx.csp_host, ctx.skip_csp);
-    resp.headers_mut()
+    let mut r = json_response_opts(status, body, ctx.csp_host, ctx.skip_csp);
+    r.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+    r
 }
 
-fn require_local_owner(
-    ctx: &Batch3Context<'_>,
-    msg: &str,
-) -> Result<(), Box<Response<Full<Bytes>>>> {
+fn require_local_owner(ctx: &Batch3Context<'_>) -> Result<(), Fail> {
     if matches!(ctx.ingress_mode, IngressMode::Local) && ctx.actor.starts_with("desktop_owner:") {
         Ok(())
     } else {
-        Err(Box::new(ctx.err(
-            StatusCode::FORBIDDEN,
+        Err(forb(
             "local_confirmation_required",
-            msg,
-        )))
+            "Local Desk owner session required",
+        ))
     }
-}
-
-fn forced_t1_json() -> Value {
-    json!({
-        "autonomyLevel": 0,
-        "providerBinding": Value::Null,
-        "enabledCapabilities": [],
-        "routinesPaused": true,
-        "scriptsInert": true,
-    })
 }
 
 fn preview_reject(
     ctx: &Batch3Context<'_>,
-    status: StatusCode,
+    st: StatusCode,
     code: &'static str,
-    message_ko: &str,
+    msg: &str,
 ) -> Response<Full<Bytes>> {
     ok_no_store(
         ctx,
-        status,
-        &json!({
-            "ok": false, "code": code, "messageKo": message_ko,
-            "blockers": [code], "files": [],
-        }),
+        st,
+        &json!({ "ok": false, "code": code, "messageKo": msg, "blockers": [code], "files": [] }),
     )
 }
 
-fn decode_b64(input: &str) -> Result<Vec<u8>, ()> {
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err(());
+fn decode_b64_ws(input: &str) -> Option<Vec<u8>> {
+    let clean: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        None
+    } else {
+        decode_base64(&clean)
     }
-    let val = |b: u8| match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for c in bytes.chunks_exact(4) {
-        let (a, b) = (val(c[0]).ok_or(())?, val(c[1]).ok_or(())?);
-        out.push((a << 2) | (b >> 4));
-        if c[2] != b'=' {
-            let v2 = val(c[2]).ok_or(())?;
-            out.push((b << 4) | (v2 >> 2));
-            if c[3] != b'=' {
-                out.push((v2 << 6) | val(c[3]).ok_or(())?);
-            }
-        } else if c[3] != b'=' {
-            return Err(());
-        }
-    }
-    Ok(out)
 }
 
-fn encode_b64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for c in input.chunks(3) {
-        let (b0, b1, b2) = (c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0));
-        out.push(T[(b0 >> 2) as usize] as char);
-        out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if c.len() > 1 {
-            T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[(b2 & 63) as usize] as char
-        } else {
-            '='
-        });
+fn normalize_slug(raw: &str, fallback: &str) -> String {
+    let s = slugify(raw);
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s.chars()
+            .take(48)
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string()
     }
-    out
 }
 
 async fn connected_providers(ctx: &Batch3Context<'_>) -> BTreeSet<String> {
@@ -236,60 +169,25 @@ async fn connected_providers(ctx: &Batch3Context<'_>) -> BTreeSet<String> {
     set
 }
 
-fn listing_json(row: &BuiltinRow, connected: &BTreeSet<String>) -> Value {
-    let integrations: Vec<Value> = row
-        .7
-        .into_iter()
-        .map(|(slot, name)| {
-            let state = if connected.contains(slot) {
-                "connected"
-            } else {
-                "not_connected"
-            };
-            json!({ "slot": slot, "displayName": name, "requirement": "optional", "state": state })
-        })
-        .collect();
-    let pack_id = format!("pack-{}", row.0.trim_start_matches("tpl-"));
-    json!({
-        "templateId": row.0,
-        "packId": pack_id,
-        "packVersion": 1,
-        "galleryCategory": row.1,
-        "titleKo": row.2,
-        "summaryKo": row.3,
-        "source": "builtin",
-        "sampleChatMd": row.4,
-        "firstStepsKo": ["첫 대화에서 원하는 작업 범위를 알려 주세요.", "기본 권한은 읽기 전용이며 자동 루틴은 꺼져 있습니다."],
-        "bundledSkills": [{ "skillId": row.5, "nameKo": row.6 }],
-        "defaultTriggers": [{ "label": "수동 실행 (기본 꺼짐)", "whenKo": "직접 요청할 때만 실행" }],
-        "integrations": integrations,
-        "needsSetup": false,
-    })
-}
-
-fn normalize_slug(raw: &str, fallback: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        let low = ch.to_ascii_lowercase();
-        if low.is_ascii_alphanumeric() {
-            out.push(low);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
+fn listing_with_connected(tpl: &TplEntry, connected: &BTreeSet<String>) -> Value {
+    let mut v = tpl.listing.clone();
+    let (mut needs_setup, mut groups) = (false, BTreeMap::<String, bool>::new());
+    if let Some(arr) = v.get_mut("integrations").and_then(Value::as_array_mut) {
+        for item in arr {
+            let slot = item["slot"].as_str().unwrap_or("").to_ascii_lowercase();
+            let ok = connected.contains(&slot);
+            if item["requirement"].as_str() == Some("required") && !ok {
+                needs_setup = true;
+            } else if item["requirement"].as_str() == Some("any_of") {
+                let key = item["groupId"].as_str().unwrap_or(&slot).to_string();
+                let prev = groups.get(&key).copied().unwrap_or(false);
+                groups.insert(key, prev || ok);
+            }
+            item["state"] = json!(if ok { "connected" } else { "not_connected" });
         }
     }
-    let s = out.trim_matches('-');
-    if s.is_empty() {
-        fallback.to_string()
-    } else {
-        s.chars()
-            .take(48)
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string()
-    }
+    v["needsSetup"] = json!(needs_setup || groups.values().any(|s| !*s));
+    v
 }
 
 fn canonical_bundle_sha256(files: &[BundleFile]) -> String {
@@ -311,8 +209,7 @@ fn is_safe_rel_path(rel_path: &str) -> bool {
     let t = rel_path.trim();
     !t.is_empty()
         && t.len() <= 240
-        && !t.starts_with('/')
-        && !t.starts_with('\\')
+        && !t.starts_with(['/', '\\'])
         && !t.contains(['\0', '\\', ':'])
         && !t.split('/').any(|s| s.is_empty() || s == "." || s == "..")
 }
@@ -323,7 +220,7 @@ fn is_script_path(rel_path: &str) -> bool {
         ".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".bat", ".cmd",
     ]
     .iter()
-    .any(|ext| low.ends_with(ext))
+    .any(|e| low.ends_with(e))
 }
 
 fn ext_format(file_name: &str) -> &'static str {
@@ -401,43 +298,45 @@ fn unquote_yaml(raw: &str) -> String {
     }
 }
 
+fn push_yaml_agent(
+    cur: &mut Option<String>,
+    r: &mut String,
+    g: &mut String,
+    b: &mut String,
+    out: &mut Vec<ParsedAgent>,
+) {
+    let Some(s) = cur.take() else { return };
+    let title = if r.is_empty() { s.clone() } else { r.clone() };
+    let summary = if g.is_empty() {
+        format!("{title} 작업 보조")
+    } else {
+        g.clone()
+    };
+    let instructions_md = if b.is_empty() {
+        format!("# {title}\n\n{summary}")
+    } else {
+        format!("# {title}\n\n{summary}\n\n{b}")
+    };
+    out.push(ParsedAgent {
+        slug: normalize_slug(&s, "imported-agent"),
+        title,
+        summary,
+        instructions_md,
+    });
+    r.clear();
+    g.clear();
+    b.clear();
+}
+
 fn parse_agents_yaml(raw: &str, dropped: &mut Vec<String>) -> Vec<ParsedAgent> {
-    let mut out = Vec::new();
-    let (mut cur, mut role, mut goal, mut back, mut in_agents) = (
+    let (mut out, mut cur, mut role, mut goal, mut back, mut in_agents) = (
+        Vec::new(),
         None::<String>,
         String::new(),
         String::new(),
         String::new(),
         false,
     );
-    let push_cur = |cur: &mut Option<String>,
-                    r: &mut String,
-                    g: &mut String,
-                    b: &mut String,
-                    out: &mut Vec<ParsedAgent>| {
-        if let Some(s) = cur.take() {
-            let title = if r.is_empty() { s.clone() } else { r.clone() };
-            let summary = if g.is_empty() {
-                format!("{title} 작업 보조")
-            } else {
-                g.clone()
-            };
-            let instructions_md = if b.is_empty() {
-                format!("# {title}\n\n{summary}")
-            } else {
-                format!("# {title}\n\n{summary}\n\n{b}")
-            };
-            out.push(ParsedAgent {
-                slug: normalize_slug(&s, "imported-agent"),
-                title,
-                summary,
-                instructions_md,
-            });
-            r.clear();
-            g.clear();
-            b.clear();
-        }
-    };
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
@@ -452,7 +351,7 @@ fn parse_agents_yaml(raw: &str, dropped: &mut Vec<String>) -> Vec<ParsedAgent> {
                 if rest.trim().is_empty()
                     && !matches!(key, "tasks" | "tools" | "skills" | "workflow" | "crew")
                 {
-                    push_cur(&mut cur, &mut role, &mut goal, &mut back, &mut out);
+                    push_yaml_agent(&mut cur, &mut role, &mut goal, &mut back, &mut out);
                     cur = Some(key.to_string());
                     in_agents = false;
                 } else if matches!(
@@ -466,7 +365,7 @@ fn parse_agents_yaml(raw: &str, dropped: &mut Vec<String>) -> Vec<ParsedAgent> {
         }
         if in_agents && indent == 2 {
             if let Some(rest) = t.strip_prefix("- ") {
-                push_cur(&mut cur, &mut role, &mut goal, &mut back, &mut out);
+                push_yaml_agent(&mut cur, &mut role, &mut goal, &mut back, &mut out);
                 if let Some((k, v)) = rest.split_once(':') {
                     let val = unquote_yaml(v);
                     if matches!(k.trim(), "id" | "slug" | "name") {
@@ -481,7 +380,7 @@ fn parse_agents_yaml(raw: &str, dropped: &mut Vec<String>) -> Vec<ParsedAgent> {
             if let Some((k, rest)) = t.split_once(':')
                 && rest.trim().is_empty()
             {
-                push_cur(&mut cur, &mut role, &mut goal, &mut back, &mut out);
+                push_yaml_agent(&mut cur, &mut role, &mut goal, &mut back, &mut out);
                 cur = Some(k.trim().to_string());
                 continue;
             }
@@ -506,7 +405,7 @@ fn parse_agents_yaml(raw: &str, dropped: &mut Vec<String>) -> Vec<ParsedAgent> {
             }
         }
     }
-    push_cur(&mut cur, &mut role, &mut goal, &mut back, &mut out);
+    push_yaml_agent(&mut cur, &mut role, &mut goal, &mut back, &mut out);
     out
 }
 
@@ -582,9 +481,17 @@ fn parse_json_recipe(raw: &str, fallback: &str, dropped: &mut Vec<String>) -> Op
     let summary = jstr(&val, &["summary", "role", "description"])
         .unwrap_or("JSON 설정에서 가져온 봇")
         .to_string();
-    let instructions_md = jstr(&val, &["instructionsMd", "systemPrompt", "instructions"])
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("# {title}\n\n{summary}"));
+    let instructions_md = jstr(
+        &val,
+        &[
+            "instructionsMd",
+            "systemPrompt",
+            "instructions",
+            "soulTemplate",
+        ],
+    )
+    .map(str::to_string)
+    .unwrap_or_else(|| format!("# {title}\n\n{summary}"));
     Some(ParsedAgent {
         slug: normalize_slug(&title, "imported-json-bot"),
         title,
@@ -593,14 +500,54 @@ fn parse_json_recipe(raw: &str, fallback: &str, dropped: &mut Vec<String>) -> Op
     })
 }
 
-fn parse_files(
-    body: &Value,
-) -> Result<(Vec<BundleFile>, String), (StatusCode, &'static str, String)> {
+fn extract_agents(
+    files: &[BundleFile],
+    fallback: &str,
+    dropped: &mut Vec<String>,
+) -> Vec<ParsedAgent> {
+    let mut agents = Vec::new();
+    for f in files {
+        let Ok(raw) = std::str::from_utf8(&f.bytes) else {
+            continue;
+        };
+        let (safe, _) = redact_secrets(raw);
+        match ext_format(&f.rel_path) {
+            "agents_yaml" => {
+                let parsed = parse_agents_yaml(&safe, dropped);
+                if parsed.is_empty() {
+                    agents.push(parse_markdown(&safe, fallback, dropped));
+                } else {
+                    agents.extend(parsed);
+                }
+            }
+            "json_recipe" => {
+                if let Some(p) = parse_json_recipe(&safe, fallback, dropped) {
+                    agents.push(p);
+                }
+            }
+            _ if !is_script_path(&f.rel_path) => {
+                agents.push(parse_markdown(&safe, fallback, dropped))
+            }
+            _ => {}
+        }
+    }
+    if agents.is_empty() {
+        agents.push(ParsedAgent {
+            slug: normalize_slug(fallback, "imported-bot"),
+            title: fallback.to_string(),
+            summary: "가져온 번들로 생성된 안전한 읽기 전용 봇".to_string(),
+            instructions_md: format!("# {fallback}\n\n안전한 읽기 전용 모드로 동작합니다."),
+        });
+    }
+    agents
+}
+
+fn parse_files(body: &Value) -> Result<(Vec<BundleFile>, String), Fail> {
     if let Some(arr) = body.get("files").and_then(Value::as_array)
         && !arr.is_empty()
     {
         if arr.len() > MAX_FILES {
-            return Err((
+            return Err(api(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "bundle_too_many_files",
                 format!("At most {MAX_FILES} files allowed"),
@@ -612,22 +559,17 @@ fn parse_files(
             let bytes = if let Some(u) = item.get("contentUtf8").and_then(Value::as_str) {
                 u.as_bytes().to_vec()
             } else if let Some(b64) = item.get("contentBase64").and_then(Value::as_str) {
-                decode_b64(b64.trim()).map_err(|()| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "invalid_base64",
-                        format!("Invalid base64 for '{rel}'"),
-                    )
-                })?
+                decode_b64_ws(b64)
+                    .ok_or_else(|| bad("invalid_base64", format!("Invalid base64 for '{rel}'")))?
             } else {
                 Vec::new()
             };
             total = total.saturating_add(bytes.len());
             if total > MAX_BYTES {
-                return Err((
+                return Err(api(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "bundle_too_large",
-                    "Bundle exceeds 512 KiB limit".to_string(),
+                    "Bundle exceeds 512 KiB limit",
                 ));
             }
             out.push(BundleFile {
@@ -640,36 +582,30 @@ fn parse_files(
     let file_name = jstr(body, &["fileName"]).unwrap_or("BOT.md").to_string();
     if let Some(raw) = jstr(body, &["rawText"]) {
         if raw.len() > MAX_BYTES {
-            return Err((
+            return Err(api(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "bundle_too_large",
-                "rawText exceeds 512 KiB limit".to_string(),
+                "rawText exceeds 512 KiB limit",
             ));
         }
-        let fmt = jstr(body, &["format"])
-            .unwrap_or_else(|| ext_format(&file_name))
-            .to_string();
         return Ok((
             vec![BundleFile {
-                rel_path: file_name,
+                rel_path: file_name.clone(),
                 bytes: raw.as_bytes().to_vec(),
             }],
-            fmt,
+            jstr(body, &["format"])
+                .unwrap_or_else(|| ext_format(&file_name))
+                .to_string(),
         ));
     }
     if let Some(zip_b64) = jstr(body, &["zipBase64"]) {
-        let decoded = decode_b64(zip_b64).map_err(|()| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_zip_base64",
-                "Invalid zipBase64".to_string(),
-            )
-        })?;
+        let decoded =
+            decode_b64_ws(zip_b64).ok_or_else(|| bad("invalid_zip_base64", "Invalid zipBase64"))?;
         if decoded.len() > MAX_BYTES {
-            return Err((
+            return Err(api(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "bundle_too_large",
-                "Decoded bundle exceeds 512 KiB limit".to_string(),
+                "Decoded bundle exceeds 512 KiB limit",
             ));
         }
         return Ok((
@@ -680,34 +616,19 @@ fn parse_files(
             "zip_bundle".to_string(),
         ));
     }
-    Err((
-        StatusCode::BAD_REQUEST,
+    Err(bad(
         "empty_bundle",
-        "At least one bundle file or rawText payload is required".to_string(),
+        "At least one bundle file or rawText payload is required",
     ))
 }
 
-struct PersistedPreview {
-    policy_epoch: i64,
-    preview_json: Value,
-    wire_files: Vec<Value>,
-    has_blockers: bool,
-    blockers: Vec<String>,
-    warnings: Vec<String>,
-    pack_id: String,
-    title: String,
-    summary: String,
-}
-
-async fn analyze_and_persist(
+async fn persist_preview_resp(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
     files: Vec<BundleFile>,
-    format: &str,
-    selected_slug: Option<&str>,
-    fallback: &str,
-    pack_id_override: Option<&str>,
-) -> Result<PersistedPreview, Box<Response<Full<Bytes>>>> {
+    spec: (&str, Option<&str>, &str, Option<&str>, bool),
+) -> Result<(i64, Value, Vec<Value>, Response<Full<Bytes>>), Fail> {
+    let (format, selected_slug, fallback, pack_id_override, wrap_import) = spec;
     let (mut findings, mut warnings, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
     for f in &files {
         if !is_safe_rel_path(&f.rel_path) {
@@ -733,42 +654,7 @@ async fn analyze_and_persist(
             }
         }
     }
-
-    let mut agents = Vec::new();
-    for f in &files {
-        let Ok(raw) = std::str::from_utf8(&f.bytes) else {
-            continue;
-        };
-        let (safe, _) = redact_secrets(raw);
-        match ext_format(&f.rel_path) {
-            "agents_yaml" => {
-                let parsed = parse_agents_yaml(&safe, &mut dropped);
-                if parsed.is_empty() {
-                    agents.push(parse_markdown(&safe, fallback, &mut dropped));
-                } else {
-                    agents.extend(parsed);
-                }
-            }
-            "json_recipe" => {
-                if let Some(p) = parse_json_recipe(&safe, fallback, &mut dropped) {
-                    agents.push(p);
-                }
-            }
-            _ if !is_script_path(&f.rel_path) => {
-                agents.push(parse_markdown(&safe, fallback, &mut dropped))
-            }
-            _ => {}
-        }
-    }
-    if agents.is_empty() {
-        agents.push(ParsedAgent {
-            slug: normalize_slug(fallback, "imported-bot"),
-            title: fallback.to_string(),
-            summary: "가져온 번들로 생성된 안전한 읽기 전용 봇".to_string(),
-            instructions_md: format!("# {fallback}\n\n안전한 읽기 전용 모드로 동작합니다."),
-        });
-    }
-
+    let agents = extract_agents(&files, fallback, &mut dropped);
     let split_previews: Vec<Value> = agents
         .iter()
         .map(|a| json!({ "agentSlug": a.slug, "title": a.title, "summary": a.summary }))
@@ -789,26 +675,21 @@ async fn analyze_and_persist(
         })
         .collect();
     let has_blockers = !blockers.is_empty();
-
     let bundle_sha = canonical_bundle_sha256(&files);
     let pack_id = pack_id_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("pack-{}", chosen.slug));
-    let pack = json!({
-        "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary,
-        "instructionsMd": chosen.instructions_md, "autonomyLevel": 0, "providerBinding": Value::Null,
-        "enabledCapabilities": [],
-    });
-    let pack_str = serde_json::to_string(&pack).unwrap_or_else(|_| "{}".to_string());
+    let pack = json!({ "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary, "instructionsMd": chosen.instructions_md, "skills": [], "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [] });
     let pack_sha = sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes());
-    let prev_sha = sha256_lower_hex(format!("{bundle_sha}:{pack_sha}:{format}").as_bytes());
+    let prev_sha =
+        sha256_lower_hex(format!("{bundle_sha}:{pack_sha}:{format}:{}", chosen.slug).as_bytes());
     let loss = json!({ "droppedKeys": dropped, "droppedMultiAgentTopology": agents.len() > 1, "splitAgentPreviews": split_previews });
     let db_in = UpsertInstallIntentInput {
         format: format.to_string(),
         bundle_sha256: bundle_sha.clone(),
         preview_sha256: prev_sha.clone(),
         pack_sha256: Some(pack_sha.clone()),
-        pack_json: Some(pack_str),
+        pack_json: Some(serde_json::to_string(&pack).unwrap_or_else(|_| "{}".to_string())),
         loss_report_json: serde_json::to_string(&loss).unwrap_or_else(|_| "{}".to_string()),
         findings_json: serde_json::to_string(&findings).unwrap_or_else(|_| "[]".to_string()),
         has_blockers,
@@ -820,87 +701,45 @@ async fn analyze_and_persist(
         ))
     })
     .await
-    .map_err(|err| Box::new(db_error_response(err, b1)))?;
-
+    .map_err(|e| db_fail(e, b1))?;
     let wire_files: Vec<Value> = files
         .iter()
         .map(|f| match std::str::from_utf8(&f.bytes) {
             Ok(u) => json!({ "relPath": f.rel_path, "contentUtf8": u }),
-            Err(_) => json!({ "relPath": f.rel_path, "contentBase64": encode_b64(&f.bytes) }),
+            Err(_) => json!({ "relPath": f.rel_path, "contentBase64": encode_base64(&f.bytes) }),
         })
         .collect();
     let preview_json = json!({
-        "intentId": intent.intent_id, "format": format, "bundleSha256": bundle_sha,
-        "previewSha256": prev_sha, "packSha256": pack_sha, "pack": pack,
-        "hasBlockers": has_blockers, "findings": findings, "lossReport": loss,
-        "mcpSlotMappings": [], "forced": forced_t1_json(),
+        "intentId": intent.intent_id, "format": format, "bundleSha256": bundle_sha, "previewSha256": prev_sha,
+        "packSha256": pack_sha, "pack": pack, "hasBlockers": has_blockers, "findings": findings, "lossReport": loss, "mcpSlotMappings": [],
+        "forced": { "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [], "routinesPaused": true, "scriptsInert": true },
     });
-    Ok(PersistedPreview {
-        policy_epoch,
-        preview_json,
-        wire_files,
-        has_blockers,
-        blockers,
-        warnings,
-        pack_id,
-        title: chosen.title,
-        summary: chosen.summary,
-    })
+    let resp = if wrap_import {
+        let st = if has_blockers {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
+        };
+        let body = json!({
+            "ok": !has_blockers, "code": if has_blockers { json!("security_blockers_detected") } else { Value::Null },
+            "messageKo": if has_blockers { json!("보안 차단 항목이 감지되어 설치할 수 없습니다.") } else { Value::Null },
+            "blockers": blockers,
+            "result": { "ok": !has_blockers, "intentId": intent.intent_id, "packId": pack_id, "packVersion": 1, "bundleSha256": bundle_sha, "previewSha256": prev_sha, "policyEpoch": policy_epoch, "titleKo": chosen.title, "summaryKo": chosen.summary, "warnings": warnings },
+            "intentId": intent.intent_id, "format": format, "bundleSha256": bundle_sha, "previewSha256": prev_sha,
+            "packSha256": pack_sha, "pack": pack, "findings": findings, "lossReport": loss,
+            "titleKo": chosen.title, "summaryKo": chosen.summary, "policyEpoch": policy_epoch,
+            "preview": preview_json, "installPreview": preview_json, "files": wire_files,
+        });
+        ok_no_store(ctx, st, &body)
+    } else {
+        ok_no_store(ctx, StatusCode::OK, &Value::Null)
+    };
+    Ok((policy_epoch, preview_json, wire_files, resp))
 }
 
-fn import_preview_response(ctx: &Batch3Context<'_>, p: PersistedPreview) -> Response<Full<Bytes>> {
-    let status = if p.has_blockers {
-        StatusCode::UNPROCESSABLE_ENTITY
-    } else {
-        StatusCode::OK
-    };
-    let code = if p.has_blockers {
-        json!("security_blockers_detected")
-    } else {
-        Value::Null
-    };
-    let msg = if p.has_blockers {
-        json!("보안 차단 항목이 감지되어 설치할 수 없습니다.")
-    } else {
-        Value::Null
-    };
-    let body = json!({
-        "ok": !p.has_blockers,
-        "code": code,
-        "messageKo": msg,
-        "blockers": p.blockers,
-        "result": {
-            "ok": !p.has_blockers,
-            "intentId": p.preview_json["intentId"],
-            "packId": p.pack_id,
-            "packVersion": 1,
-            "bundleSha256": p.preview_json["bundleSha256"],
-            "previewSha256": p.preview_json["previewSha256"],
-            "policyEpoch": p.policy_epoch,
-            "titleKo": p.title,
-            "summaryKo": p.summary,
-            "warnings": p.warnings,
-        },
-        "titleKo": p.title,
-        "summaryKo": p.summary,
-        "policyEpoch": p.policy_epoch,
-        "preview": p.preview_json,
-        "installPreview": p.preview_json,
-        "files": p.wire_files,
-    });
-    ok_no_store(ctx, status, &body)
-}
-
-fn rewrite_github_link(
-    raw_url: &str,
-) -> Result<(String, bool, String), (StatusCode, &'static str, String)> {
-    let parsed = Url::parse(raw_url).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "invalid_url",
-            "유효한 URL 형식이 아닙니다.".to_string(),
-        )
-    })?;
+fn rewrite_github_link(raw_url: &str) -> Result<(String, bool, String), Fail> {
+    let parsed =
+        Url::parse(raw_url).map_err(|_| bad("invalid_url", "유효한 URL 형식이 아닙니다."))?;
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let segs: Vec<&str> = parsed
         .path_segments()
@@ -915,14 +754,17 @@ fn rewrite_github_link(
     let hex40 =
         |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     if host == "github.com" && segs.len() >= 5 && segs[2] == "blob" {
-        let raw_gh = format!(
-            "https://raw.githubusercontent.com/{}/{}/{}/{}",
-            segs[0],
-            segs[1],
-            segs[3],
-            segs[4..].join("/")
-        );
-        return Ok((raw_gh, hex40(segs[3]), file_name));
+        return Ok((
+            format!(
+                "https://raw.githubusercontent.com/{}/{}/{}/{}",
+                segs[0],
+                segs[1],
+                segs[3],
+                segs[4..].join("/")
+            ),
+            hex40(segs[3]),
+            file_name,
+        ));
     }
     if host == "raw.githubusercontent.com" && segs.len() >= 4 {
         return Ok((parsed.as_str().to_string(), hex40(segs[2]), file_name));
@@ -933,92 +775,69 @@ fn rewrite_github_link(
 async fn handle_link_preview(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
-) -> Response<Full<Bytes>> {
-    if let Err(resp) = require_local_owner(
-        ctx,
-        "Remote bot link preview requires a local Desk owner session",
-    ) {
-        return *resp;
-    }
-    let body = match ctx.parse_json() {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
-    let Some(raw_url) = jstr(&body, &["url", "link", "sourceUrl"]) else {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_url",
-            "가져올 링크 URL을 입력해 주세요.",
-        );
-    };
+) -> Result<Response<Full<Bytes>>, Fail> {
+    require_local_owner(ctx)?;
+    let body = ctx.parse_json()?;
+    let raw_url = jstr(&body, &["url", "link", "sourceUrl"])
+        .ok_or_else(|| bad("invalid_url", "가져올 링크 URL을 입력해 주세요."))?;
     let expected_sha = jstr(&body, &["expectedSha256"]).map(str::to_ascii_lowercase);
     if let Some(ref sha) = expected_sha
         && (sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
     {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad(
             "invalid_expected_sha256",
             "expectedSha256는 64자리 16진수여야 합니다.",
-        );
+        ));
     }
-    let (fetch_url, pinned, file_name) = match rewrite_github_link(raw_url) {
-        Ok(v) => v,
-        Err((st, code, msg)) => return ctx.err(st, code, &msg),
-    };
+    let (fetch_url, pinned, file_name) = rewrite_github_link(raw_url)?;
     if !pinned && expected_sha.is_none() {
-        return preview_reject(
+        return Ok(preview_reject(
             ctx,
             StatusCode::BAD_REQUEST,
             "unpinned_link_requires_sha256",
             "커밋 고정 GitHub URL 또는 expectedSha256 해시가 필요합니다.",
-        );
+        ));
     }
-    let resp = match safe_connector_http_request("GET", &fetch_url, &[], None, ctx).await {
-        Ok(r) => r,
-        Err(fail) => return ctx.err(fail.status, fail.code, &fail.message),
-    };
+    let resp = safe_connector_http_request("GET", &fetch_url, &[], None, ctx)
+        .await
+        .map_err(|f| api(f.status, f.code, f.message))?;
     if (300..400).contains(&resp.status) {
-        return preview_reject(
+        return Ok(preview_reject(
             ctx,
             StatusCode::FORBIDDEN,
             "link_redirect_blocked",
             "리다이렉트되는 외부 링크는 차단됩니다.",
-        );
+        ));
     }
     if !(200..300).contains(&resp.status) {
-        return ctx.err(
+        return Err(api(
             StatusCode::BAD_GATEWAY,
             "link_fetch_failed",
-            &format!("Remote fetch returned HTTP {}", resp.status),
-        );
+            format!("Remote fetch returned HTTP {}", resp.status),
+        ));
     }
     if resp.body.is_empty() {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "empty_bundle",
-            "Fetched file is empty",
-        );
+        return Err(bad("empty_bundle", "Fetched file is empty"));
     }
     if resp.body.len() > MAX_BYTES {
-        return ctx.err(
+        return Err(api(
             StatusCode::PAYLOAD_TOO_LARGE,
             "link_body_too_large",
             "Fetched remote template exceeds 512 KiB limit",
-        );
+        ));
     }
-    let actual_sha = sha256_lower_hex(&resp.body);
     if let Some(ref exp) = expected_sha
-        && !ct_eq_hex_64(&actual_sha, exp)
+        && !ct_eq_hex_64(&sha256_lower_hex(&resp.body), exp)
     {
-        return preview_reject(
+        return Ok(preview_reject(
             ctx,
             StatusCode::CONFLICT,
             "sha256_mismatch",
             "SHA-256 해시가 expectedSha256와 일치하지 않습니다.",
-        );
+        ));
     }
     let fmt = ext_format(&file_name);
-    let fallback = file_name
+    let fb = file_name
         .trim_end_matches(".md")
         .trim_end_matches(".yaml")
         .trim_end_matches(".yml")
@@ -1027,136 +846,124 @@ async fn handle_link_preview(
         rel_path: file_name.clone(),
         bytes: resp.body,
     }];
-    match analyze_and_persist(
-        ctx,
-        b1,
-        files,
-        fmt,
-        jstr(&body, &["selectedAgentSlug"]),
-        if fallback.is_empty() {
-            "링크 봇"
-        } else {
-            fallback
-        },
-        None,
-    )
-    .await
-    {
-        Ok(p) => import_preview_response(ctx, p),
-        Err(r) => *r,
-    }
+    let fb_name = if fb.is_empty() { "링크 봇" } else { fb };
+    let slug = jstr(&body, &["selectedAgentSlug"]);
+    let (_, _, _, out) =
+        persist_preview_resp(ctx, b1, files, (fmt, slug, fb_name, None, true)).await?;
+    Ok(out)
 }
 
 async fn handle_template_preview(
     raw_id: &str,
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
-) -> Response<Full<Bytes>> {
-    let decoded = try_decode_uri_component(raw_id);
-    let tid = decoded.trim();
+) -> Result<Response<Full<Bytes>>, Fail> {
+    let tid = try_decode_uri_component(raw_id).trim().to_string();
     if tid.is_empty() || tid.contains('/') {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_template_id",
-            "Invalid templateId",
-        );
+        return Err(bad("invalid_template_id", "Invalid templateId"));
     }
-    let Some(row) = BUILTIN_TEMPLATES.iter().find(|t| t.0 == tid) else {
-        return ctx.err(
-            StatusCode::NOT_FOUND,
-            "template_not_found",
-            &format!("Template '{tid}' not found"),
-        );
-    };
+    let tpl = CATALOG
+        .templates
+        .iter()
+        .find(|t| t.listing["templateId"].as_str() == Some(&tid))
+        .ok_or_else(|| {
+            api(
+                StatusCode::NOT_FOUND,
+                "template_not_found",
+                format!("Template '{tid}' not found"),
+            )
+        })?;
     let connected = connected_providers(ctx).await;
-    let listing = listing_json(row, &connected);
-    let bot_md = format!(
-        "---\nname: {}\nrole: {}\n---\n# {}\n\n{}\n",
-        row.2, row.3, row.2, row.3
+    let listing = listing_with_connected(tpl, &connected);
+    let (title, summary) = (
+        listing["titleKo"].as_str().unwrap_or(&tid),
+        listing["summaryKo"].as_str().unwrap_or(""),
     );
-    let pack_id = format!("pack-{}", row.0.trim_start_matches("tpl-"));
+    let bot_md = format!(
+        "---\nname: {title}\nrole: {summary}\n---\n# {title}\n\n{}\n",
+        tpl.instructions_md
+    );
     let files = vec![BundleFile {
         rel_path: "BOT.md".to_string(),
         bytes: bot_md.into_bytes(),
     }];
-    match analyze_and_persist(ctx, b1, files, "bot_md", None, row.2, Some(&pack_id)).await {
-        Ok(p) => ok_no_store(
-            ctx,
-            StatusCode::OK,
-            &json!({ "templateId": row.0, "policyEpoch": p.policy_epoch, "listing": listing, "preview": p.preview_json, "files": p.wire_files }),
-        ),
-        Err(r) => *r,
-    }
+    let spec = ("bot_md", None, title, Some(tid.as_str()), false);
+    let (ep, prev, wire, _) = persist_preview_resp(ctx, b1, files, spec).await?;
+    Ok(ok_no_store(
+        ctx,
+        StatusCode::OK,
+        &json!({ "templateId": tid, "policyEpoch": ep, "listing": listing, "preview": prev, "files": wire }),
+    ))
 }
 
 fn is_sensitive_local_path(path: &Path) -> bool {
     let low = path.to_string_lossy().to_ascii_lowercase();
-    ".ssh,.gnupg,.aws,.env,id_rsa,id_ed25519,install-token,vault,secrets.json,credentials,keychain"
-        .split(',')
-        .any(|p| low.contains(p))
+    if [
+        "/etc",
+        "/etc/",
+        "/private/etc",
+        "/private/etc/",
+        "/var/run",
+        "/private/var/run/",
+    ]
+    .iter()
+    .any(|p| low == *p || (p.ends_with('/') && low.starts_with(p)))
+    {
+        return true;
+    }
+    ".ssh,.gnupg,.aws,.env,.kube,.docker,.npmrc,.netrc,.git-credentials,id_rsa,id_ed25519,id_dsa,install-token,vault,secrets.json,credentials,keychain".split(',').any(|p| low.contains(p))
 }
 
-async fn handle_local_preview(
-    ctx: &Batch3Context<'_>,
-    b1: &Batch1Context<'_>,
-) -> Response<Full<Bytes>> {
-    if let Err(resp) = require_local_owner(
-        ctx,
-        "Local bot import preview requires a local Desk owner session",
-    ) {
-        return *resp;
+fn read_safe_local_bundle(raw_path: &str) -> Result<(Vec<BundleFile>, &'static str), Fail> {
+    if raw_path.starts_with('~') {
+        return Err(forb(
+            "forbidden_local_path",
+            "Home alias '~' local paths cannot be imported",
+        ));
     }
-    let body = match ctx.parse_json() {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
-    let Some(raw_path) = jstr(&body, &["path", "filePath"])
-        .filter(|p| !p.contains('\0'))
-        .filter(|p| {
-            let p = Path::new(p);
-            p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
-        })
-    else {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
+    if raw_path.contains(['\0', '\\'])
+        || !Path::new(raw_path).is_absolute()
+        || Path::new(raw_path)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(bad(
             "invalid_path",
-            "Absolute local path without '..' is required",
-        );
-    };
+            "Absolute local path without '..' or mixed separators is required",
+        ));
+    }
     let path = Path::new(raw_path);
-    let sensitive_err = || {
-        ctx.err(
-            StatusCode::FORBIDDEN,
+    if is_sensitive_local_path(path) {
+        return Err(forb(
             "forbidden_local_path",
             "Secret or sensitive local paths cannot be imported",
-        )
-    };
-    if is_sensitive_local_path(path) {
-        return sensitive_err();
+        ));
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return ctx.err(
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        api(
             StatusCode::NOT_FOUND,
             "local_file_not_found",
             "Requested local file does not exist",
-        );
-    };
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
+        return Err(forb(
             "invalid_local_file_type",
             "Only regular non-symlink local files may be imported",
-        );
+        ));
     }
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return ctx.err(
+    let canon = std::fs::canonicalize(path).map_err(|_| {
+        api(
             StatusCode::NOT_FOUND,
             "local_file_not_found",
             "Requested local file does not exist",
-        );
-    };
+        )
+    })?;
     if is_sensitive_local_path(&canon) {
-        return sensitive_err();
+        return Err(forb(
+            "forbidden_local_path",
+            "Secret or sensitive local paths cannot be imported",
+        ));
     }
     let file_name = canon
         .file_name()
@@ -1169,76 +976,67 @@ async fn handle_local_preview(
         .iter()
         .any(|ext| low.ends_with(ext))
     {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad(
             "unsupported_local_extension",
             "Local import supports .md, .yaml, .yml, and .json only",
-        );
+        ));
     }
     let mut bytes = Vec::new();
-    let read_res = std::fs::File::open(&canon)
-        .and_then(|f| f.take(MAX_LOCAL_BYTES + 1).read_to_end(&mut bytes));
-    if read_res.is_err() {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "local_file_read_failed",
-            "Could not read requested local file",
-        );
-    }
+    std::fs::File::open(&canon)
+        .and_then(|f| f.take(MAX_LOCAL_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| {
+            bad(
+                "local_file_read_failed",
+                "Could not read requested local file",
+            )
+        })?;
     if bytes.len() as u64 > MAX_LOCAL_BYTES {
-        return ctx.err(
+        return Err(api(
             StatusCode::PAYLOAD_TOO_LARGE,
             "local_file_too_large",
             "Local import file exceeds 256 KiB limit",
-        );
+        ));
     }
     let fmt = ext_format(&file_name);
-    let files = vec![BundleFile {
-        rel_path: file_name,
-        bytes,
-    }];
-    match analyze_and_persist(
-        ctx,
-        b1,
-        files,
+    Ok((
+        vec![BundleFile {
+            rel_path: file_name,
+            bytes,
+        }],
         fmt,
-        jstr(&body, &["selectedAgentSlug"]),
-        "로컬 봇",
-        None,
-    )
-    .await
-    {
-        Ok(p) => import_preview_response(ctx, p),
-        Err(r) => *r,
-    }
+    ))
 }
 
 async fn handle_pack_commit(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
-) -> Response<Full<Bytes>> {
-    if let Err(resp) = require_local_owner(
-        ctx,
-        "Committing bot pack installs requires a local Desk owner session",
-    ) {
-        return *resp;
-    }
-    let body = match ctx.parse_json() {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
-    let (files, _) = match parse_files(&body) {
-        Ok(v) => v,
-        Err((st, code, msg)) => return ctx.err(st, code, &msg),
-    };
+) -> Result<Response<Full<Bytes>>, Fail> {
+    require_local_owner(ctx)?;
+    let body = ctx.parse_json()?;
+    let (files, _) = parse_files(&body)?;
     let bundle_sha = canonical_bundle_sha256(&files);
+    let mut dropped = Vec::new();
+    let parsed = extract_agents(&files, "가져온 봇", &mut dropped);
+    let chosen = jstr(&body, &["selectedAgentSlug"])
+        .and_then(|w| parsed.iter().find(|a| a.slug == w))
+        .unwrap_or(&parsed[0]);
     let display_name = jstr(&body, &["displayName"])
-        .unwrap_or("가져온 봇")
+        .unwrap_or(&chosen.title)
         .to_string();
-    let pack_sha256 = match jstr(&body, &["packSha256"]) {
-        Some(raw) => raw.to_ascii_lowercase(),
-        None => sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes()),
+    let slug = match jstr(&body, &["slug"]) {
+        Some(s) => normalize_slug(s, "imported-bot"),
+        None => format!(
+            "{}-{}",
+            normalize_slug(&display_name, "bot")
+                .chars()
+                .take(40)
+                .collect::<String>(),
+            &bundle_sha[..6]
+        ),
     };
+    let pack_sha256 = jstr(&body, &["packSha256"])
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes()));
     let commit_in = CommitPackInstallInput {
         intent_id: jstr(&body, &["intentId"]).unwrap_or("").to_string(),
         preview_sha256: jstr(&body, &["previewSha256"]).unwrap_or("").to_string(),
@@ -1246,64 +1044,168 @@ async fn handle_pack_commit(
         policy_epoch: body.get("policyEpoch").and_then(Value::as_i64).unwrap_or(1),
         bundle_sha256: bundle_sha,
         pack_sha256,
-        slug: normalize_slug(&display_name, "imported-bot"),
+        slug,
         display_name,
         role: jstr(&body, &["role"])
-            .unwrap_or("템플릿에서 생성된 안전한 읽기 전용 봇")
+            .unwrap_or(&chosen.summary)
             .to_string(),
         instructions_md: jstr(&body, &["instructionsMd"])
-            .unwrap_or("# 가져온 봇\n\n안전한 읽기 전용 모드로 동작합니다.")
+            .unwrap_or(&chosen.instructions_md)
             .to_string(),
         origin_template_id: jstr(&body, &["originTemplateId"]).map(str::to_string),
     };
-    match run_db(ctx.db, move |db| db.commit_owner_install_pack(&commit_in)).await {
-        Ok(v) => ok_no_store(ctx, StatusCode::OK, &v),
-        Err(err) => db_error_response(err, b1),
-    }
+    run_db(ctx.db, move |db| db.commit_owner_install_pack(&commit_in))
+        .await
+        .map(|v| ok_no_store(ctx, StatusCode::OK, &v))
+        .map_err(|e| db_fail(e, b1))
 }
+
+const DRAFT_RULES: &[(&[&str], &str, &str, &[&str])] = &[
+    (
+        &["pr", "리뷰", "코드"],
+        "coding",
+        "코드 리뷰 보조 봇",
+        &["fs.read.inspect", "git_diff"],
+    ),
+    (
+        &["장애", "로그", "ops"],
+        "ops",
+        "운영 장애 분석 봇",
+        &["connector.ops.read", "log_search"],
+    ),
+    (
+        &["릴리스", "ci"],
+        "releases_ci",
+        "릴리스 점검 봇",
+        &["fs.read.inspect", "ci_status"],
+    ),
+    (
+        &["문의", "고객"],
+        "support_triage",
+        "고객 문의 분류 봇",
+        &["read_ticket", "draft_reply"],
+    ),
+    (
+        &["문서", "기획"],
+        "planning_docs",
+        "기획 문서 정리 봇",
+        &["fs.read.inspect", "fs.write.scratch"],
+    ),
+];
 
 fn build_draft(prompt: &str, category: Option<&str>) -> Value {
     let low = prompt.to_ascii_lowercase();
-    let (title, tools): (&str, Vec<&str>) = if low.contains("pr")
-        || low.contains("리뷰")
-        || low.contains("코드")
-        || category == Some("coding")
+    let (_, _, title, tools) = DRAFT_RULES
+        .iter()
+        .copied()
+        .find(|(kws, cat, _, _)| category == Some(*cat) || kws.iter().any(|k| low.contains(k)))
+        .unwrap_or((
+            &[],
+            "",
+            "맞춤 작업 보조 봇",
+            &["fs.read.inspect", "summarize"],
+        ));
+    let trig = if ["매일", "평일", "매주", "아침", "morning", "weekday"]
+        .iter()
+        .any(|k| low.contains(k))
     {
-        (
-            "코드 리뷰 보조 봇",
-            vec!["read_file", "git_diff", "search_code"],
-        )
-    } else if low.contains("장애")
-        || low.contains("로그")
-        || low.contains("ops")
-        || category == Some("ops")
-    {
-        ("운영 장애 분석 봇", vec!["read_file", "log_search"])
-    } else if low.contains("릴리스") || low.contains("ci") || category == Some("releases_ci") {
-        ("릴리스 점검 봇", vec!["read_file", "ci_status"])
-    } else if low.contains("문의") || low.contains("고객") || category == Some("support_triage")
-    {
-        ("고객 문의 분류 봇", vec!["read_ticket", "draft_reply"])
-    } else if low.contains("문서") || low.contains("기획") || category == Some("planning_docs")
-    {
-        ("기획 문서 정리 봇", vec!["read_file", "draft_doc"])
+        json!({ "label": "예약 초안 (초기 일시정지)", "cron": "0 9 * * 1-5", "scheduleMode": "weekly" })
     } else {
-        ("맞춤 작업 보조 봇", vec!["read_file", "summarize"])
+        json!({ "label": "직접 요청 시 실행 (자동화 꺼짐)", "scheduleMode": "off" })
     };
     let role: String = prompt.chars().take(280).collect();
     let instructions_md = format!(
         "# {title}\n\n## 역할\n{role}\n\n## 안전 원칙\n- 기본 권한은 읽기 전용(T1)으로 유지합니다.\n- 외부 전송·파일 변경 전에는 반드시 소유자 승인을 요청합니다."
     );
-    json!({
-        "draft": {
-            "displayName": title,
-            "role": role,
-            "instructionsMd": instructions_md,
-            "suggestedTriggers": [{ "label": "직접 요청 시 실행 (자동화 꺼짐)", "scheduleMode": "off" }],
-            "suggestedTools": tools,
-            "suggestedPermission": 0,
+    json!({ "draft": { "displayName": title, "role": role, "instructionsMd": instructions_md, "suggestedTriggers": [trig], "suggestedTools": tools, "suggestedPermission": 0 } })
+}
+
+async fn post_inner(
+    sub: &str,
+    ctx: &Batch3Context<'_>,
+    b1: &Batch1Context<'_>,
+) -> Result<Option<Response<Full<Bytes>>>, Fail> {
+    let resp = match sub {
+        "/templates/link/preview" => handle_link_preview(ctx, b1).await?,
+        "/import/bundle/preview" | "/packs/preview" => {
+            let body = ctx.parse_json()?;
+            let (files, fmt) = parse_files(&body)?;
+            let slug = jstr(&body, &["selectedAgentSlug"]);
+            persist_preview_resp(ctx, b1, files, (&fmt, slug, "가져온 봇", None, true))
+                .await?
+                .3
         }
-    })
+        "/import/local/preview" => {
+            require_local_owner(ctx)?;
+            let body = ctx.parse_json()?;
+            let raw_path = jstr(&body, &["path", "filePath"]).ok_or_else(|| {
+                bad(
+                    "invalid_path",
+                    "Absolute local path without '..' is required",
+                )
+            })?;
+            let (files, fmt) = read_safe_local_bundle(raw_path)?;
+            let slug = jstr(&body, &["selectedAgentSlug"]);
+            persist_preview_resp(ctx, b1, files, (fmt, slug, "로컬 봇", None, true))
+                .await?
+                .3
+        }
+        "/packs/install-approvals" => {
+            require_local_owner(ctx)?;
+            let body = ctx.parse_json()?;
+            let (iid, psha, ep) = (
+                jstr(&body, &["intentId"]).unwrap_or("").to_string(),
+                jstr(&body, &["payloadSha256"]).unwrap_or("").to_string(),
+                body.get("policyEpoch").and_then(Value::as_i64),
+            );
+            let v = run_db(ctx.db, move |db| {
+                let epoch = match ep {
+                    Some(v) => v,
+                    None => db.current_policy_epoch()?,
+                };
+                db.create_owner_install_approval(&iid, &psha, Some(epoch))
+            })
+            .await
+            .map_err(|e| db_fail(e, b1))?;
+            ok_no_store(ctx, StatusCode::CREATED, &v)
+        }
+        "/packs/commit" => handle_pack_commit(ctx, b1).await?,
+        "/draft" => {
+            let body = ctx.parse_json()?;
+            let prompt = jstr(&body, &["text", "prompt", "description"])
+                .ok_or_else(|| bad("invalid_draft_prompt", "봇 설명(prompt)을 입력해 주세요."))?;
+            json_response_opts(
+                StatusCode::OK,
+                &build_draft(prompt, jstr(&body, &["category"])),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        _ if sub.starts_with("/templates/") && sub.ends_with("/preview") => {
+            handle_template_preview(
+                &sub["/templates/".len()..sub.len() - "/preview".len()],
+                ctx,
+                b1,
+            )
+            .await?
+        }
+        _ if sub.starts_with("/packs/install-approvals/") && sub.ends_with("/approve") => {
+            require_local_owner(ctx)?;
+            let raw_aid = &sub["/packs/install-approvals/".len()..sub.len() - "/approve".len()];
+            let (aid, actor) = (
+                try_decode_uri_component(raw_aid).trim().to_string(),
+                ctx.actor.to_string(),
+            );
+            let v = run_db(ctx.db, move |db| {
+                db.approve_owner_install_approval(&aid, &actor)
+            })
+            .await
+            .map_err(|e| db_fail(e, b1))?;
+            ok_no_store(ctx, StatusCode::OK, &v)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(resp))
 }
 
 pub async fn try_handle_bot_templates(
@@ -1312,6 +1214,14 @@ pub async fn try_handle_bot_templates(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    if *method == Method::GET && sub == "/packs" {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "packs": CATALOG.scenario_packs }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     if *method == Method::GET && (sub == "/templates" || sub == "/role-packs") {
         let q = parse_query_map(ctx.raw_query);
         let cat = q
@@ -1320,21 +1230,19 @@ pub async fn try_handle_bot_templates(
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "all");
         let connected = connected_providers(ctx).await;
-        let templates: Vec<Value> = BUILTIN_TEMPLATES
+        let templates: Vec<Value> = CATALOG
+            .templates
             .iter()
-            .filter(|r| cat.is_none_or(|c| r.1 == c))
-            .map(|r| listing_json(r, &connected))
+            .filter(|r| cat.is_none_or(|c| r.listing["galleryCategory"].as_str() == Some(c)))
+            .map(|r| listing_with_connected(r, &connected))
             .collect();
-        let body = json!({
-            "asOf": now_millis(),
-            "categories": [
-                { "id": "all", "labelKo": "전체" }, { "id": "coding", "labelKo": "개발·코드" },
-                { "id": "releases_ci", "labelKo": "릴리스·CI" }, { "id": "support_triage", "labelKo": "지원·분류" },
-                { "id": "planning_docs", "labelKo": "기획·문서" }, { "id": "ops", "labelKo": "운영·장애" },
-                { "id": "personal_assistant", "labelKo": "개인 비서·채널" }
-            ],
-            "templates": templates, "rolePacks": templates,
-        });
+        let role_packs: Vec<Value> = CATALOG
+            .role_packs
+            .iter()
+            .filter(|p| cat.is_none_or(|c| p["category"].as_str() == Some(c)))
+            .cloned()
+            .collect();
+        let body = json!({ "asOf": now_millis(), "categories": CATALOG.categories, "templates": templates, "packs": role_packs, "rolePacks": role_packs });
         return Some(json_response_opts(
             StatusCode::OK,
             &body,
@@ -1342,116 +1250,12 @@ pub async fn try_handle_bot_templates(
             ctx.skip_csp,
         ));
     }
-    if *method == Method::POST && sub == "/templates/link/preview" {
-        return Some(handle_link_preview(ctx, b1).await);
-    }
-    if *method == Method::POST
-        && let Some(rest) = sub.strip_prefix("/templates/")
-        && let Some(raw_id) = rest.strip_suffix("/preview")
-    {
-        return Some(handle_template_preview(raw_id, ctx, b1).await);
-    }
-    if *method == Method::POST && (sub == "/import/bundle/preview" || sub == "/packs/preview") {
-        let body = match ctx.parse_json() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
+    if *method == Method::POST {
+        return match post_inner(sub, ctx, b1).await {
+            Ok(opt) => opt,
+            Err(Fail::Api(s, c, m)) => Some(ctx.err(s, c, &m)),
+            Err(Fail::Resp(resp)) => Some(*resp),
         };
-        let (files, fmt) = match parse_files(&body) {
-            Ok(v) => v,
-            Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
-        };
-        return Some(
-            match analyze_and_persist(
-                ctx,
-                b1,
-                files,
-                &fmt,
-                jstr(&body, &["selectedAgentSlug"]),
-                "가져온 봇",
-                None,
-            )
-            .await
-            {
-                Ok(p) => import_preview_response(ctx, p),
-                Err(r) => *r,
-            },
-        );
-    }
-    if *method == Method::POST && sub == "/import/local/preview" {
-        return Some(handle_local_preview(ctx, b1).await);
-    }
-    if *method == Method::POST && sub == "/packs/install-approvals" {
-        if let Err(resp) = require_local_owner(
-            ctx,
-            "Creating bot install approvals requires a local Desk owner session",
-        ) {
-            return Some(*resp);
-        }
-        let body = match ctx.parse_json() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let intent_id = jstr(&body, &["intentId"]).unwrap_or("").to_string();
-        let payload_sha = jstr(&body, &["payloadSha256"]).unwrap_or("").to_string();
-        let policy_epoch = body.get("policyEpoch").and_then(Value::as_i64);
-        let res = run_db(ctx.db, move |db| {
-            let ep = match policy_epoch {
-                Some(v) => v,
-                None => db.current_policy_epoch()?,
-            };
-            db.create_owner_install_approval(&intent_id, &payload_sha, Some(ep))
-        })
-        .await;
-        return Some(match res {
-            Ok(v) => ok_no_store(ctx, StatusCode::CREATED, &v),
-            Err(err) => db_error_response(err, b1),
-        });
-    }
-    if *method == Method::POST
-        && let Some(rest) = sub.strip_prefix("/packs/install-approvals/")
-        && let Some(raw_aid) = rest.strip_suffix("/approve")
-    {
-        if let Err(resp) = require_local_owner(
-            ctx,
-            "Approving bot install approvals requires a local Desk owner session",
-        ) {
-            return Some(*resp);
-        }
-        let aid = try_decode_uri_component(raw_aid).trim().to_string();
-        let actor = ctx.actor.to_string();
-        return Some(
-            match run_db(ctx.db, move |db| {
-                db.approve_owner_install_approval(&aid, &actor)
-            })
-            .await
-            {
-                Ok(v) => ok_no_store(ctx, StatusCode::OK, &v),
-                Err(err) => db_error_response(err, b1),
-            },
-        );
-    }
-    if *method == Method::POST && sub == "/packs/commit" {
-        return Some(handle_pack_commit(ctx, b1).await);
-    }
-    if *method == Method::POST && sub == "/draft" {
-        let body = match ctx.parse_json() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let Some(prompt) = jstr(&body, &["prompt", "description"]) else {
-            return Some(ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_draft_prompt",
-                "봇 설명(prompt)을 입력해 주세요.",
-            ));
-        };
-        let draft = build_draft(prompt, jstr(&body, &["category"]));
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &draft,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
     None
 }
