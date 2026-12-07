@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use super::{
-    collect_rust_repo_calls, extract_rust_calls, is_skipped_rust_path, normalize_api_path,
+    collect_all_repo_calls, collect_rust_repo_calls, collect_web_repo_calls, extract_rust_calls,
+    extract_web_calls, is_skipped_rust_path, is_skipped_web_path, normalize_api_path,
 };
 
 #[test]
@@ -312,4 +313,346 @@ fn collect_rust_repo_calls_scans_desk_gpui() {
     ] {
         assert!(pairs.contains(&expected), "missing live call {expected:?}");
     }
+}
+
+#[test]
+fn web_extractor_handles_fetcher_wrappers_ternaries_and_negatives() {
+    let src = r#"
+interface IgnoredInterface {
+  get(path: string): Promise<void>;
+}
+
+const ORIGIN_HELPER_SKIP = () => fetch("/api/ignored-if-not-called-no");
+
+function artifactApiPath(requestId: string, platform: string, attempt: number): string {
+  return `/qa/requests/${encodeURIComponent(requestId)}/jobs/${encodeURIComponent(platform)}/${attempt}`;
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${serverOrigin}/api/channels${path}`, {
+    credentials: "include",
+    ...init,
+  });
+  return res.json() as Promise<T>;
+}
+
+export function createApis(origin: string, http: Fetcher, alt: ReturnType<typeof createFetcher>) {
+  const local = createFetcher(origin, () => {});
+  const { get, post, call, raw } = local;
+  const enc = encodeURIComponent;
+  const qPath = (sessionId: string, messageId?: string) =>
+    `/sessions/${enc(sessionId)}/queue${messageId ? `/${enc(messageId)}` : ""}`;
+  const rolePath = (role: string, projectId: string | null) =>
+    role === "orchestrator"
+      ? "/orchestration/orchestrator"
+      : `/orchestration/projects/${enc(projectId ?? "")}/pm`;
+  const authBase = `${origin}/api/auth`;
+  const qs = "?limit=10";
+
+  void http.get("/health");
+  void alt.post("/alt/check", {});
+  void get(`/qa/requests${qs}`);
+  void call("PATCH", qPath("s1", "m1"));
+  void get(qPath("s1"));
+  void call(true ? "POST" : "PUT", "/agent-config/file");
+  void post(`${rolePath("pm", "p1")}/messages`);
+  void raw("GET", artifactApiPath("r1", "ios", 1));
+  void requestJson<{ ok: true }>("/connectors");
+  void requestJson<{ ok: true }>(`/pairings/${enc("id")}`, { method: "DELETE" });
+  void fetch(`${authBase}/status`, { credentials: "include" });
+  void fetch(`${authBase}/sign-out`, { method: "POST" });
+  void fetch("/api/bot-enabled/" + (true ? "enable" : "disable"), { method: "POST" });
+
+  if (authBase === "x") {
+    void fetch(`${authBase}/eq-preserved`);
+  }
+  {
+    const authBase = "https://external.example.com/api/v1";
+    void fetch(authBase);
+    const map = new Map<string, string>();
+    void map.get("/api/not-http");
+    // fetch("/api/commented-out");
+  }
+  const baseUrl = "https://external-shadow.example.com/api/v2";
+  void fetch(`${baseUrl}/ignored-external`);
+  void fetch(`${authBase}/after-block`);
+
+  const mentionsFrom = async (path: string, query: string) => {
+    return await get(path);
+  };
+  void mentionsFrom(`/projects/${enc("p1")}/files`, "q");
+  const exprArrow = (c: Fetcher) => c.get("/expr-arrow");
+  void exprArrow;
+  void new EventSource(`${origin}/api/bots/${enc("b1")}/computer/stream`, { withCredentials: true });
+  void fetch(`/api/items/${enc("i1")}?tab=${enc("t1")}&kind=${enc("k1")}`);
+  void fetch("/api/concat-dyn/" + enc("x") + "/tail");
+  void fetch(true ? ("/api/as-true" as const) : "/api/as-false");
+  const maybePath = (local: string | null) => local ?? "/api/nullish-path";
+  void maybePath;
+  const initOpts: RequestInit = { credentials: "include" };
+  void fetch("/api/init-ident", initOpts);
+  void fetch("/api/shorthand-dyn", { method });
+}
+
+export async function jsxAndReturnTypeComponent(
+  id: string,
+  http: Fetcher,
+): Promise<{ ok: boolean }> {
+  const jsxEl = <div><span>The test didn't run</span><div></div></div>;
+  const child = <Child http={http} authBase="/other" />;
+  await http.post(`/tsx-after-jsx/${encodeURIComponent(id)}`);
+  return { ok: Boolean(jsxEl && child) };
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/sample.tsx").expect("extract");
+    assert!(calls.iter().all(|c| c.client == "web"));
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/health"),
+        ("POST", "/api/alt/check"),
+        ("GET", "/api/qa/requests"),
+        ("PATCH", "/api/sessions/{param}/queue/{param}"),
+        ("GET", "/api/sessions/{param}/queue"),
+        ("POST", "/api/agent-config/file"),
+        ("PUT", "/api/agent-config/file"),
+        ("POST", "/api/orchestration/orchestrator/messages"),
+        ("POST", "/api/orchestration/projects/{param}/pm/messages"),
+        ("GET", "/api/qa/requests/{param}/jobs/{param}/{param}"),
+        ("GET", "/api/channels/connectors"),
+        ("DELETE", "/api/channels/pairings/{param}"),
+        ("GET", "/api/auth/status"),
+        ("POST", "/api/auth/sign-out"),
+        ("POST", "/api/bot-enabled/enable"),
+        ("POST", "/api/bot-enabled/disable"),
+        ("GET", "/api/auth/eq-preserved"),
+        ("GET", "/api/auth/after-block"),
+        ("GET", "/api/projects/{param}/files"),
+        ("GET", "/api/expr-arrow"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+        ("GET", "/api/items/{param}"),
+        ("GET", "/api/concat-dyn/{param}/tail"),
+        ("GET", "/api/as-true"),
+        ("GET", "/api/as-false"),
+        ("GET", "/api/init-ident"),
+        ("POST", "/api/tsx-after-jsx/{param}"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing {expected:?} in {pairs:?}"
+        );
+    }
+    for (bad_method, bad_path) in [
+        ("PATCH", "/api/sessions/{param}/queue"),
+        ("GET", "/api/channels/{param}"),
+        ("GET", "/api/{param}"),
+        ("GET", "/api/v1"),
+        ("GET", "/api/v2/ignored-external"),
+        ("GET", "/api/items/{param}{param}"),
+        ("GET", "/api/shorthand-dyn"),
+        ("GET", "/api/not-http"),
+        ("GET", "/api/commented-out"),
+    ] {
+        assert!(
+            !pairs.contains(&(bad_method, bad_path)),
+            "unexpected ({bad_method}, {bad_path}) in {pairs:?}"
+        );
+    }
+
+    assert!(is_skipped_web_path(
+        "app/apps/web/src/lib/api/mock/index.ts"
+    ));
+    assert!(is_skipped_web_path("app/apps/web/src/routes/bots.test.tsx"));
+    assert!(!is_skipped_web_path(
+        "app/apps/web/src/lib/api/http-client.ts"
+    ));
+
+    let missing_err = collect_web_repo_calls(&PathBuf::from("/nonexistent/g1-pr2-missing-root"))
+        .expect_err("missing root should error");
+    assert!(missing_err.contains("missing scan root"), "{missing_err}");
+}
+
+#[test]
+fn collect_web_repo_calls_scans_web_app() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("repo root");
+    let calls = collect_web_repo_calls(repo_root).expect("scan web app");
+    assert!(!calls.is_empty(), "expected non-empty web HTTP calls");
+    assert!(calls.iter().all(|c| c.client == "web"));
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/snapshot"),
+        ("POST", "/api/sessions"),
+        ("GET", "/api/projects/{param}/files"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+        ("POST", "/api/sessions/{param}/queue/{param}/send-now"),
+        ("POST", "/api/sessions/{param}/messages"),
+        ("PATCH", "/api/sessions/{param}"),
+        ("DELETE", "/api/sessions/{param}/queue/{param}"),
+        ("GET", "/api/sessions/{param}/queue"),
+        ("POST", "/api/agent-config/file"),
+        ("PUT", "/api/agent-config/file"),
+        ("POST", "/api/agent-config/diff"),
+        ("POST", "/api/automations/{param}/enable"),
+        ("POST", "/api/automations/{param}/disable"),
+        ("POST", "/api/orchestration/orchestrator"),
+        ("POST", "/api/orchestration/projects/{param}/pm"),
+        ("GET", "/api/qa/requests"),
+        (
+            "GET",
+            "/api/qa/requests/{param}/jobs/{param}/{param}/artifacts/{param}",
+        ),
+        ("GET", "/api/auth/status"),
+        ("POST", "/api/auth/sign-out"),
+        ("PUT", "/api/network"),
+        ("GET", "/api/health"),
+        ("GET", "/api/usage/report"),
+        ("PUT", "/api/usage/settings"),
+        ("GET", "/api/bots/status"),
+        ("POST", "/api/bots/templates/link/preview"),
+        ("GET", "/api/bots/workflows"),
+        ("GET", "/api/channels/connectors"),
+        ("PUT", "/api/channels/connectors/{param}"),
+        ("GET", "/api/connectors"),
+        ("POST", "/api/connectors"),
+        ("DELETE", "/api/connectors/{param}"),
+        ("GET", "/api/bots/health-summary"),
+        ("GET", "/api/network/tailscale/probe"),
+        ("PATCH", "/api/bots/{param}"),
+        ("GET", "/api/bots/{param}/skills"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing live web call {expected:?}"
+        );
+    }
+    for forbidden_exact in [
+        ("PATCH", "/api/sessions/{param}/queue"),
+        ("GET", "/api/channels/{param}"),
+        ("GET", "/api/connectors/{param}"),
+        ("GET", "/api/cart/price"),
+        ("GET", "/api/v1"),
+    ] {
+        assert!(
+            !pairs.contains(&forbidden_exact),
+            "unexpected live web call {forbidden_exact:?}"
+        );
+    }
+    for c in &calls {
+        assert!(
+            !c.path.contains("requests{param}") && !c.path.contains("workflows{param}"),
+            "malformed query param concatenation in {c:?}"
+        );
+        for seg in c.path.split('/').filter(|s| !s.is_empty()) {
+            if seg.contains("{param}") {
+                assert_eq!(seg, "{param}", "non-standalone param segment in {c:?}");
+            }
+        }
+    }
+
+    let all_calls = collect_all_repo_calls(repo_root).expect("scan all repo calls");
+    assert!(all_calls.iter().any(|c| c.client == "gpui"));
+    assert!(all_calls.iter().any(|c| c.client == "web"));
+}
+
+#[test]
+fn r3_p2_named_options_unknown_init_and_wrapper_extra_calls() {
+    let src = r#"
+async function request(path: string) {
+  await fetch(`/api/items${path}`);
+  await fetch("/api/health-inside-wrapper");
+}
+
+async function multiWrapper(path: string, suffix: string) {
+  await fetch(`/api/multi-a${path}`);
+  await fetch(`/api/multi-b${path}?q=${encodeURIComponent(suffix)}`);
+  await fetch("/api/wrapper-ping", { method: "POST" });
+}
+
+export async function callers(unknownOpts: RequestInit, buildOpts: () => RequestInit) {
+  const deleteOpts: RequestInit = { method: "DELETE" };
+  const noMethodOpts: RequestInit = { credentials: "include" };
+  let reassignedOpts: RequestInit = { method: "DELETE" };
+  reassignedOpts = unknownOpts;
+
+  await fetch("/api/items/del-one", deleteOpts);
+  await fetch("/api/items/spread", { ...deleteOpts, credentials: "include" });
+  await fetch("/api/items/spread-override", { ...deleteOpts, method: "PATCH" });
+  await fetch("/api/items/reassigned-unknown", reassignedOpts);
+  await fetch("/api/unknown-param", unknownOpts);
+  await fetch("/api/unknown-call", buildOpts());
+  await fetch("/api/unknown-spread", { ...unknownOpts });
+  await fetch("/api/omitted-opts");
+  await fetch("/api/named-no-method", noMethodOpts);
+
+  await request("/one");
+  await request("/two");
+  await multiWrapper("/x", "s");
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/r3-p2.ts").expect("extract");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    let count_of = |m: &str, p: &str| pairs.iter().filter(|&&x| x == (m, p)).count();
+
+    assert_eq!(
+        count_of("DELETE", "/api/items/del-one"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/items/del-one"), 0, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("DELETE", "/api/items/spread"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(
+        count_of("PATCH", "/api/items/spread-override"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/omitted-opts"), 1, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("GET", "/api/named-no-method"),
+        1,
+        "pairs={pairs:?}"
+    );
+    for (bad_m, bad_p) in [
+        ("DELETE", "/api/items/reassigned-unknown"),
+        ("GET", "/api/items/reassigned-unknown"),
+        ("GET", "/api/unknown-param"),
+        ("GET", "/api/unknown-call"),
+        ("GET", "/api/unknown-spread"),
+        ("GET", "/api/items/{param}"),
+        ("GET", "/api/multi-a/{param}"),
+        ("GET", "/api/multi-b/{param}"),
+    ] {
+        assert_eq!(
+            count_of(bad_m, bad_p),
+            0,
+            "unexpected ({bad_m}, {bad_p}) in {pairs:?}"
+        );
+    }
+
+    assert_eq!(count_of("GET", "/api/items/one"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("GET", "/api/items/two"), 1, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("GET", "/api/health-inside-wrapper"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/multi-a/x"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("GET", "/api/multi-b/x"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("POST", "/api/wrapper-ping"), 1, "pairs={pairs:?}");
 }
