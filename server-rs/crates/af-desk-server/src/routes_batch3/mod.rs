@@ -1,4 +1,5 @@
 pub mod bot_approvals;
+pub mod bot_templates;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;

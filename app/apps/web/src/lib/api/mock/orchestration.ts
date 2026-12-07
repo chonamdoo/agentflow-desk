@@ -233,11 +233,6 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
           pr: pr ? (prsFor(pr.projectId).find((p) => p.id === pr.id) ?? null) : null,
         });
       },
-      async triage(projectId, number, req) {
-        const issue = mockIssues.find((i) => i.projectId === projectId && i.number === number);
-        if (!issue) throw new Error("Issue not found");
-        return delay({ issue, decision: req.decision, commentUrl: null, closed: false });
-      },
     },
   };
 }

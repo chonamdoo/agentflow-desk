@@ -1,11 +1,12 @@
-import type {
-  Project,
-  ProjectCheck,
-  ProviderInfo,
-  Session,
-  SessionSnapshot,
-  Snapshot,
-  TranscriptMessage,
+import {
+  type AgentEvent,
+  isAgentEnvelope,
+  type Project,
+  type ProjectCheck,
+  type ProviderInfo,
+  type Session,
+  type SessionSnapshot,
+  type Snapshot,
 } from "@codeden/contracts";
 import {
   QueryClient,
@@ -15,10 +16,11 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useContext, useEffect, useMemo, useRef } from "react";
+import { useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient } from "./api";
+import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
 import { snapshotQueryOptions } from "./snapshot-inbox";
 import {
@@ -260,7 +262,10 @@ function focusedPage(snapshot: SessionSnapshot | undefined): TranscriptState | u
   });
 }
 
-function touchesFocused(page: NonNullable<SessionSnapshot["focused"]>, msg: TranscriptMessage) {
+function touchesFocusedEvent(
+  page: NonNullable<SessionSnapshot["focused"]>,
+  event: AgentEvent,
+): boolean {
   const turns = new Set(page.turns.map((turn) => turn.id));
   const children = new Set(page.threads.filter((t) => t.parentThreadId).map((thread) => thread.id));
   const items = new Set(page.items.map((entry) => entry.item.id));
@@ -269,16 +274,24 @@ function touchesFocused(page: NonNullable<SessionSnapshot["focused"]>, msg: Tran
       entry.item.kind === "subagent" ? [entry.item.childThreadId] : [],
     ),
   );
-  return (
-    msg.turns.some((turn) => turns.has(turn.id) || children.has(turn.threadId)) ||
-    msg.items.some((item) => turns.has(item.turnId) || children.has(item.threadId)) ||
-    msg.threads.some(
-      (thread) =>
-        children.has(thread.id) ||
-        cardThreads.has(thread.id) ||
-        (thread.parentItemId && items.has(thread.parentItemId)),
-    )
-  );
+  switch (event.type) {
+    case "thread.started":
+      return (
+        children.has(event.thread.id) ||
+        cardThreads.has(event.thread.id) ||
+        Boolean(event.thread.parentItemId && items.has(event.thread.parentItemId))
+      );
+    case "turn.started":
+    case "turn.completed":
+    case "turn.failed":
+    case "turn.interrupted":
+    case "item.started":
+    case "item.updated":
+    case "item.completed":
+      return turns.has(event.turnId) || children.has(event.threadId);
+    default:
+      return false;
+  }
 }
 
 export function useFocusedTranscript(sessionId: string, item: string | undefined) {
@@ -310,33 +323,23 @@ export function useTranscript(
   const turns = opts.turns ?? TRANSCRIPT_PAGE_TURNS;
   const item = opts.item;
   const query = useQuery(transcriptQuery(client, sessionId, turns, item));
-  const resynced = useRef(false);
   useEffect(() => {
     if (!query.data) return;
-    useTranscriptsStore.getState().load(query.data, { replace: resynced.current });
-    resynced.current = false;
+    useTranscriptsStore.getState().load(query.data, { replace: false });
   }, [query.data]);
-  // Live updates: watch the transcript from the snapshot's seq (§6).
   const seq = query.data?.seq;
   useEffect(() => {
-    if (!sessionId || seq === undefined) return;
+    if (!sessionId || seq === undefined || !item) return;
     const { queryKey } = transcriptQuery(client, sessionId, turns, item);
-    return client.watchSession(sessionId, seq, (msg) => {
-      if (msg.type === "transcript") {
-        useTranscriptsStore.getState().applyTranscript(msg);
-        if (item) {
-          const snapshot = queryClient.getQueryData<SessionSnapshot>(queryKey);
-          if (
-            snapshot?.focused &&
-            msg.seq > snapshot.seq &&
-            touchesFocused(snapshot.focused, msg)
-          ) {
-            void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
-          }
-        }
-      } else {
-        resynced.current = true;
-        void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    return onLiveEvent((env) => {
+      if (!isAgentEnvelope(env) || env.sessionId !== sessionId) return;
+      const snapshot = queryClient.getQueryData<SessionSnapshot>(queryKey);
+      if (
+        snapshot?.focused &&
+        env.seq > snapshot.seq &&
+        touchesFocusedEvent(snapshot.focused, env.payload)
+      ) {
+        void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
       }
     });
   }, [client, item, queryClient, sessionId, seq, turns]);

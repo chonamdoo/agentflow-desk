@@ -1,8 +1,6 @@
 import { type Item, isAgentEnvelope } from "@codeden/contracts";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { useClient } from "@/lib/api";
 import { onLiveEvent } from "@/lib/realtime";
-import { useConnectionStore } from "@/stores/connection";
 import {
   type AgentActivity,
   activityOf,
@@ -12,11 +10,6 @@ import {
   tickActivity,
 } from "../scene/activity";
 
-/**
- * The live activity of the agents on screen (#264), for their thought bubbles. It keeps one
- * small state per session (the bubble and the last few activities) and re-renders only what
- * reads it, on a new activity or when a bubble's time comes, never on a timer that polls.
- */
 export class ActivityStore {
   private bySession = new Map<string, AgentActivity>();
   private listeners = new Set<() => void>();
@@ -25,7 +18,6 @@ export class ActivityStore {
 
   constructor(private readonly clock: () => number = Date.now) {}
 
-  /** Takes in a transcript item of a session. */
   note(sessionId: string, item: Item) {
     const activity = activityOf(item);
     if (!activity) return;
@@ -45,7 +37,6 @@ export class ActivityStore {
     return () => this.listeners.delete(listener);
   };
 
-  /** Changes whenever a bubble does. */
   getVersion = () => this.version;
 
   dispose() {
@@ -59,7 +50,6 @@ export class ActivityStore {
     this.schedule();
   }
 
-  /** Wakes up when the next bubble shows, starts to fade, or goes. */
   private schedule() {
     window.clearTimeout(this.timer);
     const now = this.clock();
@@ -76,17 +66,7 @@ export class ActivityStore {
   }
 }
 
-/** Rows changed this long before the watch began still count (the event that led to it). */
-const REPLAY_MARGIN_MS = 5000;
-
-/**
- * Watches the given sessions' new transcript items, from now on: the server's per-session watch
- * sends only the rows that change after the current event, so no transcript is loaded (the mock
- * client sends agent events on the live stream instead). Older rows replayed by another watch of
- * the same session are skipped.
- */
 export function useAgentActivity(sessionIds: readonly string[]): ActivityStore {
-  const client = useClient();
   const store = useMemo(() => new ActivityStore(), []);
   useEffect(() => () => store.dispose(), [store]);
   const key = [...sessionIds].sort().join(",");
@@ -94,36 +74,16 @@ export function useAgentActivity(sessionIds: readonly string[]): ActivityStore {
     const ids = key ? key.split(",") : [];
     if (ids.length === 0) return;
     const watched = new Set(ids);
-    const startedAt = Date.now();
-    // The server's clock less this browser's, from the live events' timestamps: rows are
-    // judged by the server's time, so a browser clock running ahead doesn't drop them.
-    let skew = 0;
-    const offLive = onLiveEvent((env) => {
-      const ts = Date.parse(env.ts);
-      if (!Number.isNaN(ts)) skew = ts - Date.now();
+    return onLiveEvent((env) => {
       if (!isAgentEnvelope(env) || !watched.has(env.sessionId)) return;
       const e = env.payload;
       if (e.type === "item.started" || e.type === "item.updated" || e.type === "item.completed")
         store.note(env.sessionId, e.item);
     });
-    const seq = useConnectionStore.getState().seq;
-    const offs = ids.map((id) =>
-      client.watchSession(id, seq, (msg) => {
-        if (msg.type !== "transcript") return;
-        const since = startedAt + skew - REPLAY_MARGIN_MS;
-        for (const row of msg.items)
-          if (Date.parse(row.updatedAt) >= since) store.note(id, row.item);
-      }),
-    );
-    return () => {
-      offLive();
-      for (const off of offs) off();
-    };
-  }, [client, store, key]);
+  }, [store, key]);
   return store;
 }
 
-/** Re-renders the caller whenever a bubble changes. */
 export function useActivityVersion(store: ActivityStore): number {
   return useSyncExternalStore(store.subscribe, store.getVersion, store.getVersion);
 }
