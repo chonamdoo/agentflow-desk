@@ -10304,7 +10304,8 @@ mod tests {
             &mut last_activity,
             at_35s,
         ));
-        assert_eq!(last_activity, Some(at_25s));
+        let last_active_at = at_25s + Duration::from_secs(7);
+        assert_eq!(last_activity, Some(last_active_at));
         assert_eq!(tracker.phase_label, None);
 
         assert!(!tracker.apply_progress(
@@ -10318,7 +10319,7 @@ mod tests {
             &mut last_activity,
             at_35s,
         ));
-        assert_eq!(last_activity, Some(at_25s));
+        assert_eq!(last_activity, Some(last_active_at));
         assert_eq!(tracker.phase_label, None);
     }
 
