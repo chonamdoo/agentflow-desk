@@ -874,6 +874,16 @@ pub fn resolve_bot_provider(
     {
         return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
+    if requested.is_none()
+        && let Some(ref aid) = pref.account_id
+        && let Ok(acct) = db.get_provider_account(aid)
+        && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
+        && let Ok(provider) =
+            SupportedProvider::from_id(normalize_provider_id(&kind.trim().to_ascii_lowercase()))
+        && !is_provider_disabled(provider.id(), &disabled)
+    {
+        return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
+    }
     let fallback_order = SupportedProvider::auto_fallback_ids();
     let fallback = resolve_enabled_provider(None, &disabled, &fallback_order)?;
     let model = if requested.is_none() {
@@ -1113,6 +1123,8 @@ pub fn prepare_bot_chat_turn_with_registry(
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let mut bot = db.get_bot(bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
+    db.ensure_bot_exec_host_local_ready(&canonical_id)?;
     let explicit_deep_drill = body.get("deepDrill").and_then(Value::as_bool).or_else(|| {
         body.get("executionMode")
             .and_then(Value::as_str)
@@ -2375,6 +2387,7 @@ impl BotCliTurn {
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let (provider, raw_model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
+                db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
                 let (provider, model, account_id, effort) = match selection {
                     Some(selected) => (
                         selected.provider,
@@ -10327,5 +10340,76 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g42_and_g68_resolve_account_provider_and_fail_closed_on_remote_exec_host() {
+        let dir = std::env::temp_dir().join(format!("bot-runner-g42-g68-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-g42",
+            "providerKind": "codex",
+            "label": "Codex G42",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_g42"
+        }))
+        .expect("create account");
+
+        let bot = db
+            .create_bot(&json!({
+                "botId": "bot-g42-g68",
+                "slug": "bot-g42-g68",
+                "displayName": "G42 G68 Bot",
+                "accountId": "acc-codex-g42",
+                "execHostId": "local"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId");
+
+        let (provider, _model, account_id) =
+            resolve_bot_provider(&db, bot_id).expect("resolve provider");
+        assert_eq!(provider, "codex");
+        assert_eq!(account_id.as_deref(), Some("acc-codex-g42"));
+
+        db.upsert_exec_host(&json!({
+            "hostId": "remote-runner-1",
+            "kind": "remote_agentflow",
+            "label": "Remote Cloud Runner",
+            "address": "https://runner.example.invalid"
+        }))
+        .expect("register remote host");
+        db.update_bot(bot_id, &json!({ "execHostId": "remote-runner-1" }))
+            .expect("assign remote host");
+
+        let err = match prepare_bot_chat_turn(
+            &db,
+            bot_id,
+            &json!({ "content": "should not run locally" }),
+            BotChatOrigin::Direct,
+        ) {
+            Ok(_) => panic!("remote exec host must fail closed before enqueueing"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            af_desk_db::DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            }
+        ));
+        assert!(
+            db.list_bot_chat_messages(bot_id, None)
+                .expect("list messages")
+                .is_empty()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

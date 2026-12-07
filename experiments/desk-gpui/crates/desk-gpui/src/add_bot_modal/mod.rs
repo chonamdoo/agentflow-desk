@@ -1402,9 +1402,18 @@ impl AddBotModalState {
 
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
+        let harness = self.selected_agent_harness.trim().to_string();
         if let Some(aid) = &self.selected_account_id
             && !self.accounts.iter().any(|a| {
-                a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid
+                a.account.enabled
+                    && a.account.archived_at.is_none()
+                    && &a.account.id == aid
+                    && (harness.is_empty()
+                        || provider_kind_matches_harness(
+                            &self.registry,
+                            &a.account.provider_kind,
+                            &harness,
+                        ))
             })
         {
             self.selected_account_id = None;
@@ -2046,10 +2055,20 @@ impl AddBotModalState {
     }
 
     pub fn cycle_account(&mut self) {
+        let harness = self.selected_agent_harness.trim().to_string();
         let active: Vec<String> = self
             .accounts
             .iter()
-            .filter(|a| a.account.enabled && a.account.archived_at.is_none())
+            .filter(|a| {
+                a.account.enabled
+                    && a.account.archived_at.is_none()
+                    && (harness.is_empty()
+                        || provider_kind_matches_harness(
+                            &self.registry,
+                            &a.account.provider_kind,
+                            &harness,
+                        ))
+            })
             .map(|a| a.account.id.clone())
             .collect();
         if active.is_empty() {
@@ -2158,6 +2177,7 @@ impl AddBotModalState {
             exec_host_id: Some(self.selected_host_id.clone()),
             agent_harness: (!self.selected_agent_harness.trim().is_empty())
                 .then(|| self.selected_agent_harness.clone()),
+            account_id: self.selected_account_id.clone(),
             capabilities,
             avatar_seed: Some(self.effective_avatar_seed()),
             subagent_config,
@@ -5696,6 +5716,20 @@ impl AddBotModal {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.selected_agent_harness = harness.clone();
+                            if let Some(aid) = &this.state.selected_account_id
+                                && !this.state.accounts.iter().any(|a| {
+                                    a.account.enabled
+                                        && a.account.archived_at.is_none()
+                                        && &a.account.id == aid
+                                        && provider_kind_matches_harness(
+                                            &this.state.registry,
+                                            &a.account.provider_kind,
+                                            &harness,
+                                        )
+                                })
+                            {
+                                this.state.selected_account_id = None;
+                            }
                             cx.notify();
                         }))
                         .child(label),
@@ -10356,5 +10390,64 @@ mod tests {
             resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    fn g42_and_g68_create_request_forwards_selected_account_filtered_by_harness_and_exec_host() {
+        let mut state = AddBotModalState::default();
+        let make_desc = |id: &str, display_name: &str, auto_fallback: bool| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: Vec::new(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback,
+                    af_coding_delegation: auto_fallback,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        state.set_registry(ProviderRegistry::new(vec![
+            make_desc("claude", "Claude", true),
+            make_desc("codex", "Codex", true),
+        ]));
+        state.sync_accounts(vec![
+            sample_provider_account("acct-codex-1", "codex", "Codex One", true),
+            sample_provider_account("acct-claude-1", "claude", "Claude One", true),
+        ]);
+        state.open_blank_form();
+        state
+            .name_composer
+            .replace_text_in_range(None, "계정 지정 봇");
+        state.selected_agent_harness = "claude".to_string();
+        state.cycle_account();
+        assert_eq!(state.selected_account_id.as_deref(), Some("acct-claude-1"));
+        state.cycle_account();
+        assert_eq!(state.selected_account_id, None);
+        state.cycle_account();
+        assert_eq!(state.selected_account_id.as_deref(), Some("acct-claude-1"));
+
+        state.selected_host_id = "local".to_string();
+        state.selected_avatar_preset = 5;
+        let req = state.build_request().expect("build request");
+        assert_eq!(req.agent_harness.as_deref(), Some("claude"));
+        assert_eq!(req.account_id.as_deref(), Some("acct-claude-1"));
+        assert_eq!(req.exec_host_id.as_deref(), Some("local"));
+        assert_eq!(req.avatar_seed.as_deref(), Some("preset:5"));
+        let json = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(json["accountId"], "acct-claude-1");
+        assert_eq!(json["execHostId"], "local");
+        assert_eq!(json["avatarSeed"], "preset:5");
     }
 }
