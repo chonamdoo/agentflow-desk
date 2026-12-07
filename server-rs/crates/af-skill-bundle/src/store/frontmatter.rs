@@ -21,9 +21,9 @@ pub struct SkillFrontmatter {
     pub fields: Map<String, Value>,
 }
 
-struct Line {
+struct Line<'a> {
     indent: usize,
-    text: String,
+    text: &'a str,
 }
 
 fn invalid(message: impl Into<String>) -> SkillBundleError {
@@ -70,7 +70,7 @@ fn reject_line_separators(text: &str) -> Result<(), SkillBundleError> {
     Ok(())
 }
 
-fn lex(block: &[&str]) -> Result<Vec<Line>, SkillBundleError> {
+fn lex<'a>(block: impl IntoIterator<Item = &'a str>) -> Result<Vec<Line<'a>>, SkillBundleError> {
     let mut out = Vec::new();
     for raw in block {
         reject_line_separators(raw)?;
@@ -87,7 +87,7 @@ fn lex(block: &[&str]) -> Result<Vec<Line>, SkillBundleError> {
         }
         out.push(Line {
             indent: raw.len() - content.len(),
-            text: trimmed.to_string(),
+            text: trimmed,
         });
     }
     Ok(out)
@@ -262,6 +262,36 @@ fn parse_scalar(rest: &str, flow: bool) -> Result<Value, SkillBundleError> {
     resolve_plain(plain)
 }
 
+fn is_plain_core_string(text: &str) -> bool {
+    if matches!(
+        text,
+        "null" | "Null" | "NULL" | "~" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+    ) {
+        return false;
+    }
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if matches!(
+        unsigned,
+        ".inf" | ".Inf" | ".INF" | ".nan" | ".NaN" | ".NAN"
+    ) {
+        return false;
+    }
+    if let Some(hex) = text.strip_prefix("0x").filter(|h| !h.is_empty())
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    if let Some(octal) = text.strip_prefix("0o").filter(|o| !o.is_empty())
+        && octal.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return false;
+    }
+    if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !is_float(text)
+}
+
 fn split_key(text: &str) -> Result<Option<(String, &str)>, SkillBundleError> {
     if let Some((key, tail)) = scan_quoted(text)? {
         let Some(rest) = tail.strip_prefix(':') else {
@@ -288,7 +318,7 @@ fn split_key(text: &str) -> Result<Option<(String, &str)>, SkillBundleError> {
     if !well_formed {
         return Err(unsupported("complex or non-simple key", text));
     }
-    if !matches!(resolve_plain(key), Ok(Value::String(_))) {
+    if !is_plain_core_string(key) {
         return Err(unsupported(
             "key that is not a string under the YAML core schema",
             key,
@@ -305,18 +335,18 @@ fn checked_key(key: String) -> Result<String, SkillBundleError> {
     Ok(key)
 }
 
-struct Parser {
-    lines: Vec<Line>,
+struct Parser<'a> {
+    lines: Vec<Line<'a>>,
     pos: usize,
     flow: bool,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn parse_node(&mut self, depth: usize) -> Result<Value, SkillBundleError> {
         if depth > MAX_DEPTH {
             return Err(invalid("Frontmatter nesting is too deep"));
         }
-        if is_sequence_item(&self.lines[self.pos].text) {
+        if is_sequence_item(self.lines[self.pos].text) {
             self.parse_sequence(depth)
         } else {
             self.parse_mapping(depth)
@@ -335,9 +365,7 @@ impl Parser {
         if next.indent > parent_indent {
             return self.parse_node(depth + 1);
         }
-        if allow_same_indent_sequence
-            && next.indent == parent_indent
-            && is_sequence_item(&next.text)
+        if allow_same_indent_sequence && next.indent == parent_indent && is_sequence_item(next.text)
         {
             return self.parse_sequence(depth + 1);
         }
@@ -372,14 +400,14 @@ impl Parser {
             if line.indent != indent {
                 break;
             }
-            if is_sequence_item(&line.text) {
+            if is_sequence_item(line.text) {
                 return Err(invalid(format!(
                     "Sequence item inside a mapping: {}",
                     line.text
                 )));
             }
-            let text = line.text.clone();
-            let (key, rest) = split_key(&text)?
+            let text = line.text;
+            let (key, rest) = split_key(text)?
                 .ok_or_else(|| invalid(format!("Expected 'key: value', got: {text}")))?;
             if map.contains_key(&key) {
                 return Err(invalid(format!("Duplicate frontmatter key '{key}'")));
@@ -396,7 +424,7 @@ impl Parser {
         let indent = self.lines[self.pos].indent;
         let mut items = Vec::new();
         while let Some(line) = self.lines.get(self.pos) {
-            if line.indent != indent || !is_sequence_item(&line.text) {
+            if line.indent != indent || !is_sequence_item(line.text) {
                 break;
             }
             let after_dash = &line.text[1..];
@@ -407,8 +435,7 @@ impl Parser {
                 items.push(self.nested_or_null(indent, false, depth)?);
                 continue;
             }
-            let rest = rest.to_string();
-            if is_sequence_item(&rest) || split_key(&rest)?.is_some() {
+            if is_sequence_item(rest) || split_key(rest)?.is_some() {
                 self.lines[self.pos] = Line {
                     indent: inner_indent,
                     text: rest,
@@ -417,7 +444,7 @@ impl Parser {
                 continue;
             }
             self.pos += 1;
-            items.push(self.inline_value(&rest, indent, false, depth)?);
+            items.push(self.inline_value(rest, indent, false, depth)?);
         }
         self.expect_dedent(indent)?;
         Ok(Value::Array(items))
@@ -471,7 +498,7 @@ pub fn parse_skill_frontmatter(text: &str) -> Result<SkillFrontmatter, SkillBund
             "Frontmatter exceeds {MAX_FRONTMATTER_BYTES} bytes"
         )));
     }
-    let lines = lex(&block)?;
+    let lines = lex(block)?;
     if lines.is_empty() {
         return Err(invalid("Frontmatter is empty"));
     }
@@ -525,13 +552,18 @@ pub fn parse_manifest_mapping(text: &str) -> Result<Map<String, Value>, SkillBun
             "manifest.yaml exceeds {MAX_FRONTMATTER_BYTES} bytes"
         )));
     }
-    let block: Vec<&str> = text.lines().collect();
-    if block.iter().any(|line| contains_forbidden_unicode(line)) {
+    let has_forbidden = if text.is_ascii() {
+        text.bytes()
+            .any(|b| (b < 0x20 && b != b'\n' && b != b'\r') || b == 0x7f)
+    } else {
+        text.lines().any(contains_forbidden_unicode)
+    };
+    if has_forbidden {
         return Err(invalid_manifest(
             "manifest.yaml contains disallowed control or invisible unicode characters",
         ));
     }
-    let lines = lex(&block).map_err(manifest_error)?;
+    let lines = lex(text.lines()).map_err(manifest_error)?;
     if lines.is_empty() || lines[0].indent != 0 {
         return Err(invalid_manifest(
             "manifest.yaml must be a non-empty, unindented mapping",

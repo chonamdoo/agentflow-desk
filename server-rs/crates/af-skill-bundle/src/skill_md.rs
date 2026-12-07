@@ -43,33 +43,48 @@ pub fn is_valid_skill_name(name: &str) -> bool {
 }
 
 fn contains_dynamic_body_syntax(body: &str) -> Option<&'static str> {
-    if body.contains("$ARGUMENTS") {
-        return Some("$ARGUMENTS substitution is forbidden in static desk skills");
-    }
     let bytes = body.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'$' {
-            if let Some(&next) = bytes.get(idx + 1) {
+    let mut first_other: Option<&'static str> = None;
+    let mut has_hooks = false;
+    let mut at_line_start = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if at_line_start {
+            if b == b' ' || b == b'\t' {
+                i += 1;
+                continue;
+            }
+            if !has_hooks && bytes[i..].starts_with(b"hooks:") {
+                has_hooks = true;
+            }
+            at_line_start = false;
+        }
+        if b == b'\n' {
+            at_line_start = true;
+        } else if b == b'$' {
+            if bytes[i..].starts_with(b"$ARGUMENTS") {
+                return Some("$ARGUMENTS substitution is forbidden in static desk skills");
+            }
+            if first_other.is_none()
+                && let Some(&next) = bytes.get(i + 1)
+            {
                 if next.is_ascii_digit() {
-                    return Some("positional $N substitution is forbidden in static desk skills");
-                }
-                if next == b'{' && body[idx..].contains("${ARGUMENTS") {
-                    return Some(
-                        "argument template substitution is forbidden in static desk skills",
-                    );
+                    first_other =
+                        Some("positional $N substitution is forbidden in static desk skills");
+                } else if next == b'{' && body[i..].contains("${ARGUMENTS") {
+                    first_other =
+                        Some("argument template substitution is forbidden in static desk skills");
                 }
             }
-        } else if b == b'!' && bytes.get(idx + 1) == Some(&b'`') {
-            return Some("shell command interpolation !`...` is forbidden in static desk skills");
+        } else if b == b'!' && bytes.get(i + 1) == Some(&b'`') && first_other.is_none() {
+            first_other =
+                Some("shell command interpolation !`...` is forbidden in static desk skills");
         }
+        i += 1;
     }
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("hooks:") {
-            return Some("hook declarations are forbidden in static desk skills");
-        }
-    }
-    None
+    first_other
+        .or_else(|| has_hooks.then_some("hook declarations are forbidden in static desk skills"))
 }
 
 /// Parses and enforces hygiene, portable frontmatter, and static body rules on raw `SKILL.md` bytes.
@@ -83,17 +98,38 @@ pub fn parse_desk_skill_md(raw_bytes: &[u8]) -> Result<ParsedDeskSkillMd, SkillB
     let text = std::str::from_utf8(raw_bytes).map_err(|_| {
         SkillBundleError::rejected("invalid_skill_markdown", "SKILL.md must be valid UTF-8")
     })?;
-    if text.contains('\r') {
-        return Err(SkillBundleError::rejected(
-            "invalid_skill_markdown",
-            "SKILL.md must use LF line endings only",
-        ));
-    }
-    if contains_forbidden_unicode(text) {
-        return Err(SkillBundleError::rejected(
-            "invalid_skill_markdown",
-            "SKILL.md contains disallowed control or invisible unicode characters",
-        ));
+    if text.is_ascii() {
+        let mut has_forbidden_ctrl = false;
+        for &b in text.as_bytes() {
+            if b == b'\r' {
+                return Err(SkillBundleError::rejected(
+                    "invalid_skill_markdown",
+                    "SKILL.md must use LF line endings only",
+                ));
+            }
+            if (b < 0x20 && b != b'\n') || b == 0x7f {
+                has_forbidden_ctrl = true;
+            }
+        }
+        if has_forbidden_ctrl {
+            return Err(SkillBundleError::rejected(
+                "invalid_skill_markdown",
+                "SKILL.md contains disallowed control or invisible unicode characters",
+            ));
+        }
+    } else {
+        if text.contains('\r') {
+            return Err(SkillBundleError::rejected(
+                "invalid_skill_markdown",
+                "SKILL.md must use LF line endings only",
+            ));
+        }
+        if contains_forbidden_unicode(text) {
+            return Err(SkillBundleError::rejected(
+                "invalid_skill_markdown",
+                "SKILL.md contains disallowed control or invisible unicode characters",
+            ));
+        }
     }
 
     let Some(after_open) = text.strip_prefix("---\n") else {
@@ -135,7 +171,9 @@ pub fn parse_desk_skill_md(raw_bytes: &[u8]) -> Result<ParsedDeskSkillMd, SkillB
         return Err(SkillBundleError::rejected("dynamic_skill_syntax", reason));
     }
 
-    let mut top_scalars: BTreeMap<String, String> = BTreeMap::new();
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut license: Option<String> = None;
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_frontmatter = Map::new();
     let mut in_metadata = false;
@@ -221,13 +259,20 @@ pub fn parse_desk_skill_md(raw_bytes: &[u8]) -> Result<ParsedDeskSkillMd, SkillB
             continue;
         }
         let val = unquote_scalar(val_raw)?;
-        if top_scalars.insert(key.to_string(), val.clone()).is_some() {
+        let slot = match key {
+            "name" => &mut name,
+            "description" => &mut description,
+            "license" => &mut license,
+            _ => unreachable!(),
+        };
+        if slot.is_some() {
             return Err(SkillBundleError::rejected(
                 "duplicate_frontmatter_key",
                 format!("Duplicate frontmatter key '{key}'"),
             ));
         }
-        raw_frontmatter.insert(key.to_string(), Value::String(val));
+        raw_frontmatter.insert(key.to_string(), Value::String(val.clone()));
+        *slot = Some(val);
     }
 
     if !metadata.is_empty() {
@@ -238,21 +283,21 @@ pub fn parse_desk_skill_md(raw_bytes: &[u8]) -> Result<ParsedDeskSkillMd, SkillB
         raw_frontmatter.insert("metadata".to_string(), Value::Object(meta_obj));
     }
 
-    let name = top_scalars.remove("name").unwrap_or_default();
+    let name = name.unwrap_or_default();
     if !is_valid_skill_name(&name) {
         return Err(SkillBundleError::rejected(
             "invalid_skill_name",
             "Frontmatter name must match ^[a-z0-9][a-z0-9-]*$ within 64 bytes",
         ));
     }
-    let description = top_scalars.remove("description").unwrap_or_default();
+    let description = description.unwrap_or_default();
     if description.is_empty() || description.len() > MAX_SKILL_DESCRIPTION_BYTES {
         return Err(SkillBundleError::rejected(
             "invalid_skill_description",
             format!("Frontmatter description must be 1..={MAX_SKILL_DESCRIPTION_BYTES} bytes"),
         ));
     }
-    let license = top_scalars.remove("license").unwrap_or_default();
+    let license = license.unwrap_or_default();
     if license.trim().is_empty() {
         return Err(SkillBundleError::rejected(
             "missing_license",
