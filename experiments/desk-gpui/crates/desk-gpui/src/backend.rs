@@ -19,21 +19,22 @@ use desk_protocol::{
     BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
     BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
     BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSummary,
-    BotTemplatePreviewRequest, BotTemplatesResponse, CommitRoomCardRequest, ComputerStatusDto,
-    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
-    CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
-    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
-    ExternalConnectorStatus, FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode,
-    HostResumeResponse, HostStatusResponse, ImageEnginesResponse, ImageTestResponse,
-    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
-    McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
-    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
-    MobileScope, NetworkPutRequest, NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest,
-    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
-    PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
-    ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
-    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile, CommitRoomCardRequest,
+    ComputerStatusDto, ConnectionState, CreateBotRequest, CreateBotRoutineRequest,
+    CreateBotWorkflowRequest, CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest,
+    DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk,
+    ExternalConnectorKind, ExternalConnectorStatus, FactorySettings, GenUiBlock,
+    GitHubConnectionResponse, HostMode, HostResumeResponse, HostStatusResponse,
+    ImageEnginesResponse, ImageTestResponse, ImportBundleFile, InstallIntentPreview, Item,
+    ItemStatus, KillSwitchResponse, McpCatalogEntry, McpMarketplaceCatalogResponse,
+    McpMarketplaceInstallRequest, McpMarketplaceInstallView, McpMarketplacePreviewRequest,
+    McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest, McpMarketplaceToggleRequest,
+    McpPreviewServer, McpServerTestResult, MobilePairResponse, MobileScope, NetworkPutRequest,
+    NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest, OAuthStartRequest,
+    OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
+    ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker, ProjectSettingsPatch,
+    ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest,
+    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
@@ -45,9 +46,9 @@ use desk_protocol::{
     TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
     ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
     UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
     UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
     WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
     classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
@@ -432,6 +433,7 @@ pub enum BackendMsg {
         subagent_config: Option<BotSubagentConfig>,
         integrations: Vec<BotIntegrationRecord>,
         automations: Vec<AutomationItemRecord>,
+        tone_file: Option<BotToneFile>,
     },
     BotModelPatchFailed {
         bot_id: String,
@@ -496,6 +498,10 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotToneLoaded {
+        bot_id: String,
+        tone_file: Option<BotToneFile>,
+    },
     AutomationsChanged,
     ConnectorsChanged,
     WorkflowChanged {
@@ -4335,6 +4341,63 @@ impl BackendController {
         });
     }
 
+    pub fn upload_bot_tone_file(&self, bot_id: String, filename: String, content: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let req = UploadBotToneRequest {
+                file_name: filename,
+                content: Some(content),
+                content_base64: None,
+            };
+            let result = match client.upload_bot_tone(&bot_id, &req).await {
+                Ok(resp) => {
+                    let _ = tx
+                        .send(BackendMsg::BotToneLoaded {
+                            bot_id,
+                            tone_file: Some(resp.tone),
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn remove_bot_tone_file(&self, bot_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.remove_bot_tone(&bot_id).await {
+                Ok(_) => {
+                    let _ = tx
+                        .send(BackendMsg::BotToneLoaded {
+                            bot_id,
+                            tone_file: None,
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
     pub fn delete_bot(&self, bot_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotDeleted {
@@ -7435,7 +7498,7 @@ async fn fetch_and_emit_bot_scope(
     let runs = runs_res.map_err(|e| e.to_string())?;
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
-    let (routines, provider_preference, provider_binding, subagent_config, settings) =
+    let (routines, provider_preference, provider_binding, subagent_config, settings, tone_file) =
         if let Ok(detail) = detail_res {
             let _ = tx
                 .send(BackendMsg::BotBrowserCapabilities {
@@ -7456,9 +7519,10 @@ async fn fetch_and_emit_bot_scope(
                     execution_mode: detail.execution_mode.or(detail.bot.execution_mode),
                     instructions_md: detail.instructions_md,
                 }),
+                detail.tone_file,
             )
         } else {
-            (Vec::new(), None, None, None, None)
+            (Vec::new(), None, None, None, None, None)
         };
     let workflows = workflows_res.unwrap_or_default();
     let workflow_runs = wf_runs_res
@@ -7487,6 +7551,7 @@ async fn fetch_and_emit_bot_scope(
             subagent_config,
             integrations,
             automations,
+            tone_file,
         })
         .await;
     let _ = tx

@@ -2408,7 +2408,7 @@ impl BotCliTurn {
                     model,
                     account_id,
                     effort,
-                    db.get_bot_instructions_md(&bot_id_for_db)?,
+                    db.get_bot_effective_instructions_md(&bot_id_for_db)?,
                     skill_events,
                 ))
             })

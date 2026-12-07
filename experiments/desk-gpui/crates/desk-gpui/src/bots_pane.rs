@@ -11,15 +11,15 @@ use desk_protocol::{
     ActiveComputerSessionDto, AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent,
     BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
     BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
-    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
-    ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
-    ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict, QuietRunAction,
-    QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, RoomDetail,
-    RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomProgressEvent, RoomReplyTarget,
-    RoomSendMode, RoomSummary, SendRoomMessageRequest, SessionLiveness, ToolOutputBlobResponse,
-    UntrustedWebSnippet, UpdateRoomRequest, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
-    extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
+    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotToneFile,
+    BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode,
+    McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState,
+    QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
+    RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode,
+    RoomProgressEvent, RoomReplyTarget, RoomSendMode, RoomSummary, SendRoomMessageRequest,
+    SessionLiveness, ToolOutputBlobResponse, UntrustedWebSnippet, UpdateRoomRequest,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
     project_bot_liveness, read_firing,
 };
 use gpui::{
@@ -2207,6 +2207,7 @@ pub struct BotsPane {
     bindings_by_bot: HashMap<String, Vec<BotChannelBinding>>,
     integrations_by_bot: HashMap<String, Vec<BotIntegrationRecord>>,
     automations_by_bot: HashMap<String, Vec<AutomationItemRecord>>,
+    tone_files_by_bot: HashMap<String, Option<BotToneFile>>,
     mcp_preview_by_bot: HashMap<String, Vec<McpPreviewServer>>,
     approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
     qa_requests: Vec<QaRequest>,
@@ -2326,6 +2327,8 @@ pub struct BotsPane {
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>>,
+    pub on_upload_bot_tone: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub workspace_root: Option<PathBuf>,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
@@ -2381,6 +2384,7 @@ impl BotsPane {
             bindings_by_bot: HashMap::new(),
             integrations_by_bot: HashMap::new(),
             automations_by_bot: HashMap::new(),
+            tone_files_by_bot: HashMap::new(),
             mcp_preview_by_bot: HashMap::new(),
             approval_cards_by_bot: HashMap::new(),
             qa_requests: Vec::new(),
@@ -2497,6 +2501,8 @@ impl BotsPane {
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
+            on_upload_bot_tone: None,
+            on_remove_bot_tone: None,
             on_open_room_workspace: None,
             workspace_root: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
@@ -2735,6 +2741,7 @@ impl BotsPane {
         self.bindings_by_bot.remove(bot_id);
         self.integrations_by_bot.remove(bot_id);
         self.automations_by_bot.remove(bot_id);
+        self.tone_files_by_bot.remove(bot_id);
         self.mcp_preview_by_bot.remove(bot_id);
         self.approval_cards_by_bot.remove(bot_id);
         self.last_delta_seq_by_msg
@@ -5044,6 +5051,16 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn set_bot_tone_file(
+        &mut self,
+        bot_id: &str,
+        tone_file: Option<BotToneFile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tone_files_by_bot.insert(bot_id.to_string(), tone_file);
+        cx.notify();
+    }
+
     pub fn set_mcp_preview_for_bot(
         &mut self,
         bot_id: &str,
@@ -5755,6 +5772,43 @@ impl BotsPane {
                     });
                     on_update(bot_id_for_cb, seed_for_cb);
                 }
+                Err(err) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_bot_tone_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(on_upload) = self.on_upload_bot_tone.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("말투 파일 선택 (.md, .txt)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { read_bot_tone_file(&path) })
+                .await;
+            match loaded {
+                Ok((filename, content)) => on_upload(bot_id, filename, content),
                 Err(err) => {
                     let _ = this.update(cx, |pane, cx| {
                         pane.error_message = Some(err);
@@ -12971,6 +13025,89 @@ impl BotsPane {
         card
     }
 
+    fn render_bot_tone_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let tone_entry = self.tone_files_by_bot.get(&bot.bot_id);
+        let tone_file = tone_entry.and_then(|entry| entry.as_ref());
+        let status_line = match tone_file {
+            Some(tone) => {
+                let preview = truncate_utf8_chars(tone.content.trim(), 120);
+                let snippet = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("{} ({} B) · {}", tone.file_name, tone.bytes, snippet)
+            }
+            None if tone_entry.is_some() => "등록된 말투 파일 없음".to_string(),
+            None => "말투 파일 불러오는 중…".to_string(),
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("말투 파일 (Tone)"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .line_clamp(2)
+                    .child(status_line),
+            );
+
+        if tone_entry.is_some() {
+            let bot_id_upload = bot.bot_id.clone();
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let mut buttons = div().flex().flex_wrap().gap(px(space::S1U)).child(
+                div()
+                    .id("upload-bot-tone")
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|style| style.bg(rgb(palette.s3)))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_bot_tone_picker(bot_id_upload.clone(), cx);
+                    }))
+                    .child("파일 업로드 (.md/.txt)"),
+            );
+            if let (Some(_), Some(on_remove)) = (tone_file, self.on_remove_bot_tone.clone()) {
+                let bot_id_remove = bot.bot_id.clone();
+                buttons = buttons.child(
+                    div()
+                        .id("remove-bot-tone")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(danger_fg)
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_remove(bot_id_remove.clone()))
+                        .child("제거"),
+                );
+            }
+            card = card.child(buttons);
+        }
+        card
+    }
+
     fn render_inspector_subagent_card(
         &self,
         bot: &BotListItemView,
@@ -13820,6 +13957,7 @@ impl BotsPane {
         body_col = match self.inspector_tab {
             BotsInspectorTab::Overview => body_col
                 .child(self.render_bot_instructions_card(bot, palette, cx))
+                .child(self.render_bot_tone_card(bot, palette, cx))
                 .child(self.render_inspector_subagent_card(bot, palette, cx))
                 .child(render_inspector_summary_card(
                     bot,
@@ -24005,5 +24143,66 @@ mod tests {
         map.insert("room-1".to_string(), RoomReplyTarget::All);
         prune_room_reply_targets(&mut map, &[shrunk_room]);
         assert_eq!(map.get("room-1"), Some(&RoomReplyTarget::All));
+    }
+}
+
+const BOT_TONE_FILE_MAX_BYTES: usize = 64 * 1024;
+
+fn read_bot_tone_file(path: &Path) -> Result<(String, String), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "말투 파일 이름을 확인할 수 없습니다.".to_string())?
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "md" && ext != "txt" {
+        return Err("말투 파일은 .md 또는 .txt 파일만 업로드할 수 있습니다.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("말투 파일을 읽지 못했습니다: {err}"))?;
+    if bytes.is_empty() || bytes.len() > BOT_TONE_FILE_MAX_BYTES {
+        return Err("말투 파일은 1B 이상 64 KiB 이하만 지원합니다.".to_string());
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "UTF-8 텍스트 파일만 말투 파일로 업로드할 수 있습니다.".to_string())?;
+    if content.trim().is_empty() {
+        return Err("말투 파일 내용이 비어 있습니다.".to_string());
+    }
+    Ok((filename, content))
+}
+
+#[cfg(test)]
+mod bot_tone_picker_tests {
+    use super::*;
+
+    #[test]
+    fn validates_bot_tone_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("bots-pane-tone-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+
+        let bad_ext = root.join("tone.json");
+        std::fs::write(&bad_ext, "{}").expect("write bad ext");
+        assert!(read_bot_tone_file(&bad_ext).is_err());
+
+        let too_big_tone = root.join("huge.md");
+        std::fs::write(&too_big_tone, vec![b'a'; BOT_TONE_FILE_MAX_BYTES + 1]).expect("write big");
+        assert!(read_bot_tone_file(&too_big_tone).is_err());
+
+        let good_tone = root.join("polite-tone.md");
+        std::fs::write(&good_tone, "항상 정중한 문체를 유지하세요.\n").expect("write tone");
+        let (tone_name, tone_content) = read_bot_tone_file(&good_tone).expect("valid tone");
+        assert_eq!(tone_name, "polite-tone.md");
+        assert!(tone_content.contains("정중한 문체"));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

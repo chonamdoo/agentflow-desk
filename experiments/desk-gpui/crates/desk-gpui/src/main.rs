@@ -3047,6 +3047,14 @@ impl DeskApp {
                     );
                 }
             }));
+            let backend_for_tone_upload = backend.clone();
+            pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
+                backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
+            }));
+            let backend_for_tone_remove = backend.clone();
+            pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
+                backend_for_tone_remove.remove_bot_tone_file(bot_id);
+            }));
             pane
         });
 
@@ -8317,6 +8325,7 @@ impl DeskApp {
                 provider_preference,
                 provider_binding,
                 subagent_config,
+                tone_file,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -8336,6 +8345,7 @@ impl DeskApp {
                         }
                         if detail_loaded {
                             pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
+                            pane.set_bot_tone_file(&bot_id, tone_file, cx);
                         }
                     }
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
@@ -8360,6 +8370,12 @@ impl DeskApp {
                 if has_verified_settings {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
+                cx.notify();
+            }
+            BackendMsg::BotToneLoaded { bot_id, tone_file } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_tone_file(&bot_id, tone_file, cx);
+                });
                 cx.notify();
             }
             BackendMsg::BotModelPatchFailed { bot_id, message } => {

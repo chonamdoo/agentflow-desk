@@ -1,4 +1,5 @@
 pub mod bot_approvals;
+pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bots_platform;
 pub mod channels_connectors;
@@ -878,6 +879,11 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/conflicts"
         || trimmed.starts_with("/conflicts/"))
         && let Some(resp) = sessions_inbox_orch::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed.starts_with("/bots/")
+        && let Some(resp) = bot_skills_tone::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }
