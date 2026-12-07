@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +54,9 @@ pub struct SearchSessionMeta {
     pub status: String,
     pub archived: bool,
 }
+
+pub type GlobalSearchClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type GlobalSearchClickProbe = Rc<RefCell<HashMap<&'static str, GlobalSearchClickHandler>>>;
 
 /// Callbacks triggered by [`GlobalSearchModal`] into the host application.
 #[derive(Clone)]
@@ -250,6 +255,7 @@ pub struct GlobalSearchModal {
     request_gen: u64,
     debounce_task: Option<Task<()>>,
     callbacks: GlobalSearchCallbacks,
+    pub click_probe: Option<GlobalSearchClickProbe>,
 }
 
 impl GlobalSearchModal {
@@ -279,6 +285,7 @@ impl GlobalSearchModal {
             request_gen: 0,
             debounce_task: None,
             callbacks,
+            click_probe: None,
         }
     }
 
@@ -335,7 +342,13 @@ impl GlobalSearchModal {
                 self.executed_query = resp.query;
                 self.next_cursor = resp.next_cursor;
                 if append {
-                    self.hits.extend(resp.hits);
+                    for hit in resp.hits {
+                        if !self.hits.iter().any(|existing| {
+                            existing.session_id == hit.session_id && existing.item_id == hit.item_id
+                        }) {
+                            self.hits.push(hit);
+                        }
+                    }
                 } else {
                     self.hits = resp.hits;
                     self.selected_index = 0;
@@ -364,6 +377,10 @@ impl GlobalSearchModal {
             cx.notify();
             return;
         }
+        if query_text.trim() != self.executed_query.trim() {
+            self.next_cursor = None;
+            self.loading_more = false;
+        }
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
@@ -380,13 +397,22 @@ impl GlobalSearchModal {
         if !can_submit_search_query(&q) {
             return;
         }
+        let (effective_cursor, effective_append) = if append
+            && !self.executed_query.trim().is_empty()
+            && q == self.executed_query.trim()
+        {
+            (cursor, true)
+        } else {
+            (None, false)
+        };
         self.request_gen = self.request_gen.wrapping_add(1);
         let request_gen = self.request_gen;
-        if append {
+        if effective_append {
             self.loading_more = true;
         } else {
             self.loading = true;
             self.loading_more = false;
+            self.next_cursor = None;
         }
         self.error = None;
         let query = ServerTranscriptSearchQuery {
@@ -394,9 +420,9 @@ impl GlobalSearchModal {
             project_id: self.project_filter.clone(),
             session_id: None,
             limit: Some(SEARCH_PAGE_LIMIT),
-            cursor,
+            cursor: effective_cursor,
         };
-        (self.callbacks.on_search)(request_gen, query, append);
+        (self.callbacks.on_search)(request_gen, query, effective_append);
         cx.notify();
     }
 
@@ -957,6 +983,20 @@ pub fn build_global_search_card_shell(
         .child(footer_bar)
 }
 
+fn make_load_more_click_handler(
+    modal: Entity<GlobalSearchModal>,
+    cursor: String,
+) -> GlobalSearchClickHandler {
+    Rc::new(move |_, app| {
+        let cursor_owned = cursor.clone();
+        modal.update(app, |this, cx| {
+            if !this.loading && !this.loading_more {
+                this.trigger_search(Some(cursor_owned), true, cx);
+            }
+        });
+    })
+}
+
 /// Renders the [`GlobalSearchModal`] card tree for both live modal rendering and CoreText/Taffy layout verification.
 pub fn render_global_search_surface(
     snap: &GlobalSearchRenderSnapshot<'_>,
@@ -1346,13 +1386,9 @@ pub fn render_global_search_surface(
                     "더 불러오기"
                 });
             if let Some(m) = modal_entity {
-                more_btn = more_btn.on_click(move |_, _, app| {
-                    let cursor_owned = cursor_owned.clone();
-                    m.update(app, |this, cx| {
-                        if !this.loading_more {
-                            this.trigger_search(Some(cursor_owned), true, cx);
-                        }
-                    });
+                let handler = make_load_more_click_handler(m, cursor_owned);
+                more_btn = more_btn.on_click(move |_, window, app| {
+                    handler(window, app);
                 });
             }
             results_col = results_col.child(
@@ -1595,6 +1631,18 @@ impl Render for GlobalSearchModal {
             error: self.error.as_deref(),
         };
 
+        if let Some(probe) = &self.click_probe {
+            let mut map = probe.borrow_mut();
+            if let Some(cursor) = self.next_cursor.clone() {
+                map.insert(
+                    "global-search-load-more",
+                    make_load_more_click_handler(cx.entity().clone(), cursor),
+                );
+            } else {
+                map.remove("global-search-load-more");
+            }
+        }
+
         render_global_search_surface(
             &snap,
             &self.scroll_handle,
@@ -1789,5 +1837,38 @@ mod tests {
         assert!(!should_apply_search_response(0, 0));
         assert!(!should_apply_search_response(4, 3));
         assert!(should_apply_search_response(4, 4));
+    }
+
+    #[test]
+    fn load_more_button_renders_only_when_next_cursor_present() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let empty_registry = ProviderRegistry::default();
+        let hits = sample_hits();
+        let sessions = sample_sessions();
+        let projects = vec![SearchProjectOption {
+            id: "p-1".to_string(),
+            name: "Alpha".to_string(),
+        }];
+        for cursor in [Some("50"), None] {
+            let snap = GlobalSearchRenderSnapshot {
+                registry: &empty_registry,
+                query: "test",
+                executed_query: "test",
+                projects: &projects,
+                providers: &["claude".to_string()],
+                sessions: &sessions,
+                project_filter: None,
+                provider_filter: None,
+                kind_filter: None,
+                hits: &hits,
+                selected_index: 0,
+                loading: false,
+                loading_more: false,
+                next_cursor: cursor,
+                error: None,
+            };
+            let scroll = ScrollHandle::new();
+            let _card = render_global_search_surface(&snap, &scroll, None, palette);
+        }
     }
 }

@@ -27,24 +27,31 @@ mod bots_pane {
 }
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    ServerTranscriptSearchHit, SnippetPart, TokenCountsSummary, UsageBreakdownDimension,
+    DeskClient, DeskConfig, ServerTranscriptSearchHit, ServerTranscriptSearchQuery, SnippetPart,
+    StartSessionOutcome, StartSessionRequest, TokenCountsSummary, UsageBreakdownDimension,
     UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice, UsageRateLimitWindowRecord,
-    UsageReportResponse,
+    UsageReportResponse, WhenBusy,
 };
 use gpui::{
-    App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
-    Pixels, Render, ScrollHandle, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, size,
+    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context,
+    EntityInputHandler, IntoElement, Keystroke, Modifiers, ParentElement, Pixels, Render,
+    ScrollHandle, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 
 use crate::global_search_modal::{
-    GlobalSearchRenderSnapshot, SearchProjectOption, SearchSessionMeta,
-    render_global_search_surface,
+    GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal, GlobalSearchRenderSnapshot,
+    SearchProjectOption, SearchSessionMeta, render_global_search_surface,
 };
 use crate::reports_pane::{
     ReportChartMetric, ReportProjectOption, ReportRangePreset, ReportsRenderSnapshot,
@@ -334,7 +341,7 @@ fn measure_search_modal(
         selected_index: 0,
         loading: false,
         loading_more: false,
-        next_cursor: None,
+        next_cursor: (hit_count > 0).then_some("50"),
         error: None,
     };
 
@@ -669,8 +676,406 @@ impl Render for ProbeRoot {
     }
 }
 
+fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .ancestors()
+        .find(|a| {
+            a.join("server-rs/Cargo.toml").is_file()
+                && a.join("server-rs/crates/af-desk-db/migrations").is_dir()
+        })
+        .ok_or_else(|| "locate repo root".to_string())?
+        .to_path_buf();
+    let migrations_dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("server-rs/target"));
+    let server_bin = target_dir.join(format!(
+        "debug/af-desk-server{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if !server_bin.is_file() {
+        let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
+            .current_dir(&repo_root)
+            .args([
+                "build",
+                "--locked",
+                "--quiet",
+                "--manifest-path",
+                &repo_root.join("server-rs/Cargo.toml").display().to_string(),
+                "--target-dir",
+                &target_dir.display().to_string(),
+                "-p",
+                "af-desk-server",
+                "--bin",
+                "af-desk-server",
+            ])
+            .status()
+            .map_err(|e| format!("spawn cargo build af-desk-server: {e}"))?;
+        if !status.success() {
+            return Err("cargo build af-desk-server failed".to_string());
+        }
+    }
+    if !server_bin.is_file() {
+        return Err(format!(
+            "af-desk-server missing at {}",
+            server_bin.display()
+        ));
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-g21-e2e-{}-{nanos}", std::process::id()));
+    for sub in ["home", "afdesk-home", "data", "lock", "bin", "project"] {
+        std::fs::create_dir_all(root.join(sub))
+            .map_err(|e| format!("create temp dir {sub}: {e}"))?;
+    }
+    let _dir_guard = TempDirGuard(root.clone());
+
+    let claude_bin = root.join("bin/claude");
+    std::fs::write(
+        &claude_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"session_id\":\"fake-res-1\"}\\n'\nexit 0\n",
+    )
+    .map_err(|e| format!("write fake claude: {e}"))?;
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod fake claude: {e}"))?;
+    std::fs::write(
+        root.join("data/tools.lock.json"),
+        serde_json::json!({
+            "schema": 1,
+            "providers": {
+                "claude": { "path": claude_bin.display().to_string() }
+            }
+        })
+        .to_string(),
+    )
+    .map_err(|e| format!("write tools.lock.json: {e}"))?;
+
+    let token = "g21-e2e-token-0123456789abcdef0123456789abcdef";
+    let token_file = root.join("install-token");
+    std::fs::write(&token_file, format!("{token}\n"))
+        .map_err(|e| format!("write token file: {e}"))?;
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod token file: {e}"))?;
+
+    let mut cmd = Command::new(&server_bin);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--version",
+        "0.1.0-g21-e2e",
+    ])
+    .arg("--token-file")
+    .arg(&token_file)
+    .arg("--lock-home")
+    .arg(root.join("lock"))
+    .arg("--data-dir")
+    .arg(root.join("data"))
+    .arg("--migrations-dir")
+    .arg(&migrations_dir)
+    .env("HOME", root.join("home"))
+    .env("AFDESK_HOME", root.join("afdesk-home"))
+    .env("AFDESK_DATA_DIR", root.join("data"))
+    .env("AFDESK_LOCK_HOME", root.join("lock"))
+    .env("AFDESK_TEST", "1")
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+    .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+    .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+    .env_remove("AGY_HOME")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn af-desk-server: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing af-desk-server stdout".to_string())?;
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let base_url = loop {
+        ready_line.clear();
+        let n = reader
+            .read_line(&mut ready_line)
+            .map_err(|e| format!("read ready line: {e}"))?;
+        if n == 0 {
+            return Err("af-desk-server exited before emitting ready".to_string());
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(ready_line.trim())
+            && v["ready"] == true
+            && let Some(u) = v["url"].as_str()
+        {
+            break u.to_string();
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for af-desk-server ready".to_string());
+        }
+    };
+    let _child_guard = ChildGuard(Some(child));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("build tokio runtime: {e}"))?;
+    let client = DeskClient::new(
+        DeskConfig::new(&base_url, token).map_err(|e| format!("desk config: {e}"))?,
+    )
+    .map_err(|e| format!("desk client: {e}"))?;
+    let session_id = rt.block_on(async {
+        let outcome = client
+            .start_session_with_input(
+                &StartSessionRequest {
+                    provider: Some("claude".to_string()),
+                    purpose: Some("Search E2E".to_string()),
+                    title: Some("G21 Search Session".to_string()),
+                    create_worktree: Some(false),
+                    ..Default::default()
+                },
+                Some("G21-E2E-MATCH item #00"),
+                &[],
+            )
+            .await
+            .map_err(|e| format!("start_session_with_input: {e}"))?;
+        let sid = match outcome {
+            StartSessionOutcome::Started { session_id, .. }
+            | StartSessionOutcome::Queued { session_id, .. }
+            | StartSessionOutcome::Joined { session_id } => session_id,
+            other => return Err(format!("unexpected StartSessionOutcome: {other:?}")),
+        };
+        for idx in 1..=54usize {
+            let msg = format!("G21-E2E-MATCH item #{idx:02}");
+            client
+                .send_session_message(&sid, &msg, WhenBusy::Queue)
+                .await
+                .map_err(|e| format!("send_session_message #{idx}: {e}"))?;
+        }
+        Ok::<_, String>(sid)
+    })?;
+
+    let issued: Arc<Mutex<Vec<(u64, ServerTranscriptSearchQuery, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let issued_cb = Arc::clone(&issued);
+    let jumped: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let jumped_cb = Arc::clone(&jumped);
+    let click_probe: GlobalSearchClickProbe = Rc::new(RefCell::new(HashMap::new()));
+    let click_probe_init = Rc::clone(&click_probe);
+    let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+    let modal_holder: Rc<RefCell<Option<gpui::Entity<GlobalSearchModal>>>> =
+        Rc::new(RefCell::new(None));
+    let modal_holder_init = Rc::clone(&modal_holder);
+    let e2e_win: AnyWindowHandle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            move |_, cx| {
+                let entity = cx.new(|cx| {
+                    let mut m = GlobalSearchModal::new(
+                        cx,
+                        GlobalSearchCallbacks {
+                            on_search: Arc::new(move |gen_id, query, append| {
+                                issued_cb
+                                    .lock()
+                                    .expect("lock issued")
+                                    .push((gen_id, query, append));
+                            }),
+                            on_jump: Arc::new(move |sid, tid, aid| {
+                                jumped_cb.lock().expect("lock jumped").push((sid, tid, aid));
+                            }),
+                            on_close: Arc::new(|| {}),
+                        },
+                    );
+                    m.click_probe = Some(click_probe_init);
+                    m.set_snapshot_context(
+                        Vec::new(),
+                        HashMap::from([(
+                            session_id.clone(),
+                            SearchSessionMeta {
+                                id: session_id.clone(),
+                                title: "G21 Search Session".to_string(),
+                                project_id: None,
+                                provider: "claude".to_string(),
+                                role: "agent".to_string(),
+                                status: "running".to_string(),
+                                archived: false,
+                            },
+                        )]),
+                        cx,
+                    );
+                    m
+                });
+                *modal_holder_init.borrow_mut() = Some(entity.clone());
+                entity
+            },
+        )
+        .map_err(|e| format!("open e2e modal window: {e}"))?
+        .into();
+
+    let modal = modal_holder
+        .borrow()
+        .clone()
+        .ok_or_else(|| "modal entity missing".to_string())?;
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.open_and_focus(window, cx);
+            m.replace_text_in_range(None, "G21-E2E-MATCH", window, cx);
+        });
+        window.draw(cx).clear();
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::default(),
+                key: "enter".to_string(),
+                key_char: None,
+            },
+            cx,
+        );
+    });
+
+    let (gen1, q1, append1) = issued
+        .lock()
+        .expect("lock issued")
+        .first()
+        .cloned()
+        .ok_or_else(|| "page 1 on_search was not triggered".to_string())?;
+    if append1 || q1.cursor.is_some() || q1.q != "G21-E2E-MATCH" {
+        return Err(format!("unexpected page 1 query: append={append1}, {q1:?}"));
+    }
+
+    let page1 = rt
+        .block_on(client.search_transcripts_server(&q1))
+        .map_err(|e| format!("page 1 server search: {e}"))?;
+    if page1.hits.len() != 50 || page1.next_cursor.is_none() {
+        return Err(format!(
+            "expected 50 hits with next_cursor on page 1, got len={}, cursor={:?}",
+            page1.hits.len(),
+            page1.next_cursor
+        ));
+    }
+
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.apply_search_result(gen1, false, Ok(page1.clone()), cx);
+        });
+        window.draw(cx).clear();
+        let handler = click_probe
+            .borrow()
+            .get("global-search-load-more")
+            .cloned()
+            .ok_or_else(|| "load-more handler missing after page 1".to_string());
+        if let Ok(click) = handler {
+            click(window, cx);
+        }
+    });
+
+    let (gen2, q2, append2) = issued
+        .lock()
+        .expect("lock issued")
+        .get(1)
+        .cloned()
+        .ok_or_else(|| "page 2 on_search was not triggered by clicking load-more".to_string())?;
+    if !append2 || q2.cursor != page1.next_cursor {
+        return Err(format!(
+            "unexpected page 2 query: append={append2}, cursor={:?}, expected={:?}",
+            q2.cursor, page1.next_cursor
+        ));
+    }
+
+    let page2 = rt
+        .block_on(client.search_transcripts_server(&q2))
+        .map_err(|e| format!("page 2 server search: {e}"))?;
+    if page2.hits.len() < 5 || page2.next_cursor.is_some() {
+        return Err(format!(
+            "expected >= 5 hits with None cursor on page 2, got len={}, cursor={:?}",
+            page2.hits.len(),
+            page2.next_cursor
+        ));
+    }
+
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.apply_search_result(gen2, true, Ok(page2.clone()), cx);
+        });
+        window.draw(cx).clear();
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::default(),
+                key: "enter".to_string(),
+                key_char: None,
+            },
+            cx,
+        );
+    });
+    if click_probe
+        .borrow()
+        .contains_key("global-search-load-more")
+    {
+        return Err(
+            "expected load-more button to disappear once pagination is exhausted".to_string(),
+        );
+    }
+
+    let mut all_ids = HashSet::new();
+    for hit in page1.hits.iter().chain(page2.hits.iter()) {
+        all_ids.insert(hit.item_id.clone());
+    }
+    let expected_total = page1.hits.len() + page2.hits.len();
+    if all_ids.len() != expected_total || expected_total < 55 {
+        return Err(format!(
+            "expected >= 55 unique hits across pages, got unique={} total={}",
+            all_ids.len(),
+            expected_total
+        ));
+    }
+    if jumped.lock().expect("lock jumped").len() != 1 {
+        return Err("expected Enter on loaded results to trigger jump_to_hit".to_string());
+    }
+    let _ = e2e_win.update(cx, |_, window, _| {
+        window.remove_window();
+    });
+    println!(
+        "search_reports_layout: real-server + GPUI pagination E2E passed ({} + {} = {})",
+        page1.hits.len(),
+        page2.hits.len(),
+        expected_total
+    );
+    Ok(())
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
+        if let Err(err) = verify_global_search_real_server_e2e(cx) {
+            eprintln!("FAIL: {err}");
+            std::process::exit(1);
+        }
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(
             WindowOptions {

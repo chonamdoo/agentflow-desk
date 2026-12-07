@@ -1214,6 +1214,9 @@ impl DeskDb {
             });
         }
         let lower_q = q.to_lowercase();
+        let can_sqlite_like = !lower_q.contains('\0')
+            && q.chars()
+                .all(|c| c.is_ascii() || (c.to_lowercase().eq([c]) && c.to_uppercase().eq([c])));
         let needle_escaped = format!(
             "%{}%",
             lower_q
@@ -1223,32 +1226,41 @@ impl DeskDb {
         );
 
         self.with_conn(|conn| {
-            let mut clauses = vec!["LOWER(item_search.text) LIKE ?1 ESCAPE '\\'".to_string()];
-            let mut args: Vec<SqlValue> = vec![SqlValue::Text(needle_escaped.clone())];
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if can_sqlite_like {
+                args.push(SqlValue::Text(needle_escaped));
+                clauses.push(
+                    "(isrc.text IS NULL OR LOWER(isrc.text) LIKE ?1 ESCAPE '\\')".to_string(),
+                );
+            }
             if let Some(pid) = project_id {
                 args.push(SqlValue::Text(pid.to_string()));
                 clauses.push(format!("s.project_id = ?{}", args.len()));
             }
             if let Some(sid) = session_id {
                 args.push(SqlValue::Text(sid.to_string()));
-                clauses.push(format!("item_search.session_id = ?{}", args.len()));
+                clauses.push(format!("i.session_id = ?{}", args.len()));
             }
             if let Some(c) = cursor {
                 args.push(SqlValue::Integer(c));
-                clauses.push(format!("item_search.id < ?{}", args.len()));
+                clauses.push(format!("i.rowid < ?{}", args.len()));
             }
-            args.push(SqlValue::Integer((clamped + 1) as i64));
-            let limit_idx = args.len();
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", clauses.join(" AND "))
+            };
 
             let sql = format!(
-                "SELECT item_search.id, item_search.session_id, item_search.item_id, item_search.text,
-                        i.thread_id, i.kind, json_extract(i.data, '$.toolKind'), i.created_at
-                 FROM item_search
-                 JOIN sessions s ON s.id = item_search.session_id
-                 JOIN items i ON i.session_id = item_search.session_id AND i.id = item_search.item_id
-                 WHERE {}
-                 ORDER BY item_search.id DESC LIMIT ?{limit_idx}",
-                clauses.join(" AND ")
+                "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
+                        json_extract(i.data, '$.toolKind'), i.created_at
+                 FROM items i
+                 JOIN sessions s ON s.id = i.session_id
+                 LEFT JOIN item_search isrc
+                   ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                 {where_sql}
+                 ORDER BY i.rowid DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let mut hits = Vec::new();
@@ -1259,20 +1271,29 @@ impl DeskDb {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })?;
             for row in rows {
-                let (id, sid, iid, text, tid, kind, tool_kind, created_at) = row?;
+                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, tool_kind, created_at) =
+                    row?;
+                let text = match indexed_text {
+                    Some(t) => t,
+                    None => extract_item_search_text_from_raw(&kind, &raw_data),
+                };
+                if text.is_empty() || !text.to_lowercase().contains(&lower_q) {
+                    continue;
+                }
                 if hits.len() >= clamped {
                     has_more = true;
                     break;
                 }
-                last_seen_id = Some(id);
+                last_seen_id = Some(rowid);
                 let snippet = build_search_snippet(&text, &q, 160);
                 let anchor_item_id = resolve_anchor_item_id(conn, &sid, &tid, &iid);
                 hits.push(TranscriptSearchHit {
@@ -1285,62 +1306,6 @@ impl DeskDb {
                     snippet,
                     created_at,
                 });
-            }
-
-            if hits.is_empty() && cursor.is_none() {
-                let mut fallback_clauses = vec!["LOWER(i.data) LIKE ?1 ESCAPE '\\'".to_string()];
-                let mut fb_args: Vec<SqlValue> = vec![SqlValue::Text(needle_escaped)];
-                if let Some(pid) = project_id {
-                    fb_args.push(SqlValue::Text(pid.to_string()));
-                    fallback_clauses.push(format!("s.project_id = ?{}", fb_args.len()));
-                }
-                if let Some(sid) = session_id {
-                    fb_args.push(SqlValue::Text(sid.to_string()));
-                    fallback_clauses.push(format!("i.session_id = ?{}", fb_args.len()));
-                }
-                fb_args.push(SqlValue::Integer((clamped + 1) as i64));
-                let fb_limit_idx = fb_args.len();
-                let fb_sql = format!(
-                    "SELECT i.rowid, i.session_id, i.id, i.data, i.thread_id, i.kind, json_extract(i.data, '$.toolKind'), i.created_at
-                     FROM items i
-                     JOIN sessions s ON s.id = i.session_id
-                     WHERE {}
-                     ORDER BY i.rowid DESC LIMIT ?{fb_limit_idx}",
-                    fallback_clauses.join(" AND ")
-                );
-                let mut fb_stmt = conn.prepare(&fb_sql)?;
-                let fb_rows = fb_stmt.query_map(params_from_iter(fb_args), |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, String>(7)?,
-                    ))
-                })?;
-                for row in fb_rows {
-                    let (rowid, sid, iid, raw_data, tid, kind, tool_kind, created_at) = row?;
-                    if hits.len() >= clamped {
-                        has_more = true;
-                        break;
-                    }
-                    last_seen_id = Some(rowid);
-                    let snippet = build_search_snippet(&raw_data, &q, 160);
-                    let anchor_item_id = resolve_anchor_item_id(conn, &sid, &tid, &iid);
-                    hits.push(TranscriptSearchHit {
-                        session_id: sid,
-                        thread_id: tid,
-                        item_id: iid,
-                        anchor_item_id,
-                        kind,
-                        tool_kind,
-                        snippet,
-                        created_at,
-                    });
-                }
             }
 
             let next_cursor = if has_more {
@@ -2465,6 +2430,288 @@ fn resolve_anchor_item_id(
 
 fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
     crate::validation::build_utf8_safe_snippet(text, query, max_chars)
+}
+
+const MAX_ITEM_SEARCH_CHARS: usize = 16_000;
+
+fn push_clean_search_part(seen: &mut HashSet<String>, out: &mut Vec<String>, raw: Option<&str>) {
+    let Some(text) = raw else {
+        return;
+    };
+    let cleaned = text
+        .replace(['\0', '\u{0002}', '\u{0003}'], "")
+        .trim()
+        .to_string();
+    if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+        out.push(cleaned);
+    }
+}
+
+fn push_file_evidence_parts(
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    evidence: Option<&Value>,
+) {
+    let Some(val) = evidence else {
+        return;
+    };
+    if let Some(arr) = val.as_array() {
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                push_clean_search_part(seen, out, Some(s));
+            } else {
+                push_clean_search_part(seen, out, entry.get("path").and_then(Value::as_str));
+            }
+        }
+    } else if let Some(files) = val.get("files").and_then(Value::as_array) {
+        for entry in files {
+            if let Some(s) = entry.as_str() {
+                push_clean_search_part(seen, out, Some(s));
+            } else {
+                push_clean_search_part(seen, out, entry.get("path").and_then(Value::as_str));
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_item_search_text(kind: &str, item: &Value) -> String {
+    let eff_kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(kind);
+    let mut seen = HashSet::new();
+    let mut parts = Vec::new();
+
+    match eff_kind {
+        "user_message" => {
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("input")
+                    .and_then(|v| v.get("text"))
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("text").and_then(Value::as_str)),
+            );
+            if let Some(attachments) = item
+                .get("input")
+                .and_then(|v| v.get("attachments"))
+                .or_else(|| item.get("attachments"))
+                .and_then(Value::as_array)
+            {
+                for att in attachments {
+                    for key in ["name", "filename", "path", "url"] {
+                        push_clean_search_part(
+                            &mut seen,
+                            &mut parts,
+                            att.get(key).and_then(Value::as_str),
+                        );
+                    }
+                }
+            }
+        }
+        "assistant_message" | "plan" => {
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("text").and_then(Value::as_str),
+            );
+            if parts.is_empty() {
+                push_file_evidence_parts(&mut seen, &mut parts, item.get("fileEvidence"));
+            }
+        }
+        "tool_call" => {
+            for key in [
+                "title", "command", "path", "query", "url", "toolName", "action",
+            ] {
+                push_clean_search_part(
+                    &mut seen,
+                    &mut parts,
+                    item.get(key).and_then(Value::as_str),
+                );
+            }
+            if let (Some(server), Some(tool)) = (
+                item.get("server").and_then(Value::as_str),
+                item.get("tool").and_then(Value::as_str),
+            ) {
+                let combined = format!("{server} {tool}");
+                push_clean_search_part(&mut seen, &mut parts, Some(combined.as_str()));
+            }
+            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                for ch in changes {
+                    push_clean_search_part(
+                        &mut seen,
+                        &mut parts,
+                        ch.get("previousPath").and_then(Value::as_str),
+                    );
+                    push_clean_search_part(
+                        &mut seen,
+                        &mut parts,
+                        ch.get("path").and_then(Value::as_str),
+                    );
+                }
+            }
+            if let Some(raw_input) = item.get("rawInput") {
+                for key in ["query", "command", "path", "url"] {
+                    push_clean_search_part(
+                        &mut seen,
+                        &mut parts,
+                        raw_input.get(key).and_then(Value::as_str),
+                    );
+                }
+            }
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("output")
+                    .and_then(|v| v.get("text").and_then(Value::as_str).or_else(|| v.as_str())),
+            );
+        }
+        "subagent" => {
+            for key in ["agentType", "description", "prompt", "summary"] {
+                push_clean_search_part(
+                    &mut seen,
+                    &mut parts,
+                    item.get(key).and_then(Value::as_str),
+                );
+            }
+        }
+        "user_question" => {
+            if let Some(questions) = item.get("questions").and_then(Value::as_array) {
+                for q_obj in questions {
+                    push_clean_search_part(
+                        &mut seen,
+                        &mut parts,
+                        q_obj.get("header").and_then(Value::as_str),
+                    );
+                    push_clean_search_part(
+                        &mut seen,
+                        &mut parts,
+                        q_obj.get("question").and_then(Value::as_str),
+                    );
+                }
+            }
+            if let Some(answers) = item.get("answers").and_then(Value::as_object) {
+                for val in answers.values() {
+                    if let Some(s) = val.as_str() {
+                        push_clean_search_part(&mut seen, &mut parts, Some(s));
+                    } else if let Some(arr) = val.as_array() {
+                        for entry in arr {
+                            push_clean_search_part(&mut seen, &mut parts, entry.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        "approval_request" => {
+            for key in ["title", "reason", "command"] {
+                push_clean_search_part(
+                    &mut seen,
+                    &mut parts,
+                    item.get(key).and_then(Value::as_str),
+                );
+            }
+            if let Some(paths) = item.get("paths").and_then(Value::as_array) {
+                for p in paths {
+                    push_clean_search_part(&mut seen, &mut parts, p.as_str());
+                }
+            }
+        }
+        "notice" => {
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("text").and_then(Value::as_str)),
+            );
+        }
+        "hook_run" => {
+            if let Some(ev) = item
+                .get("event")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let formatted = format!("{ev} hook");
+                push_clean_search_part(&mut seen, &mut parts, Some(formatted.as_str()));
+            }
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("label").and_then(Value::as_str),
+            );
+        }
+        "error" => {
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("error")
+                    .and_then(|v| v.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("message").and_then(Value::as_str)),
+            );
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("error")
+                    .and_then(|v| v.get("code"))
+                    .and_then(Value::as_str),
+            );
+        }
+        "reasoning" => {
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("text").and_then(Value::as_str),
+            );
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("summary").and_then(Value::as_str),
+            );
+        }
+        "todo_list" | "followups" => {}
+        _ => {
+            for key in [
+                "text",
+                "message",
+                "title",
+                "summary",
+                "description",
+                "prompt",
+            ] {
+                push_clean_search_part(
+                    &mut seen,
+                    &mut parts,
+                    item.get(key).and_then(Value::as_str),
+                );
+            }
+            push_clean_search_part(
+                &mut seen,
+                &mut parts,
+                item.get("output")
+                    .and_then(|v| v.get("text").and_then(Value::as_str).or_else(|| v.as_str())),
+            );
+        }
+    }
+
+    let joined = parts.join("\n");
+    crate::validation::truncate_utf8_chars(&joined, MAX_ITEM_SEARCH_CHARS).to_string()
+}
+
+pub(crate) fn extract_item_search_text_from_raw(kind: &str, raw_data: &str) -> String {
+    match serde_json::from_str::<Value>(raw_data) {
+        Ok(val) => extract_item_search_text(kind, &val),
+        Err(_) => {
+            let cleaned = raw_data
+                .replace(['\0', '\u{0002}', '\u{0003}'], "")
+                .trim()
+                .to_string();
+            crate::validation::truncate_utf8_chars(&cleaned, MAX_ITEM_SEARCH_CHARS).to_string()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

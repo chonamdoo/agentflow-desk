@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, QueuedMessageRecord, SessionRecord};
-use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
+use crate::read::{
+    extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
+    get_session_on_conn,
+};
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
@@ -189,6 +192,88 @@ impl WhenBusyMode {
             Self::Interrupt => "interrupt",
         }
     }
+}
+
+fn upsert_item_search_text_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    item_id: &str,
+    text: &str,
+) -> Result<(), DbError> {
+    if text.is_empty() {
+        conn.execute(
+            "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
+            params![session_id, item_id],
+        )?;
+        return Ok(());
+    }
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM item_search WHERE session_id = ?1 AND item_id = ?2 LIMIT 1",
+            params![session_id, item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE item_search SET text = ?2 WHERE id = ?1 AND text IS NOT ?2",
+            params![id, text],
+        )?;
+        return Ok(());
+    }
+    let item_rowid: Option<i64> = conn
+        .query_row(
+            "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            params![session_id, item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(rowid) = item_rowid else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT INTO item_search (id, session_id, item_id, text) \
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM item_search WHERE id = ?1) \
+                     THEN (SELECT COALESCE(MAX(id), 0) + 1 FROM item_search) \
+                     ELSE ?1 END, \
+                ?2, ?3, ?4",
+        params![rowid, session_id, item_id, text],
+    )?;
+    Ok(())
+}
+
+fn upsert_item_search_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    item_id: &str,
+    kind: &str,
+    item: &Value,
+) -> Result<(), DbError> {
+    let text = extract_item_search_text(kind, item);
+    upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
+}
+
+fn sync_item_search_by_id_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    item_id: &str,
+) -> Result<(), DbError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, data FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            params![session_id, item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, raw_data)) = row else {
+        conn.execute(
+            "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
+            params![session_id, item_id],
+        )?;
+        return Ok(());
+    };
+    let text = extract_item_search_text_from_raw(&kind, &raw_data);
+    upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 
 pub struct RegisterArtifactParams<'a> {
@@ -2138,6 +2223,7 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7, ?7)",
                     params![sid, item_id, thread_id, turn_id, next_pos, data_json, now],
                 )?;
+                upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
 
                 let derived_title = if session
                     .title
@@ -2432,6 +2518,7 @@ impl DeskDb {
                              WHERE session_id = ?1 AND id = ?2",
                             params![sid, item_id, base_pos + offset as i64, now],
                         )?;
+                        sync_item_search_by_id_on_conn(tx, &sid, &item_id)?;
                     }
                 }
                 tx.execute(
@@ -2683,6 +2770,7 @@ impl DeskDb {
                 params![session_id, id, thread_id, turn_id, serde_json::to_string(&item)?, now],
             )?;
             if inserted != 0 {
+                upsert_item_search_on_conn(tx, session_id, &id, "assistant_message", &item)?;
                 append_event_on_conn(tx, Some(session_id), "agent.item.completed", &json!({
                     "type": "item.completed", "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
                 }))?;
@@ -2763,6 +2851,7 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'error', 'failed', ?6, ?7, ?7)",
                     params![sid, item_id, tid, trid, next_pos, data_json, now],
                 )?;
+                upsert_item_search_on_conn(tx, &sid, &item_id, "error", &item_json)?;
                 tx.execute(
                     "UPDATE turns SET status = 'failed', completed_at = ?3, error = ?4 \
                      WHERE session_id = ?1 AND id = ?2",
