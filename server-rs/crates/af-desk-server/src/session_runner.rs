@@ -6767,104 +6767,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
-        let mut rearchive_codex_thread_id: Option<String> = None;
-        let archived_zero_side_effects = evidence_sink
-            .lock()
-            .ok()
-            .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-        if let Some(Err(ref err)) = maybe_outcome
-            && provider == SupportedProvider::Codex
-            && archived_zero_side_effects
-            && let Some(resume_tok) = session
-                .resume_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && crate::providers::codex::is_codex_archived_thread_error(&err.message)
-        {
-            let unarchived = tokio::select! {
-                biased;
-                _ = &mut cancel_rx => {
-                    maybe_outcome = None;
-                    false
-                }
-                res = crate::providers::codex::unarchive_codex_thread(
-                    &cli,
-                    &runtime_account_env,
-                    resume_tok,
-                ) => res.is_ok(),
-            };
-            if unarchived
-                && let Ok(unarch_base) = provider.try_launch(&TurnRequest {
-                    prompt: &effective_prompt,
-                    resume_token: session.resume_token.as_deref(),
-                    model: effective_session_model.as_deref(),
-                    effort: session.effort.as_deref(),
-                    instructions: &instructions,
-                    handoff_context: handoff_context.as_deref(),
-                    permission,
-                    isolation: IsolationScope::Session,
-                    account_env: &runtime_account_env,
-                    routing: None,
-                    readonly_mcp: None,
-                    session_work_items_mcp: session_work_items_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    skill_mcp: session_skill_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    attachments: &attachments,
-                    extra_readable_dirs: &extra_readable_dirs,
-                    cwd: Some(cli.cwd.as_path()),
-                })
-            {
-                rearchive_codex_thread_id = Some(resume_tok.to_string());
-                active_transport = unarch_base.with_trace(&trace);
-                let (ua_acp_cancel_tx, ua_acp_cancel_rx) = oneshot::channel::<()>();
-                let mut ua_acp_cancel_tx = Some(ua_acp_cancel_tx);
-                let ua_handles = TurnHandles {
-                    provider_label: provider.id(),
-                    heartbeat_interval,
-                    usage_sink: Some(Arc::clone(&usage_sink)),
-                    file_sink: Some(Arc::clone(&file_sink)),
-                    activity_sink: Some(Arc::clone(&activity_sink)),
-                    cancel_rx: Some(ua_acp_cancel_rx),
-                };
-                let activity_for_ua = Arc::clone(&activity_sink);
-                let mut ua_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                    &cli,
-                    &active_transport,
-                    ua_handles,
-                    Some(Arc::clone(&evidence_sink)),
-                    tool_approval_ctx.clone(),
-                    |signal| {
-                        let active_label = activity_for_ua.lock().ok().and_then(|g| g.clone());
-                        emit_turn_progress(
-                            &realtime,
-                            &session.id,
-                            &turn_id,
-                            active_label
-                                .as_deref()
-                                .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                            Some("running"),
-                            signal,
-                            Some(&trace),
-                        );
-                    }
-                ));
-                maybe_outcome = tokio::select! {
-                    biased;
-                    _ = &mut cancel_rx => {
-                        if let Some(tx) = ua_acp_cancel_tx.take() {
-                            let _ = tx.send(());
-                        }
-                        let _ = tokio::time::timeout(cancel_timeout, &mut ua_fut).await;
-                        None
-                    }
-                    result = &mut ua_fut => Some(result),
-                };
-            }
-        }
         let zero_side_effects = evidence_sink
             .lock()
             .ok()
@@ -7205,14 +7107,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         }
         drop(_write_lease);
-        if let Some(ref hidden_tid) = rearchive_codex_thread_id {
-            let _ = crate::providers::codex::archive_codex_thread(
-                &cli,
-                &runtime_account_env,
-                hidden_tid,
-            )
-            .await;
-        }
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
