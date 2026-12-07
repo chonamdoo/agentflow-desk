@@ -177,13 +177,20 @@ impl BotApprovalMode {
                 | "do_not_ask"
                 | "auto"
                 | "preapproved"
+                | "autonomous"
                 | "묻지 않음"
                 | "바로 실행"
                 | "정해 둔 것만 알아서" => {
+                    if autonomy_level >= 3 {
+                        return Self::AskDangerousOnly;
+                    }
                     return Self::AllowListed;
                 }
-                "ask_dangerous_only" | "delegated" | "맡김" | "맡김 — 위험한 것만 물어봄" =>
-                {
+                "ask_dangerous_only"
+                | "ask_dangerous"
+                | "delegated"
+                | "맡김"
+                | "맡김 — 위험한 것만 물어봄" => {
                     return Self::AskDangerousOnly;
                 }
                 _ => {}
@@ -229,7 +236,7 @@ impl BotApprovalMode {
             Self::AskEveryTime => "ask_every_time",
             Self::DraftOnly => "auto_review",
             Self::AllowListed => "do_not_ask",
-            Self::AskDangerousOnly => "do_not_ask",
+            Self::AskDangerousOnly => "ask_dangerous_only",
         }
     }
 
@@ -1086,6 +1093,7 @@ pub struct BotListItemView {
     pub origin_template_id: Option<String>,
     pub conversation_id: Option<String>,
     pub avatar_seed: Option<String>,
+    pub exec_host_id: Option<String>,
     pub state: String,
     pub autonomy_level: u8,
     pub approval_mode: Option<String>,
@@ -4930,7 +4938,7 @@ impl BotsPane {
                     origin_template_id: bot.origin_template_id.clone(),
                     state: bot.state.clone(),
                     autonomy_level: bot.autonomy_level,
-                    exec_host_id: None,
+                    exec_host_id: bot.exec_host_id.clone(),
                     provider_badge: self.bot_model_badge(&bot.bot_id),
                     active_runs,
                     last_message,
@@ -5737,7 +5745,15 @@ impl BotsPane {
                 .await;
             match imported {
                 Ok((seed, _img)) => {
-                    on_update(bot_id, seed);
+                    let seed_for_cb = seed.clone();
+                    let bot_id_for_cb = bot_id.clone();
+                    let _ = this.update(cx, |pane, cx| {
+                        if let Some(bot) = pane.bots.iter_mut().find(|b| b.bot_id == bot_id) {
+                            bot.avatar_seed = Some(seed);
+                            cx.notify();
+                        }
+                    });
+                    on_update(bot_id_for_cb, seed_for_cb);
                 }
                 Err(err) => {
                     let _ = this.update(cx, |pane, cx| {
@@ -13819,6 +13835,7 @@ impl BotsPane {
                 .child(self.render_diagnostics_card(bot, runs, palette, cx))
                 .child(self.render_delete_bot_card(bot, palette)),
             BotsInspectorTab::Permissions => body_col
+                .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_write_mode_card(bot, palette))
                 .child(self.render_browser_capability_card(bot, palette, cx))
                 .child(render_inspector_permissions_summary_card(bot, palette)),
@@ -20009,6 +20026,7 @@ mod tests {
             origin_template_id: origin_template_id.map(str::to_string),
             conversation_id: Some(format!("conv-{bot_id}")),
             avatar_seed: None,
+            exec_host_id: None,
             state: state.to_string(),
             autonomy_level: 1,
             approval_mode: None,
@@ -20349,6 +20367,14 @@ mod tests {
         assert_eq!(
             BotApprovalMode::from_bot(Some("do_not_ask"), 0),
             BotApprovalMode::AllowListed
+        );
+        assert_eq!(
+            BotApprovalMode::from_bot(Some("do_not_ask"), 3),
+            BotApprovalMode::AskDangerousOnly
+        );
+        assert_eq!(
+            BotApprovalMode::AskDangerousOnly.wire_value(),
+            "ask_dangerous_only"
         );
         assert_eq!(
             BotApprovalMode::from_bot(Some("ask_every_time"), 2),
@@ -21318,6 +21344,7 @@ mod tests {
             origin_template_id: None,
             conversation_id: Some(format!("conv-{id}")),
             avatar_seed: None,
+            exec_host_id: None,
             state: "active".to_string(),
             autonomy_level: 1,
             approval_mode: None,

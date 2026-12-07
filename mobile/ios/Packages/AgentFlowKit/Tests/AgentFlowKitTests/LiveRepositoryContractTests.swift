@@ -1653,4 +1653,33 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(detail.messages.map(\.role), [.user, .assistant])
         XCTAssertEqual(detail.messages.map(\.content), ["오늘 할 일", "2건이 대기 중입니다."])
     }
+
+    func testFetchIncidentsUsesNoTrailingSlashAndDecodesBothServerShapes() async throws {
+        let repo = try await makeSurface()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(url.path, "/api/af/incidents")
+            let rawUrlString = url.absoluteString
+            XCTAssertFalse(rawUrlString.hasSuffix("/api/af/incidents/"), "must not include trailing slash: \(rawUrlString)")
+            let json = #"{"incidents":[],"drafts":{}}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        let storeEmpty = try await repo.fetchIncidents()
+        XCTAssertTrue(storeEmpty.sharedDrafts.isEmpty)
+        XCTAssertTrue(storeEmpty.privateDrafts.isEmpty)
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/af/incidents")
+            let json = #"{"drafts":[{"draft_id":"drf_1","contract_id":"c1","reason_code":"r1","status":"confirmed","owner_repo":"both","unique_occurrence_count":4,"linked_issue":"org/repo#12"}],"privateDrafts":[],"unobserved":[],"envOnly":[{"occurrence_id":"e1"}],"publishSupported":true}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        let rich = try await repo.fetchIncidents()
+        XCTAssertEqual(rich.sharedDrafts.count, 1)
+        XCTAssertEqual(rich.sharedDrafts.first?.ownerRepoLabel, "agentflow-core · desk")
+        XCTAssertEqual(rich.sharedDrafts.first?.linkedIssue, "org/repo#12")
+        XCTAssertEqual(rich.envOnlyCount, 1)
+        XCTAssertTrue(rich.publishSupported)
+    }
 }

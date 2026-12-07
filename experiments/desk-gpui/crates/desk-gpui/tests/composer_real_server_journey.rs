@@ -414,16 +414,43 @@ fn hydrate_from_real_server(
                 role: "coding".to_string(),
                 autonomy_level: 1,
                 write_mode: Some("workspace_write".to_string()),
+                exec_host_id: Some("local".to_string()),
+                avatar_seed: Some("preset:2".to_string()),
                 ..Default::default()
             })
             .await
             .expect("create_bot");
+        assert_eq!(created_bot.exec_host_id.as_deref(), Some("local"));
+        assert_eq!(created_bot.avatar_seed.as_deref(), Some("preset:2"));
+        assert_eq!(created_bot.approval_mode.as_deref(), Some("auto_review"));
+
+        let patched_bot = client
+            .patch_bot(
+                &created_bot.bot_id,
+                &desk_protocol::BotPatchRequest {
+                    approval_mode: Some("ask_dangerous_only".to_string()),
+                    autonomy_level: Some(3),
+                    avatar_seed: Some("preset:5".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("patch_bot approval_mode and avatar_seed");
+        assert_eq!(patched_bot.autonomy_level, 3);
+        assert_eq!(
+            patched_bot.approval_mode.as_deref(),
+            Some("ask_dangerous_only")
+        );
+        assert_eq!(patched_bot.avatar_seed.as_deref(), Some("preset:5"));
 
         let bots = client.list_bots().await.expect("list_bots");
         let bot = bots
             .into_iter()
             .find(|b| b.bot_id == created_bot.bot_id)
             .expect("created bot listed from server");
+        assert_eq!(bot.avatar_seed.as_deref(), Some("preset:5"));
+        assert_eq!(bot.exec_host_id.as_deref(), Some("local"));
+        assert_eq!(bot.approval_mode.as_deref(), Some("ask_dangerous_only"));
 
         let created_room = client
             .create_room(&CreateRoomRequest {
@@ -476,6 +503,7 @@ fn bot_summary_to_view(bot: &BotSummary) -> BotListItemView {
         origin_template_id: bot.origin_template_id.clone(),
         conversation_id: bot.conversation_id.clone(),
         avatar_seed: bot.avatar_seed.clone(),
+        exec_host_id: bot.exec_host_id.clone(),
         state: bot.state.clone(),
         autonomy_level: bot.autonomy_level,
         approval_mode: bot.approval_mode.clone(),
@@ -1480,6 +1508,29 @@ fn main() {
                 cx,
                 &mut failures,
             );
+
+            let snapshot = bots_pane.read(cx).picker_snapshot();
+            if snapshot.first().and_then(|b| b.exec_host_id.as_deref()) != Some("local") {
+                failures.push(format!(
+                    "g68_picker_snapshot_exec_host: expected local, got {:?}",
+                    snapshot.first().and_then(|b| b.exec_host_id.as_deref())
+                ));
+            }
+            if snapshot.first().and_then(|b| b.avatar_seed.as_deref()) != Some("preset:5") {
+                failures.push(format!(
+                    "g40_picker_snapshot_avatar_seed: expected preset:5, got {:?}",
+                    snapshot.first().and_then(|b| b.avatar_seed.as_deref())
+                ));
+            }
+            bots_pane.update(cx, |pane, cx| {
+                pane.inspector_open = true;
+                pane.inspector_tab = bots_pane::BotsInspectorTab::Permissions;
+                cx.notify();
+            });
+            let _ = any_win.update(cx, |_, window, cx| {
+                window.refresh();
+                let _ = cx;
+            });
 
             let _ = root_handle.update(cx, |root, _, cx| {
                 root.active = ActivePane::Thread(thread_pane.clone());

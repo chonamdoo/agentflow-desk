@@ -387,7 +387,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
         false,
     );
 
-    let baseline_full = prepare_session_turn_context_with_skill_mcp_options(
+    let baseline_staged = prepare_session_turn_context_with_skill_mcp_options(
         &db,
         &data_dir,
         &session,
@@ -401,42 +401,43 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
         },
     )
     .await;
-    assert!(baseline_full.skill_mcp.is_none());
-    assert!(!baseline_full.effective_prompt.contains("<<<skill-mcp "));
+    assert!(baseline_staged.skill_mcp.is_none());
+    assert!(baseline_staged.staged_skills_dir.is_some());
+    assert!(!baseline_staged.effective_prompt.contains("<<<skill-mcp "));
     assert!(
-        baseline_full
+        baseline_staged
             .effective_prompt
             .contains(AUTO_SKILLS_SECTION_HEADER)
     );
     assert!(
-        baseline_full
+        baseline_staged
             .effective_prompt
             .contains("coding-and-review-principles@sha256:")
     );
-    assert!(baseline_full.effective_prompt.contains("tdd@sha256:"));
+    assert!(baseline_staged.effective_prompt.contains("tdd@sha256:"));
 
-    let cases: [(&str, ResolvedPermission, Option<PathBuf>, bool); 5] = [
+    let no_tools_perm =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    let baseline_inline = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: no_tools_perm,
+            af_bin_override: Some(fake_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(baseline_inline.skill_mcp.is_none());
+    assert!(baseline_inline.staged_skills_dir.is_none());
+    assert!(baseline_inline.effective_prompt.contains("### Skill:"));
+
+    let staged_cases: [(&str, ResolvedPermission, Option<PathBuf>, bool); 3] = [
         ("AF_B_OFF=1", supervised, Some(fake_af.clone()), true),
-        (
-            "NoTools",
-            ResolvedPermission::from_parts(
-                ToolProfile::NoTools,
-                TurnPermissionPolicy::ReadOnly,
-                false,
-            ),
-            Some(fake_af.clone()),
-            false,
-        ),
-        (
-            "UnattendedReject",
-            ResolvedPermission::from_parts(
-                ToolProfile::WriteWorker,
-                TurnPermissionPolicy::UnattendedReject,
-                true,
-            ),
-            Some(fake_af.clone()),
-            false,
-        ),
         ("old_af_without_skill_mcp", supervised, Some(old_af), false),
         (
             "missing_af",
@@ -446,7 +447,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
         ),
     ];
 
-    for (label, perm, af_bin, af_b_off) in cases {
+    for (label, perm, af_bin, af_b_off) in staged_cases {
         let got = prepare_session_turn_context_with_skill_mcp_options(
             &db,
             &data_dir,
@@ -463,14 +464,40 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
         .await;
         assert!(got.skill_mcp.is_none(), "{label} must not attach skill_mcp");
         assert_eq!(
-            got.effective_prompt, baseline_full.effective_prompt,
-            "{label} must fall back to byte-identical full-body injection"
+            got.effective_prompt, baseline_staged.effective_prompt,
+            "{label} must fall back to byte-identical staged-index injection"
         );
         assert_eq!(
-            got.instructions, baseline_full.instructions,
+            got.instructions, baseline_staged.instructions,
             "{label} instructions must remain byte-identical"
         );
     }
+
+    let unattended = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            ),
+            af_bin_override: Some(fake_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(unattended.skill_mcp.is_none());
+    assert!(unattended.staged_skills_dir.is_none());
+    assert_eq!(
+        unattended.effective_prompt, baseline_inline.effective_prompt,
+        "UnattendedReject must fall back to byte-identical inline injection like NoTools"
+    );
+    assert_eq!(unattended.instructions, baseline_inline.instructions);
 
     let afdesk_off = prepare_session_turn_context_with_skill_mcp_options(
         &db,
@@ -503,7 +530,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
     assert!(afdesk_off.loaded_receipt.is_empty());
     assert!(!afdesk_off.persist_loaded_receipt);
     assert_eq!(
-        afdesk_off.instructions, baseline_full.instructions,
+        afdesk_off.instructions, baseline_staged.instructions,
         "AFDESK_B_OFF=1 must preserve Class A instructions byte-identically"
     );
 }
@@ -931,6 +958,8 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
     fs::create_dir_all(&data_dir).expect("data dir");
     let ws = create_rust_workspace(&tmp.root);
     let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let inline_perm =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
     let perm = ResolvedPermission::from_parts(
         ToolProfile::WriteWorker,
         TurnPermissionPolicy::Supervised,
@@ -939,14 +968,19 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
 
     for provider in ["claude", "codex", "agy"] {
         let prov_dir_full = data_dir.join(format!("{provider}-full"));
+        let prov_dir_staged = data_dir.join(format!("{provider}-staged"));
         let prov_dir_mcp = data_dir.join(format!("{provider}-mcp"));
         fs::create_dir_all(&prov_dir_full).expect("full dir");
+        fs::create_dir_all(&prov_dir_staged).expect("staged dir");
         fs::create_dir_all(&prov_dir_mcp).expect("mcp dir");
 
         let (db_full, mut sess_full) = open_test_db_with_session(&prov_dir_full, &ws, provider);
+        let (db_staged, mut sess_staged) =
+            open_test_db_with_session(&prov_dir_staged, &ws, provider);
         let (db_mcp, mut sess_mcp) = open_test_db_with_session(&prov_dir_mcp, &ws, provider);
 
         let mut total_bytes_full = 0usize;
+        let mut total_bytes_staged = 0usize;
         let mut total_bytes_mcp = 0usize;
 
         for turn in 1..=20 {
@@ -962,12 +996,27 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
             };
             if turn > 1 {
                 sess_full.resume_token = Some(format!("resume-{provider}"));
+                sess_staged.resume_token = Some(format!("resume-{provider}"));
                 sess_mcp.resume_token = Some(format!("resume-{provider}"));
             }
             let full = prepare_session_turn_context_with_skill_mcp_options(
                 &db_full,
                 &prov_dir_full,
                 &sess_full,
+                &ws.display().to_string(),
+                prompt,
+                SkillMcpSessionOptions {
+                    permission: inline_perm,
+                    af_bin_override: Some(fake_af.clone()),
+                    afdesk_b_off: false,
+                    af_b_off: true,
+                },
+            )
+            .await;
+            let staged = prepare_session_turn_context_with_skill_mcp_options(
+                &db_staged,
+                &prov_dir_staged,
+                &sess_staged,
                 &ws.display().to_string(),
                 prompt,
                 SkillMcpSessionOptions {
@@ -994,13 +1043,16 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
             .await;
 
             assert!(mcp.skill_mcp.is_some());
-            assert_eq!(mcp.loaded_receipt, full.loaded_receipt);
+            assert_eq!(mcp.loaded_receipt, staged.loaded_receipt);
 
             let full_turn_bytes =
                 full.effective_prompt.len() + full.instructions.as_deref().map_or(0, str::len);
+            let staged_turn_bytes =
+                staged.effective_prompt.len() + staged.instructions.as_deref().map_or(0, str::len);
             let mcp_turn_bytes =
                 mcp.effective_prompt.len() + mcp.instructions.as_deref().map_or(0, str::len);
             total_bytes_full += full_turn_bytes;
+            total_bytes_staged += staged_turn_bytes;
             total_bytes_mcp += mcp_turn_bytes;
 
             if full.persist_loaded_receipt {
@@ -1010,6 +1062,14 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
                     &full.loaded_receipt,
                 )
                 .expect("persist full receipt");
+            }
+            if staged.persist_loaded_receipt {
+                af_desk_server::agent_instructions::persist_session_skill_receipts(
+                    &prov_dir_staged,
+                    &sess_staged.id,
+                    &staged.loaded_receipt,
+                )
+                .expect("persist staged receipt");
             }
             if mcp.persist_loaded_receipt {
                 af_desk_server::agent_instructions::persist_session_skill_receipts(
@@ -1024,13 +1084,14 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
         let saved_bytes = total_bytes_full.saturating_sub(total_bytes_mcp);
         let pct = (saved_bytes as f64 / total_bytes_full as f64) * 100.0;
         println!(
-            "20TURN_METRICS provider={provider} full_bytes={total_bytes_full} mcp_bytes={total_bytes_mcp} saved_bytes={saved_bytes} saved_pct={pct:.2}% full_est_tokens={} mcp_est_tokens={}",
+            "20TURN_METRICS provider={provider} full_bytes={total_bytes_full} staged_bytes={total_bytes_staged} mcp_bytes={total_bytes_mcp} saved_bytes={saved_bytes} saved_pct={pct:.2}% full_est_tokens={} staged_est_tokens={} mcp_est_tokens={}",
             total_bytes_full / 4,
+            total_bytes_staged / 4,
             total_bytes_mcp / 4
         );
         assert!(
-            total_bytes_mcp < total_bytes_full,
-            "provider={provider} 20-turn MCP compact bytes ({total_bytes_mcp}) must be strictly smaller than full injection ({total_bytes_full})"
+            total_bytes_staged <= total_bytes_mcp && total_bytes_mcp < total_bytes_full,
+            "provider={provider} 20-turn staged ({total_bytes_staged}) <= MCP compact ({total_bytes_mcp}) < inline full ({total_bytes_full})"
         );
     }
 }
@@ -1342,7 +1403,6 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
     );
     assert!(pin_prompt.contains("<<<skill-mcp tdd "));
     assert!(pin_prompt.contains("coding-and-review-principles@sha256:"));
-    assert!(pin_prompt.len() < ref_prompt.len());
     assert!(*pin_receipt);
 
     let (af_off_cap, af_off_receipt) = &captures["pin_af_af_b_off"];
@@ -1353,9 +1413,12 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
         "AF_B_OFF=1 must omit af_skills MCP server"
     );
     assert_eq!(
-        af_off_cap["prompt"].as_str().expect("af_b_off prompt"),
+        af_off_cap["prompt"]
+            .as_str()
+            .expect("af_b_off prompt")
+            .replace("/pin_af_af_b_off/", "/old_af_ref/"),
         ref_prompt,
-        "AF_B_OFF=1 must match old_af full-injection reference byte for byte"
+        "AF_B_OFF=1 must match old_af staged-index reference byte for byte"
     );
     assert_eq!(
         af_off_cap["instructions"]
