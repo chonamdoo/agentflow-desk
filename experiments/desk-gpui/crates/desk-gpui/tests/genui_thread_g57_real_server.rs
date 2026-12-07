@@ -131,17 +131,23 @@ use desk_protocol::{
     TurnStatus, WhenBusy,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, IntoElement, Keystroke,
-    Modifiers, ParentElement, Render, Styled, Window, WindowBounds, WindowOptions, div, point, px,
-    size,
+    AnyWindowHandle, App, AppContext, Application, Bounds, ClipboardItem, Context, Entity,
+    IntoElement, KeyBinding, Keystroke, Modifiers, ParentElement, Render, Styled, Window,
+    WindowBounds, WindowOptions, div, point, px, size,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::genui_view::{GenUiClickProbe, GenUiLayoutProbe};
-use crate::theme::ThemeMode;
-use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
+use crate::genui_view::{
+    GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext, clear_form_draft_values,
+    get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
+};
+use crate::theme::{ThemeMode, ThemePalette};
+use crate::thread_pane::{
+    ComposerPaste, ThreadCopySelection, ThreadCutSelection, ThreadItemView, ThreadPane,
+    ThreadRoleKind, ThreadSelectAll,
+};
 
 const TEST_TOKEN: &str = "g57-real-server-token-0123456789abcdef0123456789abcdef012345";
 const POSIX_UTILITY_ALLOWLIST: &str =
@@ -176,14 +182,41 @@ impl Drop for ChildGuard {
     }
 }
 
+struct IsolatedFormRoot {
+    block: desk_protocol::GenUiBlock,
+    layout_probe: GenUiLayoutProbe,
+    click_probe: GenUiClickProbe,
+    render_seq: Arc<AtomicU64>,
+}
+
+impl Render for IsolatedFormRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_seq.fetch_add(1, Ordering::SeqCst);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut callbacks = GenUiCallbacks::default();
+        callbacks.on_submit_form = Some(Arc::new(|_, _| {}));
+        let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+        ctx.scope_key = Some("b1-scope");
+        ctx.banner_override = Some("스레드 인터랙티브 폼");
+        ctx.layout_probe = Some(Arc::clone(&self.layout_probe));
+        ctx.click_probe = Some(Arc::clone(&self.click_probe));
+        div()
+            .w(px(640.0))
+            .h(px(400.0))
+            .child(render_genui_block(&self.block, &ctx))
+    }
+}
+
 struct ThreadRoot {
     pane: Entity<ThreadPane>,
     width: f32,
     height: f32,
+    render_seq: Arc<AtomicU64>,
 }
 
 impl Render for ThreadRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_seq.fetch_add(1, Ordering::SeqCst);
         div()
             .w(px(self.width))
             .h(px(self.height))
@@ -306,6 +339,7 @@ fn prepare_isolated_root() -> (PathBuf, TempDirGuard) {
         "af-gpui-g57-real-{}-{seq}-{nanos}",
         std::process::id()
     ));
+    let guard = TempDirGuard(root.clone());
     for sub in [
         "afdesk-home",
         "home/.config",
@@ -319,7 +353,6 @@ fn prepare_isolated_root() -> (PathBuf, TempDirGuard) {
     ] {
         fs::create_dir_all(root.join(sub)).expect("create isolated dir");
     }
-    let guard = TempDirGuard(root.clone());
 
     let bin_dir = root.join("bin");
     for util in POSIX_UTILITY_ALLOWLIST.split_ascii_whitespace() {
@@ -681,9 +714,107 @@ fn main() {
     let rt_run = Arc::clone(&rt);
 
     Application::new().run(move |cx: &mut App| {
+        let iso_block = parse_inline_a2ui_block(
+            "b1-blk:a2ui:0",
+            r#"{"kind":"form","title":"B1 체크","fields":[{"id":"repo","label":"저장소","required":true}]}"#,
+        )
+        .expect("b1 inline form");
+        let iso_lp: GenUiLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let iso_cp: GenUiClickProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let iso_seq = Arc::new(AtomicU64::new(0));
+        let iso_lp_win = Arc::clone(&iso_lp);
+        let iso_cp_win = Arc::clone(&iso_cp);
+        let iso_seq_win = Arc::clone(&iso_seq);
+        let iso_win: AnyWindowHandle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(640.0), px(400.0)),
+                    ))),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |_, cx| {
+                    cx.new(|_| IsolatedFormRoot {
+                        block: iso_block,
+                        layout_probe: iso_lp_win,
+                        click_probe: iso_cp_win,
+                        render_seq: iso_seq_win,
+                    })
+                },
+            )
+            .expect("open isolated b1 window")
+            .into();
+        draw_window(iso_win, cx);
+        let focus_handler = iso_cp
+            .lock()
+            .expect("iso_cp")
+            .get("genui-form-field:b1-blk:a2ui:0:repo")
+            .cloned()
+            .expect("iso repo field click handler");
+        let _ = iso_win.update(cx, |_, window, cx| {
+            focus_handler(window, cx);
+        });
+        draw_window(iso_win, cx);
+        let seq_idle_0 = iso_seq.load(Ordering::SeqCst);
+        let _ = iso_win.update(cx, |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "f12".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            iso_seq.load(Ordering::SeqCst),
+            seq_idle_0,
+            "unhandled key before typing must not trigger extra draw"
+        );
+        let _ = iso_win.update(cx, |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "x".to_string(),
+                    key_char: Some("x".to_string()),
+                },
+                cx,
+            );
+        });
+        let seq_before_f12 = iso_seq.load(Ordering::SeqCst);
+        let _ = iso_win.update(cx, |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "f12".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+        });
+        let seq_after_f12 = iso_seq.load(Ordering::SeqCst);
+        assert!(
+            seq_after_f12 > seq_before_f12,
+            "replace_text_in_range must call window.refresh() so next frame draws (before={seq_before_f12}, after={seq_after_f12})"
+        );
+        let _ = iso_win.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+        clear_form_draft_values("b1-scope", "b1-blk:a2ui:0");
+
+        cx.bind_keys([
+            KeyBinding::new("secondary-v", ComposerPaste, Some("ThreadPane")),
+            KeyBinding::new("secondary-c", ThreadCopySelection, Some("ThreadPane")),
+            KeyBinding::new("secondary-x", ThreadCutSelection, Some("ThreadPane")),
+            KeyBinding::new("secondary-a", ThreadSelectAll, Some("ThreadPane")),
+        ]);
         let a2ui_probe: GenUiLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
         let a2ui_click_probe: GenUiClickProbe = Arc::new(Mutex::new(BTreeMap::new()));
         let sent_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let simulate_fail_next = Arc::new(Mutex::new(false));
         let (send_done_tx, send_done_rx) = async_channel::unbounded::<(
             u64,
             Result<(), crate::thread_pane::chat_send::SendFailure>,
@@ -692,6 +823,7 @@ fn main() {
         let client_for_send = client_1.clone();
         let sid_for_send = session_id.clone();
         let sent_for_send = Arc::clone(&sent_texts);
+        let fail_for_send = Arc::clone(&simulate_fail_next);
         let rt_for_send = Arc::clone(&rt_run);
 
         let thread_pane = cx.new(|cx| {
@@ -699,6 +831,21 @@ fn main() {
                 cx,
                 Arc::new(move |intent| {
                     let text = intent.content.text.to_string();
+                    let should_fail = {
+                        let mut flag = fail_for_send.lock().expect("fail flag");
+                        let val = *flag;
+                        *flag = false;
+                        val
+                    };
+                    if should_fail {
+                        let _ = send_done_tx.try_send((
+                            intent.id,
+                            Err(crate::thread_pane::chat_send::SendFailure::Rejected(
+                                "simulated send failure".to_string(),
+                            )),
+                        ));
+                        return;
+                    }
                     if let Ok(mut guard) = sent_for_send.lock() {
                         guard.push(text.clone());
                     }
@@ -742,6 +889,8 @@ fn main() {
         .detach();
 
         let pane_for_win = thread_pane.clone();
+        let render_seq = Arc::new(AtomicU64::new(0));
+        let render_seq_win = Arc::clone(&render_seq);
         let win_bounds = Bounds::new(
             point(px(0.0), px(0.0)),
             size(px(VIEWPORT_W), px(VIEWPORT_H)),
@@ -758,6 +907,7 @@ fn main() {
                     pane: pane_for_win,
                     width: VIEWPORT_W,
                     height: VIEWPORT_H,
+                    render_seq: render_seq_win,
                 })
             },
         ) {
@@ -849,10 +999,35 @@ fn main() {
                 .expect("read toggle isolation");
 
             let _ = thread_pane.update(cx, |pane, cx| {
+                pane.begin_session_load("sess-archived");
+                pane.session_status = "idle".to_string();
+                pane.session_archived = true;
+                pane.set_items("sess-archived".to_string(), initial_items.clone());
+                cx.notify();
+            });
+            a2ui_probe.lock().expect("lp").clear();
+            a2ui_click_probe.lock().expect("cp").clear();
+            pump_draw(any_win, cx).await;
+            assert!(
+                a2ui_probe
+                    .lock()
+                    .expect("lp")
+                    .keys()
+                    .all(|k| !k.starts_with("genui-form-field:")),
+                "archived session form must render read-only without interactive field elements"
+            );
+            assert!(
+                a2ui_click_probe.lock().expect("cp").is_empty(),
+                "archived session must not register interactive form or toggle click handlers"
+            );
+
+            let _ = thread_pane.update(cx, |pane, cx| {
                 pane.begin_new_task_draft(None);
                 pane.begin_session_load(&session_id);
                 pane.session_status = "idle".to_string();
                 pane.set_items(session_id.clone(), initial_items.clone());
+                pane.composer
+                    .replace_text_in_range(None, "keep-composer-untouched");
                 cx.notify();
             });
             pump_draw(any_win, cx).await;
@@ -890,20 +1065,82 @@ fn main() {
 
             click_probe_key(any_win, &a2ui_probe, &a2ui_click_probe, &repo_key, cx);
             pump_draw(any_win, cx).await;
-            send_text(any_win, "octocat/g57-repx", cx);
+            send_text(any_win, "o", cx);
+            let seq_after_o = render_seq.load(Ordering::SeqCst);
+            send_text(any_win, "c", cx);
+            let seq_after_c = render_seq.load(Ordering::SeqCst);
+            assert!(
+                seq_after_c > seq_after_o,
+                "live character input must trigger window.refresh() without manual window.draw() (after_o={seq_after_o}, after_c={seq_after_c})"
+            );
+            send_text(any_win, "tocat/g57-repx", cx);
             send_key(any_win, "backspace", false, cx);
             send_text(any_win, "o", cx);
             pump_draw(any_win, cx).await;
 
             click_probe_key(any_win, &a2ui_probe, &a2ui_click_probe, &count_key, cx);
             pump_draw(any_win, cx).await;
+            let _ = cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("42".to_string()));
+            });
             send_key(any_win, "a", true, cx);
-            send_key(any_win, "backspace", false, cx);
+            send_key(any_win, "v", true, cx);
+            let _ = cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            });
+            send_key(any_win, "a", true, cx);
+            send_key(any_win, "c", true, cx);
+            let copied_val = cx
+                .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                .expect("read clipboard after Cmd+C");
+            assert_eq!(copied_val.as_deref(), Some("42"));
+            send_key(any_win, "a", true, cx);
+            send_key(any_win, "x", true, cx);
+            let cut_val = cx
+                .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                .expect("read clipboard after Cmd+X");
+            assert_eq!(cut_val.as_deref(), Some("42"));
             send_text(any_win, "7", cx);
             pump_draw(any_win, cx).await;
+            thread_pane
+                .read_with(cx, |pane, _| {
+                    assert_eq!(
+                        pane.composer.text(),
+                        "keep-composer-untouched",
+                        "ThreadPane Cmd+A/C/X/V shortcuts must not hijack or mutate main composer"
+                    );
+                })
+                .expect("read composer preserved");
+
+            *simulate_fail_next.lock().expect("fail lock") = true;
+            click_probe_key(any_win, &a2ui_probe, &a2ui_click_probe, &submit_key, cx);
+            pump_draw(any_win, cx).await;
+            pump_draw(any_win, cx).await;
+            let preserved_draft = get_form_draft_values(&session_id, &form_block_id);
+            assert_eq!(
+                preserved_draft.get("repo").map(String::as_str),
+                Some("octocat/g57-repo"),
+                "failed send must preserve edited form draft for retry"
+            );
+            assert_eq!(
+                preserved_draft.get("count").map(String::as_str),
+                Some("7")
+            );
+            assert!(
+                a2ui_click_probe
+                    .lock()
+                    .expect("cp")
+                    .contains_key(&submit_key),
+                "form submit button must re-appear after send failure"
+            );
 
             click_probe_key(any_win, &a2ui_probe, &a2ui_click_probe, &submit_key, cx);
             pump_draw(any_win, cx).await;
+            pump_draw(any_win, cx).await;
+            assert!(
+                get_form_draft_values(&session_id, &form_block_id).is_empty(),
+                "successful form send must clear form draft store"
+            );
 
             let sent_now = sent_texts.lock().expect("sent").clone();
             assert_eq!(sent_now.len(), 1, "expected 1 form submit: {sent_now:?}");

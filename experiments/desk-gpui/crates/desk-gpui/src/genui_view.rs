@@ -41,6 +41,7 @@ const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 화면 요소";
 const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
 const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
 const THREAD_FORM_HINT: &str = "보내면 대화 메시지로 전송됩니다";
+const READONLY_FORM_NOTICE: &str = "읽기 전용 폼 · 제출할 수 없습니다";
 const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
 const THREAD_FORM_SUBMITTED_NOTICE: &str = "제출됨 · 대화 메시지로 전송되었습니다";
 pub const GENUI_TABLE_CELL_MIN_WIDTH_PX: f32 = 108.0;
@@ -73,8 +74,9 @@ pub type GenUiFormFieldChangeHandler = Arc<dyn Fn(String, String, String) + Send
 
 pub type GenUiLayoutProbe = Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>;
 
-pub type GenUiClickProbe =
-    Arc<Mutex<BTreeMap<String, Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>>>;
+pub type GenUiClickAction = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+pub type GenUiClickProbe = Arc<Mutex<BTreeMap<String, GenUiClickAction>>>;
 
 /// Callbacks wired by the host pane when rendering interactive GenUI blocks.
 #[derive(Clone, Default)]
@@ -1340,22 +1342,24 @@ impl EntityInputHandler for GenUiFormFieldModel {
         self.buffer.marked_text_range_utf16()
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buffer.unmark_text();
         cx.notify();
+        window.refresh();
     }
 
     fn replace_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let clean = text.replace(['\r', '\n'], " ");
         self.buffer.replace_text_in_range(range_utf16, &clean);
         self.persist_draft();
         cx.notify();
+        window.refresh();
     }
 
     fn replace_and_mark_text_in_range(
@@ -1363,7 +1367,7 @@ impl EntityInputHandler for GenUiFormFieldModel {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let clean = new_text.replace(['\r', '\n'], " ");
@@ -1371,6 +1375,7 @@ impl EntityInputHandler for GenUiFormFieldModel {
             .replace_and_mark_text_in_range(range_utf16, &clean, new_selected_range);
         self.persist_draft();
         cx.notify();
+        window.refresh();
     }
 
     fn bounds_for_range(
@@ -1736,18 +1741,16 @@ fn render_form_body(
         }
     }
 
+    let can_submit =
+        !submitted && (ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some());
+
     let mut effective_values = HashMap::with_capacity(fields.len());
     for (idx, field) in fields.iter().enumerate() {
-        let value = ctx
-            .form_values
+        let value = stored_draft
+            .as_ref()
             .and_then(|map| map.get(&field.id))
             .cloned()
-            .or_else(|| {
-                stored_draft
-                    .as_ref()
-                    .and_then(|map| map.get(&field.id))
-                    .cloned()
-            })
+            .or_else(|| ctx.form_values.and_then(|map| map.get(&field.id)).cloned())
             .unwrap_or_else(|| field.value.clone());
         effective_values.insert(field.id.clone(), value.clone());
 
@@ -1790,7 +1793,7 @@ fn render_form_body(
             );
         }
 
-        let input_box = if submitted {
+        let input_box = if submitted || !can_submit {
             div()
                 .min_h(px(genui::FORM_FIELD_MIN_HEIGHT_PX))
                 .px(px(space::S3U))
@@ -1837,8 +1840,6 @@ fn render_form_body(
         );
     }
 
-    let can_submit =
-        !submitted && (ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some());
     let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
     let mut submit_btn = div()
         .px_3()
@@ -1861,19 +1862,18 @@ fn render_form_body(
         let fields_owned = fields.to_vec();
         let legacy_cb = ctx.callbacks.on_submit_form.clone();
         let typed_cb = ctx.on_submit_typed.clone();
-        let submit_action: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> =
-            Arc::new(move |window, _cx| {
-                let latest_values =
-                    resolve_form_submit_values(&scope_owned, &block_id_owned, &values_to_send);
-                dispatch_form_submit(
-                    &block_id_owned,
-                    &fields_owned,
-                    &latest_values,
-                    typed_cb.as_ref(),
-                    legacy_cb.as_ref(),
-                );
-                window.refresh();
-            });
+        let submit_action: GenUiClickAction = Arc::new(move |window, _cx| {
+            let latest_values =
+                resolve_form_submit_values(&scope_owned, &block_id_owned, &values_to_send);
+            dispatch_form_submit(
+                &block_id_owned,
+                &fields_owned,
+                &latest_values,
+                typed_cb.as_ref(),
+                legacy_cb.as_ref(),
+            );
+            window.refresh();
+        });
         if let Some(probe) = &ctx.click_probe
             && let Ok(mut map) = probe.lock()
         {
@@ -1904,6 +1904,12 @@ fn render_form_body(
             THREAD_FORM_SUBMITTED_NOTICE
         } else {
             SUBMITTED_NOTICE
+        }
+    } else if !can_submit {
+        if ctx.banner_override.is_some() {
+            READONLY_FORM_NOTICE
+        } else {
+            REVIEW_GATE_HINT
         }
     } else if ctx.banner_override.is_some() {
         THREAD_FORM_HINT
@@ -2932,10 +2938,9 @@ fn render_toggle_group_body(
             let block_id_owned = block_id.to_string();
             let toggle_id = item.id.clone();
             let next_state = !enabled;
-            let toggle_action: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> =
-                Arc::new(move |_window, _cx| {
-                    cb(block_id_owned.clone(), toggle_id.clone(), next_state);
-                });
+            let toggle_action: GenUiClickAction = Arc::new(move |_window, _cx| {
+                cb(block_id_owned.clone(), toggle_id.clone(), next_state);
+            });
             if let Some(probe) = &ctx.click_probe
                 && let Ok(mut map) = probe.lock()
             {
@@ -5079,5 +5084,47 @@ mod tests {
             Some("other/repo")
         );
         clear_form_draft_values("sess-g57-b", "blk-f1");
+    }
+
+    #[test]
+    fn form_read_only_when_submit_handler_missing_and_stored_draft_overrides_form_values() {
+        let block = parse_inline_a2ui_block(
+            "msg-ro:a2ui:0",
+            r#"{"kind":"form","title":"배포 설정","fields":[{"id":"repo","label":"저장소","value":"orig/repo"}]}"#,
+        )
+        .expect("inline form");
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks_none = GenUiCallbacks::default();
+        let layout_probe: GenUiLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let click_probe: GenUiClickProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut ext_values = HashMap::new();
+        ext_values.insert("repo".to_string(), "ext/repo".to_string());
+
+        clear_form_draft_values("sess-ro", "msg-ro:a2ui:0");
+        set_form_draft_field("sess-ro", "msg-ro:a2ui:0", "repo", "draft/repo");
+        let resolved = resolve_form_submit_values("sess-ro", "msg-ro:a2ui:0", &ext_values);
+        assert_eq!(resolved.get("repo").map(String::as_str), Some("draft/repo"));
+
+        let mut ro_ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks_none);
+        ro_ctx.scope_key = Some("sess-ro");
+        ro_ctx.banner_override = Some("스레드 인터랙티브 폼");
+        ro_ctx.form_values = Some(&ext_values);
+        ro_ctx.layout_probe = Some(Arc::clone(&layout_probe));
+        ro_ctx.click_probe = Some(Arc::clone(&click_probe));
+        let _ = render_genui_block(&block, &ro_ctx);
+        assert!(layout_probe.lock().expect("lp").is_empty());
+        assert!(click_probe.lock().expect("cp").is_empty());
+
+        let mut submit_cb = GenUiCallbacks::default();
+        submit_cb.on_submit_form = Some(Arc::new(|_, _| {}));
+        let mut rw_ctx = GenUiRenderContext::new("AgentFlow", palette, &submit_cb);
+        rw_ctx.scope_key = Some("sess-ro");
+        rw_ctx.banner_override = Some("스레드 인터랙티브 폼");
+        rw_ctx.form_values = Some(&ext_values);
+        rw_ctx.click_probe = Some(Arc::clone(&click_probe));
+        let _ = render_genui_block(&block, &rw_ctx);
+        let probe_guard = click_probe.lock().expect("cp");
+        assert!(probe_guard.contains_key("genui-form-submit:msg-ro:a2ui:0"));
+        clear_form_draft_values("sess-ro", "msg-ro:a2ui:0");
     }
 }

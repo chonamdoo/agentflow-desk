@@ -1222,6 +1222,28 @@ pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str)
 }
 
 const DRAFT_A2UI_SCOPE: &str = "__draft__";
+const MAX_THREAD_A2UI_SESSIONS: usize = 64;
+
+fn touch_bounded_session_map<'a, V: Default>(
+    map: &'a mut HashMap<String, V>,
+    order: &mut std::collections::VecDeque<String>,
+    scope: &str,
+) -> &'a mut V {
+    order.retain(|s| s != scope);
+    order.push_back(scope.to_string());
+    if !map.contains_key(scope) {
+        while map.len() >= MAX_THREAD_A2UI_SESSIONS {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if oldest == scope {
+                continue;
+            }
+            map.remove(&oldest);
+        }
+    }
+    map.entry(scope.to_string()).or_default()
+}
 
 fn a2ui_scope_key(session_id: Option<&str>) -> String {
     session_id
@@ -1682,8 +1704,10 @@ pub struct ThreadPane {
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
     submitted_a2ui_labels_by_session: HashMap<String, HashMap<String, String>>,
+    a2ui_label_session_order: std::collections::VecDeque<String>,
     last_a2ui_submit: Option<(String, String, String)>,
     pub a2ui_toggle_overrides_by_session: HashMap<String, HashMap<String, HashMap<String, bool>>>,
+    a2ui_toggle_session_order: std::collections::VecDeque<String>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
     _a2ui_action_task: gpui::Task<()>,
     pub a2ui_layout_probe: Option<GenUiLayoutProbe>,
@@ -1828,8 +1852,10 @@ impl ThreadPane {
             working_tick_gen: 0,
             working_tick_task: None,
             submitted_a2ui_labels_by_session: HashMap::new(),
+            a2ui_label_session_order: std::collections::VecDeque::new(),
             last_a2ui_submit: None,
             a2ui_toggle_overrides_by_session: HashMap::new(),
+            a2ui_toggle_session_order: std::collections::VecDeque::new(),
             a2ui_action_tx,
             _a2ui_action_task: a2ui_action_task,
             a2ui_layout_probe: None,
@@ -2848,9 +2874,13 @@ impl ThreadPane {
         self.composer_scroll_y = px(0.0);
         self.submitted_a2ui_labels_by_session
             .remove(DRAFT_A2UI_SCOPE);
+        self.a2ui_label_session_order
+            .retain(|s| s != DRAFT_A2UI_SCOPE);
         self.last_a2ui_submit = None;
         self.a2ui_toggle_overrides_by_session
             .remove(DRAFT_A2UI_SCOPE);
+        self.a2ui_toggle_session_order
+            .retain(|s| s != DRAFT_A2UI_SCOPE);
         self.reset_working_tracking();
     }
 
@@ -2882,6 +2912,7 @@ impl ThreadPane {
                 label,
             } => {
                 if self.session_id != session_id
+                    || self.session_archived
                     || self.is_turn_active()
                     || !self.can_send()
                     || label.trim().is_empty()
@@ -2889,10 +2920,12 @@ impl ThreadPane {
                     return;
                 }
                 let scope = a2ui_scope_key(session_id.as_deref());
-                self.submitted_a2ui_labels_by_session
-                    .entry(scope.clone())
-                    .or_default()
-                    .insert(block_id.clone(), format!("선택 완료 · {label}"));
+                touch_bounded_session_map(
+                    &mut self.submitted_a2ui_labels_by_session,
+                    &mut self.a2ui_label_session_order,
+                    &scope,
+                )
+                .insert(block_id.clone(), format!("선택 완료 · {label}"));
                 self.last_a2ui_submit = Some((scope, block_id, label.clone()));
                 self.submit_a2ui_reply(label, cx);
             }
@@ -2903,17 +2936,22 @@ impl ThreadPane {
                 fields,
                 values,
             } => {
-                if self.session_id != session_id || self.is_turn_active() || !self.can_send() {
+                if self.session_id != session_id
+                    || self.session_archived
+                    || self.is_turn_active()
+                    || !self.can_send()
+                {
                     return;
                 }
                 match format_a2ui_form_reply(&title, &fields, &values) {
                     Ok((summary, reply_text)) => {
                         let scope = a2ui_scope_key(session_id.as_deref());
-                        clear_form_draft_values(&scope, &block_id);
-                        self.submitted_a2ui_labels_by_session
-                            .entry(scope.clone())
-                            .or_default()
-                            .insert(block_id.clone(), format!("제출 완료 · {summary}"));
+                        touch_bounded_session_map(
+                            &mut self.submitted_a2ui_labels_by_session,
+                            &mut self.a2ui_label_session_order,
+                            &scope,
+                        )
+                        .insert(block_id.clone(), format!("제출 완료 · {summary}"));
                         self.last_a2ui_submit = Some((scope, block_id, reply_text.clone()));
                         self.submit_a2ui_reply(reply_text, cx);
                     }
@@ -2929,13 +2967,18 @@ impl ThreadPane {
                 toggle_id,
                 enabled,
             } => {
+                if self.session_id != session_id || self.session_archived {
+                    return;
+                }
                 let scope = a2ui_scope_key(session_id.as_deref());
-                self.a2ui_toggle_overrides_by_session
-                    .entry(scope)
-                    .or_default()
-                    .entry(block_id)
-                    .or_default()
-                    .insert(toggle_id, enabled);
+                touch_bounded_session_map(
+                    &mut self.a2ui_toggle_overrides_by_session,
+                    &mut self.a2ui_toggle_session_order,
+                    &scope,
+                )
+                .entry(block_id)
+                .or_default()
+                .insert(toggle_id, enabled);
                 cx.notify();
             }
         }
@@ -3246,6 +3289,23 @@ impl ThreadPane {
         self.send_ready && (self.controls_ready() || self.new_task_draft)
     }
 
+    fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
+        if self
+            .last_a2ui_submit
+            .as_ref()
+            .is_some_and(|(_, _, text)| text == sent_text)
+            && let Some((scope, block, _)) = self.last_a2ui_submit.take()
+        {
+            if failed {
+                if let Some(labels) = self.submitted_a2ui_labels_by_session.get_mut(&scope) {
+                    labels.remove(&block);
+                }
+            } else {
+                clear_form_draft_values(&scope, &block);
+            }
+        }
+    }
+
     pub fn finish_send(
         &mut self,
         id: u64,
@@ -3299,22 +3359,17 @@ impl ThreadPane {
         if let Some(intent) = &active {
             if failed {
                 self.reset_working_tracking();
-                if self
-                    .last_a2ui_submit
-                    .as_ref()
-                    .is_some_and(|(_, _, text)| text == &intent.content.text)
-                    && let Some((scope, block, _)) = self.last_a2ui_submit.take()
-                    && let Some(labels) = self.submitted_a2ui_labels_by_session.get_mut(&scope)
-                {
-                    labels.remove(&block);
-                }
-            } else if self.pending_stop_after_send {
-                self.pending_stop_after_send = false;
-                self.awaiting_turn_confirmation = false;
-                self.working_stopped_by_user = true;
-                self.trigger_stop_or_interrupt(true);
+                self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
-                self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
+                self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
+                if self.pending_stop_after_send {
+                    self.pending_stop_after_send = false;
+                    self.awaiting_turn_confirmation = false;
+                    self.working_stopped_by_user = true;
+                    self.trigger_stop_or_interrupt(true);
+                } else {
+                    self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
+                }
             }
             self.sync_working_timer(cx);
         }
@@ -3645,11 +3700,15 @@ impl ThreadPane {
     fn on_copy_selection(
         &mut self,
         _: &ThreadCopySelection,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(selected) = self.text_selection.borrow().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            return;
+        }
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
             return;
         }
         if let Some(selected) = self.active_composer().selected_text() {
@@ -3660,9 +3719,13 @@ impl ThreadPane {
     fn on_cut_selection(
         &mut self,
         _: &ThreadCutSelection,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         if self.text_selection.borrow().has_selection() {
             return;
         }
@@ -3727,7 +3790,11 @@ impl ThreadPane {
         }
     }
 
-    fn on_select_all(&mut self, _: &ThreadSelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_select_all(&mut self, _: &ThreadSelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         self.active_composer_mut().select_all();
         cx.notify();
     }
@@ -4210,7 +4277,11 @@ impl ThreadPane {
         }
     }
 
-    fn on_paste(&mut self, _: &ComposerPaste, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_paste(&mut self, _: &ComposerPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -5731,7 +5802,9 @@ impl Render for ThreadPane {
                                         .cloned()
                                         .unwrap_or_default(),
                                     pane.a2ui_action_tx.clone(),
-                                    !pane.is_turn_active() && pane.can_send(),
+                                    !pane.session_archived
+                                        && !pane.is_turn_active()
+                                        && pane.can_send(),
                                     !pane.session_archived,
                                     pane.a2ui_layout_probe.clone(),
                                     pane.a2ui_click_probe.clone(),
@@ -10588,5 +10661,19 @@ mod tests {
             format_a2ui_form_reply("대상 입력", &fields, &values).expect("valid reply");
         assert_eq!(summary, "저장소: octocat/g57-repo · 횟수: 7");
         assert_eq!(reply_text, "대상 입력\n저장소: octocat/g57-repo\n횟수: 7");
+    }
+
+    #[test]
+    fn bounded_a2ui_session_maps_evict_oldest_entries() {
+        let mut map: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut order = std::collections::VecDeque::new();
+        for idx in 0..(MAX_THREAD_A2UI_SESSIONS + 5) {
+            let sid = format!("sess-{idx}");
+            touch_bounded_session_map(&mut map, &mut order, &sid)
+                .insert("blk".to_string(), sid.clone());
+        }
+        assert_eq!(map.len(), MAX_THREAD_A2UI_SESSIONS);
+        assert!(!map.contains_key("sess-0"));
+        assert!(map.contains_key(&format!("sess-{}", MAX_THREAD_A2UI_SESSIONS + 4)));
     }
 }
