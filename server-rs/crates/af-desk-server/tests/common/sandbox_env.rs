@@ -145,7 +145,7 @@ pub fn validate_loopback_url(raw_url: &str) -> Result<Url, SandboxError> {
     Ok(parsed)
 }
 
-fn populate_posix_allowlist_bin(bin_dir: &Path) {
+pub fn populate_posix_allowlist_bin(bin_dir: &Path) {
     fs::create_dir_all(bin_dir).expect("create isolated bin dir");
     for utility in POSIX_UTILITY_ALLOWLIST {
         let target = [Path::new("/bin"), Path::new("/usr/bin")]
@@ -180,11 +180,23 @@ pub struct SandboxHarness {
 
 impl SandboxHarness {
     pub async fn start(label: &str) -> Self {
-        Self::start_with_extra_parent_env(label, &[]).await
+        Self::start_with_mode_and_env(label, HostMode::Normal, &[]).await
+    }
+
+    pub async fn start_with_mode(label: &str, host_mode: HostMode) -> Self {
+        Self::start_with_mode_and_env(label, host_mode, &[]).await
     }
 
     pub async fn start_with_extra_parent_env(
         label: &str,
+        extra_parent_env: &[(&str, &str)],
+    ) -> Self {
+        Self::start_with_mode_and_env(label, HostMode::Normal, extra_parent_env).await
+    }
+
+    async fn start_with_mode_and_env(
+        label: &str,
+        host_mode: HostMode,
         extra_parent_env: &[(&str, &str)],
     ) -> Self {
         let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -231,7 +243,7 @@ impl SandboxHarness {
             instance_id: format!("combo-e2e-{seq}"),
             attach_port: None,
             headless_host: true,
-            host_mode: HostMode::Normal,
+            host_mode,
             resume_cmd: None,
         };
         let server =

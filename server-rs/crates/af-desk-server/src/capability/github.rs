@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, not_built, route};
+use super::{Capability, Row, Verb, available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -10,11 +10,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/sessions/**/github"),
             route(Verb::Get, "/api/projects/**/github/issues/*"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::GithubPrMerge,
         routes: &[route(Verb::Post, "/api/prs/**/merge")],
-        state: not_built,
+        state: available,
     },
 ];

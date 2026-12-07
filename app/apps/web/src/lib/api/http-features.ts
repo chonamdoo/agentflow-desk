@@ -3,6 +3,8 @@ import {
   AfCompositionDetailResponse,
   AfCompositionListResponse,
   AfDeleteCompositionResponse,
+  AfReviewMutationResponse,
+  AfReviewStatusResponse,
   AfSaveCompositionResponse,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
@@ -17,7 +19,6 @@ import {
   BrowserTabsResponse,
   DevServersResponse,
   HookListResponse,
-  HookWriteResponse,
   ImageEnginesResponse,
   ImageTestResponse,
   LoadedAgentConfig,
@@ -31,8 +32,6 @@ import {
   McpServerTestResult,
   McpServerWriteResponse,
   SecretsStatus,
-  SkillSwitchDiff,
-  SkillSwitchResponse,
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
@@ -131,13 +130,8 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
     testMcp: (req) => post("/agent-config/mcp/test", req, (v) => McpServerTestResult.parse(v)),
     listHooks: (projectId) =>
       get(`/agent-config/hooks${qs({ projectId })}`, (v) => HookListResponse.parse(v)),
-    diffHook: (req) => post("/agent-config/hooks/diff", req, (v) => AgentConfigDiff.parse(v)),
-    changeHook: (req) => post("/agent-config/hooks", req, (v) => HookWriteResponse.parse(v)),
     listSkills: (projectId) =>
       get(`/agent-config/skills${qs({ projectId })}`, (v) => AgentSkillListResponse.parse(v)),
-    diffSkillSwitch: (req) =>
-      post("/agent-config/skills/diff", req, (v) => SkillSwitchDiff.parse(v)),
-    switchSkill: (req) => post("/agent-config/skills", req, (v) => SkillSwitchResponse.parse(v)),
     loaded: (id) =>
       get(`/sessions/${enc(id)}/agent-config/loaded`, (v) => LoadedAgentConfig.parse(v)),
   };
@@ -273,5 +267,14 @@ export function httpAfCompositionsApi(http: Fetcher): AfCompositionsApi {
         undefined,
         (v) => AfDeleteCompositionResponse.parse(v),
       ),
+    getAfReviewStatus: (projectId, opts) =>
+      http.get(
+        `/af/review/status${qs({ projectId, refresh: opts?.refresh ? 1 : undefined })}`,
+        (v) => AfReviewStatusResponse.parse(v),
+      ),
+    updateAfReviewConfig: (req) =>
+      http.call("PUT", "/af/review/config", req, (v) => AfReviewMutationResponse.parse(v)),
+    setAfReviewFloor: (req) =>
+      http.post("/af/review/floor", req, (v) => AfReviewMutationResponse.parse(v)),
   };
 }

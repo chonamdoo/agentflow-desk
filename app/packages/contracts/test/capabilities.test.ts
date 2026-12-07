@@ -44,6 +44,10 @@ describe("capability contract", () => {
       state: "unavailable",
       reason: "not_built",
     });
+    expect(capabilityState(parsed.capabilities, "providers.agy_read_only")).toEqual({
+      state: "unavailable",
+      reason: "not_built",
+    });
   });
 
   it("treats a missing id, a missing field and an unknown schema as unavailable", () => {

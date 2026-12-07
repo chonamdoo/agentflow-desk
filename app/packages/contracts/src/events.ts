@@ -236,6 +236,8 @@ export const BotChatMessagePayload = z.object({
   phase: TolerantBotMessagePhase.optional(),
   isFinal: z.boolean().optional(),
   contentRevision: z.int().nonnegative().optional(),
+  statusCode: z.string().nullable().optional(),
+  reasonCode: z.string().nullable().optional(),
   toolEvents: z.array(z.record(z.string(), z.unknown())).optional(),
 });
 export type BotChatMessagePayload = z.infer<typeof BotChatMessagePayload>;

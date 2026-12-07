@@ -1489,7 +1489,7 @@ async fn routine_policies_e2e_enforces_overlap_quiet_first_chat_and_workflow() {
         "unexpected queue invocations: {q_lines:?}"
     );
 
-    let wf_body = get_auth_ok(port, &format!("/api/bots/{bot_id}/workflows")).await;
+    let wf_body = get_auth_ok(port, &format!("/api/bots/workflows?botId={bot_id}")).await;
     let wf_runs = wf_body["workflows"].as_array().expect("workflows");
     assert_eq!(
         wf_runs
@@ -1613,7 +1613,7 @@ async fn routine_policies_e2e_enforces_overlap_quiet_first_chat_and_workflow() {
         .count();
     assert_eq!(fc_count, 1, "first_chat routine must fire at most once");
 
-    let wf_after_fc = get_auth_ok(port, &format!("/api/bots/{bot_id}/workflows")).await;
+    let wf_after_fc = get_auth_ok(port, &format!("/api/bots/workflows?botId={bot_id}")).await;
     assert!(
         wf_after_fc["workflows"]
             .as_array()

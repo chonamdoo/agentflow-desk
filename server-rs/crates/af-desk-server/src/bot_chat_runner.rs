@@ -874,6 +874,16 @@ pub fn resolve_bot_provider(
     {
         return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
+    if requested.is_none()
+        && let Some(ref aid) = pref.account_id
+        && let Ok(acct) = db.get_provider_account(aid)
+        && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
+        && let Ok(provider) =
+            SupportedProvider::from_id(normalize_provider_id(&kind.trim().to_ascii_lowercase()))
+        && !is_provider_disabled(provider.id(), &disabled)
+    {
+        return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
+    }
     let fallback_order = SupportedProvider::auto_fallback_ids();
     let fallback = resolve_enabled_provider(None, &disabled, &fallback_order)?;
     let model = if requested.is_none() {
@@ -1113,6 +1123,8 @@ pub fn prepare_bot_chat_turn_with_registry(
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let mut bot = db.get_bot(bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
+    db.ensure_bot_exec_host_local_ready(&canonical_id)?;
     let explicit_deep_drill = body.get("deepDrill").and_then(Value::as_bool).or_else(|| {
         body.get("executionMode")
             .and_then(Value::as_str)
@@ -1219,19 +1231,21 @@ pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
     }
 }
 
-async fn publish_phase_with_tool_events(
+async fn publish_phase_with_reason_and_tool_events(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     phase: BotMessagePhase,
     content: String,
+    reason_code: Option<String>,
     tool_events: Vec<Value>,
 ) -> Result<(), CliTurnError> {
     let message_id = turn.message_id.clone();
     run_db(&runtime.db, move |db| {
-        db.update_bot_chat_message_content_with_phase_and_tool_events(
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
             &message_id,
             &content,
             phase,
+            reason_code.as_deref(),
             &tool_events,
         )
     })
@@ -1239,6 +1253,17 @@ async fn publish_phase_with_tool_events(
     .map_err(bot_db_error)?;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     Ok(())
+}
+
+async fn publish_phase_with_tool_events(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    phase: BotMessagePhase,
+    content: String,
+    tool_events: Vec<Value>,
+) -> Result<(), CliTurnError> {
+    publish_phase_with_reason_and_tool_events(runtime, turn, phase, content, None, tool_events)
+        .await
 }
 
 async fn publish_phase(
@@ -2073,7 +2098,7 @@ fn provider_isolated_subscription_env_removals(norm_provider: &str) -> Vec<Strin
     provider_subscription_env_removals(norm_provider, true)
 }
 
-fn resolve_vault_secret_str(
+pub(crate) fn resolve_vault_secret_str(
     secret_keys: &BTreeMap<String, Value>,
     vault_ref: Option<&str>,
 ) -> Option<String> {
@@ -2215,6 +2240,13 @@ pub(crate) async fn resolve_account_runtime_env(
             ));
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
+        if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed_hosts =
+                af_desk_db::read_http_endpoint_hosts(&af_desk_db::read_settings_json(data_dir));
+            if let Err(msg) = af_desk_db::check_endpoint_url_against_hosts(ep, &allowed_hosts) {
+                return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
+            }
+        }
         bind_api_key_env(
             &mut env,
             &mut env_remove,
@@ -2375,6 +2407,7 @@ impl BotCliTurn {
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let (provider, raw_model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
+                db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
                 let (provider, model, account_id, effort) = match selection {
                     Some(selected) => (
                         selected.provider,
@@ -2395,7 +2428,7 @@ impl BotCliTurn {
                     model,
                     account_id,
                     effort,
-                    db.get_bot_instructions_md(&bot_id_for_db)?,
+                    db.get_bot_effective_instructions_md(&bot_id_for_db)?,
                     skill_events,
                 ))
             })
@@ -3775,7 +3808,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
         || LegacySubagentHarness::from_id(provider).is_some()
 }
 
-fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
+pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
     let file = data_dir.join("secrets.json");
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
@@ -4251,6 +4284,7 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
     if matches!(
         err.code,
         "auth_required"
+            | "endpoint_host_not_allowed"
             | "invalid_api_key"
             | "login_required"
             | "unauthorized"
@@ -6579,6 +6613,7 @@ async fn persist_terminal_failure_with_retries(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     initial_content: String,
+    reason_code: Option<&str>,
     tool_events: Vec<Value>,
 ) -> bool {
     let mut content = initial_content;
@@ -6586,11 +6621,12 @@ async fn persist_terminal_failure_with_retries(
     let mut used_safe_fallback = false;
     let mut attempt = 0usize;
     loop {
-        match publish_phase_with_tool_events(
+        match publish_phase_with_reason_and_tool_events(
             runtime,
             turn,
             BotMessagePhase::Failed,
             content.clone(),
+            reason_code.map(ToString::to_string),
             active_tool_events.clone(),
         )
         .await
@@ -6709,7 +6745,14 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             || format!("실행 실패 · {message}"),
             |analysis| combine_passes(analysis, &format!("실행 실패 · {message}")),
         );
-        if persist_terminal_failure_with_retries(runtime, turn, content, tool_events).await
+        if persist_terminal_failure_with_retries(
+            runtime,
+            turn,
+            content,
+            Some(error.code),
+            tool_events,
+        )
+        .await
             && let Some(ticket) = turn.ticket.as_ref()
         {
             ticket.mark_terminal_committed();
@@ -8840,6 +8883,74 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
+    #[tokio::test]
+    async fn g49_providers_http_endpoint_hosts_enforces_remote_allowlist() {
+        let dir = std::env::temp_dir().join(format!("af-g49-http-hosts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("db"),
+        );
+
+        fs::write(
+            dir.join("secrets.json"),
+            r#"{"codex_ep_secret":"sk-test-123"}"#,
+        )
+        .expect("write secrets");
+        db.create_provider_account(&json!({
+            "id": "acc-remote-ep",
+            "providerKind": SupportedProvider::Codex.id(),
+            "label": "Remote Proxy",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_ep_secret",
+            "endpointUrl": "https://remote-llm.example.test/v1"
+        }))
+        .expect("create account");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "providers": { "httpEndpointHosts": ["allowed.example.test"] } }),
+        )
+        .expect("allow only other host");
+        let err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            SupportedProvider::Codex.id(),
+            Some("acc-remote-ep"),
+            None,
+            false,
+        )
+        .await
+        .expect_err("unlisted remote host must fail");
+        assert_eq!(err.code, "endpoint_host_not_allowed");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "providers": { "httpEndpointHosts": ["remote-llm.example.test"] } }),
+        )
+        .expect("allow matching host");
+        let ok = resolve_account_runtime_env(
+            &db,
+            &dir,
+            SupportedProvider::Codex.id(),
+            Some("acc-remote-ep"),
+            None,
+            false,
+        )
+        .await
+        .expect("listed remote host must pass");
+        assert_eq!(
+            ok.env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://remote-llm.example.test/v1")
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
         for harness in ["cursor", "codex", "claude"] {
@@ -9546,6 +9657,7 @@ done
             &runtime,
             &turn,
             "실행 실패 · 일반 오류".to_string(),
+            Some("cli_error"),
             leaked_tool_events,
         )
         .await;
@@ -10327,5 +10439,76 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g42_and_g68_resolve_account_provider_and_fail_closed_on_remote_exec_host() {
+        let dir = std::env::temp_dir().join(format!("bot-runner-g42-g68-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-g42",
+            "providerKind": "codex",
+            "label": "Codex G42",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_g42"
+        }))
+        .expect("create account");
+
+        let bot = db
+            .create_bot(&json!({
+                "botId": "bot-g42-g68",
+                "slug": "bot-g42-g68",
+                "displayName": "G42 G68 Bot",
+                "accountId": "acc-codex-g42",
+                "execHostId": "local"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId");
+
+        let (provider, _model, account_id) =
+            resolve_bot_provider(&db, bot_id).expect("resolve provider");
+        assert_eq!(provider, "codex");
+        assert_eq!(account_id.as_deref(), Some("acc-codex-g42"));
+
+        db.upsert_exec_host(&json!({
+            "hostId": "remote-runner-1",
+            "kind": "remote_agentflow",
+            "label": "Remote Cloud Runner",
+            "address": "https://runner.example.invalid"
+        }))
+        .expect("register remote host");
+        db.update_bot(bot_id, &json!({ "execHostId": "remote-runner-1" }))
+            .expect("assign remote host");
+
+        let err = match prepare_bot_chat_turn(
+            &db,
+            bot_id,
+            &json!({ "content": "should not run locally" }),
+            BotChatOrigin::Direct,
+        ) {
+            Ok(_) => panic!("remote exec host must fail closed before enqueueing"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            af_desk_db::DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            }
+        ));
+        assert!(
+            db.list_bot_chat_messages(bot_id, None)
+                .expect("list messages")
+                .is_empty()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

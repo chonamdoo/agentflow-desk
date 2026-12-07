@@ -67,8 +67,8 @@ const key = (l: AgentConfigFileLocator) => `cfg:${l.root}:${l.projectId ?? ""}:$
 
 function mockAgentConfig(world: MockWorld): AgentConfigApi {
   let servers: McpServerEntry[] = structuredClone(mcpServers);
-  const hooksApi = mockHooksApi(naiveDiff);
-  const { skills, ...skillsApi } = mockSkillsApi(naiveDiff);
+  const hooksApi = mockHooksApi();
+  const { skills, ...skillsApi } = mockSkillsApi();
   const content = (l: AgentConfigFileLocator) =>
     world.files.get(key(l)) ?? configContents[l.path] ?? "";
   const read = (l: AgentConfigFileLocator): AgentConfigFileContent => {

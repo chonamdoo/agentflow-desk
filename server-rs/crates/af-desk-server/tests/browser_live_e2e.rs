@@ -42,6 +42,7 @@ struct FixtureServer {
     port: u16,
     arm_otp: Arc<Notify>,
     otp_armed: Arc<Notify>,
+    clicked_green: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -53,8 +54,10 @@ impl FixtureServer {
         let port = listener.local_addr().expect("fixture addr").port();
         let arm_otp = Arc::new(Notify::new());
         let otp_armed = Arc::new(Notify::new());
+        let clicked_green = Arc::new(AtomicU64::new(0));
         let arm_otp_bg = Arc::clone(&arm_otp);
         let otp_armed_bg = Arc::clone(&otp_armed);
+        let clicked_green_bg = Arc::clone(&clicked_green);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -62,6 +65,7 @@ impl FixtureServer {
                 };
                 let arm_otp = Arc::clone(&arm_otp_bg);
                 let otp_armed = Arc::clone(&otp_armed_bg);
+                let clicked_green = Arc::clone(&clicked_green_bg);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -80,6 +84,13 @@ impl FixtureServer {
                     }
                     if path == "/otp-armed" {
                         otp_armed.notify_one();
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    if path == "/clicked-green" {
+                        clicked_green.fetch_add(1, Ordering::Relaxed);
                         let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                         let _ = stream.write_all(resp.as_bytes()).await;
                         let _ = stream.shutdown().await;
@@ -123,6 +134,10 @@ fetch('/wait-otp-arm').then(() => {
 </form>"#,
                         ),
                         "/next" => ("Next Fixture", "<main><p>Navigated page body</p></main>"),
+                        "/color-click" => (
+                            "Color Click Fixture",
+                            "<main style=\"margin:0;width:100vw;height:100vh;background:#1d4ed8\" onclick=\"this.style.background='#16a34a';fetch('/clicked-green')\"><h1 style=\"margin:0;padding:24px;color:#ffffff\">Blue</h1></main>",
+                        ),
                         _ => (
                             "Home Fixture",
                             r#"<main><h1>Workbench Live</h1><input id="q" type="text" value="" /><a href="/next">Go Next</a></main>"#,
@@ -144,6 +159,7 @@ fetch('/wait-otp-arm').then(() => {
             port,
             arm_otp,
             otp_armed,
+            clicked_green,
             task,
         }
     }
@@ -955,5 +971,407 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
     );
 
     let _ = main_ws.close(None).await;
+    h.shutdown().await;
+}
+
+fn decode_test_base64(encoded: &str) -> Option<Vec<u8>> {
+    let raw = encoded.as_bytes();
+    if !raw.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((raw.len() / 4) * 3);
+    for chunk in raw.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            return (chunk[3] == b'=').then_some(out);
+        }
+        let c = val(chunk[2])?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] != b'=' {
+            out.push((c << 6) | val(chunk[3])?);
+        }
+    }
+    Some(out)
+}
+
+fn read_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 3 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        ) && seg_len >= 7
+        {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return Some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+async fn recv_matching_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    timeout: Duration,
+    mut pred: impl FnMut(&Value) -> bool,
+) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(msg) = serde_json::from_str::<Value>(&txt)
+                    && msg["type"] == "frame"
+                    && pred(&msg)
+                {
+                    return Some(msg);
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn workbench_screencast_streams_viewport_resize_and_click_frames_e2e() {
+    let h = TestHarness::start("wb-screencast").await;
+    let fixture = FixtureServer::start().await;
+
+    let proj_dir = h.root.join("proj-screencast");
+    fs::create_dir_all(&proj_dir).expect("proj dir");
+    let (st, proj) = h
+        .json_req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "WB Screencast", "path": proj_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, s1) = h
+        .json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": project_id, "title": "WB Screencast Session" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{s1}");
+    let sid = s1["session"]["id"].as_str().expect("sid").to_string();
+
+    let mut ws = h.connect_ws(&format!("/ws/browser?sessionId={sid}")).await;
+    let init = next_ws_json(&mut ws).await;
+    assert_eq!(init["type"], "state");
+    assert_eq!(init["open"], false);
+
+    let (st, open_resp) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/open"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{open_resp}");
+
+    let (st, nav_resp) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/navigate"),
+            Some(json!({ "url": fixture.url("/color-click") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{nav_resp}");
+
+    let init_jpeg = recv_matching_frame(&mut ws, Duration::from_secs(4), |msg| {
+        msg["mediaType"] == "image/jpeg"
+            && msg["width"].as_u64() == Some(1280)
+            && msg["height"].as_u64() == Some(800)
+    })
+    .await
+    .expect("initial 1280x800 screencast frame");
+    assert!(!init_jpeg["data"].as_str().unwrap_or_default().is_empty());
+
+    ws.send(Message::Text(
+        json!({
+            "type": "viewport",
+            "width": 459,
+            "height": 812,
+            "deviceScaleFactor": 1.0,
+            "claim": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send viewport 459x812");
+
+    let resized_frame = recv_matching_frame(&mut ws, Duration::from_secs(5), |msg| {
+        if msg["mediaType"] != "image/jpeg"
+            || msg["width"].as_u64() != Some(459)
+            || msg["height"].as_u64() != Some(812)
+        {
+            return false;
+        }
+        let dims = decode_test_base64(msg["data"].as_str().unwrap_or_default())
+            .as_deref()
+            .and_then(read_jpeg_dimensions);
+        dims == Some((459, 812))
+    })
+    .await
+    .expect("must receive resized 459x812 screencast frame after viewport change");
+    let resized_data = resized_frame["data"]
+        .as_str()
+        .expect("resized base64")
+        .to_string();
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "input": {
+                "type": "mouse.move",
+                "x": 200.0,
+                "y": 400.0,
+                "frameWidth": 459.0,
+                "frameHeight": 812.0,
+                "viewportWidth": 459.0,
+                "viewportHeight": 812.0,
+                "button": "none",
+                "modifiers": 0
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send mouse move");
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "input": {
+                "type": "mouse.down",
+                "x": 200.0,
+                "y": 400.0,
+                "frameWidth": 459.0,
+                "frameHeight": 812.0,
+                "viewportWidth": 459.0,
+                "viewportHeight": 812.0,
+                "button": "left",
+                "clickCount": 1,
+                "modifiers": 0
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send mouse down");
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "input": {
+                "type": "mouse.up",
+                "x": 200.0,
+                "y": 400.0,
+                "frameWidth": 459.0,
+                "frameHeight": 812.0,
+                "viewportWidth": 459.0,
+                "viewportHeight": 812.0,
+                "button": "left",
+                "clickCount": 1,
+                "modifiers": 0
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send mouse up");
+
+    let post_click_frame = recv_matching_frame(&mut ws, Duration::from_secs(5), |msg| {
+        msg["mediaType"] == "image/jpeg"
+            && msg["width"].as_u64() == Some(459)
+            && msg["height"].as_u64() == Some(812)
+            && msg["data"].as_str() != Some(resized_data.as_str())
+    })
+    .await
+    .expect("must receive updated post-click 459x812 screencast frame");
+    assert_ne!(
+        post_click_frame["data"].as_str(),
+        Some(resized_data.as_str())
+    );
+
+    let click_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < click_deadline {
+        if fixture.clicked_green.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fixture.clicked_green.load(Ordering::Relaxed) > 0,
+        "click at (200, 400) inside 459x812 must trigger onclick handler"
+    );
+
+    ws.send(Message::Text(
+        json!({
+            "type": "viewport",
+            "width": 609,
+            "height": 812,
+            "deviceScaleFactor": 1.0,
+            "claim": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send viewport 609x812");
+
+    let second_resize = recv_matching_frame(&mut ws, Duration::from_secs(5), |msg| {
+        msg["mediaType"] == "image/jpeg"
+            && msg["width"].as_u64() == Some(609)
+            && msg["height"].as_u64() == Some(812)
+    })
+    .await
+    .expect("must receive 609x812 screencast frame after second resize");
+    let second_bytes = decode_test_base64(second_resize["data"].as_str().unwrap_or_default())
+        .expect("valid second resize base64");
+    assert_eq!(read_jpeg_dimensions(&second_bytes), Some((609, 812)));
+
+    async fn drain_ws(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) {
+        while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(80), ws.next()).await
+        {
+        }
+    }
+
+    async fn expect_tab_jpeg_dims(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tab_id: &str,
+        expected: (u32, u32),
+        context: &str,
+    ) {
+        let frame = recv_matching_frame(ws, Duration::from_secs(5), |msg| {
+            if msg["tabId"].as_str() != Some(tab_id) {
+                return false;
+            }
+            assert_eq!(
+                (msg["width"].as_u64(), msg["height"].as_u64()),
+                (Some(u64::from(expected.0)), Some(u64::from(expected.1))),
+                "{context} reverted frame dimensions: {msg}"
+            );
+            msg["mediaType"] == "image/jpeg"
+        })
+        .await
+        .unwrap_or_else(|| panic!("{context} must emit {expected:?} jpeg frame for {tab_id}"));
+        let bytes = decode_test_base64(frame["data"].as_str().unwrap_or_default())
+            .expect("valid screencast base64");
+        assert_eq!(read_jpeg_dimensions(&bytes), Some(expected), "{context}");
+    }
+
+    let (st, tab2) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/tabs"),
+            Some(json!({ "url": fixture.url("/next") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{tab2}");
+    let tab2_id = tab2["tab"]["tabId"].as_str().expect("tab2 id").to_string();
+    expect_tab_jpeg_dims(&mut ws, &tab2_id, (609, 812), "open_tab").await;
+
+    for target_tab in ["t1", tab2_id.as_str()] {
+        drain_ws(&mut ws).await;
+        let (st, act) = h
+            .json_req(
+                Method::POST,
+                &format!("/api/sessions/{sid}/browser/tabs/{target_tab}/activate"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{act}");
+        expect_tab_jpeg_dims(
+            &mut ws,
+            target_tab,
+            (609, 812),
+            &format!("activate_tab({target_tab})"),
+        )
+        .await;
+    }
+
+    drain_ws(&mut ws).await;
+    let (st, closed_tab2) = h
+        .json_req(
+            Method::DELETE,
+            &format!("/api/sessions/{sid}/browser/tabs/{tab2_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{closed_tab2}");
+    expect_tab_jpeg_dims(&mut ws, "t1", (609, 812), &format!("close_tab({tab2_id})")).await;
+
+    let _ = ws.close(None).await;
     h.shutdown().await;
 }

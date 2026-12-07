@@ -16,10 +16,10 @@ use uuid::Uuid;
 use crate::agent_instructions::{
     AGENTFLOW_INSTRUCTIONS_FILENAME, AgentInstructionsError,
     clean_synced_instructions_from_installed_clis, compute_unified_diff,
-    discover_agent_config_files, discover_hooks_readonly, discover_loaded_session_config,
-    discover_skills_readonly, global_instructions_path, load_global_instructions_for_cli_sync,
-    preview_managed_instructions_diff_for_installed_clis, project_instructions_path,
-    sync_managed_instructions_to_installed_clis,
+    discover_agent_config_files, discover_agent_skills_with_overrides, discover_hooks_with_sources,
+    discover_loaded_session_config_with_context, global_instructions_path,
+    load_global_instructions_for_cli_sync, preview_managed_instructions_diff_for_installed_clis,
+    project_instructions_path, sync_managed_instructions_to_installed_clis,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
@@ -298,15 +298,6 @@ pub async fn handle(
         return Some(handle_sign_out(ctx));
     }
 
-    if path == "/mobile/devices" && *method == Method::GET {
-        let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "devices": net["devices"] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if let Some(did) = path.strip_prefix("/mobile/devices/")
         && *method == Method::DELETE
     {
@@ -317,14 +308,6 @@ pub async fn handle(
     }
     if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
         return Some(handle_mobile_biometric_key(method, ctx));
-    }
-    if path == "/mobile/push-token" && matches!(*method, Method::POST | Method::DELETE) {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
 
     if path.starts_with("/agent-config") {
@@ -339,7 +322,6 @@ pub async fn handle(
         && *method == Method::GET
     {
         let id = sid.to_string();
-        let data_dir_for_db = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             let session = db.get_session(&id)?;
             let project = match session
@@ -351,33 +333,22 @@ pub async fn handle(
                 Some(pid) => db.get_project(pid).ok(),
                 None => None,
             };
-            let has_session_mcp = match &session.mcp_servers {
-                Some(Value::Array(arr)) => !arr.is_empty(),
-                Some(Value::Object(map)) => !map.is_empty(),
-                _ => false,
-            };
-            let effective_mcp = if has_session_mcp {
-                session.mcp_servers.clone().unwrap_or_else(|| json!([]))
-            } else {
-                let preview = db
-                    .preview_mcp_servers(&data_dir_for_db, session.project_id.as_deref(), None)
-                    .unwrap_or_default();
-                Value::Array(preview)
-            };
-            Ok((session, project, effective_mcp))
+            Ok((session, project))
         })
         .await;
         return Some(match res {
-            Ok((s, project, effective_mcp)) => {
+            Ok((s, project)) => {
                 let home = resolve_user_home_dir(ctx.data_dir);
+                let project_id = project.as_ref().map(|p| p.id.clone());
                 let project_dir = project.map(|p| PathBuf::from(p.path));
-                let payload = discover_loaded_session_config(
+                let payload = discover_loaded_session_config_with_context(
                     ctx.data_dir,
                     &home,
                     project_dir.as_deref(),
+                    project_id.as_deref(),
                     &s.id,
+                    Some(&s.cwd),
                     &s.provider,
-                    effective_mcp,
                 );
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
@@ -696,6 +667,22 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 }
+                let backup_path = if *method == Method::PUT {
+                    match backup_agent_config_file(ctx.data_dir, &resolved.target_path) {
+                        Ok(bp) => bp,
+                        Err((status, code, msg)) => {
+                            return Some(json_error_opts(
+                                status,
+                                code,
+                                &msg,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Err(err) =
                     write_regular_file_atomic(&resolved.target_path, content.as_bytes())
                 {
@@ -712,6 +699,7 @@ async fn handle_agent_config(
                     &json!({
                         "ok": true,
                         "sha256": sha256_lower_hex(content.as_bytes()),
+                        "backupPath": backup_path,
                     }),
                     ctx.csp_host,
                     ctx.skip_csp,
@@ -748,6 +736,7 @@ async fn handle_agent_config(
                     Err(resp) => return Some(resp),
                 };
                 let mut deleted = false;
+                let mut backup_path: Option<String> = None;
                 if let Ok(meta) = fs::symlink_metadata(&resolved.target_path) {
                     if meta.file_type().is_symlink() {
                         return Some(json_error_opts(
@@ -759,6 +748,19 @@ async fn handle_agent_config(
                         ));
                     }
                     if meta.is_file() {
+                        backup_path =
+                            match backup_agent_config_file(ctx.data_dir, &resolved.target_path) {
+                                Ok(bp) => bp,
+                                Err((status, code, msg)) => {
+                                    return Some(json_error_opts(
+                                        status,
+                                        code,
+                                        &msg,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
+                                }
+                            };
                         if let Err(err) = fs::remove_file(&resolved.target_path) {
                             return Some(json_error_opts(
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -773,7 +775,7 @@ async fn handle_agent_config(
                 }
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true, "deleted": deleted }),
+                    &json!({ "ok": true, "deleted": deleted, "backupPath": backup_path }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
@@ -1136,11 +1138,19 @@ async fn handle_agent_config(
             Ok(p) => p,
             Err(resp) => return Some(resp),
         };
-        let proj_dir = resolved_proj.map(|(_, d)| d);
-        let items = discover_hooks_readonly(&home_path, proj_dir.as_deref());
+        let (pid_opt, proj_dir) = match resolved_proj {
+            Some((pid, dir)) => (Some(pid), Some(dir)),
+            None => (None, None),
+        };
+        let payload = discover_hooks_with_sources(
+            &home_path,
+            proj_dir.as_deref(),
+            proj_dir.as_deref(),
+            pid_opt.as_deref(),
+        );
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "items": items }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1156,11 +1166,18 @@ async fn handle_agent_config(
             Ok(p) => p,
             Err(resp) => return Some(resp),
         };
-        let proj_dir = resolved_proj.map(|(_, d)| d);
-        let items = discover_skills_readonly(ctx.data_dir, proj_dir.as_deref());
+        let (pid_opt, proj_dir) = match resolved_proj {
+            Some((pid, dir)) => (Some(pid), Some(dir)),
+            None => (None, None),
+        };
+        let skills = discover_agent_skills_with_overrides(
+            &home_path,
+            proj_dir.as_deref(),
+            pid_opt.as_deref(),
+        );
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "items": items }),
+            &json!({ "skills": skills }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1369,6 +1386,44 @@ async fn resolve_agent_config_file_target(
             ));
         };
         proj_dir
+    } else if root_name == "home" {
+        let allowed_home_prefix = normalized_rel.starts_with(".claude/")
+            || normalized_rel.starts_with(".codex/")
+            || normalized_rel.starts_with(".gemini/antigravity-cli/")
+            || normalized_rel.starts_with(".agents/");
+        if !allowed_home_prefix {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Home agent-config paths must stay under a provider directory",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        PathBuf::from(home)
+    } else if root_name == "auto_memory" {
+        let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Project id required for auto_memory root",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let home_path = PathBuf::from(home);
+        let cfg_snapshot =
+            discover_agent_config_files(ctx.data_dir, &home_path, Some(&proj_dir), project_id);
+        let Some(mem_dir) = cfg_snapshot.get("autoMemoryDir").and_then(Value::as_str) else {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "folder_not_found",
+                "Auto memory directory not configured",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        PathBuf::from(mem_dir)
     } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
         PathBuf::from(home).join(cr.dir)
     } else {
@@ -1576,6 +1631,66 @@ fn read_agent_config_file_text(path: &Path) -> Result<Option<LoadedConfigText>, 
         )
     })?;
     Ok(Some(LoadedConfigText { content, sha256 }))
+}
+
+fn backup_agent_config_file(
+    data_dir: &Path,
+    target: &Path,
+) -> Result<Option<String>, ConfigRouteError> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                err.to_string(),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Symlinked file cannot be backed up".to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(target).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            format!("Cannot read file for backup: {err}"),
+        )
+    })?;
+    let backups_parent = data_dir.join("backups");
+    ensure_non_symlink_dir(&backups_parent)
+        .map_err(|err| (StatusCode::BAD_REQUEST, "invalid_path", err))?;
+    let backup_root = backups_parent.join("agent-config");
+    ensure_non_symlink_dir(&backup_root)
+        .map_err(|err| (StatusCode::BAD_REQUEST, "invalid_path", err))?;
+    let stamp = Utc::now()
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+        .replace([':', '.'], "-");
+    let base_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+        .unwrap_or("config");
+    let mut backup_path = backup_root.join(format!("{stamp}-{base_name}"));
+    if backup_path.exists() {
+        backup_path = backup_root.join(format!("{stamp}-{}-{base_name}", Uuid::new_v4()));
+    }
+    write_regular_file_atomic(&backup_path, &bytes).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            err,
+        )
+    })?;
+    Ok(Some(backup_path.display().to_string()))
 }
 
 fn write_regular_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2015,7 +2130,7 @@ async fn handle_mcp_marketplace(
     let b1 = ctx.as_batch1();
 
     if path == "/mcp-marketplace/catalog" && *method == Method::GET {
-        let payload = build_mcp_marketplace_catalog_response();
+        let payload = build_mcp_marketplace_catalog_response(&ctx.state.mcp_remote_catalog);
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -2025,14 +2140,26 @@ async fn handle_mcp_marketplace(
     }
 
     if path == "/mcp-marketplace/refresh-remote" && *method == Method::POST {
-        let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
-        let payload = build_mcp_marketplace_catalog_response();
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &payload,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        return Some(
+            match crate::mcp_marketplace_runtime::refresh_remote_catalog(
+                &ctx.state.mcp_remote_catalog,
+                &body,
+            )
+            .await
+            {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err((code_num, code, msg)) => {
+                    let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                    json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+                }
+            },
+        );
     }
 
     if path == "/mcp-marketplace/installs" && *method == Method::GET {
@@ -2092,7 +2219,7 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let catalog = builtin_mcp_marketplace_catalog();
+        let catalog = effective_mcp_marketplace_catalog(&ctx.state.mcp_remote_catalog);
         let host_kind = detect_mcp_marketplace_host_kind();
         return Some(
             match crate::mcp_marketplace_runtime::build_preview(
@@ -2117,7 +2244,7 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let catalog = builtin_mcp_marketplace_catalog();
+        let catalog = effective_mcp_marketplace_catalog(&ctx.state.mcp_remote_catalog);
         return Some(
             match crate::mcp_marketplace_runtime::run_preview_test(&catalog, &body).await {
                 Ok(result) => {
@@ -3597,6 +3724,8 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
     };
     let sid_db = did.to_string();
     let _ = run_db(ctx.db, move |db| db.revoke_qa_node_by_session_id(&sid_db)).await;
+    let sid_push = did.to_string();
+    let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
     let attach_revoked = ctx
         .ssh_attach
         .is_some_and(|manager| manager.revoke_session(did));
@@ -4000,7 +4129,7 @@ fn is_valid_device_id(did: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn sanitize_network_response(mut net: Value) -> Value {
+pub(crate) fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {
         obj.remove("passwordHash");
     }
@@ -4049,7 +4178,7 @@ fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, Str
     }
 }
 
-fn read_network_json(data_dir: &Path, port: u16) -> Value {
+pub(crate) fn read_network_json(data_dir: &Path, port: u16) -> Value {
     let file = data_dir.join("remote-access.json");
     if let Ok(raw) = fs::read_to_string(file)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
@@ -4068,13 +4197,32 @@ fn detect_mcp_marketplace_host_kind() -> &'static str {
     }
 }
 
-fn build_mcp_marketplace_catalog_response() -> Value {
-    json!({
-        "entries": builtin_mcp_marketplace_catalog(),
-        "source": "builtin",
-        "currentHostKind": detect_mcp_marketplace_host_kind(),
-        "remoteUpdatedAt": Value::Null,
-    })
+fn effective_mcp_marketplace_catalog(
+    cache: &crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
+) -> Vec<Value> {
+    match cache.snapshot() {
+        Some(cached) => cached.entries,
+        None => builtin_mcp_marketplace_catalog(),
+    }
+}
+
+fn build_mcp_marketplace_catalog_response(
+    cache: &crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
+) -> Value {
+    match cache.snapshot() {
+        Some(cached) => json!({
+            "entries": cached.entries,
+            "source": "remote_cached",
+            "currentHostKind": detect_mcp_marketplace_host_kind(),
+            "remoteUpdatedAt": cached.updated_at_ms,
+        }),
+        None => json!({
+            "entries": builtin_mcp_marketplace_catalog(),
+            "source": "builtin",
+            "currentHostKind": detect_mcp_marketplace_host_kind(),
+            "remoteUpdatedAt": Value::Null,
+        }),
+    }
 }
 
 fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
