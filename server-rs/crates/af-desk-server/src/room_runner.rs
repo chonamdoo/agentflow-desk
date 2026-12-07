@@ -5971,17 +5971,19 @@ mod tests {
 
     #[tokio::test]
     async fn blocking_active_room_run_waits_for_completed_teardown_and_blocks_turn_active() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = Arc::new(DeskDb::open(&dir.path().join("desk.db")).expect("open db"));
-        db.create_p4_bot(&json!({
-            "id": "bot-a",
+        let dir = std::env::temp_dir().join(format!("room-race-test-{}", af_desk_db::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("desk.db"), Some(&migrations)).expect("open db"));
+        db.create_bot(&json!({
+            "botId": "bot-a",
             "displayName": "Bot A",
             "provider": "claude",
             "autonomyLevel": "supervised"
         }))
         .expect("create bot");
-        db.create_p4_room(&json!({
-            "id": "room-race-1",
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-race-1",
             "name": "Race Room",
             "mode": "pipeline",
             "memberBotIds": ["bot-a"]
@@ -5991,7 +5993,7 @@ mod tests {
         let state = Arc::new(Batch3State::default());
         assert!(!has_blocking_active_room_run(&db, &state, "room-race-1").await);
 
-        let (_tx1, rx1) = tokio::sync::watch::channel(0u64);
+        let (tx1, rx1) = tokio::sync::watch::channel(0u64);
         let (cancel_tx1, _cancel_rx1) = oneshot::channel();
         {
             let mut guard = state.active_room_runs.lock().expect("lock");
@@ -6013,16 +6015,17 @@ mod tests {
 
         db.commit_p4_room_bot_turn(&af_desk_db::rooms::RoomBotTurnCommit {
             room_id: "room-race-1".to_string(),
-            turn_seq: 1,
             expected_chain_id: None,
+            expected_turn_seq: None,
+            expected_turn_progress: None,
             bot_id: "bot-a".to_string(),
-            message_id: "msg-done".to_string(),
             content: "finished".to_string(),
-            status: "completed".to_string(),
-            handoff_to: None,
+            provider: Some("claude".to_string()),
+            model: None,
             handoff_summary: None,
-            meta: Default::default(),
-            next: None,
+            status: "completed".to_string(),
+            tool_events: Vec::new(),
+            next: af_desk_db::rooms::RoomTurnNext::Completed,
             action_proposal: None,
             tokens_used: 10,
             duration_ms: Some(5),
@@ -6040,7 +6043,7 @@ mod tests {
                 state: Arc::clone(&state),
                 room_id: "room-race-1".to_string(),
                 run_id: "r-active".to_string(),
-                _activity_tx: _tx1,
+                _activity_tx: tx1,
             };
             drop(guard);
         }
@@ -6049,5 +6052,7 @@ mod tests {
             .expect("did not deadlock")
             .expect("join");
         assert!(!blocked);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
