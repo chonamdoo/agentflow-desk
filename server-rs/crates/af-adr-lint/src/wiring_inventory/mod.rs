@@ -1,12 +1,14 @@
 pub mod rust_extract;
 #[cfg(test)]
 mod tests;
+pub mod web_extract;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use rust_extract::extract_rust_calls;
+pub use web_extract::extract_web_calls;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClientHttpCall {
@@ -52,6 +54,49 @@ pub fn is_skipped_rust_path(rel: &str) -> bool {
         || rel.ends_with("/selftest.rs")
         || rel.contains("/tests/")
         || rel.contains("/gallery/")
+}
+
+pub fn is_skipped_web_path(rel: &str) -> bool {
+    rel.contains("/mock/")
+        || rel.contains("/__tests__/")
+        || rel.ends_with(".test.ts")
+        || rel.ends_with(".test.tsx")
+        || rel.ends_with(".spec.ts")
+        || rel.ends_with(".spec.tsx")
+        || rel.ends_with(".d.ts")
+        || rel.ends_with(".stories.ts")
+        || rel.ends_with(".stories.tsx")
+}
+
+pub fn collect_web_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
+    let mut calls = Vec::new();
+    let mut web_files = Vec::new();
+    let rel_root = "app/apps/web/src";
+    let dir = repo_root.join(rel_root);
+    let meta =
+        fs::symlink_metadata(&dir).map_err(|err| format!("missing scan root {rel_root}: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("scan root {rel_root} is not a real directory"));
+    }
+    collect_files_with_ext(&dir, &["ts", "tsx"], &mut web_files)?;
+    web_files.sort();
+    for abs_path in web_files {
+        let rel = repo_relative(repo_root, &abs_path);
+        if is_skipped_web_path(&rel) {
+            continue;
+        }
+        let src =
+            fs::read_to_string(&abs_path).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let extracted = extract_web_calls(&src, &rel)?;
+        calls.extend(extracted);
+    }
+    Ok(dedup_calls(calls))
+}
+
+pub fn collect_all_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
+    let mut calls = collect_rust_repo_calls(repo_root)?;
+    calls.extend(collect_web_repo_calls(repo_root)?);
+    Ok(dedup_calls(calls))
 }
 
 fn repo_relative(repo_root: &Path, abs: &Path) -> String {
