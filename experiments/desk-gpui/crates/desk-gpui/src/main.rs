@@ -2966,8 +2966,16 @@ impl DeskApp {
             let backend_for_room_page = backend.clone();
             let backend_for_tool_blob = backend.clone();
             let backend_for_bot_instructions_upgrade = backend.clone();
+            let backend_for_room_summarize_chain = backend.clone();
+            let backend_for_room_delete_queue = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
+            }));
+            pane.on_summarize_room_chain = Some(Arc::new(move |rid, stop_active| {
+                backend_for_room_summarize_chain.summarize_room_chain(rid, stop_active);
+            }));
+            pane.on_delete_room_queue_item = Some(Arc::new(move |rid, qid| {
+                backend_for_room_delete_queue.delete_room_queue_item(rid, qid);
             }));
             pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
                 backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);

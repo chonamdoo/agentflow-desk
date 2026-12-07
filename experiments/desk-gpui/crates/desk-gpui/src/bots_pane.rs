@@ -2295,6 +2295,9 @@ pub struct BotsPane {
     inline_a2ui_tx: async_channel::Sender<BotInlineA2UiAction>,
     _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
+    expanded_pass_messages: HashSet<String>,
+    pub on_summarize_room_chain: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
+    pub on_delete_room_queue_item: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
     pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
@@ -2469,6 +2472,9 @@ impl BotsPane {
             inline_a2ui_tx,
             _inline_a2ui_task: inline_a2ui_task,
             callbacks,
+            expanded_pass_messages: HashSet::new(),
+            on_summarize_room_chain: None,
+            on_delete_room_queue_item: None,
             on_refresh_models: None,
             on_save_subagent_config: None,
             on_computer_takeover: None,
@@ -10322,6 +10328,55 @@ impl BotsPane {
             "봇".to_string()
         };
 
+        if msg.is_pass() && !self.expanded_pass_messages.contains(&msg.message_id) {
+            let trimmed_content = msg.content.trim();
+            let reason = trimmed_content
+                .strip_prefix("(pass)")
+                .map(|rest| {
+                    rest.trim_start_matches(|c: char| c == ':' || c == '-' || c.is_whitespace())
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!trimmed_content.is_empty()).then_some(trimmed_content))
+                .unwrap_or("추가 발언 없음");
+            let msg_id = msg.message_id.clone();
+            let pane_for_pass = pane_entity;
+            return div()
+                .id(("room-msg", ix))
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .on_click(move |_, _, cx| {
+                    let id = msg_id.clone();
+                    pane_for_pass.update(cx, |this, cx| {
+                        this.expanded_pass_messages.insert(id);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("발언 생략 · {sender_label} · {reason}")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child("보기"),
+                );
+        }
+
         let card_bg = if is_user { palette.s2 } else { palette.s1 };
         let mut meta_left = div()
             .flex_1()
@@ -10724,6 +10779,52 @@ impl BotsPane {
 
         let mut col = div().w_full().flex().flex_col().gap(px(12.0));
         if messages.is_empty() && room_qas.is_empty() && room.owner_cards.is_empty() {
+            let can_start = can_interact_cards && !room_is_terminal(room);
+            let starters = [
+                (
+                    "설계 리뷰",
+                    "현재 설계의 장단점과 리스크를 각 역할 관점에서 리뷰해 주세요.",
+                ),
+                (
+                    "역할 분담",
+                    "목표 달성을 위한 단계별 계획과 담당 역할을 정리해 주세요.",
+                ),
+                (
+                    "리스크 점검",
+                    "잠재 장애 포인트와 확인이 필요한 엣지 케이스를 짚어 주세요.",
+                ),
+            ];
+            let mut starter_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S1_5U))
+                .pt(px(space::S2_5U));
+            for (s_ix, (title, prompt_text)) in starters.iter().enumerate() {
+                let on_send = self.callbacks.on_send_room_message.clone();
+                let rid = room.room_id.clone();
+                let prompt_s = (*prompt_text).to_string();
+                starter_row = starter_row.child(
+                    div()
+                        .id(("room-empty-starter", s_ix))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            if can_start {
+                                on_send(rid.clone(), prompt_s.clone(), None);
+                            }
+                        })
+                        .child(*title),
+                );
+            }
             col = col.child(
                 div()
                     .w_full()
@@ -10736,6 +10837,80 @@ impl BotsPane {
                     .text_color(rgb(palette.fg3))
                     .child("그룹 대화가 시작되었습니다. 아래에 지시나 안건을 보내 첫 턴을 시작해 보세요."),
             );
+            col = col.child(starter_row);
+        }
+
+        if !room.queued_messages.is_empty() {
+            let mut queue_list = div()
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("대기 중인 지시 ({}건)", room.queued_messages.len())),
+                );
+            for (q_ix, item) in room.queued_messages.iter().enumerate() {
+                let on_del = self.on_delete_room_queue_item.clone();
+                let rid = room.room_id.clone();
+                let qid = item.id.clone();
+                let preview: String = item
+                    .content
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                queue_list = queue_list.child(
+                    div()
+                        .id(("room-queue-item", q_ix))
+                        .w_full()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg2))
+                                .child(preview),
+                        )
+                        .when_some(on_del, |el, cb| {
+                            el.child(
+                                div()
+                                    .id(("room-queue-cancel", q_ix))
+                                    .flex_shrink_0()
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s1))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if can_interact_cards {
+                                            cb(rid.clone(), qid.clone());
+                                        }
+                                    })
+                                    .child("취소"),
+                            )
+                        }),
+                );
+            }
+            col = col.child(queue_list);
         }
 
         if let Some(working_room) = self.build_active_room_working_card(room, palette) {
@@ -11145,6 +11320,18 @@ impl BotsPane {
             ));
         }
 
+        if room.queued_count > 0 || !room.queued_messages.is_empty() {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "⏳",
+                format!(
+                    "대기 {}건",
+                    room.queued_count.max(room.queued_messages.len())
+                ),
+                StatusTone::Needs,
+            ));
+        }
+
         let editor_open = self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str());
         let mut controls = div()
@@ -11179,6 +11366,37 @@ impl BotsPane {
                         }
                     })
                     .child("다음 턴 진행"),
+            );
+        }
+        if !messages.is_empty()
+            && state_upper != "ARCHIVED"
+            && let Some(on_sum) = self.on_summarize_room_chain.clone()
+        {
+            let room_id = room.room_id.clone();
+            let can_sum = self.connected && !gate_blocked;
+            let stop_running = is_running;
+            controls = controls.child(
+                div()
+                    .id("room-summarize-chain-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if can_sum {
+                            on_sum(room_id.clone(), stop_running);
+                        }
+                    })
+                    .child("요약 후 새 체인"),
             );
         }
         if state_upper != "ARCHIVED" {
@@ -11738,6 +11956,7 @@ impl BotsPane {
             && !self.composer.is_composing();
         let active_send_mode = self.room_send_mode_for(room);
         let steer_active = active_send_mode == RoomSendMode::Steer;
+        let queue_active = active_send_mode == RoomSendMode::Queue;
         let stop_send_active = active_send_mode == RoomSendMode::StopAndSend;
         let submit_style =
             room_submit_button_style(palette, can_submit, is_running, active_send_mode);
@@ -12158,6 +12377,7 @@ impl BotsPane {
                         );
                         if is_running {
                             let steer_room = room.clone();
+                            let queue_room = room.clone();
                             let stop_send_room = room.clone();
                             hint_col = hint_col
                                 .child(
@@ -12204,6 +12424,51 @@ impl BotsPane {
                                             cx.notify();
                                         }))
                                         .child("현재 턴 뒤 반영"),
+                                )
+                                .child(
+                                    div()
+                                        .id("room-send-mode-queue")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if queue_active {
+                                            palette.tint_bg(palette.running)
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if queue_active {
+                                            palette.tint_border(palette.running)
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(if queue_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if queue_active {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(build_room_hint_tooltip(
+                                            room_send_mode_tooltip_text(RoomSendMode::Queue),
+                                            palette,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_room_send_mode(
+                                                &queue_room,
+                                                RoomSendMode::Queue,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("완료 후 대기"),
                                 )
                                 .child(
                                     div()
@@ -19648,6 +19913,9 @@ fn take_room_send_request_params(
         Some(arm) if arm.mode == RoomSendMode::StopAndSend && arm.matches_room(room) => {
             (Some(RoomSendMode::StopAndSend), Some(arm.turn_seq))
         }
+        Some(arm) if arm.mode == RoomSendMode::Queue && arm.matches_room(room) => {
+            (Some(RoomSendMode::Queue), Some(arm.turn_seq))
+        }
         _ => (Some(RoomSendMode::Steer), None),
     }
 }
@@ -19735,6 +20003,7 @@ fn room_send_mode_hint_text(mode: RoomSendMode) -> &'static str {
     match mode {
         RoomSendMode::Steer => "진행 중인 응답이 끝나면 반영합니다",
         RoomSendMode::StopAndSend => "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다",
+        RoomSendMode::Queue => "현재 체인이 끝나면 대기열에서 다음 지시를 자동으로 시작합니다",
     }
 }
 
@@ -19743,6 +20012,9 @@ fn room_send_mode_tooltip_text(mode: RoomSendMode) -> &'static str {
         RoomSendMode::Steer => "진행 중인 봇 응답이 끝난 뒤 새 메시지를 반영합니다.",
         RoomSendMode::StopAndSend => {
             "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다. 전송 후 기본 모드로 돌아갑니다."
+        }
+        RoomSendMode::Queue => {
+            "현재 체인이 끝날 때까지 대기열에 보관한 뒤 순서대로 새 체인을 시작합니다."
         }
     }
 }

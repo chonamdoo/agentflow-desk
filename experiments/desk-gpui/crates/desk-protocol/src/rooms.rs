@@ -259,6 +259,22 @@ impl RoomMessage {
             "user" | "owner"
         )
     }
+
+    pub fn is_pass(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("passed"))
+            || self.content.trim_start().starts_with("(pass)")
+    }
+
+    pub fn is_chain_summary(&self) -> bool {
+        self.sender_role.trim().eq_ignore_ascii_case("summary")
+            || self
+                .status
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("summary"))
+            || self.content.trim_start().starts_with("[이전 체인 요약]")
+    }
 }
 
 /// Lifecycle status of a room owner card (`ask_owner`, `halted_*`, `action_proposal`).
@@ -669,14 +685,15 @@ pub enum RoomReplyTarget {
 pub enum RoomSendMode {
     Steer,
     StopAndSend,
+    Queue,
 }
 
 impl RoomSendMode {
-    /// Wire string representation (`steer` or `stop_and_send`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Steer => "steer",
             Self::StopAndSend => "stop_and_send",
+            Self::Queue => "queue",
         }
     }
 }
@@ -842,6 +859,42 @@ pub fn merge_room_messages_page(
     (merged, prepended_count)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomQueueItem {
+    #[serde(default, alias = "queueId")]
+    pub id: String,
+    #[serde(default)]
+    pub sender_id: Option<String>,
+    #[serde(default)]
+    pub sender_label: Option<String>,
+    #[serde(default)]
+    pub target_bot_id: Option<String>,
+    #[serde(default)]
+    pub deep_drill: bool,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub created_at: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomChainSummaryResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub previous_chain_id: Option<String>,
+    #[serde(default, alias = "newChainId")]
+    pub active_chain_id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub trigger_message_id: Option<String>,
+    #[serde(default)]
+    pub room: Option<RoomSummary>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummary {
@@ -874,6 +927,12 @@ pub struct RoomSummary {
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_messages: Vec<RoomQueueItem>,
+    #[serde(default)]
+    pub queued_count: usize,
+    #[serde(default)]
+    pub pass_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -934,6 +993,12 @@ struct RoomSummaryWire {
     workspace_path: Option<String>,
     #[serde(default, alias = "workspace_label")]
     workspace_label: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    queued_messages: Vec<RoomQueueItem>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    queued_count: usize,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pass_count: usize,
 }
 
 impl<'de> Deserialize<'de> for RoomSummary {
@@ -969,6 +1034,9 @@ impl<'de> Deserialize<'de> for RoomSummary {
             has_more_before: raw.has_more_before,
             workspace_path: raw.workspace_path,
             workspace_label: raw.workspace_label,
+            queued_messages: raw.queued_messages,
+            queued_count: raw.queued_count,
+            pass_count: raw.pass_count,
         })
     }
 }
@@ -1640,6 +1708,54 @@ impl DeskClient {
             .send_room_request(Method::POST, Some(room_id), &["archive"], None, Some(&body))
             .await?;
         Ok(())
+    }
+
+    pub async fn summarize_room_chain(
+        &self,
+        room_id: &str,
+        stop_active: bool,
+        note: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<RoomChainSummaryResponse, DeskError> {
+        let mut body = serde_json::Map::new();
+        body.insert("stopActive".to_string(), serde_json::json!(stop_active));
+        if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("note".to_string(), serde_json::json!(n));
+        }
+        if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("prompt".to_string(), serde_json::json!(p));
+        }
+        self.send_room_request(
+            Method::POST,
+            Some(room_id),
+            &["chains"],
+            None,
+            Some(&Value::Object(body)),
+        )
+        .await
+    }
+
+    pub async fn delete_room_queue_item(
+        &self,
+        room_id: &str,
+        queue_id: &str,
+    ) -> Result<Vec<RoomQueueItem>, DeskError> {
+        let safe_qid = validate_path_segment(queue_id, "queue_id")?;
+        let val: Value = self
+            .send_room_request(
+                Method::DELETE,
+                Some(room_id),
+                &["queue", safe_qid],
+                None,
+                None,
+            )
+            .await?;
+        let items = val
+            .get("queue")
+            .or_else(|| val.get("items"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        serde_json::from_value(items).map_err(DeskError::Decode)
     }
 }
 
@@ -2343,5 +2459,60 @@ mod tests {
             )),
             RoomCardEvidenceState::Present
         );
+    }
+
+    #[test]
+    fn room_summary_queue_and_pass_deserialize_roundtrip() {
+        assert_eq!(RoomSendMode::Queue.as_str(), "queue");
+        let summary: RoomSummary = serde_json::from_value(serde_json::json!({
+            "roomId": "room-q-1",
+            "name": "Queue Test",
+            "mode": "pipeline",
+            "state": "TURN_ACTIVE",
+            "passCount": 2,
+            "queuedCount": 1,
+            "queuedMessages": [{
+                "queueId": "rq_1",
+                "content": "Next topic",
+                "deepDrill": true,
+                "createdAt": 12345
+            }],
+            "messages": [
+                {
+                    "messageId": "m-pass",
+                    "roomId": "room-q-1",
+                    "senderBotId": "bot-a",
+                    "senderRole": "assistant",
+                    "content": "covered",
+                    "status": "passed"
+                },
+                {
+                    "messageId": "m-sum",
+                    "roomId": "room-q-1",
+                    "senderRole": "summary",
+                    "content": "[이전 체인 요약]",
+                    "status": "summary"
+                }
+            ]
+        }))
+        .expect("deserialize room summary with queue and pass");
+        assert_eq!(summary.pass_count, 2);
+        assert_eq!(summary.queued_count, 1);
+        assert_eq!(summary.queued_messages.len(), 1);
+        assert_eq!(summary.queued_messages[0].id, "rq_1");
+        assert!(summary.queued_messages[0].deep_drill);
+        assert!(summary.messages[0].is_pass());
+        assert!(summary.messages[1].is_chain_summary());
+
+        let chain_resp: RoomChainSummaryResponse = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "previousChainId": "chain_old",
+            "newChainId": "chain_new",
+            "summary": "요약 내용"
+        }))
+        .expect("deserialize chain summary response");
+        assert!(chain_resp.ok);
+        assert_eq!(chain_resp.active_chain_id, "chain_new");
+        assert_eq!(chain_resp.previous_chain_id.as_deref(), Some("chain_old"));
     }
 }

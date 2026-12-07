@@ -272,9 +272,10 @@ pub use resilience::{
 pub use rooms::{
     AdvanceRoomRequest, CommitRoomCardRequest, CreateRoomRequest, RoomActionKind,
     RoomActionProposalOption, RoomActionProposalOptionWithClaims, RoomCardCommitResult,
-    RoomCardEvidenceState, RoomCardTriangulateResult, RoomDetail, RoomMemberRef, RoomMessage,
-    RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomReplyTarget, RoomSendMode,
-    RoomSummary, SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
+    RoomCardEvidenceState, RoomCardTriangulateResult, RoomChainSummaryResponse, RoomDetail,
+    RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus,
+    RoomQueueItem, RoomReplyTarget, RoomSendMode, RoomSummary, SendRoomMessageRequest,
+    UpdateRoomRequest, merge_room_messages_page,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,
