@@ -20,16 +20,18 @@ pub struct ClientHttpCall {
 pub fn collect_rust_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
     let mut calls = Vec::new();
     let mut rust_files = Vec::new();
-    collect_files_with_ext(
-        &repo_root.join("experiments/desk-gpui/crates/desk-protocol/src"),
-        &["rs"],
-        &mut rust_files,
-    )?;
-    collect_files_with_ext(
-        &repo_root.join("experiments/desk-gpui/crates/desk-gpui/src"),
-        &["rs"],
-        &mut rust_files,
-    )?;
+    for rel_root in [
+        "experiments/desk-gpui/crates/desk-protocol/src",
+        "experiments/desk-gpui/crates/desk-gpui/src",
+    ] {
+        let dir = repo_root.join(rel_root);
+        let meta = fs::symlink_metadata(&dir)
+            .map_err(|err| format!("missing scan root {rel_root}: {err}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("scan root {rel_root} is not a real directory"));
+        }
+        collect_files_with_ext(&dir, &["rs"], &mut rust_files)?;
+    }
     rust_files.sort();
     for abs_path in rust_files {
         let rel = repo_relative(repo_root, &abs_path);
@@ -60,7 +62,9 @@ fn repo_relative(repo_root: &Path, abs: &Path) -> String {
 }
 
 fn collect_files_with_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.exists() {
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|err| format!("failed to stat {}: {err}", dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Ok(());
     }
     let entries =
@@ -68,9 +72,15 @@ fn collect_files_with_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> 
     for entry in entries {
         let entry = entry.map_err(|err| format!("dir entry error in {}: {err}", dir.display()))?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             collect_files_with_ext(&path, exts, out)?;
-        } else if let Some(ext) = path.extension().and_then(|s| s.to_str())
+        } else if meta.is_file()
+            && let Some(ext) = path.extension().and_then(|s| s.to_str())
             && exts.contains(&ext)
         {
             out.push(path);
@@ -95,16 +105,16 @@ fn dedup_calls(calls: Vec<ClientHttpCall>) -> Vec<ClientHttpCall> {
 }
 
 pub fn normalize_api_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let clean = strip_query_and_fragment(raw.trim()).trim();
+    if clean.is_empty() {
         return None;
     }
-    let without_scheme = if let Some(idx) = trimmed.find("/api/") {
-        &trimmed[idx..]
-    } else if trimmed == "/api" || trimmed == "api" {
+    let without_scheme = if let Some(idx) = clean.find("/api/") {
+        &clean[idx..]
+    } else if clean == "/api" || clean == "api" {
         "/api"
-    } else if trimmed.starts_with("api/") {
-        return normalize_slash_path(&format!("/{trimmed}"));
+    } else if clean.starts_with("api/") {
+        return normalize_slash_path(&format!("/{clean}"));
     } else {
         return None;
     };

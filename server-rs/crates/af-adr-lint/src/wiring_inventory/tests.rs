@@ -170,6 +170,100 @@ impl DeskClient {
 }
 
 #[test]
+fn rust_extractor_recovers_preview_room_fallback_and_respects_cfg_and_receiver_bounds() {
+    let src = r#"
+impl DeskClient {
+    #[cfg(not(test))]
+    pub async fn prod_paths(&self, room_id: &str) -> Result<(), DeskError> {
+        let u1 = self.config().http_url("api/bots/templates/link/preview")?;
+        let _ = self.bots_send_import_preview(u1, &req).await;
+        for (ix, prefix) in ["api/bots/rooms", "api/rooms"].into_iter().enumerate() {
+            let url = self.build_room_url(prefix, Some(room_id), &["messages"])?;
+            let _ = self.authorized_request(Method::GET, url)?.send().await;
+        }
+        let cached = cache.get("/api/cache-not-http");
+        let _ = self.http.post(self.config().http_url("api/real-http")?).send().await;
+
+        let mut u2 = self.config().http_url("api/items")?;
+        {
+            let mut segs = u2.path_segments_mut().unwrap();
+            segs.extend(&[room_id, "archive"]);
+        }
+        let _ = self.authorized_request(Method::POST, u2)?.send().await;
+
+        let scoped = "outer";
+        let u_before = self.config().http_url(&format!("api/scoped/{scoped}"))?;
+        let _ = self.authorized_request(Method::GET, u_before)?.send().await;
+        {
+            let scoped = unknown_dynamic();
+            let u3 = self.config().http_url(&format!("api/scoped/{scoped}/sub"))?;
+            let _ = self.authorized_request(Method::GET, u3)?.send().await;
+        }
+        let u4 = self.config().http_url(&format!("api/after/{scoped}"))?;
+        let _ = self.authorized_request(Method::GET, u4)?.send().await;
+
+        #[cfg(test)]
+        {
+            let _ = self.get_json("api/nested-cfg-test-block").await;
+        }
+        #[cfg(test)]
+        fn nested_test_fn(&self) {
+            let _ = self.get_json("api/nested-test-fn").await;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, unix))]
+    pub async fn non_test_any_cfg(&self) {
+        let _ = self.get_json("api/cfg-any-unix").await;
+    }
+}
+"#;
+    let calls = extract_rust_calls(src, "r2.rs").expect("parse");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("POST", "/api/bots/templates/link/preview"),
+        ("GET", "/api/bots/rooms/{param}/messages"),
+        ("GET", "/api/rooms/{param}/messages"),
+        ("POST", "/api/real-http"),
+        ("POST", "/api/items/{param}/archive"),
+        ("GET", "/api/scoped/outer"),
+        ("GET", "/api/scoped/{param}/sub"),
+        ("GET", "/api/after/outer"),
+        ("GET", "/api/cfg-any-unix"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing {expected:?} in {pairs:?}"
+        );
+    }
+    for forbidden in [
+        "/api/cache-not-http",
+        "/api/scoped/outer/sub",
+        "/api/after/{param}",
+        "/api/nested-cfg-test-block",
+        "/api/nested-test-fn",
+    ] {
+        assert!(
+            !pairs.iter().any(|(_, p)| *p == forbidden),
+            "unexpected {forbidden} in {pairs:?}"
+        );
+    }
+
+    assert_eq!(
+        normalize_api_path("api/sessions?redirect=/api/other"),
+        Some("/api/sessions".to_string())
+    );
+    assert_eq!(normalize_api_path("/login?next=/api/health"), None);
+    let missing_err = collect_rust_repo_calls(&PathBuf::from("/nonexistent/g1-pr1-missing-root"))
+        .expect_err("missing root should error");
+    assert!(missing_err.contains("missing scan root"), "{missing_err}");
+}
+
+#[test]
 fn collect_rust_repo_calls_scans_desk_gpui() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
@@ -180,4 +274,16 @@ fn collect_rust_repo_calls_scans_desk_gpui() {
     let calls = collect_rust_repo_calls(repo_root).expect("scan desk-gpui");
     assert!(!calls.is_empty(), "expected non-empty GPUI HTTP calls");
     assert!(calls.iter().all(|c| c.client == "gpui"));
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("POST", "/api/bots/templates/link/preview"),
+        ("POST", "/api/bots/import/bundle/preview"),
+        ("GET", "/api/bots/rooms/{param}/messages"),
+        ("GET", "/api/rooms/{param}/messages"),
+    ] {
+        assert!(pairs.contains(&expected), "missing live call {expected:?}");
+    }
 }

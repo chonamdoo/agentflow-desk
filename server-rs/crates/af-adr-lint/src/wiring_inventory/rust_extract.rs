@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprCall, ExprLit, ExprMacro, ExprMethodCall, Item, Lit, Local, Pat, Stmt};
+use syn::{
+    Expr, ExprCall, ExprForLoop, ExprLit, ExprMacro, ExprMethodCall, Item, Lit, Local, Pat, Stmt,
+};
 
 use crate::wiring_inventory::{ClientHttpCall, normalize_api_path};
 
 fn has_test_or_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if attr.path().is_ident("cfg") {
-            return quote_tokens(attr).contains("test");
+            return match attr.parse_args::<syn::Meta>() {
+                Ok(meta) => cfg_meta_requires_test(&meta).unwrap_or(false),
+                Err(_) => false,
+            };
         }
         attr.path()
             .segments
@@ -18,10 +24,89 @@ fn has_test_or_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn quote_tokens(meta: &syn::Attribute) -> String {
-    match &meta.meta {
-        syn::Meta::List(list) => list.tokens.to_string(),
-        _ => String::new(),
+fn cfg_meta_requires_test(meta: &syn::Meta) -> syn::Result<bool> {
+    match meta {
+        syn::Meta::Path(path) => Ok(path.is_ident("test")),
+        syn::Meta::NameValue(_) => Ok(false),
+        syn::Meta::List(list) => {
+            let items =
+                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?;
+            let mut sub_results = Vec::with_capacity(items.len());
+            for item in &items {
+                sub_results.push(cfg_meta_requires_test(item)?);
+            }
+            if list.path.is_ident("all") {
+                Ok(sub_results.into_iter().any(|requires| requires))
+            } else if list.path.is_ident("any") {
+                Ok(!sub_results.is_empty() && sub_results.into_iter().all(|requires| requires))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn item_attrs(item: &Item) -> &[syn::Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn expr_attrs(expr: &Expr) -> &[syn::Attribute] {
+    match expr {
+        Expr::Array(e) => &e.attrs,
+        Expr::Assign(e) => &e.attrs,
+        Expr::Async(e) => &e.attrs,
+        Expr::Await(e) => &e.attrs,
+        Expr::Binary(e) => &e.attrs,
+        Expr::Block(e) => &e.attrs,
+        Expr::Break(e) => &e.attrs,
+        Expr::Call(e) => &e.attrs,
+        Expr::Cast(e) => &e.attrs,
+        Expr::Closure(e) => &e.attrs,
+        Expr::Const(e) => &e.attrs,
+        Expr::Continue(e) => &e.attrs,
+        Expr::Field(e) => &e.attrs,
+        Expr::ForLoop(e) => &e.attrs,
+        Expr::Group(e) => &e.attrs,
+        Expr::If(e) => &e.attrs,
+        Expr::Index(e) => &e.attrs,
+        Expr::Let(e) => &e.attrs,
+        Expr::Lit(e) => &e.attrs,
+        Expr::Loop(e) => &e.attrs,
+        Expr::Macro(e) => &e.attrs,
+        Expr::Match(e) => &e.attrs,
+        Expr::MethodCall(e) => &e.attrs,
+        Expr::Paren(e) => &e.attrs,
+        Expr::Path(e) => &e.attrs,
+        Expr::Range(e) => &e.attrs,
+        Expr::Reference(e) => &e.attrs,
+        Expr::Repeat(e) => &e.attrs,
+        Expr::Return(e) => &e.attrs,
+        Expr::Struct(e) => &e.attrs,
+        Expr::Try(e) => &e.attrs,
+        Expr::TryBlock(e) => &e.attrs,
+        Expr::Tuple(e) => &e.attrs,
+        Expr::Unary(e) => &e.attrs,
+        Expr::Unsafe(e) => &e.attrs,
+        Expr::While(e) => &e.attrs,
+        Expr::Yield(e) => &e.attrs,
+        _ => &[],
     }
 }
 
@@ -95,11 +180,19 @@ impl<'ast> Visit<'ast> for RustFileVisitor {
     }
 }
 
+#[derive(Default)]
+struct ScopeFrame {
+    env: BTreeMap<String, Option<Vec<String>>>,
+    methods_env: BTreeMap<String, Option<Vec<String>>>,
+    segs_aliases: BTreeMap<String, Option<String>>,
+}
+
 struct RustFnVisitor {
     source_file: String,
     env: BTreeMap<String, Vec<String>>,
     methods_env: BTreeMap<String, Vec<String>>,
     segs_aliases: BTreeMap<String, String>,
+    scope_stack: Vec<ScopeFrame>,
     calls: Vec<ClientHttpCall>,
 }
 
@@ -110,7 +203,88 @@ impl RustFnVisitor {
             env: consts.clone(),
             methods_env: BTreeMap::new(),
             segs_aliases: BTreeMap::new(),
+            scope_stack: Vec::new(),
             calls: Vec::new(),
+        }
+    }
+
+    fn set_env_var(&mut self, ident: String, val: Option<Vec<String>>) {
+        if let Some(frame) = self.scope_stack.last_mut() {
+            frame
+                .env
+                .entry(ident.clone())
+                .or_insert_with(|| self.env.get(&ident).cloned());
+        }
+        match val {
+            Some(v) => {
+                self.env.insert(ident, v);
+            }
+            None => {
+                self.env.remove(&ident);
+            }
+        }
+    }
+
+    fn set_methods_var(&mut self, ident: String, val: Option<Vec<String>>) {
+        if let Some(frame) = self.scope_stack.last_mut() {
+            frame
+                .methods_env
+                .entry(ident.clone())
+                .or_insert_with(|| self.methods_env.get(&ident).cloned());
+        }
+        match val {
+            Some(v) => {
+                self.methods_env.insert(ident, v);
+            }
+            None => {
+                self.methods_env.remove(&ident);
+            }
+        }
+    }
+
+    fn set_segs_alias(&mut self, ident: String, url_var: String) {
+        if let Some(frame) = self.scope_stack.last_mut() {
+            frame
+                .segs_aliases
+                .entry(ident.clone())
+                .or_insert_with(|| self.segs_aliases.get(&ident).cloned());
+        }
+        self.segs_aliases.insert(ident, url_var);
+    }
+
+    fn pop_scope(&mut self) {
+        let Some(frame) = self.scope_stack.pop() else {
+            return;
+        };
+        for (k, prev) in frame.env {
+            match prev {
+                Some(v) => {
+                    self.env.insert(k, v);
+                }
+                None => {
+                    self.env.remove(&k);
+                }
+            }
+        }
+        for (k, prev) in frame.methods_env {
+            match prev {
+                Some(v) => {
+                    self.methods_env.insert(k, v);
+                }
+                None => {
+                    self.methods_env.remove(&k);
+                }
+            }
+        }
+        for (k, prev) in frame.segs_aliases {
+            match prev {
+                Some(v) => {
+                    self.segs_aliases.insert(k, v);
+                }
+                None => {
+                    self.segs_aliases.remove(&k);
+                }
+            }
         }
     }
 
@@ -419,6 +593,29 @@ impl RustFnVisitor {
                 }
                 Vec::new()
             }
+            "build_room_url" => {
+                let mut bases = mc
+                    .args
+                    .first()
+                    .map(|a| self.resolve_paths(a))
+                    .unwrap_or_default();
+                if bases.is_empty() {
+                    bases.push("api/rooms".to_string());
+                }
+                if let Some(room_arg) = mc.args.iter().nth(1)
+                    && !matches!(room_arg, Expr::Path(p) if p.path.is_ident("None"))
+                {
+                    append_to_all(&mut bases, "/{param}");
+                }
+                if let Some(tail_arg) = mc.args.iter().nth(2)
+                    && let Some(tail_segs) = extract_str_slice_literal(tail_arg)
+                {
+                    for seg in tail_segs {
+                        append_to_all(&mut bases, &format!("/{seg}"));
+                    }
+                }
+                bases
+            }
             "bot_scoped_url" => {
                 let suffix = mc.args.iter().nth(1);
                 match suffix {
@@ -490,12 +687,7 @@ impl RustFnVisitor {
                             }
                         }
                         cursor = &mc.receiver;
-                        if let Expr::Path(ep) = cursor
-                            && let Some(alias) = ep.path.get_ident()
-                            && let Some(url_var) =
-                                self.segs_aliases.get(&alias.to_string()).cloned()
-                        {
-                            self.append_segments_to_var(&url_var, &mut pushes);
+                        if self.finish_alias_segments(cursor, &mut pushes) {
                             return;
                         }
                     } else if m == "extend" {
@@ -516,6 +708,9 @@ impl RustFnVisitor {
                             pushes.extend(arr_segs);
                         }
                         cursor = &mc.receiver;
+                        if self.finish_alias_segments(cursor, &mut pushes) {
+                            return;
+                        }
                     } else if m == "path_segments_mut"
                         || m == "map_err"
                         || m == "expect"
@@ -540,6 +735,17 @@ impl RustFnVisitor {
         }
     }
 
+    fn finish_alias_segments(&mut self, cursor: &Expr, pushes: &mut [String]) -> bool {
+        if let Expr::Path(ep) = cursor
+            && let Some(alias) = ep.path.get_ident()
+            && let Some(url_var) = self.segs_aliases.get(&alias.to_string()).cloned()
+        {
+            self.append_segments_to_var(&url_var, pushes);
+            return true;
+        }
+        false
+    }
+
     fn append_segments_to_var(&mut self, url_var: &str, pushes: &mut [String]) {
         pushes.reverse();
         let suffix = pushes.join("/");
@@ -560,20 +766,26 @@ impl RustFnVisitor {
             return;
         };
         if let Some(url_var) = extract_path_segments_mut_target(&init.expr) {
-            self.segs_aliases.insert(ident, url_var);
+            self.set_segs_alias(ident, url_var);
             return;
         }
         if let Some((target_var, action_lits)) = extract_matches_macro_literals(&init.expr) {
-            self.env.insert(target_var, action_lits);
+            self.set_env_var(target_var, Some(action_lits));
         }
         let paths = self.resolve_paths(&init.expr);
-        if !paths.is_empty() {
-            self.env.insert(ident.clone(), paths);
-        }
+        self.set_env_var(
+            ident.clone(),
+            if paths.is_empty() { None } else { Some(paths) },
+        );
         let methods = self.resolve_methods(&init.expr);
-        if !methods.is_empty() {
-            self.methods_env.insert(ident, methods);
-        }
+        self.set_methods_var(
+            ident,
+            if methods.is_empty() {
+                None
+            } else {
+                Some(methods)
+            },
+        );
     }
 
     fn inspect_send_call(&mut self, mc: &ExprMethodCall) {
@@ -633,7 +845,7 @@ impl RustFnVisitor {
                     }
                 }
             }
-            "post_json" | "post_url_json" => {
+            "post_json" | "post_url_json" | "bots_send_import_preview" => {
                 if let Some(target) = mc.args.first() {
                     let paths = self.resolve_paths(target);
                     if !paths.is_empty() {
@@ -643,6 +855,7 @@ impl RustFnVisitor {
             }
             "get" | "post" | "put" | "delete" | "patch" => {
                 if mc.args.len() == 1
+                    && is_http_client_receiver(&mc.receiver)
                     && let Some(u_arg) = mc.args.first()
                 {
                     let paths = self.resolve_paths(u_arg);
@@ -666,10 +879,54 @@ impl RustFnVisitor {
 }
 
 impl<'ast> Visit<'ast> for RustFnVisitor {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if has_test_or_cfg_test_attr(item_attrs(item)) {
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if has_test_or_cfg_test_attr(expr_attrs(expr)) {
+            return;
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.scope_stack.push(ScopeFrame::default());
+        visit::visit_block(self, block);
+        self.pop_scope();
+    }
+
+    fn visit_expr_for_loop(&mut self, for_loop: &'ast ExprForLoop) {
+        if has_test_or_cfg_test_attr(&for_loop.attrs) {
+            return;
+        }
+        self.visit_expr(&for_loop.expr);
+        self.scope_stack.push(ScopeFrame::default());
+        if let Some((ident, vals)) = extract_for_loop_str_binding(&for_loop.pat, &for_loop.expr) {
+            self.set_env_var(ident, Some(vals));
+        }
+        self.visit_block(&for_loop.body);
+        self.pop_scope();
+    }
+
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         match stmt {
-            Stmt::Local(local) => self.handle_let(local),
-            Stmt::Expr(expr, _) => self.check_path_segments_push(expr),
+            Stmt::Local(local) => {
+                if has_test_or_cfg_test_attr(&local.attrs) {
+                    return;
+                }
+                self.handle_let(local);
+            }
+            Stmt::Expr(expr, _) => {
+                if has_test_or_cfg_test_attr(expr_attrs(expr)) {
+                    return;
+                }
+                self.check_path_segments_push(expr);
+            }
+            Stmt::Item(item) if has_test_or_cfg_test_attr(item_attrs(item)) => return,
             _ => {}
         }
         visit::visit_stmt(self, stmt);
@@ -696,6 +953,73 @@ impl<'ast> Visit<'ast> for RustFnVisitor {
         }
         visit::visit_expr_call(self, ec);
     }
+}
+
+fn is_http_client_receiver(mut expr: &Expr) -> bool {
+    loop {
+        match expr {
+            Expr::Reference(r) => expr = &r.expr,
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if m == "clone" && mc.args.is_empty() {
+                    expr = &mc.receiver;
+                    continue;
+                }
+                return m == "http" || m == "client" || m == "http_client";
+            }
+            Expr::Field(ef) => {
+                if let syn::Member::Named(ident) = &ef.member {
+                    let name = ident.to_string();
+                    return name == "http" || name == "client" || name == "http_client";
+                }
+                return false;
+            }
+            Expr::Path(ep) => {
+                return ep.path.segments.last().is_some_and(|s| {
+                    let name = s.ident.to_string();
+                    name == "http" || name == "client" || name == "http_client"
+                });
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn extract_for_loop_str_binding(pat: &Pat, expr: &Expr) -> Option<(String, Vec<String>)> {
+    let mut cursor = expr;
+    let mut enumerated = false;
+    loop {
+        match cursor {
+            Expr::Reference(r) => cursor = &r.expr,
+            Expr::Paren(p) => cursor = &p.expr,
+            Expr::MethodCall(mc) if mc.args.is_empty() => {
+                let m = mc.method.to_string();
+                if m == "enumerate" {
+                    enumerated = true;
+                    cursor = &mc.receiver;
+                } else if m == "iter" || m == "into_iter" {
+                    cursor = &mc.receiver;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let vals = extract_str_slice_literal(cursor)?;
+    if vals.is_empty() {
+        return None;
+    }
+    let ident = if enumerated {
+        match pat {
+            Pat::Tuple(pt) => pt.elems.iter().nth(1).and_then(extract_pat_ident)?,
+            _ => return None,
+        }
+    } else {
+        extract_pat_ident(pat)?
+    };
+    Some((ident, vals))
 }
 
 fn extract_path_segments_mut_target(expr: &Expr) -> Option<String> {
