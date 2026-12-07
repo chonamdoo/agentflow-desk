@@ -582,7 +582,7 @@ pub fn render_import_tab(
                 )
                 .child(modal.render_input_box(
                     AddBotField::ImportBundleText,
-                    "---\nname: 연구 보조 봇\n---\n# BOT.md 또는 agents.yaml 붙여넣기",
+                    "BOT.md, agents.yaml 또는 JSON 구성을 붙여 넣으세요",
                     palette,
                     is_focused,
                     caret_visible,

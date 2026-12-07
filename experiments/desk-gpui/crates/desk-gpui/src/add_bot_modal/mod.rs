@@ -1144,43 +1144,21 @@ impl AddBotModalState {
         if !raw.starts_with("https://") {
             return Err("보안을 위해 https:// 주소만 가져올 수 있습니다.".to_string());
         }
-        let without_scheme = raw.trim_start_matches("https://");
-        let tail = without_scheme
-            .split('/')
-            .rfind(|seg| !seg.trim().is_empty())
-            .unwrap_or("link-bot");
-        let clean_name = tail
-            .trim_end_matches(".json")
-            .trim_end_matches(".yaml")
-            .trim_end_matches(".yml")
-            .replace(['-', '_'], " ");
-        let display = if clean_name.trim().is_empty() {
-            "링크 봇".to_string()
-        } else {
-            clean_name
-        };
-        self.mode = AddBotModalMode::CreateForm;
-        self.active_field = AddBotField::Name;
-        self.selected_preset = None;
-        self.selected_template_id = Some(format!("link:{raw}"));
-        self.selected_template_badge_chips = vec![
-            ("링크 검증 · 물어보는 상태로".to_string(), StatusTone::Needs),
-            ("자동화 · 꺼진 채로".to_string(), StatusTone::Idle),
-        ];
-        let prefill_name = next_available_display_name(&display, &self.existing_bots);
-        self.name_composer.clear();
-        self.name_composer
-            .replace_text_in_range(None, &prefill_name);
-        self.role_composer.clear();
-        self.role_composer.replace_text_in_range(
-            None,
-            &format!("{raw}에서 가져온 구성을 바탕으로 안전하게 작업을 수행합니다."),
-        );
+        self.mode = AddBotModalMode::ImportPack;
+        self.active_tab = AddBotTab::Import;
+        self.active_field = AddBotField::ImportUrl;
+        self.import_state.import_mode = ImportInputMode::Link;
+        self.import_state.url_composer.clear();
+        self.import_state
+            .url_composer
+            .replace_text_in_range(None, &raw);
+        self.import_state.active_preview = None;
+        self.import_state.selected_agent_slug = None;
+        self.import_state.error_message = None;
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = true;
         self.link_import_open = false;
-        self.reset_subagent_defaults();
         self.error_message = None;
         Ok(())
     }
@@ -3220,6 +3198,8 @@ impl AddBotModal {
                         {
                             if let Err(err) = self.state.apply_link_url() {
                                 self.state.error_message = Some(err);
+                            } else {
+                                self.trigger_import_preview(None, cx);
                             }
                             cx.stop_propagation();
                             cx.notify();
@@ -4768,6 +4748,7 @@ impl AddBotModal {
                                             this.state.error_message = Some(err);
                                         } else {
                                             this.focus_handle.focus(window);
+                                            this.trigger_import_preview(None, cx);
                                         }
                                         cx.notify();
                                     }))
@@ -10067,10 +10048,17 @@ mod tests {
             .link_url_composer
             .replace_text_in_range(None, "https://example.com/coding-bot.json");
         link_state.apply_link_url().expect("link import");
+        assert_eq!(link_state.mode, AddBotModalMode::ImportPack);
+        assert_eq!(link_state.active_tab, AddBotTab::Import);
+        assert_eq!(link_state.import_state.import_mode, ImportInputMode::Link);
+        assert_eq!(
+            link_state.import_state.url_composer.text(),
+            "https://example.com/coding-bot.json"
+        );
+        assert!(link_state.name_composer.text().is_empty());
+        assert!(link_state.role_composer.text().is_empty());
         assert!(link_state.lock_safe_tier);
-        link_state.write_mode = BotWriteModeChoice::WorkspaceWrite;
-        let locked_link_req = link_state.build_request().expect("locked link req");
-        assert_eq!(locked_link_req.write_mode.as_deref(), Some("read_only"));
+        assert_eq!(link_state.write_mode, BotWriteModeChoice::ReadOnly);
     }
 
     #[test]
