@@ -39,6 +39,99 @@ fn ok_launch(p: &str) -> bool {
 fn ok_sub(p: &str) -> bool {
     ok_launch(p) || p == AGY_USAGE_PROBE_PATH || p == AGY_MODEL_DISCOVERY_PATH
 }
+fn has_agy_token(raw: &str) -> bool {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let bytes = raw.as_bytes();
+    for (i, ch) in raw.char_indices() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split_camel = !cur.is_empty()
+            && ch.is_ascii_uppercase()
+            && (raw[..i]
+                .chars()
+                .last()
+                .is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase));
+        if split_camel {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "agy" | "antigravity" | "cloudcode"))
+        || tokens.windows(2).any(|w| w[0] == "cloud" && w[1] == "code")
+}
+fn is_agy_path(path: &str) -> bool {
+    ok_sub(path) || path == AGY_ACCOUNT_PATH || has_agy_token(path)
+}
+fn path_has_agy(p: &Path) -> bool {
+    p.segments
+        .iter()
+        .any(|s| has_agy_token(&s.ident.to_string()))
+}
+fn ty_has_agy(ty: &Type) -> bool {
+    match unwrap_ty(ty) {
+        Type::Path(p) => {
+            path_has_agy(&p.path)
+                || p.path.segments.iter().any(|s| {
+                    if let PathArguments::AngleBracketed(ab) = &s.arguments {
+                        ab.args
+                            .iter()
+                            .any(|a| matches!(a, GenericArgument::Type(t) if ty_has_agy(t)))
+                    } else {
+                        false
+                    }
+                })
+        }
+        Type::Tuple(t) => t.elems.iter().any(ty_has_agy),
+        Type::Slice(s) => ty_has_agy(&s.elem),
+        Type::Array(a) => ty_has_agy(&a.elem),
+        _ => false,
+    }
+}
+fn pat_has_agy(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(pi) => {
+            has_agy_token(&pi.ident.to_string())
+                || pi.subpat.as_ref().is_some_and(|(_, s)| pat_has_agy(s))
+        }
+        Pat::Path(pp) => path_has_agy(&pp.path),
+        Pat::TupleStruct(pt) => path_has_agy(&pt.path) || pt.elems.iter().any(pat_has_agy),
+        Pat::Struct(ps) => path_has_agy(&ps.path) || ps.fields.iter().any(|f| pat_has_agy(&f.pat)),
+        Pat::Tuple(pt) => pt.elems.iter().any(pat_has_agy),
+        Pat::Or(po) => po.cases.iter().any(pat_has_agy),
+        Pat::Slice(ps) => ps.elems.iter().any(pat_has_agy),
+        Pat::Type(pt) => pat_has_agy(&pt.pat) || ty_has_agy(&pt.ty),
+        Pat::Reference(pr) => pat_has_agy(&pr.pat),
+        Pat::Paren(pp) => pat_has_agy(&pp.pat),
+        _ => false,
+    }
+}
+fn is_single_clean_google_url(low: &str) -> bool {
+    !low.contains(char::is_whitespace) && low.matches(GOOGLEAPIS_HOST).count() == 1
+}
+fn is_url_prefix(low: &str, base: &str) -> bool {
+    low == base
+        || low
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+}
+fn is_gmail_scope(low: &str) -> bool {
+    low.strip_prefix(GMAIL_OAUTH_SCOPE_PREFIX).is_some_and(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
 fn bin_base(raw: &str) -> String {
     let low = raw.to_ascii_lowercase();
     let b = low.rsplit(['/', '\\']).next().unwrap_or(&low);
@@ -616,6 +709,7 @@ pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &
         em,
         test_d: 0,
         claude_d: 0,
+        agy_d: 0,
         field: None,
         block_imps: Vec::new(),
         scopes: Vec::new(),
@@ -702,6 +796,7 @@ struct Walker<'a> {
     em: &'a mut Emitter,
     test_d: usize,
     claude_d: usize,
+    agy_d: usize,
     field: Option<String>,
     block_imps: Vec<Imports>,
     scopes: Vec<Scope>,
@@ -709,6 +804,25 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
+    fn is_allowed_google_api(&self, low: &str) -> bool {
+        if is_agy_path(self.path) || self.agy_d > 0 || !is_single_clean_google_url(low) {
+            return false;
+        }
+        match self.path {
+            SMALLS_PATH => is_url_prefix(low, GEMINI_IMAGE_BASE_URL),
+            MOBILE_PARITY_PATH => {
+                low == FCM_OAUTH_SCOPE
+                    || low == GOOGLE_OAUTH_TOKEN_URL
+                    || is_url_prefix(low, FCM_SEND_BASE_URL)
+            }
+            CONNECTORS_RUNTIME_PATH => {
+                is_url_prefix(low, GMAIL_API_BASE_URL)
+                    || low == GOOGLE_OAUTH_TOKEN_URL
+                    || is_gmail_scope(low)
+            }
+            _ => false,
+        }
+    }
     fn imp_chain(&self) -> ImpChain<'_> {
         ImpChain {
             base: self.imp,
@@ -808,6 +922,7 @@ impl Walker<'_> {
     fn enter_fn(&mut self, sig: &syn::Signature, a: &[Attribute], b: &Block) {
         self.with_td(a, |w| {
             let name = sig.ident.to_string();
+            let agy = has_agy_token(&name);
             let ret_path = w.mode == Fs
                 && !(w.path == AGY_ACCOUNT_PATH && name == "is_agy_dir_initialized")
                 && matches!(&sig.output, ReturnType::Type(_, ty) if type_has_path(ty));
@@ -817,7 +932,9 @@ impl Walker<'_> {
                 ret_path,
                 ..Scope::default()
             });
+            w.agy_d += usize::from(agy);
             w.visit_block(b);
+            w.agy_d -= usize::from(agy);
             if let Some(s) = w.scopes.pop() {
                 w.done.push(s);
             }
@@ -841,7 +958,9 @@ impl Walker<'_> {
                 }
             }
             Subcommand => {
-                if let Some(p) = low.find(GOOGLEAPIS_HOST) {
+                if let Some(p) = low.find(GOOGLEAPIS_HOST)
+                    && !self.is_allowed_google_api(&low)
+                {
                     self.emit(ln_at(line, val, p), MSG_GOOGLEAPI);
                 }
                 let f = self.field.as_deref();
@@ -1145,6 +1264,8 @@ impl Walker<'_> {
     }
     fn on_const(&mut self, a: &[Attribute], id: &Ident, ty: &Type, e: &Expr) {
         self.with_td(a, |w| {
+            let agy = has_agy_token(&id.to_string());
+            w.agy_d += usize::from(agy);
             w.check_const(&id.to_string(), ty, e);
             let push_scope = w.scopes.is_empty();
             if push_scope {
@@ -1159,6 +1280,7 @@ impl Walker<'_> {
             if push_scope && let Some(s) = w.scopes.pop() {
                 w.done.push(s);
             }
+            w.agy_d -= usize::from(agy);
         });
     }
 }
@@ -1209,16 +1331,25 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         match item {
             Item::Mod(m) => self.with_td(&m.attrs, |w| {
+                let agy = has_agy_token(&m.ident.to_string());
                 let nested = !w.block_imps.is_empty();
                 if nested && let Some((_, sub)) = &m.content {
                     w.push_block_frame(sub.iter().collect());
                 }
+                w.agy_d += usize::from(agy);
                 visit::visit_item_mod(w, m);
+                w.agy_d -= usize::from(agy);
                 if nested && m.content.is_some() {
                     w.block_imps.pop();
                 }
             }),
-            Item::Impl(im) => self.with_td(&im.attrs, |w| visit::visit_item_impl(w, im)),
+            Item::Impl(im) => self.with_td(&im.attrs, |w| {
+                let agy = ty_has_agy(&im.self_ty)
+                    || im.trait_.as_ref().is_some_and(|(_, p, _)| path_has_agy(p));
+                w.agy_d += usize::from(agy);
+                visit::visit_item_impl(w, im);
+                w.agy_d -= usize::from(agy);
+            }),
             Item::Trait(tr) if self.skip(&tr.attrs) => {}
             Item::Const(c) => self.on_const(&c.attrs, &c.ident, &c.ty, &c.expr),
             Item::Static(s) => self.on_const(&s.attrs, &s.ident, &s.ty, &s.expr),
@@ -1273,7 +1404,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.visit_expr(g);
         }
         self.claude_d += usize::from(claude);
+        let agy = arm.guard.is_none() && pat_has_agy(&arm.pat);
+        self.agy_d += usize::from(agy);
         self.visit_expr(&arm.body);
+        self.agy_d -= usize::from(agy);
         self.claude_d -= usize::from(claude);
     }
     fn visit_local(&mut self, local: &'ast Local) {
@@ -1306,17 +1440,27 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 s.pending.insert(pi.ident.to_string());
             }
         }
+        let agy = pat_has_agy(&local.pat);
+        self.agy_d += usize::from(agy);
         visit::visit_local(self, local);
+        self.agy_d -= usize::from(agy);
     }
     fn visit_field_value(&mut self, fv: &'ast FieldValue) {
         if self.skip(&fv.attrs) {
             return;
         }
         let prev = self.field.take();
-        if let Member::Named(id) = &fv.member {
-            self.field = Some(id.to_string());
-        }
+        let agy = if let Member::Named(id) = &fv.member {
+            let name = id.to_string();
+            let hit = has_agy_token(&name);
+            self.field = Some(name);
+            hit
+        } else {
+            false
+        };
+        self.agy_d += usize::from(agy);
         visit::visit_field_value(self, fv);
+        self.agy_d -= usize::from(agy);
         self.field = prev;
     }
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
@@ -1403,6 +1547,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             Expr::MethodCall(c) if !self.handle_method(c) => return,
             _ => {}
         }
+        let agy_struct = matches!(expr, Expr::Struct(es) if path_has_agy(&es.path));
+        self.agy_d += usize::from(agy_struct);
         visit::visit_expr(self, expr);
+        self.agy_d -= usize::from(agy_struct);
     }
 }
