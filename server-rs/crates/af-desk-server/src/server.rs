@@ -1105,6 +1105,16 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_session_auto_retry_delays(&self, delays: Option<Vec<Duration>>) {
+        *self
+            .state
+            .batch3_state
+            .session_auto_retry_delays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = delays;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_provider_exec_env(
         &self,
         env: Option<crate::providers::drivers::TestProviderExecEnv>,
