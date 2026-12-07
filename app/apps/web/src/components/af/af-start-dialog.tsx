@@ -35,6 +35,7 @@ import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import type { ExecuteAf } from "./af-card-actions";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import { formatAfReviewPreflightText } from "./af-review-panel";
 import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
 import {
   formatDispositionLabel,
@@ -216,6 +217,16 @@ export function AfStartDialog({
     enabled: projectId.length > 0,
     retry: false,
   });
+  const supportsReviewConfig = Boolean(
+    compositionsQuery.data?.kit?.capabilities?.includes("afdesk/6"),
+  );
+  const reviewPreflightQuery = useQuery({
+    queryKey: ["af-review-status-preflight", projectId],
+    queryFn: () => client.getAfReviewStatus(projectId, { refresh: true }),
+    enabled: projectId.length > 0 && supportsReviewConfig,
+    retry: false,
+  });
+  const reviewPreflightBanner = formatAfReviewPreflightText(reviewPreflightQuery.data);
 
   const builtins = compositionsQuery.data?.builtins ?? FALLBACK_COMPOSITIONS;
   const customs = compositionsQuery.data?.customs ?? [];
@@ -764,6 +775,14 @@ export function AfStartDialog({
           </div>
         </div>
         <DialogFooter>
+          {reviewPreflightBanner && (
+            <div
+              data-testid="af-review-preflight-banner"
+              className="mr-auto rounded-[var(--r-sm)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[var(--s1)] px-2.5 py-1.5 text-2xs text-[var(--needs)]"
+            >
+              {reviewPreflightBanner}
+            </div>
+          )}
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             취소
           </Button>

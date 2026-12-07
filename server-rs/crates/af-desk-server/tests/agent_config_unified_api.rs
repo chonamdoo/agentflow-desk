@@ -1400,3 +1400,187 @@ async fn project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_di
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn agent_config_put_and_delete_create_backups_before_mutating_existing_files() {
+    if run_with_isolated_home(
+        "agent_config_put_and_delete_create_backups_before_mutating_existing_files",
+    ) {
+        return;
+    }
+    let root = unique_temp_dir("config-backups");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = PathBuf::from(std::env::var("HOME").expect("HOME"));
+    let claude_dir = home_dir.join(".claude");
+    let claude_md = claude_dir.join("CLAUDE.md");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+    fs::write(&claude_md, "initial-memory-v1\n").expect("seed CLAUDE.md");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_new, put_new) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "content": "brand-new-instructions\n"
+        })),
+    )
+    .await;
+    assert_eq!(st_new, StatusCode::OK, "put new: {put_new}");
+    assert!(put_new["backupPath"].is_null());
+
+    let (st_read, read_claude) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=claude&path=CLAUDE.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_read, StatusCode::OK, "read claude: {read_claude}");
+    let sha_v1 = read_claude["sha256"].as_str().expect("sha_v1").to_string();
+
+    let (st_put, put_existing) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "claude",
+            "path": "CLAUDE.md",
+            "content": "updated-memory-v2\n",
+            "expectedSha256": sha_v1
+        })),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK, "put existing: {put_existing}");
+    let backup_dir = data_dir.join("backups").join("agent-config");
+    let put_backup = PathBuf::from(
+        put_existing["backupPath"]
+            .as_str()
+            .expect("put backupPath string"),
+    );
+    assert!(put_backup.starts_with(&backup_dir), "{put_backup:?}");
+    assert!(
+        put_backup
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with("-CLAUDE.md"))
+    );
+    assert_eq!(
+        fs::read_to_string(&put_backup).expect("read put backup"),
+        "initial-memory-v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&claude_md).expect("read updated CLAUDE.md"),
+        "updated-memory-v2\n"
+    );
+
+    let count_before_conflict = fs::read_dir(&backup_dir).expect("read backup dir").count();
+    let (st_conflict, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "claude",
+            "path": "CLAUDE.md",
+            "content": "stale-overwrite\n",
+            "expectedSha256": sha_v1
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    assert_eq!(
+        fs::read_dir(&backup_dir).expect("read backup dir").count(),
+        count_before_conflict
+    );
+
+    let (st_del, del_existing) = http_req(
+        port,
+        Method::DELETE,
+        "/api/agent-config/file?root=claude&path=CLAUDE.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "delete existing: {del_existing}");
+    assert_eq!(del_existing["deleted"], true);
+    let del_backup = PathBuf::from(
+        del_existing["backupPath"]
+            .as_str()
+            .expect("delete backupPath string"),
+    );
+    assert!(del_backup.starts_with(&backup_dir), "{del_backup:?}");
+    assert_ne!(del_backup, put_backup);
+    assert_eq!(
+        fs::read_to_string(&del_backup).expect("read delete backup"),
+        "updated-memory-v2\n"
+    );
+    assert!(!claude_md.exists());
+
+    let (st_del_missing, del_missing) = http_req(
+        port,
+        Method::DELETE,
+        "/api/agent-config/file?root=claude&path=CLAUDE.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_del_missing, StatusCode::OK);
+    assert_eq!(del_missing["deleted"], false);
+    assert!(del_missing["backupPath"].is_null());
+
+    let (st_recreate, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "claude",
+            "path": "CLAUDE.md",
+            "content": "before-symlink-backup-check\n"
+        })),
+    )
+    .await;
+    assert_eq!(st_recreate, StatusCode::OK);
+
+    let outside_backup_dir = root.join("outside_backup");
+    fs::create_dir_all(&outside_backup_dir).expect("create outside backup");
+    fs::remove_dir_all(&backup_dir).expect("remove real backup_dir");
+    symlink(&outside_backup_dir, &backup_dir).expect("symlink backup_dir");
+
+    let (st_sym_backup, sym_backup_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "claude",
+            "path": "CLAUDE.md",
+            "content": "must-not-overwrite\n"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_sym_backup,
+        StatusCode::BAD_REQUEST,
+        "symlink backup_dir PUT: {sym_backup_body}"
+    );
+    assert_eq!(
+        fs::read_to_string(&claude_md).expect("read intact CLAUDE.md"),
+        "before-symlink-backup-check\n"
+    );
+    assert_eq!(
+        fs::read_dir(&outside_backup_dir)
+            .expect("read outside backup dir")
+            .count(),
+        0
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
