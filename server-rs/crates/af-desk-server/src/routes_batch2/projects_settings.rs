@@ -31,14 +31,61 @@ pub async fn handle(
         if let Some(resp) = validate_project_bool_fields(&body, ctx) {
             return Some(resp);
         }
-        let res = run_db(ctx.db, move |db| db.create_project(&body)).await;
+        let has_source = body.get("source").is_some();
+        let mut normalized = match prepare_create_project_body(&body, ctx.data_dir, ctx).await {
+            Ok(v) => v,
+            Err(resp) => return Some(*resp),
+        };
+        let mut detected_pre: Option<Value> = None;
+        if let Some(proj_path) = normalized
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            let det = detect_project_folder(&proj_path).await;
+            if has_source && let Some(obj) = normalized.as_object_mut() {
+                if !obj.contains_key("defaultBranch")
+                    && let Some(branch) = det.get("defaultBranch").and_then(Value::as_str)
+                {
+                    obj.insert(
+                        "defaultBranch".to_string(),
+                        Value::String(branch.to_string()),
+                    );
+                }
+                if let Some(gh) = det.get("github").filter(|v| !v.is_null()) {
+                    if !obj.contains_key("github") {
+                        obj.insert("github".to_string(), gh.clone());
+                    }
+                    if !obj.contains_key("kind") {
+                        obj.insert("kind".to_string(), Value::String("github".to_string()));
+                    }
+                }
+            }
+            detected_pre = Some(det);
+        }
+        let res = run_db(ctx.db, move |db| db.create_project(&normalized)).await;
         return Some(match res {
-            Ok((project, created)) => json_response_opts(
-                StatusCode::CREATED,
-                &json!({ "project": project, "created": created }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok((project, created)) => {
+                if created && let Some(ref srv) = ctx.server_state {
+                    crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
+                }
+                let detected = match detected_pre {
+                    Some(d) => d,
+                    None => detect_project_folder(Path::new(&project.path)).await,
+                };
+                json_response_opts(
+                    StatusCode::CREATED,
+                    &json!({
+                        "project": project,
+                        "created": created,
+                        "detected": detected,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -694,4 +741,229 @@ async fn run_non_interactive_git_clone(
         }
         Err(err) => Err((StatusCode::BAD_GATEWAY, "git_clone_failed", err.to_string())),
     }
+}
+
+fn err_resp(
+    ctx: &Batch2Context<'_>,
+    status: StatusCode,
+    code: &str,
+    msg: &str,
+) -> Box<Response<Full<Bytes>>> {
+    Box::new(json_error_opts(
+        status,
+        code,
+        msg,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
+async fn prepare_create_project_body(
+    body: &Value,
+    data_dir: &Path,
+    ctx: &Batch2Context<'_>,
+) -> Result<Value, Box<Response<Full<Bytes>>>> {
+    let Some(obj) = body.as_object() else {
+        return Err(err_resp(
+            ctx,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object",
+        ));
+    };
+    let Some(source) = obj.get("source") else {
+        return Ok(body.clone());
+    };
+    let Some(src_obj) = source.as_object() else {
+        return Err(err_resp(
+            ctx,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Project source must be an object",
+        ));
+    };
+    let mut normalized = obj.clone();
+    match src_obj.get("type").and_then(Value::as_str) {
+        Some("local") => {
+            let Some(path) = src_obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+            else {
+                return Err(err_resp(
+                    ctx,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Project path is required",
+                ));
+            };
+            normalized.insert("path".to_string(), Value::String(path.to_string()));
+        }
+        Some("clone") => {
+            let raw_url = src_obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    err_resp(
+                        ctx,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Clone url is required",
+                    )
+                })?;
+            let resolved_url = resolve_git_clone_target(raw_url)
+                .map_err(|msg| err_resp(ctx, StatusCode::BAD_REQUEST, "invalid_request", msg))?;
+            let target_dir = resolve_clone_target_dir(source, &resolved_url, data_dir)
+                .map_err(|msg| err_resp(ctx, StatusCode::BAD_REQUEST, "invalid_request", msg))?;
+            run_non_interactive_git_clone(&resolved_url, &target_dir)
+                .await
+                .map_err(|(st, code, msg)| err_resp(ctx, st, code, &msg))?;
+            normalized.insert(
+                "path".to_string(),
+                Value::String(target_dir.display().to_string()),
+            );
+        }
+        _ => {
+            return Err(err_resp(
+                ctx,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Project source type must be 'local' or 'clone'",
+            ));
+        }
+    }
+    Ok(Value::Object(normalized))
+}
+
+fn empty_project_detection() -> Value {
+    json!({
+        "isGitRepo": false,
+        "gitRoot": Value::Null,
+        "remoteUrl": Value::Null,
+        "github": Value::Null,
+        "defaultBranch": Value::Null,
+        "currentBranch": Value::Null,
+        "packageManager": Value::Null,
+        "suggestedSetupCommands": [],
+    })
+}
+
+async fn run_git_trim(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    let out = cmd
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn strip_remote_credentials(url: &str) -> String {
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = url.strip_prefix(scheme)
+            && let Some((authority, tail)) = rest.split_once('/')
+            && let Some((_, host)) = authority.rsplit_once('@')
+        {
+            return format!("{scheme}{host}/{tail}");
+        }
+    }
+    url.to_string()
+}
+
+fn parse_github_repo_from_remote(remote_url: &str, default_branch: Option<&str>) -> Option<Value> {
+    let clean = strip_remote_credentials(remote_url.trim());
+    let rest = clean
+        .strip_prefix("https://github.com/")
+        .or_else(|| clean.strip_prefix("http://github.com/"))
+        .or_else(|| clean.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| clean.strip_prefix("git@github.com:"))?;
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let owner = parts.next()?.trim();
+    let repo_raw = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if !is_slug_segment(owner) || !is_slug_segment(repo) {
+        return None;
+    }
+    let branch = default_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    Some(json!({
+        "owner": owner,
+        "repo": repo,
+        "remoteUrl": clean,
+        "defaultBranch": branch,
+    }))
+}
+
+fn detect_package_manager(root: &Path) -> (Option<&'static str>, Vec<&'static str>) {
+    if root.join("pnpm-lock.yaml").is_file() {
+        (Some("pnpm"), vec!["pnpm install"])
+    } else if root.join("bun.lockb").is_file() || root.join("bun.lock").is_file() {
+        (Some("bun"), vec!["bun install"])
+    } else if root.join("yarn.lock").is_file() {
+        (Some("yarn"), vec!["yarn install"])
+    } else if root.join("package-lock.json").is_file() {
+        (Some("npm"), vec!["npm ci"])
+    } else {
+        (None, Vec::new())
+    }
+}
+
+async fn detect_project_folder(folder: &Path) -> Value {
+    if !folder.is_dir() {
+        return empty_project_detection();
+    }
+    let git_root = run_git_trim(folder, &["rev-parse", "--show-toplevel"]).await;
+    let is_git_repo = git_root.is_some() || folder.join(".git").exists();
+    let mut current_branch: Option<String> = None;
+    let mut default_branch: Option<String> = None;
+    let mut remote_url: Option<String> = None;
+    let mut github: Option<Value> = None;
+    if is_git_repo {
+        current_branch = run_git_trim(folder, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .filter(|b| b != "HEAD");
+        remote_url = run_git_trim(folder, &["remote", "get-url", "origin"])
+            .await
+            .map(|u| strip_remote_credentials(&u));
+        default_branch = run_git_trim(
+            folder,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        )
+        .await
+        .and_then(|s| s.strip_prefix("origin/").map(ToString::to_string))
+        .or_else(|| current_branch.clone());
+        if let Some(ref remote) = remote_url {
+            github = parse_github_repo_from_remote(remote, default_branch.as_deref());
+        }
+    }
+    let scan_root = git_root.as_deref().map(Path::new).unwrap_or(folder);
+    let (pkg_mgr, setup_cmds) = detect_package_manager(scan_root);
+    json!({
+        "isGitRepo": is_git_repo,
+        "gitRoot": git_root,
+        "remoteUrl": remote_url,
+        "github": github,
+        "defaultBranch": default_branch,
+        "currentBranch": current_branch,
+        "packageManager": pkg_mgr,
+        "suggestedSetupCommands": setup_cmds,
+    })
 }
