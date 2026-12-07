@@ -1177,10 +1177,11 @@ fn measure_qa_ios_touch_blocked_banner(
                     p.status
                 ));
             }
+            p.status = None;
             p.handle_canvas_mouse_down(point(px(12.0), px(12.0)), None, window, cx);
             if p.status.as_deref() != Some(ios_reason) {
                 failures.push(format!(
-                    "qa_ios_touch_blocked ({theme:?}): canvas click did not preserve blocked reason: {:?}",
+                    "qa_ios_touch_blocked ({theme:?}): canvas click did not surface blocked reason after reset: {:?}",
                     p.status
                 ));
             }

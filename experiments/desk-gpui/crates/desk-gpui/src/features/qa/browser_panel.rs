@@ -898,26 +898,22 @@ impl QaBrowserPanel {
                                     shutdown_enabled,
                                     palette,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.shutdown_device(shutdown_device.clone(), cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.shutdown_device(shutdown_device.clone(), cx);
+                                    },
+                                )),
                             )
                         })
                         .child(
-                            control(
-                                "qa-browser-web-mode",
-                                "웹 보기",
-                                ready,
-                                false,
-                                palette,
-                            )
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.pending_action.is_none() {
-                                    this.enter_web_mode(cx);
-                                    cx.notify();
-                                }
-                            })),
+                            control("qa-browser-web-mode", "웹 보기", ready, false, palette)
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.pending_action.is_none() {
+                                        this.enter_web_mode(cx);
+                                        cx.notify();
+                                    }
+                                })),
                         ),
                 );
         }
@@ -990,7 +986,11 @@ impl QaBrowserPanel {
         )
     }
 
-    fn render_presets(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_presets(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         if self.device.is_some() {
             return None;
         }
@@ -1060,9 +1060,11 @@ impl QaBrowserPanel {
                                 shutdown_enabled,
                                 palette,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.shutdown_device(shutdown_target.clone(), cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.shutdown_device(shutdown_target.clone(), cx);
+                                },
+                            )),
                         )
                     });
             }
@@ -1265,6 +1267,14 @@ impl QaBrowserPanel {
             } else {
                 "브라우저를 시작하거나 기기를 선택하세요."
             };
+            if self.device.as_ref().is_some_and(|device| !device.can_touch) {
+                canvas = canvas.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.surface_touch_blocked_status(cx);
+                    }),
+                );
+            }
             return canvas.child(
                 div()
                     .size_full()
@@ -1751,11 +1761,8 @@ fn resolve_inventory_mobile_selection(
         return None;
     }
     if let Some((target_platform, target_id)) = pending_mobile_target.as_ref() {
-        let matched = pick_running_mobile_device(
-            devices,
-            target_platform.as_deref(),
-            target_id.as_deref(),
-        );
+        let matched =
+            pick_running_mobile_device(devices, target_platform.as_deref(), target_id.as_deref());
         if matched.is_some() {
             *pending_mobile_target = None;
         }
@@ -2002,8 +2009,7 @@ mod tests {
         assert_eq!(device_state_badge(&devices[4]).1, "종료됨");
 
         assert_eq!(
-            pick_running_mobile_device(&devices, Some("ios"), None)
-                .map(|d| d.device_id),
+            pick_running_mobile_device(&devices, Some("ios"), None).map(|d| d.device_id),
             Some("19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string())
         );
         assert_eq!(
@@ -2093,7 +2099,14 @@ mod tests {
 
         let mut no_target = None;
         assert_eq!(
-            resolve_inventory_mobile_selection(&devices, false, &mut no_target, false, false, false),
+            resolve_inventory_mobile_selection(
+                &devices,
+                false,
+                &mut no_target,
+                false,
+                false,
+                false
+            ),
             Some(running_ios)
         );
         assert!(

@@ -716,7 +716,9 @@ mod tests {
             .unwrap();
         assert_eq!(serde_json::to_value(ios).unwrap(), ios_reply);
         assert!(matches!(
-            client.boot_mobile_device(QaPlatform::Android, "../escape").await,
+            client
+                .boot_mobile_device(QaPlatform::Android, "../escape")
+                .await,
             Err(DeskError::InvalidConfig(_))
         ));
         server.await.unwrap();
