@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::lexer::{Kind, Token, attributes_before, is_cfg_attribute};
+use super::lexer::{Kind, Token, attributes_before, is_cfg_attribute, tokenize};
 
 const THEME_PREFIX: &str = "crate::theme::";
 const CRATE_PREFIX: &str = "crate::";
@@ -91,7 +91,7 @@ fn use_item_start(src: &str, tokens: &[Token], use_at: usize) -> Option<usize> {
         }
         return None;
     }
-    [";", "}", "]"]
+    [";", "{", "}", "]"]
         .iter()
         .any(|p| before.is_punct(src, p))
         .then_some(use_at)
@@ -113,6 +113,112 @@ pub fn theme_items(stmt: &UseStmt) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
     )
+}
+
+pub fn is_px_imported(uses: &[UseStmt]) -> bool {
+    uses.iter().filter(|u| !u.conditional).any(|u| {
+        let path = u.path.strip_prefix("::").unwrap_or(&u.path);
+        if matches!(path, "gpui::px" | "gpui::*") {
+            return true;
+        }
+        let Some(inner) = path
+            .strip_prefix("gpui::{")
+            .and_then(|rest| rest.strip_suffix('}'))
+        else {
+            return false;
+        };
+        top_level_comma_items(inner).any(|item| matches!(item, "px" | "*"))
+    })
+}
+
+pub fn is_px_shadowed(src: &str, tokens: &[Token], uses: &[UseStmt]) -> bool {
+    if uses
+        .iter()
+        .filter(|u| !u.conditional)
+        .any(|u| use_path_shadows_px(&u.path))
+    {
+        return true;
+    }
+    let skipped = super::scan::test_item_ranges(src, tokens);
+    let in_test = |offset: usize| skipped.iter().any(|r| r.contains(&offset));
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if in_test(token.start) {
+            i += 1;
+            continue;
+        }
+        if token.is_ident(src, "use") && use_item_start(src, tokens, i).is_some() {
+            let Some(semi) = (i..tokens.len()).find(|k| tokens[*k].is_punct(src, ";")) else {
+                break;
+            };
+            let local_path = join_tokens(src, &tokens[i + 1..semi]);
+            if use_path_shadows_px(&local_path) {
+                return true;
+            }
+            i = semi + 1;
+            continue;
+        }
+        if token.is_ident(src, "px") {
+            let after_dot = i > 0 && tokens[i - 1].is_punct(src, ".");
+            let after_colons =
+                i >= 2 && tokens[i - 1].is_punct(src, ":") && tokens[i - 2].is_punct(src, ":");
+            if !after_dot && !after_colons {
+                let prev_binds = i > 0
+                    && ["let", "for", "mut", "fn", "const", "static", "ref", "as"]
+                        .iter()
+                        .any(|kw| tokens[i - 1].is_ident(src, kw));
+                let bare_non_call = !tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "("));
+                if prev_binds || bare_non_call {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn use_path_shadows_px(raw_path: &str) -> bool {
+    let path = raw_path.strip_prefix("::").unwrap_or(raw_path);
+    let toks = tokenize(path);
+    let has_as_px = toks
+        .windows(2)
+        .any(|w| w[0].is_ident(path, "as") && w[1].is_ident(path, "px"));
+    if has_as_px {
+        return true;
+    }
+    if path.starts_with("gpui::") {
+        return false;
+    }
+    toks.iter().enumerate().any(|(idx, t)| {
+        t.is_ident(path, "px") && !toks.get(idx + 1).is_some_and(|n| n.is_punct(path, ":"))
+    })
+}
+
+fn top_level_comma_items(inner: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut items = Vec::new();
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let item = inner[start..idx].trim();
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items.into_iter()
 }
 
 pub fn imported_modules(uses: &[UseStmt], conditional: bool) -> BTreeSet<String> {
@@ -363,5 +469,80 @@ mod tests {
             render_theme_use(&long),
             "use crate::theme::{\n    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, spa,\n};"
         );
+    }
+
+    #[test]
+    fn detects_unconditional_px_imports() {
+        let parse = |src: &str| file_scope_uses(src, &tokenize(src));
+        assert!(is_px_imported(&parse("use gpui::{Styled, div, px};")));
+        assert!(is_px_imported(&parse("use gpui::{prelude::*, px};")));
+        assert!(is_px_imported(&parse("use gpui::{sub::{a, b}, px};")));
+        assert!(is_px_imported(&parse("use gpui::{sub::{a, b}, *};")));
+        assert!(is_px_imported(&parse("use gpui::px;")));
+        assert!(!is_px_imported(&parse("use super::*;")));
+        assert!(!is_px_imported(&parse(
+            "use gpui::{sub::{a, px, b}, Styled};"
+        )));
+        assert!(!is_px_imported(&parse("use gpui::{Styled, div};")));
+        assert!(!is_px_imported(&parse("use gpui::prelude::*;")));
+        assert!(!is_px_imported(&parse(
+            "#[cfg(test)]\nuse gpui::px;\nuse gpui::div;"
+        )));
+    }
+
+    #[test]
+    fn detects_shadowed_px_bindings_and_non_gpui_imports() {
+        let shadowed = |src: &str| {
+            let tokens = tokenize(src);
+            let uses = file_scope_uses(src, &tokens);
+            is_px_shadowed(src, &tokens, &uses)
+        };
+        assert!(!shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { div().px(px(4.0)); }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nuse other::px;\nfn f() {}"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nuse gpui::div as px;\nfn f() {}"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { let px = 4.0; }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { let (a, px) = (1, 2); }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f(px: f32) { let _ = px; }"
+        ));
+        assert!(shadowed("use gpui::{Styled, div, px};\nfn px() {}"));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nconst px: f32 = 1.0;"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { use other::{a, px}; }"
+        ));
+        assert!(!shadowed(
+            "pub(crate) use gpui::px;\nfn f() { div().px(px(4.0)); }"
+        ));
+        assert!(shadowed("pub(crate) use other::px;\nfn f() {}"));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { for px in [1.0] { let _ = px; } }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f(v: Option<f32>) { match v { Some(px) => { let _ = px; } None => {} } }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { let _ = |el, px| { let _ = (el, px); }; }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f(v: Option<f32>) { if let Some(px) = v { let _ = px; } }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nstruct S { px: f32 }\nfn f(s: S) { let S { px, .. } = s; let _ = px; }"
+        ));
+        assert!(!shadowed(
+            "use gpui::{Styled, div, px};\n#[cfg(test)]\nfn t() { let px = 1.0; }"
+        ));
     }
 }

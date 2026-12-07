@@ -215,13 +215,29 @@ pub mod space {
     pub const S9U: f32 = 72.0;
 
     pub mod legacy {
+        pub const PX0_5: f32 = 0.5;
         pub const PX1: f32 = 1.0;
+        pub const PX1_5: f32 = 1.5;
+        pub const PX2_5: f32 = 2.5;
         pub const PX3: f32 = 3.0;
+        pub const PX3_5: f32 = 3.5;
+        pub const PX4_5: f32 = 4.5;
         pub const PX5: f32 = 5.0;
+        pub const PX5_5: f32 = 5.5;
+        pub const PX6_5: f32 = 6.5;
         pub const PX7: f32 = 7.0;
+        pub const PX7_5: f32 = 7.5;
+        pub const PX8_5: f32 = 8.5;
         pub const PX9: f32 = 9.0;
         pub const PX11: f32 = 11.0;
         pub const PX13: f32 = 13.0;
+        pub const PX15: f32 = 15.0;
+        pub const PX18: f32 = 18.0;
+        pub const PX22: f32 = 22.0;
+        pub const PX26: f32 = 26.0;
+        pub const PX28: f32 = 28.0;
+        pub const PX34: f32 = 34.0;
+        pub const PX36: f32 = 36.0;
     }
 }
 
@@ -243,6 +259,7 @@ pub const SPACE_SCALE: [f32; 13] = [
 
 pub mod border {
     pub const HAIRLINE: f32 = 1.0;
+    pub const THICK: f32 = 2.0;
 }
 
 pub mod spacing {
@@ -283,7 +300,9 @@ pub mod radius {
     pub const PILL: f32 = 999.0;
 
     pub mod legacy {
+        pub const R4: f32 = 4.0;
         pub const R6: f32 = 6.0;
+        pub const R8: f32 = 8.0;
     }
 }
 
@@ -373,6 +392,16 @@ pub mod type_scale {
         pub const T12: f32 = 12.0;
         pub const T13: f32 = 13.0;
         pub const T13_5: f32 = 13.5;
+        pub const LH_16: f32 = 16.0;
+        pub const LH_16_5: f32 = 16.5;
+        pub const LH_17: f32 = 17.0;
+        pub const LH_17_5: f32 = 17.5;
+        pub const LH_18_5: f32 = 18.5;
+        pub const LH_19: f32 = 19.0;
+        pub const LH_19_5: f32 = 19.5;
+        pub const LH_20: f32 = 20.0;
+        pub const LH_21: f32 = 21.0;
+        pub const LH_24: f32 = 24.0;
     }
 }
 
@@ -1296,19 +1325,43 @@ mod tests {
         assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 < w[1].0));
 
         let space_legacy = [
+            space::legacy::PX0_5,
             space::legacy::PX1,
+            space::legacy::PX1_5,
+            space::legacy::PX2_5,
             space::legacy::PX3,
+            space::legacy::PX3_5,
+            space::legacy::PX4_5,
             space::legacy::PX5,
+            space::legacy::PX5_5,
+            space::legacy::PX6_5,
             space::legacy::PX7,
+            space::legacy::PX7_5,
+            space::legacy::PX8_5,
             space::legacy::PX9,
             space::legacy::PX11,
             space::legacy::PX13,
+            space::legacy::PX15,
+            space::legacy::PX18,
+            space::legacy::PX22,
+            space::legacy::PX26,
+            space::legacy::PX28,
+            space::legacy::PX34,
+            space::legacy::PX36,
         ];
-        assert_eq!(space_legacy, [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0]);
+        assert_eq!(
+            space_legacy,
+            [
+                0.5, 1.0, 1.5, 2.5, 3.0, 3.5, 4.5, 5.0, 5.5, 6.5, 7.0, 7.5, 8.5, 9.0, 11.0, 13.0,
+                15.0, 18.0, 22.0, 26.0, 28.0, 34.0, 36.0
+            ]
+        );
         assert!(space_legacy.iter().all(|v| !SPACE_SCALE.contains(v)));
 
-        assert_eq!(radius::legacy::R6, 6.0);
-        assert!(!RADIUS_SCALE.contains(&radius::legacy::R6));
+        assert_eq!(border::THICK, 2.0);
+        let radius_legacy = [radius::legacy::R4, radius::legacy::R6, radius::legacy::R8];
+        assert_eq!(radius_legacy, [4.0, 6.0, 8.0]);
+        assert!(radius_legacy.iter().all(|v| !RADIUS_SCALE.contains(v)));
         assert_eq!(genui::FORM_FIELD_MIN_HEIGHT_PX, 34.0);
         assert_eq!(genui::PROPOSAL_TITLE_MIN_WIDTH_PX, 160.0);
         assert_eq!(thread_layout::READING_MAX_WIDTH_PX, 780.0);
@@ -1327,6 +1380,28 @@ mod tests {
             type_legacy
                 .iter()
                 .all(|v| TYPE_SCALE.iter().all(|(size, _)| size != v))
+        );
+
+        let lh_legacy = [
+            type_scale::legacy::LH_16,
+            type_scale::legacy::LH_16_5,
+            type_scale::legacy::LH_17,
+            type_scale::legacy::LH_17_5,
+            type_scale::legacy::LH_18_5,
+            type_scale::legacy::LH_19,
+            type_scale::legacy::LH_19_5,
+            type_scale::legacy::LH_20,
+            type_scale::legacy::LH_21,
+            type_scale::legacy::LH_24,
+        ];
+        assert_eq!(
+            lh_legacy,
+            [16.0, 16.5, 17.0, 17.5, 18.5, 19.0, 19.5, 20.0, 21.0, 24.0]
+        );
+        assert!(
+            lh_legacy
+                .iter()
+                .all(|v| TYPE_SCALE.iter().all(|(_, lh)| lh != v))
         );
     }
 

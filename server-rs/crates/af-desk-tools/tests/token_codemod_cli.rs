@@ -80,9 +80,9 @@ fn theme_values(theme_src: &str) -> BTreeMap<String, f32> {
     values
 }
 
-fn px_arguments(src: &str) -> Vec<String> {
+fn design_values(src: &str, theme: &BTreeMap<String, f32>) -> Vec<String> {
+    let mut events: Vec<(usize, String)> = Vec::new();
     let bytes = src.as_bytes();
-    let mut args = Vec::new();
     let mut i = 0usize;
     while let Some(found) = src[i..].find("px(") {
         let at = i + found;
@@ -102,9 +102,28 @@ fn px_arguments(src: &str) -> Vec<String> {
             end += 1;
         }
         let inner = src[i..end - 1].trim().trim_end_matches(',').trim();
-        args.push(inner.to_string());
+        events.push((at, evaluate(inner, theme)));
     }
-    args
+    let tokens = af_desk_tools::token_codemod::lexer::tokenize(src);
+    let skipped = af_desk_tools::token_codemod::scan::test_item_ranges(src, &tokens);
+    for idx in 0..tokens.len() {
+        let tok = tokens[idx];
+        if skipped.iter().any(|r| r.contains(&tok.start)) {
+            continue;
+        }
+        let is_unit_call = idx > 0
+            && tokens[idx - 1].is_punct(src, ".")
+            && tokens.get(idx + 1).is_some_and(|t| t.is_punct(src, "("))
+            && tokens.get(idx + 2).is_some_and(|t| t.is_punct(src, ")"));
+        if is_unit_call
+            && let Some((_, value)) =
+                af_desk_tools::token_codemod::scan::helper_value(tok.text(src))
+        {
+            events.push((tok.start, format!("value:{value}")));
+        }
+    }
+    events.sort_by_key(|(pos, _)| *pos);
+    events.into_iter().map(|(_, v)| v).collect()
 }
 
 fn evaluate(arg: &str, theme: &BTreeMap<String, f32>) -> String {
@@ -117,13 +136,6 @@ fn evaluate(arg: &str, theme: &BTreeMap<String, f32>) -> String {
         Some(value) => format!("value:{value}"),
         None => format!("expr:{arg}"),
     }
-}
-
-fn px_values(src: &str, theme: &BTreeMap<String, f32>) -> Vec<String> {
-    px_arguments(src)
-        .iter()
-        .map(|arg| evaluate(arg, theme))
-        .collect()
 }
 
 #[test]
@@ -140,16 +152,16 @@ fn apply_keeps_every_px_value_and_matches_expected_output() {
     for (rel, original) in TARGETS.iter().zip(&before) {
         let after = fs::read_to_string(root.join(rel)).expect("read after");
         assert_eq!(
-            px_values(original, &theme),
-            px_values(&after, &theme),
-            "{rel}: a substitution changed a px value"
+            design_values(original, &theme),
+            design_values(&after, &theme),
+            "{rel}: a substitution changed a px or helper value"
         );
         let expected =
             fs::read_to_string(fixture().join("expected").join(rel)).expect("expected output");
         assert_eq!(after, expected, "{rel}: output differs from expected");
     }
     assert!(
-        out.ends_with("applied: 25 substitutions and 3 import edits in 4 files\n"),
+        out.ends_with("applied: 38 substitutions and 3 import edits in 4 files\n"),
         "{out}"
     );
 
@@ -173,12 +185,29 @@ fn apply_keeps_every_px_value_and_matches_expected_output() {
 #[test]
 fn dirty_files_get_token_edits_without_reformatting() {
     let root = fresh_copy("dirty");
-    let dirty = "use gpui::{Styled, div, px};\n\nuse crate::theme::space;\n\npub fn messy() -> impl Styled {\n    div().gap(px(8.0))  .p( px(6.0) ).w(px(240.0))\n}\n";
+    let dirty = "use gpui::{Styled, div, px};\n\nuse crate::theme::space;\n\npub fn messy() -> impl Styled {\n    div().gap(px(8.0))  .p( px(6.0) ).rounded_md().w(px(240.0))\n}\n";
     fs::write(root.join("messy.rs"), dirty).expect("write dirty file");
     stdout(&run(&root, "--apply"));
-    let expected = "use gpui::{Styled, div, px};\n\nuse crate::theme::space;\n\npub fn messy() -> impl Styled {\n    div().gap(px(space::S2U))  .p( px(space::S1_5U) ).w(px(240.0))\n}\n";
+    let expected = "use gpui::{Styled, div, px};\n\nuse crate::theme::{radius, space};\n\npub fn messy() -> impl Styled {\n    div().gap(px(space::S2U))  .p( px(space::S1_5U) ).rounded(px(radius::legacy::R6)).w(px(240.0))\n}\n";
     assert_eq!(
         fs::read_to_string(root.join("messy.rs")).expect("read"),
+        expected
+    );
+}
+
+#[test]
+fn helper_only_file_without_px_import_uses_qualified_gpui_px() {
+    let root = fresh_copy("no_px_import");
+    let src = "use gpui::{Styled, div};\n\npub fn pill() -> impl Styled {\n    div().px_2p5().rounded_lg().text_xs().border_l_2()\n}\n";
+    fs::write(root.join("pill.rs"), src).expect("write pill");
+    let out = stdout(&run(&root, "--apply"));
+    assert!(
+        out.contains("pill.rs:1: import crate::theme::{border, radius, space, type_scale}"),
+        "{out}"
+    );
+    let expected = "use gpui::{Styled, div};\n\nuse crate::theme::{border, radius, space, type_scale};\n\npub fn pill() -> impl Styled {\n    div()\n        .px(gpui::px(space::S2_5U))\n        .rounded(gpui::px(radius::legacy::R8))\n        .text_size(gpui::px(type_scale::legacy::T12))\n        .border_l(gpui::px(border::THICK))\n}\n";
+    assert_eq!(
+        fs::read_to_string(root.join("pill.rs")).expect("read"),
         expected
     );
 }
@@ -239,8 +268,16 @@ fn dry_run_is_deterministic_and_writes_nothing() {
     let expected_lines = [
         "pane.rs:3: import crate::theme::{border, type_scale}",
         "pane.rs:11: px(6.0) -> px(space::S1_5U)",
-        "pane.rs:33: px(4.0) -> px(space::S1U)",
-        "pane.rs:52: px(12.0) -> px(crate::theme::space::S3U)",
+        "pane.rs:20: px(18.0) -> px(type_scale::LH_UI)",
+        "pane.rs:21: px(19.0) -> px(type_scale::legacy::LH_19)",
+        "pane.rs:24: px(6.0) -> px(radius::legacy::R6)",
+        "pane.rs:35: px(4.0) -> px(space::S1U)",
+        "pane.rs:37: .p_2() -> .p(px(space::S2U))",
+        "pane.rs:41: .rounded_md() -> .rounded(px(radius::legacy::R6))",
+        "pane.rs:44: .text_xs() -> .text_size(px(type_scale::legacy::T12))",
+        "pane.rs:47: .border_2() -> .border(px(border::THICK))",
+        "pane.rs:48: .border_l_2() -> .border_l(px(border::THICK))",
+        "pane.rs:63: px(12.0) -> px(crate::theme::space::S3U)",
         "nested/inner.rs:9: px(12.0) -> px(type_scale::legacy::T12)",
         "nested/plain.rs:4: import crate::theme::{radius, space}",
     ];
@@ -251,7 +288,7 @@ fn dry_run_is_deterministic_and_writes_nothing() {
         );
     }
     assert!(!first.contains("ui_components.rs"));
-    assert!(first.ends_with("dry-run: 25 substitutions and 3 import edits in 4 files\n"));
+    assert!(first.ends_with("dry-run: 38 substitutions and 3 import edits in 4 files\n"));
 
     for rel in TARGETS {
         assert_eq!(
@@ -274,13 +311,18 @@ fn report_classifies_value_by_usage() {
         "spacing            16 off-scale    -                               1",
         "size              240 dim          -                               1",
         "text               13 off-scale    -                               1",
+        "line-height        19 legacy       type_scale::legacy::LH_19       1",
         "line-height        22 ambiguous    -                               1",
-        "radius              6 off-scale    -                               1",
+        "radius              6 legacy       radius::legacy::R6              1",
         ".max()                                1",
         "(not a method argument)               1",
         "[px expression] px(...) holding a non-zero literal inside an expression: 1",
-        "border       border            1            0            0            0            1            0            0",
-        "totals: px-literal=34 px-expression=1 helper=4 substitutable-now=25",
+        "radius              4 legacy       radius::legacy::R4              1",
+        "radius              6 legacy       radius::legacy::R6              1",
+        "radius              8 legacy       radius::legacy::R8              1",
+        "radius             12 scale        radius::LG                      1",
+        "border              2 scale        border::THICK                   2",
+        "totals: px-literal=36 px-expression=1 helper=13 substitutable-now=38",
     ];
     for line in expected_lines {
         assert!(
@@ -308,4 +350,158 @@ fn rejects_files_outside_the_target_set() {
         fs::read(root.join("ui_components.rs")).expect("read"),
         fs::read(fixture().join("src/ui_components.rs")).expect("read fixture")
     );
+}
+
+#[test]
+fn rewritten_pattern_shadowed_px_files_compile_with_rustc() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = fresh_copy("rustc_compile");
+    let _guard = TempDirGuard(root.clone());
+    let cases = [
+        (
+            "for_loop",
+            r#"use gpui::{Div, Styled, div, px};
+
+pub fn run_case() -> Div {
+    let mut last = div().p(px(1.0));
+    for px in [1.0_f32] {
+        let _ = px;
+        last = div().p_2();
+    }
+    last
+}
+"#,
+        ),
+        (
+            "match_arm",
+            r#"use gpui::{Div, Styled, div, px};
+
+pub fn run_case(v: Option<f32>) -> Div {
+    match v {
+        Some(px) => {
+            let _ = px;
+            div().p_2()
+        }
+        None => div().p(px(1.0)),
+    }
+}
+"#,
+        ),
+        (
+            "closure_second_param",
+            r#"use gpui::{Div, Styled, div, px};
+
+fn call_pair(f: impl Fn((), f32) -> Div) -> Div {
+    f((), 1.0)
+}
+
+pub fn run_case() -> Div {
+    let _ = div().p(px(1.0));
+    call_pair(|el, px| {
+        let _ = (el, px);
+        div().p_2()
+    })
+}
+"#,
+        ),
+        (
+            "if_let_arm",
+            r#"use gpui::{Div, Styled, div, px};
+
+pub fn run_case(v: Option<f32>) -> Div {
+    if let Some(px) = v {
+        let _ = px;
+        div().p_2()
+    } else {
+        div().p(px(1.0))
+    }
+}
+"#,
+        ),
+        (
+            "struct_destructure",
+            r#"use gpui::{Div, Styled, div, px};
+
+pub struct Boxed {
+    pub px: f32,
+}
+
+pub fn run_case(s: Boxed) -> Div {
+    let Boxed { px, .. } = s;
+    let _ = px;
+    div().p_2().p(gpui::px(1.0))
+}
+"#,
+        ),
+    ];
+
+    for (name, snippet) in cases {
+        fs::write(root.join(format!("{name}.rs")), snippet).expect("write case");
+    }
+    stdout(&run(&root, "--apply"));
+
+    for (name, _) in cases {
+        let rewritten =
+            fs::read_to_string(root.join(format!("{name}.rs"))).expect("read rewritten case");
+        assert!(
+            rewritten.contains("gpui::px(space::S2U)"),
+            "{name}: expected gpui::px qualification:\n{rewritten}"
+        );
+        let crate_src = format!(
+            r#"pub mod gpui {{
+    #[derive(Clone, Copy)]
+    pub struct Pixels(pub f32);
+    pub fn px(v: f32) -> Pixels {{
+        Pixels(v)
+    }}
+    pub trait Styled: Sized {{
+        fn p(self, _v: Pixels) -> Self {{
+            self
+        }}
+    }}
+    pub struct Div;
+    impl Styled for Div {{}}
+    pub fn div() -> Div {{
+        Div
+    }}
+}}
+
+pub mod theme {{
+    pub mod space {{
+        pub const S2U: f32 = 8.0;
+    }}
+}}
+
+{rewritten}
+"#
+        );
+        let lib_rs = root.join(format!("compile_{name}.rs"));
+        let out_rlib = root.join(format!("libcompile_{name}.rlib"));
+        fs::write(&lib_rs, crate_src).expect("write compile source");
+        let rustc = Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "-o",
+                &out_rlib.display().to_string(),
+                &lib_rs.display().to_string(),
+            ])
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            rustc.status.success(),
+            "{name}: rustc failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            rustc.status.code(),
+            String::from_utf8_lossy(&rustc.stdout),
+            String::from_utf8_lossy(&rustc.stderr)
+        );
+    }
 }
