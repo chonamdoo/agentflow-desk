@@ -409,9 +409,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
       />,
     );
 
-    expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain(
-      "코딩 추가",
-    );
+    expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain("코딩 추가");
     expect(screen.getByTestId("pack-installer-summary").textContent).toContain(
       translate("ko", "bots.pack.coding_coordinator.summary"),
     );
