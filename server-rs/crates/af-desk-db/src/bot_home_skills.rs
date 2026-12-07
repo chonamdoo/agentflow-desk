@@ -101,7 +101,11 @@ fn json_i64(val: &Value, camel: &str, snake: &str) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-fn validate_safe_id(raw: &str, code: &'static str, field: &str) -> Result<String, DbError> {
+pub(crate) fn validate_safe_id(
+    raw: &str,
+    code: &'static str,
+    field: &str,
+) -> Result<String, DbError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -179,7 +183,7 @@ fn validate_skill_rel_segment(segment: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-fn check_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
+pub(crate) fn check_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     let val: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
@@ -428,7 +432,7 @@ fn redact_for_projection(raw: &str) -> String {
     }
 }
 
-fn validate_skill_md_file(skill_dir: &Path) -> Result<(usize, String), DbError> {
+pub(crate) fn validate_skill_md_file(skill_dir: &Path) -> Result<(usize, String), DbError> {
     let canonical_root = fs::canonicalize(skill_dir)?;
     let skill_md_path = canonical_root.join("SKILL.md");
     if !skill_md_path.exists() {
@@ -486,7 +490,7 @@ fn validate_path_segments(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-fn ensure_real_dir(dir: &Path) -> Result<PathBuf, DbError> {
+pub(crate) fn ensure_real_dir(dir: &Path) -> Result<PathBuf, DbError> {
     validate_path_segments(dir)?;
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
@@ -545,7 +549,10 @@ fn ensure_real_dir(dir: &Path) -> Result<PathBuf, DbError> {
     Ok(canonical)
 }
 
-fn ensure_contained_subdir(parent_canonical: &Path, child_name: &str) -> Result<PathBuf, DbError> {
+pub(crate) fn ensure_contained_subdir(
+    parent_canonical: &Path,
+    child_name: &str,
+) -> Result<PathBuf, DbError> {
     let safe_child = validate_safe_id(child_name, "path_escape", "directory segment")?;
     let target = parent_canonical.join(&safe_child);
     if let Ok(meta) = fs::symlink_metadata(&target) {
@@ -575,7 +582,7 @@ fn ensure_contained_subdir(parent_canonical: &Path, child_name: &str) -> Result<
     Ok(resolved)
 }
 
-fn set_file_readonly(path: &Path) -> Result<(), DbError> {
+pub(crate) fn set_file_readonly(path: &Path) -> Result<(), DbError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -590,7 +597,7 @@ fn set_file_readonly(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-fn remove_tree_safe(path: &Path) -> Result<(), DbError> {
+pub(crate) fn remove_tree_safe(path: &Path) -> Result<(), DbError> {
     if !path.exists() && fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
