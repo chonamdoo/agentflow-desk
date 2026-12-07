@@ -13,7 +13,9 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+};
 
 actions!(desk_routine_modal, [RoutineModalPaste]);
 
@@ -136,7 +138,7 @@ impl OverlapPolicyOption {
         match self {
             Self::Skip => "skip",
             Self::Queue => "queue",
-            Self::Allow => "allow",
+            Self::Allow => "run_anyway",
         }
     }
 
@@ -149,9 +151,9 @@ impl OverlapPolicyOption {
     }
 
     pub fn from_wire(raw: Option<&str>) -> Self {
-        match raw {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("queue") => Self::Queue,
-            Some("allow") => Self::Allow,
+            Some("run_anyway" | "allow") => Self::Allow,
             _ => Self::Skip,
         }
     }
@@ -163,6 +165,8 @@ pub enum RoutineField {
     Title,
     Prompt,
     ScheduleArg,
+    QuietStart,
+    QuietEnd,
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +193,8 @@ pub struct RoutineModalState {
     pub title_composer: ComposerBuffer,
     pub prompt_composer: ComposerBuffer,
     pub schedule_arg_composer: ComposerBuffer,
+    pub quiet_start_composer: ComposerBuffer,
+    pub quiet_end_composer: ComposerBuffer,
     pub active_field: RoutineField,
     pub mode: SchedulePresetMode,
     pub timezone_idx: usize,
@@ -210,12 +216,18 @@ impl Default for RoutineModalState {
     fn default() -> Self {
         let mut schedule_arg_composer = ComposerBuffer::new();
         schedule_arg_composer.replace_text_in_range(None, "09:00");
+        let mut quiet_start_composer = ComposerBuffer::new();
+        quiet_start_composer.replace_text_in_range(None, "22:00");
+        let mut quiet_end_composer = ComposerBuffer::new();
+        quiet_end_composer.replace_text_in_range(None, "07:00");
         Self {
             bot_id: String::new(),
             editing_routine_id: None,
             title_composer: ComposerBuffer::new(),
             prompt_composer: ComposerBuffer::new(),
             schedule_arg_composer,
+            quiet_start_composer,
+            quiet_end_composer,
             active_field: RoutineField::Title,
             mode: SchedulePresetMode::Daily,
             timezone_idx: 0,
@@ -255,6 +267,8 @@ impl RoutineModalState {
         self.title_composer.clear();
         self.prompt_composer.clear();
         self.schedule_arg_composer.clear();
+        self.quiet_start_composer.clear();
+        self.quiet_end_composer.clear();
 
         if let Some(routine) = existing {
             self.editing_routine_id = Some(routine.routine_id.clone());
@@ -290,19 +304,54 @@ impl RoutineModalState {
             self.timezone_idx = routine
                 .timezone
                 .as_deref()
+                .or_else(|| {
+                    routine
+                        .quiet_hours
+                        .as_ref()
+                        .and_then(|qh| qh.timezone.as_deref())
+                })
                 .and_then(|tz| PRESET_TIMEZONES.iter().position(|p| *p == tz))
                 .unwrap_or(0);
-            self.paused = routine.paused.unwrap_or(routine.watch_disabled || routine.state == "paused");
+            self.paused = routine
+                .paused
+                .unwrap_or(routine.watch_disabled || routine.state == "paused");
             self.missed_policy = MissedPolicyOption::from_wire(routine.missed_policy.as_deref());
             self.overlap_policy = OverlapPolicyOption::from_wire(routine.overlap_policy.as_deref());
-            self.quiet_hours_enabled = routine.quiet_hours.is_some();
+            if let Some(qh) = &routine.quiet_hours {
+                self.quiet_hours_enabled = true;
+                let start = if qh.start.trim().is_empty() {
+                    "22:00"
+                } else {
+                    qh.start.trim()
+                };
+                let end = if qh.end.trim().is_empty() {
+                    "07:00"
+                } else {
+                    qh.end.trim()
+                };
+                self.quiet_start_composer.replace_text_in_range(None, start);
+                self.quiet_end_composer.replace_text_in_range(None, end);
+            } else {
+                self.quiet_hours_enabled = false;
+                self.quiet_start_composer
+                    .replace_text_in_range(None, "22:00");
+                self.quiet_end_composer.replace_text_in_range(None, "07:00");
+            }
             self.critical = routine.critical.unwrap_or(false);
-            self.selected_workflow_id = routine.workflow_id.clone();
+            self.selected_workflow_id = routine
+                .workflow_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
         } else {
             self.editing_routine_id = None;
             self.mode = SchedulePresetMode::Daily;
             self.schedule_arg_composer
                 .replace_text_in_range(None, "09:00");
+            self.quiet_start_composer
+                .replace_text_in_range(None, "22:00");
+            self.quiet_end_composer.replace_text_in_range(None, "07:00");
             self.timezone_idx = 0;
             self.paused = host_mode != HostMode::Normal || estop_active;
             self.missed_policy = MissedPolicyOption::Skip;
@@ -318,6 +367,8 @@ impl RoutineModalState {
             RoutineField::Title => &self.title_composer,
             RoutineField::Prompt => &self.prompt_composer,
             RoutineField::ScheduleArg => &self.schedule_arg_composer,
+            RoutineField::QuietStart => &self.quiet_start_composer,
+            RoutineField::QuietEnd => &self.quiet_end_composer,
         }
     }
 
@@ -326,6 +377,8 @@ impl RoutineModalState {
             RoutineField::Title => &mut self.title_composer,
             RoutineField::Prompt => &mut self.prompt_composer,
             RoutineField::ScheduleArg => &mut self.schedule_arg_composer,
+            RoutineField::QuietStart => &mut self.quiet_start_composer,
+            RoutineField::QuietEnd => &mut self.quiet_end_composer,
         }
     }
 
@@ -375,6 +428,8 @@ impl RoutineModalState {
         self.title_composer.unmark_text();
         self.prompt_composer.unmark_text();
         self.schedule_arg_composer.unmark_text();
+        self.quiet_start_composer.unmark_text();
+        self.quiet_end_composer.unmark_text();
 
         if self.bot_id.trim().is_empty() {
             return Err("선택된 봇이 없습니다.".to_string());
@@ -398,7 +453,9 @@ impl RoutineModalState {
             return Err(match self.mode {
                 SchedulePresetMode::Interval => "간격(분)은 1~59 사이 정수로 입력해 주세요.",
                 SchedulePresetMode::Custom => "Cron 식은 공백으로 구분된 5개 필드로 입력해 주세요.",
-                SchedulePresetMode::Monthly => "월간 실행은 '일:HH:MM' 또는 'HH:MM' 형식으로 입력해 주세요.",
+                SchedulePresetMode::Monthly => {
+                    "월간 실행은 '일:HH:MM' 또는 'HH:MM' 형식으로 입력해 주세요."
+                }
                 _ => "실행 시각은 HH:MM 형식(예: 09:00)으로 입력해 주세요.",
             }
             .to_string());
@@ -440,9 +497,18 @@ impl RoutineModalState {
             None
         };
         let quiet_hours = if self.quiet_hours_enabled {
+            let (sh, sm) = parse_hhmm(self.quiet_start_composer.text()).ok_or_else(|| {
+                "방해 금지 시간은 HH:MM 형식(예: 22:00~07:00)으로 입력해 주세요.".to_string()
+            })?;
+            let (eh, em) = parse_hhmm(self.quiet_end_composer.text()).ok_or_else(|| {
+                "방해 금지 시간은 HH:MM 형식(예: 22:00~07:00)으로 입력해 주세요.".to_string()
+            })?;
+            if (sh, sm) == (eh, em) {
+                return Err("방해 금지 시작 시각과 종료 시각은 달라야 합니다.".to_string());
+            }
             Some(RoutineQuietHours {
-                start: "22:00".to_string(),
-                end: "07:00".to_string(),
+                start: format!("{sh:02}:{sm:02}"),
+                end: format!("{eh:02}:{em:02}"),
                 timezone: Some(self.timezone().to_string()),
             })
         } else {
@@ -526,9 +592,13 @@ pub struct RoutineModal {
     title_bounds: Option<Bounds<Pixels>>,
     prompt_bounds: Option<Bounds<Pixels>>,
     arg_bounds: Option<Bounds<Pixels>>,
+    quiet_start_bounds: Option<Bounds<Pixels>>,
+    quiet_end_bounds: Option<Bounds<Pixels>>,
     title_caret_x: Option<Pixels>,
     prompt_caret_x: Option<Pixels>,
     arg_caret_x: Option<Pixels>,
+    quiet_start_caret_x: Option<Pixels>,
+    quiet_end_caret_x: Option<Pixels>,
     pub(crate) body_scroll: ScrollHandle,
     on_submit: SubmitRoutineHandler,
     on_close: CloseRoutineHandler,
@@ -548,9 +618,13 @@ impl RoutineModal {
             title_bounds: None,
             prompt_bounds: None,
             arg_bounds: None,
+            quiet_start_bounds: None,
+            quiet_end_bounds: None,
             title_caret_x: None,
             prompt_caret_x: None,
             arg_caret_x: None,
+            quiet_start_caret_x: None,
+            quiet_end_caret_x: None,
             body_scroll: ScrollHandle::new(),
             on_submit,
             on_close,
@@ -598,17 +672,34 @@ impl RoutineModal {
             }
             "tab" => {
                 self.state.active_composer_mut().unmark_text();
+                let quiet_on = self.state.quiet_hours_enabled;
                 self.state.active_field = if ks.modifiers.shift {
                     match self.state.active_field {
-                        RoutineField::Title => RoutineField::ScheduleArg,
+                        RoutineField::Title => {
+                            if quiet_on {
+                                RoutineField::QuietEnd
+                            } else {
+                                RoutineField::ScheduleArg
+                            }
+                        }
                         RoutineField::Prompt => RoutineField::Title,
                         RoutineField::ScheduleArg => RoutineField::Prompt,
+                        RoutineField::QuietStart => RoutineField::ScheduleArg,
+                        RoutineField::QuietEnd => RoutineField::QuietStart,
                     }
                 } else {
                     match self.state.active_field {
                         RoutineField::Title => RoutineField::Prompt,
                         RoutineField::Prompt => RoutineField::ScheduleArg,
-                        RoutineField::ScheduleArg => RoutineField::Title,
+                        RoutineField::ScheduleArg => {
+                            if quiet_on {
+                                RoutineField::QuietStart
+                            } else {
+                                RoutineField::Title
+                            }
+                        }
+                        RoutineField::QuietStart => RoutineField::QuietEnd,
+                        RoutineField::QuietEnd => RoutineField::Title,
                     }
                 };
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -775,6 +866,8 @@ impl EntityInputHandler for RoutineModal {
             RoutineField::Title => (self.title_bounds, self.title_caret_x),
             RoutineField::Prompt => (self.prompt_bounds, self.prompt_caret_x),
             RoutineField::ScheduleArg => (self.arg_bounds, self.arg_caret_x),
+            RoutineField::QuietStart => (self.quiet_start_bounds, self.quiet_start_caret_x),
+            RoutineField::QuietEnd => (self.quiet_end_bounds, self.quiet_end_caret_x),
         };
         let base = bounds.unwrap_or(element_bounds);
         let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
@@ -934,6 +1027,14 @@ impl gpui::Element for RoutineFieldInputHook {
                 m.arg_bounds = Some(bounds);
                 m.arg_caret_x = Some(caret_x);
             }
+            RoutineField::QuietStart => {
+                m.quiet_start_bounds = Some(bounds);
+                m.quiet_start_caret_x = Some(caret_x);
+            }
+            RoutineField::QuietEnd => {
+                m.quiet_end_bounds = Some(bounds);
+                m.quiet_end_caret_x = Some(caret_x);
+            }
         });
         Some(shaped)
     }
@@ -1003,7 +1104,11 @@ impl Render for RoutineModal {
                     .px_2p5()
                     .py_1()
                     .rounded_lg()
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -1052,7 +1157,11 @@ impl Render for RoutineModal {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.sunk)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -1088,7 +1197,11 @@ impl Render for RoutineModal {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.sunk)
+                    })
                     .border_1()
                     .border_color(if active {
                         palette.active_border()
@@ -1113,26 +1226,36 @@ impl Render for RoutineModal {
             );
         }
 
-        let cron_preview = self
-            .state
-            .preview_cron()
-            .unwrap_or_else(|| "비주기 (자동 Cron 없음)".to_string());
+        let cron_preview = self.state.preview_cron().unwrap_or_else(|| {
+            if self.state.mode == SchedulePresetMode::FirstChat {
+                "첫 대화 시 1회 자동 실행 (Cron 없음)".to_string()
+            } else {
+                "비주기 (자동 Cron 없음)".to_string()
+            }
+        });
         let selected_wf_label = self
             .state
             .selected_workflow_id
             .as_deref()
-            .and_then(|wf_id| {
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|wf_id| {
                 self.state
                     .available_workflows
                     .iter()
                     .find(|w| w.workflow_id == wf_id)
                     .map(|w| w.name.clone())
+                    .unwrap_or_else(|| wf_id.to_string())
             })
             .unwrap_or_else(|| "단일 루틴 실행 (워크플로우 연결 안 함)".to_string());
 
         let title_active = self.state.active_field == RoutineField::Title;
         let prompt_active = self.state.active_field == RoutineField::Prompt;
         let arg_active = self.state.active_field == RoutineField::ScheduleArg;
+        let quiet_start_active = self.state.active_field == RoutineField::QuietStart;
+        let quiet_end_active = self.state.active_field == RoutineField::QuietEnd;
+        let show_workflow_btn =
+            !self.state.available_workflows.is_empty() || self.state.selected_workflow_id.is_some();
 
         let card = div()
             .id("routine-modal")
@@ -1192,10 +1315,10 @@ impl Render for RoutineModal {
 
         let mut form_scroll = div()
             .w_full()
-            .py(px(8.0))
+            .py(px(space::S2U))
             .flex()
             .flex_col()
-            .gap_3();
+            .gap(px(space::S3U));
 
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.estop_active {
@@ -1425,12 +1548,144 @@ impl Render for RoutineModal {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.quiet_hours_enabled = !this.state.quiet_hours_enabled;
+                                if !this.state.quiet_hours_enabled
+                                    && matches!(
+                                        this.state.active_field,
+                                        RoutineField::QuietStart | RoutineField::QuietEnd
+                                    )
+                                {
+                                    this.state.active_field = RoutineField::Title;
+                                }
                                 cx.notify();
                             }))
                             .child(if self.state.quiet_hours_enabled {
-                                "야간 무음(22:00~07:00): 켜짐"
+                                "야간 무음: 켜짐"
                             } else {
-                                "야간 무음(22:00~07:00): 꺼짐"
+                                "야간 무음: 꺼짐"
+                            }),
+                    )
+                    .when(self.state.quiet_hours_enabled, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .id("routine-quiet-start-field")
+                                        .w(px(space::S9U))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.sunk))
+                                        .border(px(crate::theme::border::HAIRLINE))
+                                        .border_color(if quiet_start_active && is_focused {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_field(
+                                                    RoutineField::QuietStart,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(RoutineFieldInputHook {
+                                            modal: cx.entity().clone(),
+                                            field: RoutineField::QuietStart,
+                                            palette,
+                                            placeholder: "22:00",
+                                            text: self
+                                                .state
+                                                .quiet_start_composer
+                                                .text()
+                                                .to_string(),
+                                            selected: self
+                                                .state
+                                                .quiet_start_composer
+                                                .selected_range(),
+                                            marked: self.state.quiet_start_composer.marked_range(),
+                                            is_active: quiet_start_active,
+                                            modal_focused: caret_visible,
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .text_color(rgb(palette.fg3))
+                                        .child("–"),
+                                )
+                                .child(
+                                    div()
+                                        .id("routine-quiet-end-field")
+                                        .w(px(space::S9U))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.sunk))
+                                        .border(px(crate::theme::border::HAIRLINE))
+                                        .border_color(if quiet_end_active && is_focused {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_field(
+                                                    RoutineField::QuietEnd,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(RoutineFieldInputHook {
+                                            modal: cx.entity().clone(),
+                                            field: RoutineField::QuietEnd,
+                                            palette,
+                                            placeholder: "07:00",
+                                            text: self.state.quiet_end_composer.text().to_string(),
+                                            selected: self
+                                                .state
+                                                .quiet_end_composer
+                                                .selected_range(),
+                                            marked: self.state.quiet_end_composer.marked_range(),
+                                            is_active: quiet_end_active,
+                                            modal_focused: caret_visible,
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("routine-critical-toggle")
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::LG))
+                            .bg(rgb(palette.s2))
+                            .border(px(crate::theme::border::HAIRLINE))
+                            .border_color(if self.state.critical {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.critical = !this.state.critical;
+                                cx.notify();
+                            }))
+                            .child(if self.state.critical {
+                                "긴급(무음 무시): 켜짐"
+                            } else {
+                                "긴급(무음 무시): 꺼짐"
                             }),
                     )
                     .child(
@@ -1461,10 +1716,12 @@ impl Render for RoutineModal {
                                 "초기 상태: 활성"
                             }),
                     )
-                    .when(!self.state.available_workflows.is_empty(), |d| {
+                    .when(show_workflow_btn, |d| {
                         d.child(
                             div()
                                 .id("routine-workflow-cycle")
+                                .max_w_full()
+                                .truncate()
                                 .px_2p5()
                                 .py_1()
                                 .rounded_lg()
@@ -1531,8 +1788,7 @@ impl Render for RoutineModal {
         );
 
         let confirm_delete = self.state.confirm_delete;
-        card.child(scroll_view)
-        .child(
+        card.child(scroll_view).child(
             div()
                 .flex_shrink_0()
                 .flex()
@@ -1588,7 +1844,9 @@ impl Render for RoutineModal {
                                     .text_color(danger_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(routine_id) = this.state.editing_routine_id.clone() {
+                                        if let Some(routine_id) =
+                                            this.state.editing_routine_id.clone()
+                                        {
                                             this.state.confirm_delete = false;
                                             this.state.submitting = true;
                                             (this.on_submit)(RoutineSavePayload::Delete {
@@ -1701,7 +1959,9 @@ mod tests {
         state.title_composer.replace_text_in_range(None, "PR 요약");
         state.mode = SchedulePresetMode::Interval;
         state.schedule_arg_composer.clear();
-        state.schedule_arg_composer.replace_text_in_range(None, "15");
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "15");
         assert_eq!(state.preview_cron().as_deref(), Some("*/15 * * * *"));
 
         let payload = state.build_payload().expect("valid interval payload");
@@ -1720,8 +1980,16 @@ mod tests {
     #[test]
     fn boot_hold_forces_paused_state_on_routine_save() {
         let mut state = RoutineModalState::default();
-        state.reset_for_bot("bot-1".to_string(), None, Vec::new(), HostMode::BootHold, false);
-        state.title_composer.replace_text_in_range(None, "보류 스케줄");
+        state.reset_for_bot(
+            "bot-1".to_string(),
+            None,
+            Vec::new(),
+            HostMode::BootHold,
+            false,
+        );
+        state
+            .title_composer
+            .replace_text_in_range(None, "보류 스케줄");
         state.paused = false;
         let payload = state.build_payload().expect("valid payload");
         match payload {
@@ -1742,5 +2010,121 @@ mod tests {
         let mapped = crate::backend::format_automation_api_error_ko(&err);
         assert!(mapped.contains("날짜 또는 시간"));
         assert!(!mapped.contains("invalid_datetime"));
+    }
+
+    #[test]
+    fn routine_policies_overlap_quiet_hours_first_chat_and_workflow_roundtrip() {
+        let existing = BotRoutineSummary {
+            routine_id: "rt-pol".to_string(),
+            trigger_kind: "first_chat".to_string(),
+            state: "enabled".to_string(),
+            watch_disabled: false,
+            paused: Some(false),
+            last_tick_result: None,
+            title: Some("정책 루틴".to_string()),
+            prompt_md: Some("정책 테스트 실행".to_string()),
+            cron: None,
+            schedule_mode: Some("first_chat".to_string()),
+            time_of_day: None,
+            days_of_week: None,
+            day_of_month: None,
+            interval_minutes: None,
+            interval_hours: None,
+            timezone: Some("Asia/Seoul".to_string()),
+            next_run_at_ms: None,
+            missed_policy: Some("run_once".to_string()),
+            max_catch_up: None,
+            overlap_policy: Some("run_anyway".to_string()),
+            quiet_hours: Some(RoutineQuietHours {
+                start: "23:15".to_string(),
+                end: "06:45".to_string(),
+                timezone: Some("Asia/Seoul".to_string()),
+            }),
+            critical: Some(true),
+            skill_ids: None,
+            workflow_id: Some("wf-linked-1".to_string()),
+            meta: None,
+        };
+
+        let mut state = RoutineModalState::default();
+        state.reset_for_bot(
+            "bot-1".to_string(),
+            Some(&existing),
+            Vec::new(),
+            HostMode::Normal,
+            false,
+        );
+        assert_eq!(state.mode, SchedulePresetMode::FirstChat);
+        assert_eq!(state.overlap_policy, OverlapPolicyOption::Allow);
+        assert_eq!(state.overlap_policy.wire_value(), "run_anyway");
+        assert!(state.quiet_hours_enabled);
+        assert_eq!(state.quiet_start_composer.text(), "23:15");
+        assert_eq!(state.quiet_end_composer.text(), "06:45");
+        assert!(state.critical);
+        assert_eq!(state.selected_workflow_id.as_deref(), Some("wf-linked-1"));
+        assert_eq!(state.preview_cron(), None);
+
+        let payload = state
+            .build_payload()
+            .expect("valid first_chat patch payload");
+        match payload {
+            RoutineSavePayload::Patch { patch, .. } => {
+                assert_eq!(patch.schedule_mode.as_deref(), Some("first_chat"));
+                assert_eq!(patch.overlap_policy.as_deref(), Some("run_anyway"));
+                assert_eq!(
+                    patch.quiet_hours,
+                    Some(Some(RoutineQuietHours {
+                        start: "23:15".to_string(),
+                        end: "06:45".to_string(),
+                        timezone: Some("Asia/Seoul".to_string()),
+                    }))
+                );
+                assert_eq!(patch.critical, Some(true));
+                assert_eq!(patch.workflow_id, Some(Some("wf-linked-1".to_string())));
+            }
+            RoutineSavePayload::Create { .. } | RoutineSavePayload::Delete { .. } => {
+                panic!("expected patch payload")
+            }
+        }
+
+        state.quiet_start_composer.clear();
+        state
+            .quiet_start_composer
+            .replace_text_in_range(None, "99:00");
+        assert!(state.build_payload().is_err());
+
+        state.quiet_start_composer.clear();
+        state
+            .quiet_start_composer
+            .replace_text_in_range(None, "22:00");
+        state.quiet_end_composer.clear();
+        state
+            .quiet_end_composer
+            .replace_text_in_range(None, "22:00");
+        assert!(state.build_payload().is_err());
+
+        state.quiet_hours_enabled = false;
+        state.overlap_policy = OverlapPolicyOption::Queue;
+        state.selected_workflow_id = None;
+        let cleared = state.build_payload().expect("cleared patch payload");
+        match cleared {
+            RoutineSavePayload::Patch { patch, .. } => {
+                assert_eq!(patch.overlap_policy.as_deref(), Some("queue"));
+                assert_eq!(patch.quiet_hours, Some(None));
+                assert_eq!(patch.workflow_id, Some(None));
+            }
+            RoutineSavePayload::Create { .. } | RoutineSavePayload::Delete { .. } => {
+                panic!("expected patch payload")
+            }
+        }
+
+        assert_eq!(
+            OverlapPolicyOption::from_wire(Some("allow")),
+            OverlapPolicyOption::Allow
+        );
+        assert_eq!(
+            OverlapPolicyOption::from_wire(Some("run_anyway")),
+            OverlapPolicyOption::Allow
+        );
     }
 }
