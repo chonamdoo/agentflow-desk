@@ -10,7 +10,7 @@ use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
     SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
-    normalize_autonomy_level, normalize_provider_id, read_settings_json,
+    normalize_autonomy_level, normalize_provider_id, read_sessions_settings, read_settings_json,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_redact::redact_sensitive_text_untruncated;
@@ -3071,6 +3071,18 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
+    let matched_endpoint = matched
+        .as_ref()
+        .and_then(|acc| acc.get("endpointUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(ep) = matched_endpoint {
+        let allowed_hosts = af_desk_db::read_http_endpoint_hosts(&read_settings_json(data_dir));
+        if let Err(msg) = af_desk_db::check_endpoint_url_against_hosts(ep, &allowed_hosts) {
+            return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
+        }
+    }
     let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
         let (home_dir, env_agy_home) =
             drivers::resolve_agy_home_and_env_with_isolated_home(isolated_home, data_dir);
@@ -4342,19 +4354,15 @@ async fn prepare_session_turn_context_with_options(
         let running_outside_project = project_dir
             .as_deref()
             .is_some_and(|dir| !normalized_session_path_eq(cwd, &dir.to_string_lossy()));
-        let shared_instructions = if role_lower == "pm" && running_outside_project {
-            EffectiveInstructions::load_for_project_outside_checkout(
-                data_dir,
-                project_dir.as_deref(),
-                inject_no_comment_policy,
-            )
-        } else {
-            EffectiveInstructions::load_for_project(
-                data_dir,
-                project_dir.as_deref(),
-                inject_no_comment_policy,
-            )
-        };
+        let outside_checkout = role_lower == "pm" && running_outside_project;
+        let shared_instructions = EffectiveInstructions::load_for_session(
+            data_dir,
+            project_dir.as_deref(),
+            inject_no_comment_policy,
+            outside_checkout,
+            &role_lower,
+            session.project_id.as_deref(),
+        );
         TurnInstructions::compose(role_prompt, shared_instructions)
     } else {
         TurnInstructions::empty()
@@ -6753,6 +6761,98 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 None => {}
             }
         }
+        let auto_retry_delays = resolve_session_auto_retry_delays(&state);
+        if read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
+            for delay in auto_retry_delays {
+                let Some(Err(ref err)) = maybe_outcome else {
+                    break;
+                };
+                let retry_zero_side_effects = evidence_sink
+                    .lock()
+                    .ok()
+                    .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+                if !retry_zero_side_effects || !is_transient_retryable_turn_error(err) {
+                    break;
+                }
+                let sleep_cancelled = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => true,
+                    _ = tokio::time::sleep(delay) => false,
+                };
+                if sleep_cancelled {
+                    maybe_outcome = None;
+                    break;
+                }
+                let Ok(retry_base) = provider.try_launch(&TurnRequest {
+                    prompt: &effective_prompt,
+                    resume_token: session.resume_token.as_deref(),
+                    model: effective_session_model.as_deref(),
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: handoff_context.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    skill_mcp: session_skill_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
+                }) else {
+                    break;
+                };
+                active_transport = retry_base.with_trace(&trace);
+                let (tr_cancel_tx, tr_cancel_rx) = oneshot::channel::<()>();
+                let mut tr_cancel_tx = Some(tr_cancel_tx);
+                let tr_handles = TurnHandles {
+                    provider_label: provider.id(),
+                    heartbeat_interval,
+                    usage_sink: Some(Arc::clone(&usage_sink)),
+                    file_sink: Some(Arc::clone(&file_sink)),
+                    activity_sink: Some(Arc::clone(&activity_sink)),
+                    cancel_rx: Some(tr_cancel_rx),
+                };
+                let activity_for_tr = Arc::clone(&activity_sink);
+                let mut tr_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                    &cli,
+                    &active_transport,
+                    tr_handles,
+                    Some(Arc::clone(&evidence_sink)),
+                    tool_approval_ctx.clone(),
+                    |signal| {
+                        let active_label = activity_for_tr.lock().ok().and_then(|g| g.clone());
+                        emit_turn_progress(
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            active_label
+                                .as_deref()
+                                .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                            Some("running"),
+                            signal,
+                            Some(&trace),
+                        );
+                    }
+                ));
+                maybe_outcome = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        if let Some(tx) = tr_cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = tokio::time::timeout(cancel_timeout, &mut tr_fut).await;
+                        None
+                    }
+                    result = &mut tr_fut => Some(result),
+                };
+            }
+        }
         drop(_write_lease);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
@@ -7410,6 +7510,58 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
+}
+
+fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(delays) = state
+        .session_auto_retry_delays
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return delays;
+    }
+    let _ = state;
+    vec![
+        Duration::from_secs(20),
+        Duration::from_secs(90),
+        Duration::from_secs(300),
+    ]
+}
+
+fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
+    if matches!(
+        err.code,
+        "overloaded" | "transient_error" | "service_unavailable" | "network_error"
+    ) {
+        return true;
+    }
+    if err.code == "usage_limit_reached"
+        || err.code == "auth_required"
+        || err.code == "aborted"
+        || err.code == "endpoint_host_not_allowed"
+    {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    [
+        "overloaded",
+        "temporarily unavailable",
+        "service unavailable",
+        "connection reset",
+        "connection dropped",
+        "connection refused",
+        "socket hang up",
+        "econnreset",
+        "etimedout",
+        "502 bad gateway",
+        "503 ",
+        "504 gateway",
+        "529",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[derive(Clone, Copy)]

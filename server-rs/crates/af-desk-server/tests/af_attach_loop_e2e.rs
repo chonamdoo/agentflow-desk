@@ -4354,6 +4354,120 @@ async fn contract_s4_backoff_inbox_item_is_computed() {
 }
 
 #[tokio::test]
+async fn g49_af_attach_fast_exit_threshold_and_max_exits_mutations_change_backoff() {
+    let clock = Arc::new(AtomicU64::new(2_000_000));
+    let mut fx = AttachFixture::start_with(
+        "g49thresh",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "exit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 5_000, "maxFastExits": 1 }))
+        .await;
+    let card_backed = "card:g49-thresh-hit";
+    let run_backed = fx.start_fake_run(
+        card_backed,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    clock.store(2_000_000, Ordering::SeqCst);
+    let rep = attach.tick_once().await;
+    assert_eq!(rep.attached_runs, vec![run_backed.clone()]);
+    wait_until_async("attempt finishes cleanly", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_hit) = fx.get("/api/af/state").await;
+    assert!(
+        state_hit["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_backed && b["code"] == "backed_off")),
+        "{state_hit}"
+    );
+
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 0, "maxFastExits": 1 }))
+        .await;
+    let card_slow = "card:g49-thresh-zero";
+    let run_slow = fx.start_fake_run(
+        card_slow,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    clock.store(2_010_000, Ordering::SeqCst);
+    let rep2 = attach.tick_once().await;
+    assert!(rep2.attached_runs.contains(&run_slow), "{rep2:?}");
+    wait_until_async("attempt finishes with threshold=0", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_miss) = fx.get("/api/af/state").await;
+    assert!(
+        !state_miss["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_slow && b["code"] == "backed_off")),
+        "{state_miss}"
+    );
+
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 10_000, "maxFastExits": 2 }))
+        .await;
+    let card_max = "card:g49-max-exits";
+    let run_max = fx.start_fake_run(
+        card_max,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    clock.store(2_020_000, Ordering::SeqCst);
+    let rep_one = attach.tick_once().await;
+    assert!(rep_one.attached_runs.contains(&run_max), "{rep_one:?}");
+    wait_until_async("first fast exit finishes", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_one) = fx.get("/api/af/state").await;
+    assert!(
+        !state_one["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_max && b["code"] == "backed_off")),
+        "{state_one}"
+    );
+    clock.store(2_021_000, Ordering::SeqCst);
+    let rep_two = attach.tick_once().await;
+    assert!(rep_two.attached_runs.contains(&run_max), "{rep_two:?}");
+    wait_until_async("second fast exit finishes", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_two) = fx.get("/api/af/state").await;
+    assert!(
+        state_two["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_max && b["code"] == "backed_off")),
+        "{state_two}"
+    );
+
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
 async fn contract_s5_stalled_inbox_item_is_computed() {
     let (mut fx, run, card) = start_stall_fixture("s5", Some(false)).await;
     let attach = fx.server().af_attach().expect("attach supervisor");

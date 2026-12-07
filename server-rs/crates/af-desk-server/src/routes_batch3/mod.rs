@@ -56,6 +56,8 @@ pub struct Batch3State {
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub workspace_write_lease_timeout: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,

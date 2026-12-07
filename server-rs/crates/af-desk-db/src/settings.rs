@@ -559,6 +559,398 @@ fn validate_self_improvement_patch(patch: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Depth of the Token Saver system instruction note applied to turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenSaverLevel {
+    Off,
+    Lite,
+    Full,
+    Ultra,
+}
+
+impl TokenSaverLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "lite" => Some(Self::Lite),
+            "full" => Some(Self::Full),
+            "ultra" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Lite => "lite",
+            Self::Full => "full",
+            Self::Ultra => "ultra",
+        }
+    }
+}
+
+/// Resolves effective `tokenSaver` level: project override, then role default, then global default.
+pub fn read_token_saver_level(
+    settings: &Value,
+    role: &str,
+    project_id: Option<&str>,
+) -> TokenSaverLevel {
+    let Some(section) = settings.get("tokenSaver").and_then(Value::as_object) else {
+        return TokenSaverLevel::Off;
+    };
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(level) = section
+            .get("projects")
+            .and_then(|p| p.get(pid))
+            .and_then(|o| o.get("level"))
+            .and_then(Value::as_str)
+            .and_then(TokenSaverLevel::parse)
+    {
+        return level;
+    }
+    let norm_role = match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => "orchestrator",
+        "pm" => "pm",
+        _ => "agent",
+    };
+    if let Some(level) = section
+        .get("roles")
+        .and_then(|r| r.get(norm_role).or_else(|| r.get(role.trim())))
+        .and_then(Value::as_str)
+        .and_then(TokenSaverLevel::parse)
+    {
+        return level;
+    }
+    section
+        .get("default")
+        .and_then(Value::as_str)
+        .and_then(TokenSaverLevel::parse)
+        .unwrap_or(TokenSaverLevel::Off)
+}
+
+/// Reads the master switch for scheduled automations (`settings.automations.enabled`, default `true`).
+pub fn read_automations_enabled(settings: &Value) -> bool {
+    settings
+        .get("automations")
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Inactive worktree cleanup configuration under `settings.worktrees`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreesSettingsData {
+    pub cleanup: bool,
+    pub after_days: u64,
+}
+
+impl Default for WorktreesSettingsData {
+    fn default() -> Self {
+        Self {
+            cleanup: true,
+            after_days: 7,
+        }
+    }
+}
+
+/// Reads `settings.worktrees.{cleanup,afterDays}` with defaults `(true, 7)` and bounds `1..=365`.
+pub fn read_worktrees_settings(settings: &Value) -> WorktreesSettingsData {
+    let section = settings.get("worktrees").and_then(Value::as_object);
+    let cleanup = section
+        .and_then(|o| o.get("cleanup"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let after_days = section
+        .and_then(|o| o.get("afterDays"))
+        .and_then(Value::as_u64)
+        .map(|d| d.clamp(1, 365))
+        .unwrap_or(7);
+    WorktreesSettingsData {
+        cleanup,
+        after_days,
+    }
+}
+
+/// Background recovery behavior under `settings.sessions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionsSettingsData {
+    pub auto_retry: bool,
+    pub pr_feedback: bool,
+}
+
+impl Default for SessionsSettingsData {
+    fn default() -> Self {
+        Self {
+            auto_retry: true,
+            pr_feedback: true,
+        }
+    }
+}
+
+/// Reads `settings.sessions.{autoRetry,prFeedback}` with defaults `(true, true)`.
+pub fn read_sessions_settings(settings: &Value) -> SessionsSettingsData {
+    let section = settings.get("sessions").and_then(Value::as_object);
+    let auto_retry = section
+        .and_then(|o| o.get("autoRetry"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let pr_feedback = section
+        .and_then(|o| o.get("prFeedback"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    SessionsSettingsData {
+        auto_retry,
+        pr_feedback,
+    }
+}
+
+fn is_forbidden_http_endpoint_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+        || [
+            ".local",
+            ".localhost",
+            ".ts.net",
+            ".home.arpa",
+            ".internal",
+            ".lan",
+        ]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
+/// Validates a strict lowercase public DNS hostname for `providers.httpEndpointHosts`.
+pub fn is_valid_http_endpoint_host(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 253
+        || raw.contains("://")
+        || raw.contains('/')
+        || raw.contains(':')
+        || raw.contains('*')
+        || raw != raw.to_ascii_lowercase()
+        || is_forbidden_http_endpoint_host(raw)
+    {
+        return false;
+    }
+    let labels: Vec<&str> = raw.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+            return false;
+        }
+        if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit()
+        {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
+        || (tld.starts_with("xn--") && tld.len() >= 6)
+}
+
+/// Reads normalized `providers.httpEndpointHosts` from `settings.json`.
+pub fn read_http_endpoint_hosts(settings: &Value) -> Vec<String> {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("httpEndpointHosts"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_http_endpoint_host(s))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Enforces `providers.httpEndpointHosts` on remote provider endpoint URLs when configured.
+pub fn check_endpoint_url_against_hosts(
+    endpoint_url: &str,
+    allowed_hosts: &[String],
+) -> Result<(), String> {
+    if allowed_hosts.is_empty() {
+        return Ok(());
+    }
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("Provider endpointUrl must include a scheme".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_raw = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Ok(());
+    }
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "Remote endpoint '{trimmed}' must use HTTPS when providers.httpEndpointHosts is configured"
+        ));
+    }
+    if allowed_hosts.iter().any(|allowed| allowed == &host) {
+        return Ok(());
+    }
+    Err(format!(
+        "Remote provider endpoint host '{host}' is not listed in providers.httpEndpointHosts"
+    ))
+}
+
+fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
+    if let Some(ts) = patch.get("tokenSaver") {
+        let Some(obj) = ts.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "tokenSaver must be an object".to_string(),
+            });
+        };
+        if let Some(def) = obj.get("default")
+            && def
+                .as_str()
+                .is_none_or(|s| TokenSaverLevel::parse(s).is_none())
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "tokenSaver.default must be off, lite, full, or ultra".to_string(),
+            });
+        }
+        if let Some(roles) = obj.get("roles") {
+            let Some(roles_obj) = roles.as_object() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "tokenSaver.roles must be an object".to_string(),
+                });
+            };
+            for (k, v) in roles_obj {
+                if !v.is_null()
+                    && v.as_str()
+                        .is_none_or(|s| TokenSaverLevel::parse(s).is_none())
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        message: format!(
+                            "tokenSaver.roles.{k} must be off, lite, full, ultra, or null"
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(projs) = obj.get("projects") {
+            let Some(projs_obj) = projs.as_object() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "tokenSaver.projects must be an object".to_string(),
+                });
+            };
+            for (pid, v) in projs_obj {
+                if v.is_null() {
+                    continue;
+                }
+                let ok = v
+                    .as_object()
+                    .and_then(|o| o.get("level"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| TokenSaverLevel::parse(s).is_some());
+                if !ok {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        message: format!(
+                            "tokenSaver.projects.{pid}.level must be off, lite, full, or ultra"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(auto) = patch.get("automations") {
+        let Some(obj) = auto.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "automations must be an object".to_string(),
+            });
+        };
+        if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "automations.enabled must be a boolean".to_string(),
+            });
+        }
+    }
+    if let Some(wt) = patch.get("worktrees") {
+        let Some(obj) = wt.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "worktrees must be an object".to_string(),
+            });
+        };
+        if obj.get("cleanup").is_some_and(|v| !v.is_boolean()) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "worktrees.cleanup must be a boolean".to_string(),
+            });
+        }
+        if let Some(days) = obj.get("afterDays")
+            && !days.as_u64().is_some_and(|d| (1..=365).contains(&d))
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "worktrees.afterDays must be an integer between 1 and 365".to_string(),
+            });
+        }
+    }
+    if let Some(sess) = patch.get("sessions") {
+        let Some(obj) = sess.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "sessions must be an object".to_string(),
+            });
+        };
+        for field in ["autoRetry", "prFeedback"] {
+            if obj.get(field).is_some_and(|v| !v.is_boolean()) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: format!("sessions.{field} must be a boolean"),
+                });
+            }
+        }
+    }
+    if let Some(usage) = patch.get("usage") {
+        let Some(obj) = usage.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "usage must be an object".to_string(),
+            });
+        };
+        for field in ["budgets", "prices"] {
+            if obj.get(field).is_some_and(|v| !v.is_array()) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: format!("usage.{field} must be an array"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn normalize_provider_id(id: &str) -> &str {
     let trimmed = id.trim();
     if trimmed.eq_ignore_ascii_case("claude-code") {
@@ -628,12 +1020,35 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_response_style_patch(patch)?;
     validate_af_attach_patch(patch)?;
     validate_account_failover_patch(patch)?;
+    validate_runtime_settings_sections(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
     let Some(obj) = providers.as_object() else {
         return Ok(());
     };
+    if let Some(hosts) = obj.get("httpEndpointHosts") {
+        let Some(arr) = hosts.as_array() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "providers.httpEndpointHosts must be an array".to_string(),
+            });
+        };
+        for item in arr {
+            let Some(host) = item.as_str() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "providers.httpEndpointHosts entries must be strings".to_string(),
+                });
+            };
+            if !is_valid_http_endpoint_host(host) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: format!("Invalid host in providers.httpEndpointHosts: '{host}'"),
+                });
+            }
+        }
+    }
     let Some(disabled) = obj.get("disabled") else {
         return Ok(());
     };
@@ -833,17 +1248,32 @@ pub fn resolve_session_body_with_enabled_provider(
     if let Some(pref) = preferred_provider {
         push_unique(pref);
     }
+    let project_override = project_id.and_then(|pid| {
+        settings
+            .get("providers")
+            .and_then(|p| p.get("projects"))
+            .and_then(|projs| projs.get(pid))
+            .and_then(Value::as_object)
+    });
+    if let Some(ov_prov) = project_override
+        .and_then(|o| o.get("provider"))
+        .and_then(Value::as_str)
+    {
+        push_unique(ov_prov);
+    }
     let project = project_id.and_then(|pid| db.get_project(pid).ok());
     if let Some(def) = project.as_ref().and_then(|p| p.default_provider.as_deref()) {
         push_unique(def);
     }
-    if let Some(role_prov) = settings
+    let role_entry = settings
         .get("providers")
         .and_then(|p| {
             p.get("roles")
                 .and_then(|r| r.get(role))
                 .or_else(|| p.get(role))
         })
+        .and_then(Value::as_object);
+    if let Some(role_prov) = role_entry
         .and_then(|r| r.get("provider"))
         .and_then(Value::as_str)
     {
@@ -867,6 +1297,70 @@ pub fn resolve_session_body_with_enabled_provider(
     } else {
         json!({})
     };
+    let has_explicit_model = out
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|m| {
+            !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default")
+        });
+    let has_explicit_effort = out
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty());
+    let source_matches_chosen = |entry: Option<&Map<String, Value>>| -> bool {
+        let Some(obj) = entry else {
+            return false;
+        };
+        match obj
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            Some(p) => normalize_provider_id(p) == chosen,
+            None => true,
+        }
+    };
+    let project_role_entry = project_id.and_then(|pid| {
+        settings
+            .get("providers")
+            .and_then(|p| p.get("projects"))
+            .and_then(|projs| projs.get(pid))
+            .and_then(|proj_obj| proj_obj.get(role))
+            .and_then(Value::as_object)
+    });
+    let matched_defaults = [project_role_entry, project_override, role_entry]
+        .into_iter()
+        .flatten()
+        .find(|entry| source_matches_chosen(Some(entry)));
+    if let Some(defaults) = matched_defaults
+        && let Some(obj) = out.as_object_mut()
+    {
+        if !has_explicit_model
+            && let Some(model) = defaults
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| {
+                    !m.is_empty()
+                        && !m.eq_ignore_ascii_case("auto")
+                        && !m.eq_ignore_ascii_case("default")
+                })
+        {
+            obj.insert("model".to_string(), Value::String(model.to_string()));
+        }
+        if !has_explicit_effort
+            && let Some(effort) = defaults
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+        {
+            obj.insert("effort".to_string(), Value::String(effort.to_string()));
+        }
+    }
     let resolved_account_id = resolve_session_account_id(db, &chosen, body);
     let is_pm_role = role.trim().eq_ignore_ascii_case("pm");
     let explicit_autonomy = normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
@@ -1135,28 +1629,39 @@ fn deep_merge_in_place(base: &mut Value, patch: Value) {
 }
 
 pub fn read_usage_settings_json(data_dir: &Path) -> Value {
-    let default = json!({
+    let mut resolved = json!({
         "timezone": null,
         "budgets": [],
         "prices": []
     });
     let file = data_dir.join("usage-settings.json");
     if let Ok(text) = fs::read_to_string(&file)
-        && let Ok(mut parsed) = serde_json::from_str::<Value>(&text)
-        && let Some(obj) = parsed.as_object_mut()
+        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+        && let Some(obj) = parsed.as_object()
+        && let Some(out) = resolved.as_object_mut()
     {
-        ensure_default_fields(obj, &default);
-        return parsed;
-    }
-    default
-}
-
-fn ensure_default_fields(obj: &mut Map<String, Value>, defaults: &Value) {
-    if let Some(def_map) = defaults.as_object() {
-        for (k, v) in def_map {
-            obj.entry(k.clone()).or_insert_with(|| v.clone());
+        for (k, v) in obj {
+            out.insert(k.clone(), v.clone());
         }
     }
+    let settings = read_settings_json(data_dir);
+    if let Some(usage) = settings.get("usage").and_then(Value::as_object)
+        && let Some(out) = resolved.as_object_mut()
+    {
+        for field in ["budgets", "prices"] {
+            let currently_empty = out
+                .get(field)
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if currently_empty
+                && let Some(arr) = usage.get(field).and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                out.insert(field.to_string(), Value::Array(arr.clone()));
+            }
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]

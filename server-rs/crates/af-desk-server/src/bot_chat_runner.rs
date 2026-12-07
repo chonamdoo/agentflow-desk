@@ -2215,6 +2215,13 @@ pub(crate) async fn resolve_account_runtime_env(
             ));
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
+        if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed_hosts =
+                af_desk_db::read_http_endpoint_hosts(&af_desk_db::read_settings_json(data_dir));
+            if let Err(msg) = af_desk_db::check_endpoint_url_against_hosts(ep, &allowed_hosts) {
+                return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
+            }
+        }
         bind_api_key_env(
             &mut env,
             &mut env_remove,
@@ -8838,6 +8845,74 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn g49_providers_http_endpoint_hosts_enforces_remote_allowlist() {
+        let dir = std::env::temp_dir().join(format!("af-g49-http-hosts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("db"),
+        );
+
+        fs::write(
+            dir.join("secrets.json"),
+            r#"{"codex_ep_secret":"sk-test-123"}"#,
+        )
+        .expect("write secrets");
+        db.create_provider_account(&json!({
+            "id": "acc-remote-ep",
+            "providerKind": SupportedProvider::Codex.id(),
+            "label": "Remote Proxy",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_ep_secret",
+            "endpointUrl": "https://remote-llm.example.test/v1"
+        }))
+        .expect("create account");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "providers": { "httpEndpointHosts": ["allowed.example.test"] } }),
+        )
+        .expect("allow only other host");
+        let err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            SupportedProvider::Codex.id(),
+            Some("acc-remote-ep"),
+            None,
+            false,
+        )
+        .await
+        .expect_err("unlisted remote host must fail");
+        assert_eq!(err.code, "endpoint_host_not_allowed");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "providers": { "httpEndpointHosts": ["remote-llm.example.test"] } }),
+        )
+        .expect("allow matching host");
+        let ok = resolve_account_runtime_env(
+            &db,
+            &dir,
+            SupportedProvider::Codex.id(),
+            Some("acc-remote-ep"),
+            None,
+            false,
+        )
+        .await
+        .expect("listed remote host must pass");
+        assert_eq!(
+            ok.env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://remote-llm.example.test/v1")
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
