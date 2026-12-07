@@ -16,6 +16,22 @@ pub const MARKET_RESEARCH_SLUG: &str = "market-research";
 
 pub const MARKET_RESEARCH_PRESET_INDEX: usize = 10;
 
+pub const CODEBASE_GARDENER_SLUG: &str = "codebase-gardener";
+
+pub const CODEBASE_GARDENER_PRESET_INDEX: usize = 18;
+
+pub const CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS: &str = concat!(
+    "코드 정원사로서 기본 장착된 읽기 전용 번들 스킬 `desk/codebase-gardener`(`references/report-template.md` 포함) 절차와 기준을 단일 진실 공급원(SSOT)으로 따르세요.\n\n",
+    "1. 읽기 전용 채굴과 4단계 승격 사다리\n",
+    "- 정기 루틴에서는 항상 읽기 전용으로 동작하며 저장소 파일·규칙·문서를 직접 수정하지 않습니다.\n",
+    "- 최근 커밋과 반복 실수를 `desk/codebase-gardener`의 4단계 승격 사다리(아키텍처 심화 → 타입/`af-arch-lint` 어댑터 → 동작·형식 검증 → 산문 정리)로 분류하고, 1회 리포트는 우선순위 상위 최대 3건만 보고합니다.\n\n",
+    "2. 이중 출력 계약(인라인 요약 + 오프라인 HTML 아티팩트)\n",
+    "- 대화창에는 간결한 Markdown 표와 Mermaid 그래프로 요약하고, 외부 CDN·`<script>` 없는 자체 완결 오프라인 HTML+인라인 SVG 리포트를 함께 생성합니다.\n",
+    "- 각 후보에 근거 강도(`Strong`/`Worth exploring`/`Speculative`)와 확인·미확인 범위를 분리해 적고, 산문 정리 후보에는 바이트 절감량 표를 포함합니다.\n\n",
+    "3. 소유자 선택 1건 심화 후 `af` 코딩 위임\n",
+    "- 소유자가 고른 1건만 `codebase-design`·`grilling`·`domain-modeling`으로 설계를 확정한 뒤, 최종 승인 후 단일 `af` 코딩 경로(`delegate-af`)로만 구현을 넘깁니다."
+);
+
 pub const MARKET_RESEARCH_DEFAULT_INSTRUCTIONS: &str = concat!(
     "시장·경쟁 분석 전담 봇으로서 `desk/deep-research` 다각도 병렬 조사 절차에 따라 근거 중심 리포트를 작성하세요.\n\n",
     "1. 범위 확정과 병렬 조사 분해\n",
@@ -84,6 +100,14 @@ const MARKET_RESEARCH_PRESET: BotQuickPreset = BotQuickPreset {
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
 
+const CODEBASE_GARDENER_PRESET: BotQuickPreset = BotQuickPreset {
+    slug_base: CODEBASE_GARDENER_SLUG,
+    display_name: "코드 정원사",
+    role: "반복 실수와 얕은 모듈 결합을 정기 점검해 4단계 승격 후보 최대 3건을 보고합니다.",
+    default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
+    execution_mode: BotExecutionMode::SinglePass.as_str(),
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BotQuickPreset {
     pub slug_base: &'static str,
@@ -93,7 +117,7 @@ pub struct BotQuickPreset {
     pub execution_mode: &'static str,
 }
 
-pub const BOT_QUICK_PRESETS: [BotQuickPreset; 18] = [
+pub const BOT_QUICK_PRESETS: [BotQuickPreset; 19] = [
     DEEP_DRILL_PRESET,
     BotQuickPreset {
         slug_base: "coding-lead",
@@ -196,6 +220,7 @@ pub const BOT_QUICK_PRESETS: [BotQuickPreset; 18] = [
         default_instructions: COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
+    CODEBASE_GARDENER_PRESET,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -305,7 +330,7 @@ pub struct BotTemplateItem {
     pub bundle_items: &'static [TemplateBundleItem],
 }
 
-pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
+pub const BOT_TEMPLATES: [BotTemplateItem; 35] = [
     BotTemplateItem {
         id: "pr_review",
         aliases: &["coding_coordinator", "pr-review"],
@@ -1041,6 +1066,40 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
             detail: "code-simplifier",
             status: BundleItemStatus::Included,
         }],
+    },
+    BotTemplateItem {
+        id: CODEBASE_GARDENER_SLUG,
+        aliases: &[
+            "codebase_gardener",
+            "코드 정원사",
+            "코드 정원 관리",
+            "정원사",
+        ],
+        category: PickerCategory::Coding,
+        title: "코드 정원사",
+        role: "반복 실수와 얕은 모듈 결합을 정기 점검해 4단계 승격 후보 최대 3건을 보고합니다.",
+        summary: "최근 커밋과 리뷰 수정 패턴을 읽기 전용으로 살펴보고 아키텍처 심화·정적 규칙·검증 테스트·문서 정리 후보를 1회 최대 3건 보고합니다. 대화창 요약과 자체 완결 HTML 리포트를 제공하며 고른 1건만 설계 확정 후 코딩 작업으로 넘깁니다.",
+        default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
+        sample_message: "최근 커밋 100건에서 반복된 경계 누락 2건과 얕은 래퍼 통합 후보 1건(총 3건)을 Markdown 요약과 오프라인 HTML 리포트로 정리했습니다. 진행할 1건을 골라 주세요.",
+        sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다. 실제 수정은 선택·승인 후 코딩 작업으로 위임합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "코드 정원사 번들 스킬",
+                detail: "codebase-gardener",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매주 월 09:00 주간 점검",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+            TemplateBundleItem {
+                title: "읽기 전용 · HTML/Markdown 리포트",
+                detail: "최대 3건 · 승인 후 위임",
+                status: BundleItemStatus::Included,
+            },
+        ],
     },
     BotTemplateItem {
         id: "decision_brief_grill",
