@@ -137,6 +137,17 @@ fn qa_mobile_tooling(_: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn qa_ios_simulator_input(_: &ProbeCtx<'_>) -> State {
+    if !cfg!(target_os = "macos") {
+        return State::Unavailable(Reason::UnsupportedPlatform);
+    }
+    if crate::qa_browser::mobile::ios_input_tooling_present() {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
 fn oncall_repro(_: &ProbeCtx<'_>) -> State {
     if crate::oncall_repro_switch::is_oncall_repro_disabled() {
         State::Unavailable(Reason::Disabled)
