@@ -45,6 +45,8 @@ public enum UserFacingCopy {
             return "일반 봇"
         case "coding", "coding_coordinator", "engineer", "dev":
             return "코딩 전문가"
+        case "codebase-gardener", "codebase_gardener", "gardener":
+            return "코드 정원사"
         case "research", "researcher":
             return "리서치 전문가"
         case "ops", "operations":
@@ -212,7 +214,7 @@ public enum UserFacingCopy {
             "invalid_datetime"
         ].map { refusalMessageKo(code: $0, fallback: "") })
         labels.append(contentsOf: [
-            "general", "coding", "research", "ops", "finance", "pm", "orchestrator"
+            "general", "coding", "codebase-gardener", "codebase_gardener", "research", "ops", "finance", "pm", "orchestrator"
         ].map(botRoleLabelKo))
         labels.append(contentsOf: [
             "approval", "pr_review", "run_failed", "attach_failed", "attach_stalled", "cleanup_failed", "question", "conflict", "spec_approval", "info"
