@@ -13,7 +13,8 @@ use syn::{
 use super::rust_extract::{
     collect_rust_consts, extract_pat_ident, extract_rust_block_calls, has_test_or_cfg_test_attr,
 };
-use super::{ClientHttpCall, collect_repo_sources, is_skipped_rust_path};
+use super::web_cap_guards::analyze_web_sources;
+use super::{ClientHttpCall, collect_repo_sources, is_skipped_rust_path, is_skipped_web_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnavailableUiBehavior {
@@ -114,7 +115,7 @@ use GuardViolationReason::{MissingGuard, MissingUnavailableUiBehavior, NoEntryPo
 use UnavailableUiBehavior::{Disabled, Hidden};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum CapRef {
+pub(super) enum CapRef {
     Variant(String),
     Wire(String),
 }
@@ -128,15 +129,15 @@ impl CapRef {
     }
 }
 
-type Beh = Option<UnavailableUiBehavior>;
-type Claim = (CapRef, Beh);
-type Site = (usize, CallTarget, Vec<Claim>);
-type FnKey = (String, String);
+pub(super) type Beh = Option<UnavailableUiBehavior>;
+pub(super) type Claim = (CapRef, Beh);
+pub(super) type Site = (usize, CallTarget, Vec<Claim>);
+pub(super) type FnKey = (String, String);
 type Edge<'a> = (&'a str, &'a str, &'a Site);
 type EpPaths = BTreeMap<(String, String, usize), (EntryPointCall, Vec<Vec<Claim>>)>;
 
 #[derive(Debug, Clone)]
-enum CapVal {
+pub(super) enum CapVal {
     Bool(Vec<CapRef>, Vec<CapRef>),
     State(CapRef),
 }
@@ -154,14 +155,14 @@ fn with_beh(caps: Vec<CapRef>, beh: Beh) -> Vec<Claim> {
 }
 
 impl CapVal {
-    fn single(c: CapRef, avail: bool) -> Self {
+    pub(super) fn single(c: CapRef, avail: bool) -> Self {
         if avail {
             Self::Bool(vec![c], vec![])
         } else {
             Self::Bool(vec![], vec![c])
         }
     }
-    fn not(v: Option<Self>) -> Option<Self> {
+    pub(super) fn not(v: Option<Self>) -> Option<Self> {
         match v? {
             Self::Bool(p, n) => Some(Self::Bool(n, p)),
             Self::State(_) => None,
@@ -173,7 +174,7 @@ impl CapVal {
             _ => (vec![], vec![]),
         }
     }
-    fn comb(is_or: bool, l: Option<Self>, r: Option<Self>) -> Option<Self> {
+    pub(super) fn comb(is_or: bool, l: Option<Self>, r: Option<Self>) -> Option<Self> {
         if l.is_none() && r.is_none() {
             return None;
         }
@@ -187,13 +188,13 @@ impl CapVal {
         }
         (!lp.is_empty() || !ln.is_empty()).then_some(Self::Bool(lp, ln))
     }
-    fn claims(v: Option<Self>, b: Beh) -> (Vec<Claim>, Vec<Claim>) {
+    pub(super) fn claims(v: Option<Self>, b: Beh) -> (Vec<Claim>, Vec<Claim>) {
         let (p, n) = Self::pair(v);
         (with_beh(p, b), with_beh(n, b))
     }
 }
 
-fn disabled_claims(name: &str, val: Option<CapVal>) -> Vec<Claim> {
+pub(super) fn disabled_claims(name: &str, val: Option<CapVal>) -> Vec<Claim> {
     let (p, n) = CapVal::pair(val);
     let caps = match name {
         "disabled" | "aria-disabled" => n,
@@ -204,7 +205,7 @@ fn disabled_claims(name: &str, val: Option<CapVal>) -> Vec<Claim> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CallTarget {
+pub(super) enum CallTarget {
     Http(String, String),
     Fn(String, String, bool),
 }
@@ -213,6 +214,7 @@ enum CallTarget {
 pub struct ClientGuardInventory {
     rust_fns: BTreeMap<FnKey, Vec<Site>>,
     rust_terminals: BTreeSet<FnKey>,
+    web_fns: BTreeMap<FnKey, Vec<Site>>,
 }
 
 pub fn collect_repo_guard_inventory(repo_root: &Path) -> Result<ClientGuardInventory, String> {
@@ -220,7 +222,13 @@ pub fn collect_repo_guard_inventory(repo_root: &Path) -> Result<ClientGuardInven
         "experiments/desk-gpui/crates/desk-protocol/src",
         "experiments/desk-gpui/crates/desk-gpui/src",
     ];
-    let files = collect_repo_sources(repo_root, &rs, &["rs"], is_skipped_rust_path)?;
+    let mut files = collect_repo_sources(repo_root, &rs, &["rs"], is_skipped_rust_path)?;
+    files.extend(collect_repo_sources(
+        repo_root,
+        &["app/apps/web/src"],
+        &["ts", "tsx"],
+        is_skipped_web_path,
+    )?);
     ClientGuardInventory::from_sources(&files)
 }
 
@@ -302,6 +310,7 @@ impl ClientGuardInventory {
                 analyze_rust_file(src, rel, &mut inv)?;
             }
         }
+        analyze_web_sources(files, &mut inv.web_fns)?;
         Ok(inv)
     }
 
@@ -433,6 +442,7 @@ impl ClientGuardInventory {
     ) -> Vec<(EntryPointCall, Vec<Claim>)> {
         let src_fns = match client {
             "gpui" => &self.rust_fns,
+            "web" => &self.web_fns,
             _ => return vec![],
         };
         let mut callers: BTreeMap<(&str, &str), Vec<Edge<'_>>> = BTreeMap::new();
@@ -471,7 +481,12 @@ impl ClientGuardInventory {
     }
 }
 
-fn add_sites(map: &mut BTreeMap<FnKey, Vec<Site>>, file: &str, sym: String, sites: Vec<Site>) {
+pub(super) fn add_sites(
+    map: &mut BTreeMap<FnKey, Vec<Site>>,
+    file: &str,
+    sym: String,
+    sites: Vec<Site>,
+) {
     map.entry((file.into(), sym)).or_default().extend(sites);
 }
 
@@ -488,15 +503,15 @@ fn scope_assign(
 }
 
 #[derive(Default)]
-struct Tracker {
+pub(super) struct Tracker {
     http: BTreeMap<(usize, usize), Vec<ClientHttpCall>>,
-    active: Vec<Claim>,
-    in_handler: bool,
-    sites: Vec<Site>,
+    pub(super) active: Vec<Claim>,
+    pub(super) in_handler: bool,
+    pub(super) sites: Vec<Site>,
 }
 
 impl Tracker {
-    fn new(calls: Vec<(ClientHttpCall, (usize, usize))>, in_handler: bool) -> Self {
+    pub(super) fn new(calls: Vec<(ClientHttpCall, (usize, usize))>, in_handler: bool) -> Self {
         let mut http: BTreeMap<(usize, usize), Vec<ClientHttpCall>> = BTreeMap::new();
         for (c, k) in calls {
             http.entry(k).or_default().push(c);
@@ -510,30 +525,30 @@ impl Tracker {
     fn hide(&self) -> Beh {
         (!self.in_handler).then_some(Hidden)
     }
-    fn push(&mut self, claims: Vec<Claim>) -> usize {
+    pub(super) fn push(&mut self, claims: Vec<Claim>) -> usize {
         let s = self.active.len();
         self.active.extend(claims);
         s
     }
-    fn emit(&mut self, line: usize, t: CallTarget) {
+    pub(super) fn emit(&mut self, line: usize, t: CallTarget) {
         self.sites.push((line, t, self.active.clone()));
     }
-    fn take_http(&mut self, key: (usize, usize)) {
+    pub(super) fn take_http(&mut self, key: (usize, usize)) {
         for c in self.http.remove(&key).unwrap_or_default() {
             self.emit(c.line, CallTarget::Http(c.method, c.path));
         }
     }
-    fn start_sub(&mut self) -> (Vec<Site>, bool) {
+    pub(super) fn start_sub(&mut self) -> (Vec<Site>, bool) {
         (
             std::mem::take(&mut self.sites),
             std::mem::replace(&mut self.in_handler, true),
         )
     }
-    fn end_sub(&mut self, prev: (Vec<Site>, bool)) -> Vec<Site> {
+    pub(super) fn end_sub(&mut self, prev: (Vec<Site>, bool)) -> Vec<Site> {
         self.in_handler = prev.1;
         std::mem::replace(&mut self.sites, prev.0)
     }
-    fn finish(&mut self) -> Vec<Site> {
+    pub(super) fn finish(&mut self) -> Vec<Site> {
         self.active.clear();
         for c in std::mem::take(&mut self.http).into_values().flatten() {
             self.emit(c.line, CallTarget::Http(c.method, c.path));
