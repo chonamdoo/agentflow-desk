@@ -21,6 +21,7 @@ import {
   resolveBotMessagesTarget,
   shouldReleaseBotStream,
   switchBotTranscript,
+  upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
@@ -913,5 +914,461 @@ describe("Web Bot Chat 5-step pipeline and cursor state machine (A-09..A-17)", (
     } finally {
       stopRealtime();
     }
+  });
+
+  it("A-18: retracts only the missing tail pending pair while preserving completed siblings", () => {
+    const doneUser = makeMessage({
+      messageId: "u-done",
+      seq: 10,
+      pageSeq: "10",
+      role: "user",
+      content: "done prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const doneAssistant = makeMessage({
+      messageId: "a-done",
+      seq: 11,
+      pageSeq: "11",
+      role: "assistant",
+      content: "done reply",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendingUser = makeMessage({
+      messageId: "u-pend",
+      seq: 12,
+      pageSeq: "12",
+      role: "user",
+      content: "routine prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendingAssistant = makeMessage({
+      messageId: "a-pend",
+      seq: 13,
+      pageSeq: "13",
+      role: "assistant",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+
+    const empty = createEmptyBotTranscript("bot-1");
+    const initRes = applyLatestBotMessagesPage(
+      empty,
+      { botId: "bot-1", conversationId: null, generation: empty.olderLoadGeneration },
+      {
+        conversationId: "conv-1",
+        messages: [doneUser, doneAssistant, pendingUser, pendingAssistant],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    );
+    expect(initRes.applied).toBe(true);
+    expect(initRes.state.rows.map((r) => r.messageId)).toEqual([
+      "u-done",
+      "a-done",
+      "u-pend",
+      "a-pend",
+    ]);
+
+    const afterRetract = applyLatestBotMessagesPage(
+      initRes.state,
+      {
+        botId: "bot-1",
+        conversationId: initRes.state.conversationId,
+        generation: initRes.state.olderLoadGeneration,
+      },
+      {
+        conversationId: "conv-1",
+        messages: [doneUser, doneAssistant],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    );
+    expect(afterRetract.applied).toBe(true);
+    expect(afterRetract.state.rows.map((r) => r.messageId)).toEqual(["u-done", "a-done"]);
+  });
+
+  it("A-19: preserves older loaded pages and cursors while pruning retracted tail pending pair", () => {
+    const olderUser = makeMessage({
+      messageId: "u-old",
+      seq: 1,
+      pageSeq: "1",
+      role: "user",
+      content: "old prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const olderAssistant = makeMessage({
+      messageId: "a-old",
+      seq: 2,
+      pageSeq: "2",
+      role: "assistant",
+      content: "old reply",
+      phase: "done",
+      isFinal: true,
+    });
+    const recentUser = makeMessage({
+      messageId: "u-rec",
+      seq: 10,
+      pageSeq: "10",
+      role: "user",
+      content: "recent prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const recentAssistant = makeMessage({
+      messageId: "a-rec",
+      seq: 11,
+      pageSeq: "11",
+      role: "assistant",
+      content: "recent reply",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendUser = makeMessage({
+      messageId: "u-pend",
+      seq: 12,
+      pageSeq: "12",
+      role: "user",
+      content: "deferred prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendAssistant = makeMessage({
+      messageId: "a-pend",
+      seq: 13,
+      pageSeq: "13",
+      role: "assistant",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+
+    const empty = createEmptyBotTranscript("bot-1");
+    let state = applyLatestBotMessagesPage(
+      empty,
+      { botId: "bot-1", conversationId: null, generation: empty.olderLoadGeneration },
+      {
+        conversationId: "conv-1",
+        messages: [recentUser, recentAssistant, pendUser, pendAssistant],
+        hasMore: true,
+        nextBeforeSeq: "10",
+      },
+    ).state;
+    const began = beginOlderBotMessagesRequest(state);
+    expect(began.request).not.toBeNull();
+    if (!began.request) throw new Error("expected older request");
+    state = applyOlderBotMessagesPage(began.state, began.request, {
+      conversationId: "conv-1",
+      messages: [olderUser, olderAssistant],
+      hasMore: true,
+      nextBeforeSeq: "5",
+    }).state;
+    expect(state.olderCursor).toBe("5");
+    expect(state.rows.map((r) => r.messageId)).toEqual([
+      "u-old",
+      "a-old",
+      "u-rec",
+      "a-rec",
+      "u-pend",
+      "a-pend",
+    ]);
+
+    const retracted = applyLatestBotMessagesPage(
+      state,
+      {
+        botId: "bot-1",
+        conversationId: state.conversationId,
+        generation: state.olderLoadGeneration,
+      },
+      {
+        conversationId: "conv-1",
+        messages: [recentUser, recentAssistant],
+        hasMore: true,
+        nextBeforeSeq: "10",
+      },
+    );
+    expect(retracted.applied).toBe(true);
+    expect(retracted.state.rows.map((r) => r.messageId)).toEqual([
+      "u-old",
+      "a-old",
+      "u-rec",
+      "a-rec",
+    ]);
+    expect(retracted.state.olderCursor).toBe("5");
+  });
+
+  it("A-20: leaves an empty transcript when the retracted pending pair was the sole turn", () => {
+    const soleUser = makeMessage({
+      messageId: "u-sole",
+      seq: 1,
+      pageSeq: "1",
+      role: "user",
+      content: "sole prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const soleAssistant = makeMessage({
+      messageId: "a-sole",
+      seq: 2,
+      pageSeq: "2",
+      role: "assistant",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+
+    const empty = createEmptyBotTranscript("bot-1");
+    const initial = applyLatestBotMessagesPage(
+      empty,
+      { botId: "bot-1", conversationId: null, generation: empty.olderLoadGeneration },
+      {
+        conversationId: "conv-1",
+        messages: [soleUser, soleAssistant],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    ).state;
+    const retracted = applyLatestBotMessagesPage(
+      initial,
+      {
+        botId: "bot-1",
+        conversationId: initial.conversationId,
+        generation: initial.olderLoadGeneration,
+      },
+      {
+        conversationId: "conv-1",
+        messages: [],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    );
+    expect(retracted.applied).toBe(true);
+    expect(retracted.state.rows).toEqual([]);
+  });
+
+  it("A-21: keeps reload/reconnect transcripts consistent via resetBotTranscriptOnReconnect", () => {
+    const doneRow = makeMessage({
+      messageId: "a-done",
+      seq: 2,
+      pageSeq: "2",
+      role: "assistant",
+      content: "kept",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendingUser = makeMessage({
+      messageId: "u-pend",
+      seq: 3,
+      pageSeq: "3",
+      role: "user",
+      content: "deferred",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendingAssistant = makeMessage({
+      messageId: "a-pend",
+      seq: 4,
+      pageSeq: "4",
+      role: "assistant",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+
+    const empty = createEmptyBotTranscript("bot-1");
+    const pre = applyLatestBotMessagesPage(
+      empty,
+      { botId: "bot-1", conversationId: null, generation: empty.olderLoadGeneration },
+      {
+        conversationId: "conv-1",
+        messages: [doneRow, pendingUser, pendingAssistant],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    ).state;
+    const reset = resetBotTranscriptOnReconnect(pre);
+    const reconnected = applyLatestBotMessagesPage(
+      reset,
+      {
+        botId: "bot-1",
+        conversationId: reset.conversationId,
+        generation: reset.olderLoadGeneration,
+      },
+      {
+        conversationId: "conv-1",
+        messages: [doneRow],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    );
+    expect(reconnected.applied).toBe(true);
+    expect(reconnected.state.rows.map((r) => r.messageId)).toEqual(["a-done"]);
+  });
+
+  it("A-22: stale latest-page responses never prune newly added surviving or non-pending rows", () => {
+    const doneOlder = makeMessage({
+      messageId: "a-1",
+      seq: 1,
+      pageSeq: "1",
+      role: "assistant",
+      content: "first",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendUser = makeMessage({
+      messageId: "u-2",
+      seq: 2,
+      pageSeq: "2",
+      role: "user",
+      content: "pending prompt",
+      phase: "done",
+      isFinal: true,
+    });
+    const pendAssistant = makeMessage({
+      messageId: "a-2",
+      seq: 3,
+      pageSeq: "3",
+      role: "assistant",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+    const newerUser = makeMessage({
+      messageId: "u-3",
+      seq: 4,
+      pageSeq: "4",
+      role: "user",
+      content: "new message",
+      phase: "done",
+      isFinal: true,
+    });
+    const newerPass1 = makeMessage({
+      messageId: "a-3",
+      seq: 5,
+      pageSeq: "5",
+      role: "assistant",
+      content: "streaming pass1",
+      phase: "pass1",
+      isFinal: false,
+    });
+
+    const empty = createEmptyBotTranscript("bot-1");
+    const loaded = applyLatestBotMessagesPage(
+      empty,
+      { botId: "bot-1", conversationId: null, generation: empty.olderLoadGeneration },
+      {
+        conversationId: "conv-1",
+        messages: [doneOlder, pendUser, pendAssistant, newerUser, newerPass1],
+        hasMore: false,
+        nextBeforeSeq: null,
+      },
+    ).state;
+
+    const req = {
+      botId: "bot-1",
+      conversationId: loaded.conversationId,
+      generation: loaded.olderLoadGeneration,
+    };
+    const staleNonEmpty = applyLatestBotMessagesPage(loaded, req, {
+      conversationId: "conv-1",
+      messages: [doneOlder],
+      hasMore: true,
+      nextBeforeSeq: "1",
+    });
+    expect(staleNonEmpty.state.rows.map((r) => r.messageId)).toEqual([
+      "a-1",
+      "u-2",
+      "a-2",
+      "u-3",
+      "a-3",
+    ]);
+
+    const staleEmpty = applyLatestBotMessagesPage(loaded, req, {
+      conversationId: "conv-1",
+      messages: [],
+      hasMore: true,
+      nextBeforeSeq: "99",
+    });
+    expect(staleEmpty.state.rows.map((r) => r.messageId)).toEqual([
+      "a-1",
+      "u-2",
+      "a-2",
+      "u-3",
+      "a-3",
+    ]);
+  });
+
+  it("A-23: upsertLocalBotMessages bumps olderLoadGeneration and rejects stale pre-send fetches", () => {
+    const empty = createEmptyBotTranscript("bot-1");
+    const initial = applyLatestBotMessagesPage(
+      empty,
+      { botId: "bot-1", conversationId: null, generation: empty.olderLoadGeneration },
+      {
+        conversationId: "conv-1",
+        messages: [
+          makeMessage({
+            messageId: "a-1",
+            seq: 1,
+            pageSeq: "1",
+            phase: "done",
+            isFinal: true,
+          }),
+        ],
+        hasMore: true,
+        nextBeforeSeq: "1",
+      },
+    ).state;
+    const preSendReq = {
+      botId: "bot-1",
+      conversationId: initial.conversationId,
+      generation: initial.olderLoadGeneration,
+    };
+    const began = beginOlderBotMessagesRequest(initial);
+    expect(began.request).not.toBeNull();
+    const localNewUser = makeMessage({
+      messageId: "u-new",
+      seq: 2,
+      pageSeq: "2",
+      role: "user",
+      content: "hello now",
+      phase: "done",
+      isFinal: true,
+    });
+    const localNewPending = makeMessage({
+      messageId: "a-new",
+      seq: 3,
+      pageSeq: "3",
+      role: "assistant",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+    const afterUpsert = upsertLocalBotMessages(began.state, "conv-1", [
+      localNewUser,
+      localNewPending,
+    ]);
+    expect(afterUpsert.olderLoadGeneration).toBe(began.state.olderLoadGeneration + 1);
+    expect(afterUpsert.olderRequest).toBeNull();
+
+    const afterStaleLatest = applyLatestBotMessagesPage(afterUpsert, preSendReq, {
+      conversationId: "conv-1",
+      messages: [
+        makeMessage({
+          messageId: "a-1",
+          seq: 1,
+          pageSeq: "1",
+          phase: "done",
+          isFinal: true,
+        }),
+      ],
+      hasMore: false,
+      nextBeforeSeq: null,
+    });
+    expect(afterStaleLatest.applied).toBe(false);
+    expect(afterStaleLatest.state.rows.map((r) => r.messageId)).toEqual(["a-1", "u-new", "a-new"]);
   });
 });

@@ -62,6 +62,7 @@ pub struct Batch3State {
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
     pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
     pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
+    pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
 }
@@ -208,6 +209,16 @@ impl Batch3State {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_power_gate(&self, power_gate: Option<Arc<crate::power_gate::PowerGate>>) {
+        if let Ok(mut guard) = self.power_gate.lock() {
+            *guard = power_gate;
+        }
+    }
+
+    pub fn power_gate(&self) -> Option<Arc<crate::power_gate::PowerGate>> {
+        self.power_gate.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
