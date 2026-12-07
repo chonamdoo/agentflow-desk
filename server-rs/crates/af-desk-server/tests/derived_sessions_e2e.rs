@@ -443,6 +443,31 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         fs::read_to_string(harness.repo_dir.join("src/lib.rs")).expect("read lib.rs"),
         "pub fn v() -> i32 { 2 }\n"
     );
+    fs::write(
+        harness.repo_dir.join("dirty_after_cp.txt"),
+        "later dirty edit\n",
+    )
+    .expect("dirty file after cp3");
+
+    let (st, blank_note) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "   \t\n  " })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_note}");
+    assert_eq!(blank_note["error"]["code"], "invalid_request");
+
+    let (st, over_note) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "x".repeat(4_001) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{over_note}");
+    assert_eq!(over_note["error"]["code"], "invalid_request");
 
     let (st, handoff) = harness
         .call(
@@ -469,8 +494,30 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert!(wt_path.is_dir(), "handoff worktree exists");
     assert_eq!(
         fs::read_to_string(wt_path.join("src/lib.rs")).expect("wt lib.rs"),
-        "pub fn v() -> i32 { 2 }\n"
+        "pub fn v() -> i32 { 1 }\n"
     );
+    assert!(!wt_path.join("dirty_after_cp.txt").exists());
+    assert!(!wt_path.join("added_after_t1.txt").exists());
+
+    let (st, blank_focus) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "   " })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_focus}");
+    assert_eq!(blank_focus["error"]["code"], "invalid_request");
+
+    let (st, over_focus) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "y".repeat(4_001) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{over_focus}");
+    assert_eq!(over_focus["error"]["code"], "invalid_request");
 
     let (st, agy_review) = harness
         .call(
@@ -497,6 +544,18 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert_eq!(review_sess["planMode"], false);
     assert_eq!(review_sess["forkedFrom"]["kind"], "review");
     assert_eq!(review_sess["forkedFrom"]["sessionId"], sid);
+    assert_eq!(review_sess["forkedFrom"]["checkpoint"], 3);
+    let review_wt_path = PathBuf::from(
+        review_sess["worktreePath"]
+            .as_str()
+            .expect("review worktree"),
+    );
+    assert_eq!(
+        fs::read_to_string(review_wt_path.join("src/lib.rs")).expect("review wt lib.rs"),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+    assert!(!review_wt_path.join("dirty_after_cp.txt").exists());
+    assert!(!review_wt_path.join("added_after_t1.txt").exists());
 
     let (st, bad_promote) = harness
         .call(
@@ -818,6 +877,99 @@ exit 1
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{wt_err}");
     assert_eq!(wt_err["error"]["code"], "worktree_setup_failed");
+
+    let cp1_repo = harness.root.join("cp1-materialization-repo");
+    init_git_repo(&cp1_repo);
+    fs::write(cp1_repo.join("src/lib.rs"), "pub fn v() -> i32 { 10 }\n").expect("write cp1 lib");
+    fs::write(cp1_repo.join("cp1_only.txt"), "from checkpoint 1\n").expect("write cp1 file");
+    let (st, cp1_proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "cp1-proj", "path": cp1_repo })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{cp1_proj}");
+    let cp1_proj_id = cp1_proj["project"]["id"]
+        .as_str()
+        .expect("cp1 project id")
+        .to_string();
+    let (st, cp1_sess_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": cp1_proj_id,
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Verify checkpoint 1 materialization",
+                "cwd": cp1_repo,
+                "input": { "text": "Write checkpoint 1 state" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{cp1_sess_resp}");
+    let cp1_sid = cp1_sess_resp["sessionId"]
+        .as_str()
+        .expect("cp1 session id")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &cp1_sid).await;
+    let cp1_cps = wait_for_checkpoint_count(&harness, &cp1_sid, 2).await;
+    assert_eq!(cp1_cps.last().and_then(|c| c["index"].as_i64()), Some(1));
+
+    fs::write(cp1_repo.join("src/lib.rs"), "pub fn v() -> i32 { 999 }\n").expect("dirty lib");
+    fs::write(cp1_repo.join("cp1_only.txt"), "dirty overwrite\n").expect("dirty cp1 file");
+    fs::write(cp1_repo.join("dirty_after_cp1.txt"), "dirty extra\n").expect("dirty extra");
+
+    let (st, cp1_handoff) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{cp1_sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "n".repeat(4_000) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cp1_handoff}");
+    let cp1_ho_sess = wait_for_session_idle(
+        &harness,
+        cp1_handoff["sessionId"].as_str().expect("cp1 handoff id"),
+    )
+    .await;
+    assert_eq!(cp1_ho_sess["forkedFrom"]["checkpoint"], 1);
+    let cp1_ho_wt = PathBuf::from(cp1_ho_sess["worktreePath"].as_str().expect("cp1 ho wt"));
+    assert_eq!(
+        fs::read_to_string(cp1_ho_wt.join("src/lib.rs")).expect("cp1 ho lib"),
+        "pub fn v() -> i32 { 10 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cp1_ho_wt.join("cp1_only.txt")).expect("cp1 ho file"),
+        "from checkpoint 1\n"
+    );
+    assert!(!cp1_ho_wt.join("dirty_after_cp1.txt").exists());
+
+    let (st, cp1_review) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{cp1_sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "f".repeat(4_000) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cp1_review}");
+    let cp1_rv_sess = wait_for_session_idle(
+        &harness,
+        cp1_review["sessionId"].as_str().expect("cp1 review id"),
+    )
+    .await;
+    assert_eq!(cp1_rv_sess["forkedFrom"]["checkpoint"], 1);
+    let cp1_rv_wt = PathBuf::from(cp1_rv_sess["worktreePath"].as_str().expect("cp1 rv wt"));
+    assert_eq!(
+        fs::read_to_string(cp1_rv_wt.join("src/lib.rs")).expect("cp1 rv lib"),
+        "pub fn v() -> i32 { 10 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cp1_rv_wt.join("cp1_only.txt")).expect("cp1 rv file"),
+        "from checkpoint 1\n"
+    );
+    assert!(!cp1_rv_wt.join("dirty_after_cp1.txt").exists());
 
     harness.shutdown().await;
 }
