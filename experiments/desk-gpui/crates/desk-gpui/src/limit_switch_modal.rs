@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use desk_protocol::{ProviderRegistry, UpdateSessionRequest, realtime::ProviderLimitReachedNotice};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
-    Stateful, Window, div, px, rgb, rgba,
+    AnyElement, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle,
+    SharedString, Stateful, Window, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -14,7 +15,8 @@ use crate::model_picker::{
     resolve_selected_model,
 };
 use crate::theme::{
-    ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+    ThemePalette, danger_pill_colors, modal_layout, primary_action_style, radius, space,
+    type_scale,
 };
 use crate::ui_components::{render_block_scroll_viewport, render_modal_scrim};
 use crate::{
@@ -23,18 +25,19 @@ use crate::{
 
 const HANDOFF_NOTICE: &str = "전환 시 최근 대화 맥락이 새 모델에 자동으로 전달됩니다.";
 
-struct LimitSwitchModalState {
+pub(crate) struct LimitSwitchModalState {
     registry: ProviderRegistry,
     notice: ProviderLimitReachedNotice,
     limited_provider_name: String,
-    session_title: Option<String>,
+    pub(crate) session_title: Option<String>,
     alternatives: Vec<PickerProvider>,
     selection: ModelSelection,
-    patch_gen: Option<u64>,
-    error: Option<String>,
+    pub(crate) patch_gen: Option<u64>,
+    pub(crate) error: Option<String>,
 }
 
-enum LimitSwitchChoice {
+#[derive(Clone)]
+pub(crate) enum LimitSwitchChoice {
     Provider(String),
     Model(String),
     Effort(String),
@@ -87,7 +90,7 @@ fn selection_for_model(
 }
 
 impl LimitSwitchModalState {
-    fn new(
+    pub(crate) fn new(
         registry: ProviderRegistry,
         notice: ProviderLimitReachedNotice,
         enabled_providers: &[PickerProvider],
@@ -496,102 +499,168 @@ impl DeskApp {
         let state = self.limit_switch_modal.inbox.active.as_ref()?;
         let connection = self.limit_switch_modal.connection;
         let revision = self.limit_switch_modal.inbox.revision;
-        let enabled = state.patch_gen.is_none();
-        let (action_bg, action_fg) = primary_action_style(palette, enabled);
-        let dialog = div()
-            .id("limit-switch-dialog")
-            .track_focus(&self.limit_switch_modal.focus)
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
+        let app = cx.entity();
+        let close_app = app.clone();
+        let confirm_app = app.clone();
+        let select_app = app;
+        let handlers = LimitSwitchDialogHandlers {
+            on_close: Some(Rc::new(move |_, cx| {
+                close_app.update(cx, |this, cx| {
                     this.close_limit_switch(connection, revision, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .w_full()
-            .max_w(px(480.0))
-            .max_h_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S4U))
-            .p(px(space::S6U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
-            .shadow(palette.lift_2())
-            .child(self.render_limit_switch_body(state, palette, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .flex_shrink_0()
-                    .justify_end()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .id("limit-switch-close")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S4U))
-                            .py(px(space::S2U))
-                            .rounded(px(radius::MD))
-                            .text_size(px(type_scale::UI))
-                            .text_color(rgb(if enabled { palette.fg2 } else { palette.fg4 }))
-                            .bg(rgb(palette.s2))
-                            .when(enabled, |button| {
-                                button
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(palette.s3)))
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.close_limit_switch(connection, revision, cx)),
-                                    )
-                            })
-                            .child("닫기"),
-                    )
-                    .child(
-                        div()
-                            .id("limit-switch-confirm")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S4U))
-                            .py(px(space::S2U))
-                            .rounded(px(radius::MD))
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .bg(action_bg)
-                            .when(enabled, |button| {
-                                button.cursor_pointer().on_click(
-                                    cx.listener(move |this, _, _, cx| this.confirm_limit_switch(connection, revision, cx)),
-                                )
-                            })
-                            .child(if enabled {
-                                "전환 후 계속"
-                            } else {
-                                "전환 중…"
-                            }),
-                    ),
-            );
-
-        Some(render_modal_scrim(palette, dialog).into_any_element())
+                });
+            })),
+            on_confirm: Some(Rc::new(move |_, cx| {
+                confirm_app.update(cx, |this, cx| {
+                    this.confirm_limit_switch(connection, revision, cx);
+                });
+            })),
+            on_select: Some(Rc::new(move |choice, _, cx| {
+                select_app.update(cx, |this, cx| {
+                    if let Some(state) = this.limit_switch_modal.inbox.active.as_mut()
+                        && state.select(&choice)
+                    {
+                        cx.notify();
+                    }
+                });
+            })),
+        };
+        Some(render_limit_switch_dialog(
+            state,
+            &self.limit_switch_modal.scroll,
+            Some(&self.limit_switch_modal.focus),
+            palette,
+            handlers,
+        ))
     }
+}
 
+#[derive(Clone, Default)]
+pub(crate) struct LimitSwitchDialogHandlers {
+    pub on_close: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub on_confirm: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub on_select: Option<Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+}
+
+pub(crate) fn render_limit_switch_dialog(
+    state: &LimitSwitchModalState,
+    scroll: &ScrollHandle,
+    focus: Option<&FocusHandle>,
+    palette: &'static ThemePalette,
+    handlers: LimitSwitchDialogHandlers,
+) -> AnyElement {
+    let enabled = state.patch_gen.is_none();
+    let (action_bg, action_fg) = primary_action_style(palette, enabled);
+    let close_key = handlers.on_close.clone();
+    let close_btn = handlers.on_close.clone();
+    let confirm_btn = handlers.on_confirm.clone();
+    let mut dialog = div()
+        .id("limit-switch-dialog")
+        .when_some(focus, |el, handle| el.track_focus(handle))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape"
+                && let Some(on_close) = &close_key
+            {
+                on_close(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .w_full()
+        .max_w(px(modal_layout::LIMIT_SWITCH_MAX_WIDTH_PX))
+        .max_h_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S4U))
+        .p(px(space::S6U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_2())
+        .child(LimitSwitchModal::render_limit_switch_body(
+            state,
+            scroll,
+            palette,
+            handlers.on_select.as_ref(),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .justify_end()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .id("limit-switch-close")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S4U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(if enabled { palette.fg2 } else { palette.fg4 }))
+                        .bg(rgb(palette.s2))
+                        .when(enabled, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(palette.s3)))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(on_close) = &close_btn {
+                                        on_close(window, cx);
+                                    }
+                                })
+                        })
+                        .child("닫기"),
+                )
+                .child(
+                    div()
+                        .id("limit-switch-confirm")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S4U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .bg(action_bg)
+                        .when(enabled, |button| {
+                            button.cursor_pointer().on_click(move |_, window, cx| {
+                                if let Some(on_confirm) = &confirm_btn {
+                                    on_confirm(window, cx);
+                                }
+                            })
+                        })
+                        .child(if enabled {
+                            "전환 후 계속"
+                        } else {
+                            "전환 중…"
+                        }),
+                ),
+        );
+    if focus.is_none() {
+        dialog = dialog.occlude();
+    }
+    render_modal_scrim(palette, dialog).into_any_element()
+}
+
+impl LimitSwitchModal {
     fn render_limit_switch_body(
-        &self,
         state: &LimitSwitchModalState,
+        scroll: &ScrollHandle,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
     ) -> impl IntoElement {
         let body = div()
             .w_full()
-            .min_w_0()
+            .min_w(px(space::S8U))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
             .child(
                 div()
                     .w_full()
-                    .min_w_0()
+                    .min_w(px(space::S8U))
                     .flex()
                     .items_start()
                     .gap(px(space::S2U))
@@ -638,13 +707,15 @@ impl DeskApp {
                         .child(format!("한도 초기화 예정 · {reset}")),
                 )
             })
-            .child(Self::render_limit_switch_providers(state, palette, cx))
+            .child(Self::render_limit_switch_providers(
+                state, palette, on_select,
+            ))
             .when_some(state.selected_provider(), |body, provider| {
                 body.child(Self::render_limit_switch_models(
-                    state, provider, palette, cx,
+                    state, provider, palette, on_select,
                 ))
                 .children(Self::render_limit_switch_efforts(
-                    state, provider, palette, cx,
+                    state, provider, palette, on_select,
                 ))
             })
             .child(
@@ -663,17 +734,17 @@ impl DeskApp {
                         .child(error.clone()),
                 )
             });
-        render_block_scroll_viewport("limit-switch-body", &self.limit_switch_modal.scroll, body)
+        render_block_scroll_viewport("limit-switch-body", scroll, body)
     }
 
     fn render_limit_switch_providers(
         state: &LimitSwitchModalState,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
     ) -> Div {
         div()
             .w_full()
-            .min_w_0()
+            .min_w(px(space::S8U))
             .flex()
             .flex_wrap()
             .gap(px(space::S1U))
@@ -683,7 +754,7 @@ impl DeskApp {
                     LimitSwitchChoice::Provider(provider.id.clone()),
                     provider.display_name.clone(),
                     palette,
-                    cx,
+                    on_select,
                 )
             }))
     }
@@ -692,11 +763,11 @@ impl DeskApp {
         state: &LimitSwitchModalState,
         provider: &PickerProvider,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
     ) -> Div {
         div()
             .w_full()
-            .min_w_0()
+            .min_w(px(space::S8U))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -706,7 +777,7 @@ impl DeskApp {
                     LimitSwitchChoice::Model(model.id.clone()),
                     model.label.clone(),
                     palette,
-                    cx,
+                    on_select,
                 )
                 .w_full()
                 .min_w_0()
@@ -733,7 +804,7 @@ impl DeskApp {
         state: &LimitSwitchModalState,
         provider: &PickerProvider,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
     ) -> Option<Div> {
         let model = resolve_selected_model(provider, state.selection.model.as_deref())?;
         if !provider.supports_effort || model.efforts.is_empty() {
@@ -758,7 +829,7 @@ impl DeskApp {
                             LimitSwitchChoice::Effort(effort.clone()),
                             effort_label_ko(effort),
                             palette,
-                            cx,
+                            on_select,
                         )
                     }),
                 )),
@@ -770,7 +841,7 @@ impl DeskApp {
         choice: LimitSwitchChoice,
         label: String,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
     ) -> Stateful<Div> {
         let selected = choice.is_selected(&state.selection);
         let enabled = state.patch_gen.is_none();
@@ -782,9 +853,10 @@ impl DeskApp {
         } else {
             (rgb(palette.s2), rgba(palette.line))
         };
+        let on_select = on_select.cloned();
         div()
             .id(choice.element_id())
-            .min_w_0()
+            .min_w(px(space::S8U))
             .max_w_full()
             .px(px(space::S2U))
             .py(px(space::S1U))
@@ -801,15 +873,11 @@ impl DeskApp {
             })
             .text_color(rgb(if enabled { palette.fg } else { palette.fg4 }))
             .when(enabled, |button| {
-                button
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(state) = this.limit_switch_modal.inbox.active.as_mut()
-                            && state.select(&choice)
-                        {
-                            cx.notify();
-                        }
-                    }))
+                button.cursor_pointer().on_click(move |_, window, cx| {
+                    if let Some(cb) = &on_select {
+                        cb(choice.clone(), window, cx);
+                    }
+                })
             })
             .when(enabled && !selected, |button| {
                 button.hover(|style| style.bg(rgb(palette.s3)))

@@ -1054,6 +1054,17 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Some(trig) = body.get("trigger")
+                    && let Err(msg) = crate::automation_engine::validate_trigger_spec(trig)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let res = run_db(ctx.db, move |db| db.create_automation(&body)).await;
                 Some(match res {
                     Ok(auto) => {
@@ -1064,6 +1075,304 @@ async fn handle_automations(
             }
             _ => None,
         };
+    }
+
+    if path == "/automations/import" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        if crate::automation_engine::is_sharing_source_payload(&body) {
+            let source = body.get("source").cloned().unwrap_or_else(|| body.clone());
+            let pid = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let select = match body.get("select").filter(|v| !v.is_null()) {
+                Some(Value::Array(arr)) if arr.len() <= 50 => Some(
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                ),
+                Some(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "select must be an array of at most 50 file names",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                None => None,
+            };
+            let res = run_db(ctx.db, move |db| {
+                crate::automation_engine::import_sharing_source(
+                    db,
+                    &source,
+                    pid.as_deref(),
+                    select.as_deref(),
+                )
+            })
+            .await;
+            return Some(match res {
+                Ok((created, failed)) => {
+                    if !created.is_empty()
+                        && let Some(ref server_state) = ctx.server_state
+                    {
+                        crate::event_hub::sync_db_events_and_notify(
+                            ctx.db,
+                            &server_state.batch4_state,
+                        )
+                        .await;
+                    }
+                    let status = if created.is_empty() {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    };
+                    json_response_opts(
+                        status,
+                        &json!({ "created": created, "failed": failed }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        let items = match crate::automation_engine::extract_import_items(&body) {
+            Ok(v) => v,
+            Err(msg) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+        let res = run_db(ctx.db, move |db| db.import_automations(&items)).await;
+        return Some(match res {
+            Ok(imported) => {
+                if let Some(ref server_state) = ctx.server_state {
+                    crate::event_hub::sync_db_events_and_notify(ctx.db, &server_state.batch4_state)
+                        .await;
+                }
+                json_response_opts(
+                    StatusCode::CREATED,
+                    &json!({
+                        "ok": true,
+                        "count": imported.len(),
+                        "imported": imported,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if path == "/automations/import/preview" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        if crate::automation_engine::is_sharing_source_payload(&body) {
+            let source = body.get("source").unwrap_or(&body);
+            return Some(
+                match crate::automation_engine::preview_sharing_source(source) {
+                    Ok(items) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "items": items }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(msg) => json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                },
+            );
+        }
+        let items = match crate::automation_engine::extract_import_items(&body) {
+            Ok(v) => v,
+            Err(msg) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "count": items.len(),
+                "items": items,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/automations/import/link" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let raw_url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_url.is_empty()
+            || raw_url.len() > MAX_REMOTE_IMAGE_URL_LEN
+            || !raw_url.starts_with("https://")
+        {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Automation import link must be an https:// URL of at most 2048 characters",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        if let Err(msg) = validate_ssrf_remote_image_url(raw_url) {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "ssrf_blocked",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let (fetch_url, is_gist_api) =
+            match crate::automation_engine::rewrite_automation_link_url(raw_url) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+        let (content_type, payload) =
+            match fetch_remote_automation_link(&fetch_url, is_gist_api, ctx).await {
+                Ok(v) => v,
+                Err(failure) => {
+                    return Some(json_error_opts(
+                        failure.status,
+                        failure.code,
+                        &failure.message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+        return Some(
+            match crate::automation_engine::parse_downloaded_link_payload(
+                &fetch_url,
+                is_gist_api,
+                &content_type,
+                &payload,
+            ) {
+                Ok((source, items)) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "source": source, "items": items }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(msg) => json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            },
+        );
+    }
+    if path == "/automations/reload" && *method == Method::POST {
+        let res = run_db(
+            ctx.db,
+            crate::automation_engine::build_automation_list_response,
+        )
+        .await;
+        return Some(match res {
+            Ok((active_count, automations)) => json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "activeCount": active_count,
+                    "automations": automations,
+                    "errors": [],
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if path == "/automations/events" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let event_type = body
+            .get("event")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if event_type.is_empty() {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Event name is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let pid = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let dispatched = if let Some(ref server_state) = ctx.server_state {
+            let runtime = crate::automation_engine::AutomationRuntime {
+                db: Arc::clone(ctx.db),
+                state: Arc::clone(&server_state.batch3_state),
+                realtime: Arc::clone(&server_state.batch4_state),
+                data_dir: ctx.data_dir.to_path_buf(),
+            };
+            crate::automation_engine::dispatch_automation_event(&runtime, event_type, pid, &payload)
+                .await
+        } else {
+            Vec::new()
+        };
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "count": dispatched.len(),
+                "runs": dispatched,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if path == "/automations/export" && *method == Method::GET {
@@ -1134,10 +1443,24 @@ async fn handle_automations(
         if let Some(rid) = rest.strip_suffix("/cancel")
             && *method == Method::POST
         {
-            let run_id = rid.to_string();
-            let res = run_db(ctx.db, move |db| db.cancel_automation_run(&run_id)).await;
+            let rt = ctx.server_state.as_ref().map(|server_state| {
+                crate::automation_engine::AutomationRuntime {
+                    db: Arc::clone(ctx.db),
+                    state: Arc::clone(&server_state.batch3_state),
+                    realtime: Arc::clone(&server_state.batch4_state),
+                    data_dir: ctx.data_dir.to_path_buf(),
+                }
+            });
+            let res =
+                crate::automation_engine::cancel_automation_run_with_turn(rt.as_ref(), ctx.db, rid)
+                    .await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1145,7 +1468,12 @@ async fn handle_automations(
             let run_id = rest.to_string();
             let res = run_db(ctx.db, move |db| db.get_automation_run(&run_id)).await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1202,6 +1530,17 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Some(trig) = body.get("trigger")
+                    && let Err(msg) = crate::automation_engine::validate_trigger_spec(trig)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let res = run_db(ctx.db, move |db| db.update_automation(&id, &body)).await;
                 return Some(match res {
                     Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
@@ -1232,11 +1571,87 @@ async fn handle_automations(
                 });
             }
             (&Method::POST, Some("run")) => {
-                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+                let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
                 let pid = body
                     .get("projectId")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
+                let context = body.get("context").filter(|v| !v.is_null()).cloned();
+                if let Some(ref server_state) = ctx.server_state {
+                    let runtime = crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(ctx.db),
+                        state: Arc::clone(&server_state.batch3_state),
+                        realtime: Arc::clone(&server_state.batch4_state),
+                        data_dir: ctx.data_dir.to_path_buf(),
+                    };
+                    use crate::automation_engine::{AutomationExecuteError, ManualRunOutcome};
+                    return Some(
+                        match crate::automation_engine::execute_manual_automation_run(
+                            &runtime,
+                            &id,
+                            pid.as_deref(),
+                            conflict.as_ref(),
+                            force,
+                            context.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                let out_body = match outcome {
+                                    ManualRunOutcome::Started(run) => {
+                                        json!({ "status": "started", "run": crate::automation_engine::run_to_contract(&run), "sessionId": run.session_id })
+                                    }
+                                    ManualRunOutcome::Skipped(run) => {
+                                        json!({ "status": "skipped", "run": crate::automation_engine::run_to_contract(&run) })
+                                    }
+                                    ManualRunOutcome::Queued {
+                                        run,
+                                        session_id,
+                                        behind,
+                                    } => {
+                                        json!({ "status": "queued", "run": crate::automation_engine::run_to_contract(&run), "sessionId": session_id, "behind": behind })
+                                    }
+                                    ManualRunOutcome::Joined { session_id } => {
+                                        json!({ "status": "joined", "sessionId": session_id })
+                                    }
+                                };
+                                json_response_opts(
+                                    StatusCode::OK,
+                                    &out_body,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
+                            Err(AutomationExecuteError::Conflict(existing)) => json_response_opts(
+                                StatusCode::CONFLICT,
+                                &json!({
+                                    "error": {
+                                        "code": "automation_run_conflict",
+                                        "message": "Automation already has an active run",
+                                        "existing": existing,
+                                    },
+                                    "status": "conflict",
+                                    "existing": existing,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Paused) => json_error_opts(
+                                StatusCode::CONFLICT,
+                                "automation_paused",
+                                "Automation or project automations are paused",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Db(err)) => db_error_response(err, &b1),
+                        },
+                    );
+                }
                 let res = run_db(ctx.db, move |db| {
                     db.create_automation_run(&id, pid.as_deref())
                 })
@@ -2780,6 +3195,44 @@ async fn handle_remote_image_fetch(id: &str, ctx: &Batch2Context<'_>) -> Respons
     }
 }
 
+async fn fetch_remote_automation_link(
+    url: &str,
+    is_gist_api: bool,
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, Vec<u8>), RemoteImageFailure> {
+    let max_bytes = if is_gist_api {
+        4 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    let accept = if is_gist_api {
+        "application/vnd.github+json"
+    } else {
+        "text/markdown, text/plain, application/json, application/zip, */*"
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(REMOTE_IMAGE_TIMEOUT_SECS),
+        fetch_remote_response(url, ctx, true, 5, max_bytes, accept),
+    )
+    .await
+    .unwrap_or_else(|_| Err(RemoteImageFailure::failed("The link download timed out")))?;
+    if response.status != 200 {
+        return Err(RemoteImageFailure::failed(format!(
+            "Remote link answered {}",
+            response.status
+        )));
+    }
+    let ct = response.header("content-type").unwrap_or("").to_string();
+    let declared = response
+        .header("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if declared > max_bytes || response.body.len() > max_bytes {
+        return Err(RemoteImageFailure::too_large());
+    }
+    Ok((ct, response.body))
+}
+
 async fn fetch_remote_image(
     url: &str,
     ctx: &Batch2Context<'_>,
@@ -2796,6 +3249,26 @@ async fn fetch_remote_image_hops(
     url: &str,
     ctx: &Batch2Context<'_>,
 ) -> Result<(String, Vec<u8>), RemoteImageFailure> {
+    let response = fetch_remote_response(
+        url,
+        ctx,
+        false,
+        MAX_REMOTE_IMAGE_REDIRECTS,
+        MAX_REMOTE_IMAGE_BYTES,
+        "image/*",
+    )
+    .await?;
+    read_remote_image(response)
+}
+
+async fn fetch_remote_response(
+    url: &str,
+    ctx: &Batch2Context<'_>,
+    https_only: bool,
+    max_redirects: usize,
+    max_bytes: usize,
+    accept: &str,
+) -> Result<RemoteImageResponse, RemoteImageFailure> {
     let mut target = url.to_string();
     let mut redirects = 0usize;
     loop {
@@ -2805,12 +3278,19 @@ async fn fetch_remote_image_hops(
             .map_err(|_| RemoteImageFailure::failed("The image check did not finish"))?
             .map_err(RemoteImageFailure::blocked)?;
         let parsed = Url::parse(&target).map_err(|_| RemoteImageFailure::failed("Invalid URL"))?;
+        if https_only && parsed.scheme() != "https" {
+            return Err(RemoteImageFailure::blocked(
+                "Only https URLs are allowed".to_string(),
+            ));
+        }
         let connect_addr = remote_image_connect_addr(&parsed, ctx).await?;
-        let response = run_remote_image_request(&parsed, connect_addr).await?;
+        let response =
+            run_remote_fetch_request(&parsed, connect_addr, ctx, https_only, max_bytes, accept)
+                .await?;
         if (300..400).contains(&response.status)
             && let Some(location) = response.header("location")
         {
-            if redirects >= MAX_REMOTE_IMAGE_REDIRECTS {
+            if redirects >= max_redirects {
                 return Err(RemoteImageFailure::failed(
                     "The image redirected too many times",
                 ));
@@ -2819,7 +3299,7 @@ async fn fetch_remote_image_hops(
             target = remote_image_redirect_target(&parsed, location)?.to_string();
             continue;
         }
-        return read_remote_image(response);
+        return Ok(response);
     }
 }
 
@@ -2879,15 +3359,42 @@ async fn remote_image_connect_addr(
         .ok_or_else(|| RemoteImageFailure::failed(format!("Couldn't resolve {host}")))
 }
 
-async fn run_remote_image_request(
+async fn run_remote_fetch_request(
     parsed: &Url,
     connect_addr: SocketAddr,
+    ctx: &Batch2Context<'_>,
+    https_only: bool,
+    max_bytes: usize,
+    accept: &str,
 ) -> Result<RemoteImageResponse, RemoteImageFailure> {
     let host = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(443);
     let connect_ip = match connect_addr.ip() {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let has_test_override = ctx
+        .state
+        .remote_image_connect_override(&format!("{host}:{port}"))
+        .is_some();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let has_test_override = {
+        let _ = ctx;
+        false
+    };
+    let proto = if https_only && !has_test_override {
+        "=https"
+    } else {
+        "=http,https"
+    };
+    let target_url = if has_test_override && https_only && parsed.scheme() == "https" {
+        let mut rewritten = parsed.clone();
+        let _ = rewritten.set_scheme("http");
+        let _ = rewritten.set_port(Some(port));
+        rewritten.to_string()
+    } else {
+        parsed.as_str().to_string()
     };
     let mut cmd = Command::new("curl");
     cmd.env_clear();
@@ -2898,9 +3405,7 @@ async fn run_remote_image_request(
         .arg("--noproxy")
         .arg("*")
         .arg("--proto")
-        .arg("=http,https")
-        .arg("--proto-redir")
-        .arg("-all")
+        .arg(proto)
         .arg("--globoff")
         .arg("--max-redirs")
         .arg("0")
@@ -2909,7 +3414,7 @@ async fn run_remote_image_request(
         .arg("--max-time")
         .arg(REMOTE_IMAGE_TIMEOUT_SECS.to_string())
         .arg("--max-filesize")
-        .arg(MAX_REMOTE_IMAGE_BYTES.to_string())
+        .arg(max_bytes.to_string())
         .arg("--connect-to")
         .arg(format!(
             "{host}:{port}:{connect_ip}:{}",
@@ -2919,11 +3424,11 @@ async fn run_remote_image_request(
         .arg("--dump-header")
         .arg("-")
         .arg("-H")
-        .arg("Accept: image/*")
+        .arg(format!("Accept: {accept}"))
         .arg("-H")
         .arg("User-Agent: AgentFlow-Desk/1.0")
         .arg("--")
-        .arg(parsed.as_str())
+        .arg(target_url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2935,7 +3440,7 @@ async fn run_remote_image_request(
         .stdout
         .take()
         .ok_or_else(|| RemoteImageFailure::failed("The image download could not start"))?;
-    let limit = MAX_REMOTE_IMAGE_HEADER_BYTES + MAX_REMOTE_IMAGE_BYTES + 1;
+    let limit = MAX_REMOTE_IMAGE_HEADER_BYTES + max_bytes + 1;
     let mut buf = Vec::new();
     let read = stdout.take(limit as u64).read_to_end(&mut buf).await;
     if buf.len() >= limit {
