@@ -76,7 +76,7 @@ class GenUiPolicyGateTest {
                 componentType = "form",
                 title = "AgentFlow 검증 요약 · ActionDescriptor",
                 payload = GenUiPayload(
-                    fields = listOf(GenUiFormField("f1", "승인", "예")),
+                    fields = persistentListOf(GenUiFormField("f1", "승인", "예")),
                 ),
             ),
         )
@@ -258,7 +258,7 @@ class GenUiPolicyGateTest {
         val formSmuggle = GenUiRequest(
             id = "dc-form", botDisplayName = "봇", componentType = "form", title = "입력",
             payload = GenUiPayload(
-                fields = listOf(GenUiFormField("env", "환경")),
+                fields = persistentListOf(GenUiFormField("env", "환경")),
                 options = persistentListOf(GenUiSelectOption("opt-1", "밀수 옵션")),
                 recommendation = DecisionRecommendation("opt-1", "옵션 없는 폼 추천", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.kt", line = 1))),
             ),
@@ -278,6 +278,14 @@ class GenUiPolicyGateTest {
 
         val bidiTag = "\u202E\u001B\uDB40\uDC01"
         assertEquals("custom", DecisionEvidenceItem(kind = "custom$bidiTag").chipLabel)
+
+        val rawPayloadJson = """{"fields":[{"id":"f1","label":"이름","required":true}],"progressItems":[{"label":"빌드","detail":"50%","fraction":0.5}],"tableHeaders":["A"],"tableRows":[["1"]],"toggles":[{"id":"t1","label":"자동","schedule":"daily","enabled":true}]}"""
+        val decoded = Json.decodeFromString(GenUiPayload.serializer(), rawPayloadJson)
+        assertEquals(1, decoded.fields.size)
+        assertEquals(1, decoded.progressItems.size)
+        assertEquals(listOf("A"), decoded.tableHeaders)
+        assertEquals(listOf(listOf("1")), decoded.tableRows)
+        assertEquals(1, decoded.toggles.size)
         assertEquals("other", TriangulationVote(source = "provider:other$bidiTag").sourceLabelKo)
         assertEquals("PROPOSER", TriangulationVote(source = "PROPOSER$bidiTag").sourceLabelKo)
         assertEquals("src/a.kt:4", DecisionEvidenceSanitizer.formatEvidencePrimaryLine(DecisionEvidenceItem(kind = "file_line", path = "src/a.kt$bidiTag", line = 4)))
