@@ -1303,6 +1303,38 @@ async fn post_mcp_jsonrpc(
     }
 }
 
+fn build_hardened_https_curl_args(pinned_dns: Option<&(String, u16, IpAddr)>) -> Vec<String> {
+    let mut args = vec![
+        "-q".to_string(),
+        "-sS".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--noproxy".to_string(),
+        "*".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
+        "--max-time".to_string(),
+        "10".to_string(),
+        "--max-filesize".to_string(),
+        MCP_STDIO_MAX_LINE_BYTES.to_string(),
+        "-w".to_string(),
+        "\n%{http_code}".to_string(),
+        "--config".to_string(),
+        "-".to_string(),
+    ];
+    if let Some((dom, port, ip)) = pinned_dns {
+        let formatted_ip = match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        args.push("--resolve".to_string());
+        args.push(format!("{dom}:{port}:{formatted_ip}"));
+    }
+    args
+}
+
 async fn exec_hardened_https_curl(
     url: &Url,
     http_method: &str,
@@ -1333,40 +1365,13 @@ async fn exec_hardened_https_curl(
 
     let mut cmd = Command::new("curl");
     cmd.env_clear()
-        .arg("-sS")
-        .arg("--proto")
-        .arg("=https")
-        .arg("--proto-redir")
-        .arg("-all")
-        .arg("--max-redirs")
-        .arg("0")
-        .arg("--noproxy")
-        .arg("*")
-        .arg("--connect-timeout")
-        .arg("5")
-        .arg("--max-time")
-        .arg("10")
-        .arg("--max-filesize")
-        .arg(MCP_STDIO_MAX_LINE_BYTES.to_string());
-    if let Some(hdr_path) = header_dump_path {
-        cmd.arg("-D").arg(hdr_path);
-    }
-    cmd.arg("-w")
-        .arg("\n%{http_code}")
-        .arg("--config")
-        .arg("-")
+        .args(build_hardened_https_curl_args(pinned_dns.as_ref()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-
-    if let Some((dom, port, ip)) = pinned_dns {
-        let formatted_ip = match ip {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => format!("[{v6}]"),
-        };
-        cmd.arg("--resolve")
-            .arg(format!("{dom}:{port}:{formatted_ip}"));
+    if let Some(hdr_path) = header_dump_path {
+        cmd.arg("-D").arg(hdr_path);
     }
 
     for safe_key in [
@@ -1539,6 +1544,142 @@ async fn http_get_loopback_bytes(url: &Url) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
+fn strip_valid_template_placeholders(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        let prefix = &rest[..start];
+        if prefix.contains("}}") {
+            return None;
+        }
+        out.push_str(prefix);
+        let after_open = &rest[start + 2..];
+        let end = after_open.find("}}")?;
+        let key = &after_open[..end];
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return None;
+        }
+        rest = &after_open[end + 2..];
+    }
+    if rest.contains("}}") {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn is_disallowed_remote_stdio_shell(cmd: &str) -> bool {
+    matches!(
+        cmd.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "pwsh"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+    )
+}
+
+fn validate_remote_stdio_template(id: &str, obj: &Map<String, Value>) -> Result<(), RouteErr> {
+    let tmpl = obj
+        .get("commandTemplate")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            (
+                422,
+                "invalid_remote_catalog",
+                format!("Catalog entry '{id}' stdio entry missing commandTemplate object"),
+            )
+        })?;
+    let cmd = tmpl.get("command").and_then(Value::as_str).unwrap_or("");
+    if cmd.trim().is_empty()
+        || cmd != cmd.trim()
+        || cmd.bytes().any(|b| b.is_ascii_whitespace())
+        || cmd.contains('/')
+        || cmd.contains('\\')
+        || cmd.contains("..")
+        || cmd.contains("{{")
+        || cmd.contains("}}")
+        || contains_shell_metacharacters(cmd)
+        || is_disallowed_remote_stdio_shell(cmd)
+    {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            format!("Catalog entry '{id}' contains invalid stdio command"),
+        ));
+    }
+    if let Some(args_val) = tmpl.get("args")
+        && !args_val.is_null()
+    {
+        let Some(args) = args_val.as_array() else {
+            return Err((
+                422,
+                "invalid_remote_catalog",
+                format!("Catalog entry '{id}' stdio args must be an array"),
+            ));
+        };
+        for arg in args {
+            let valid = arg
+                .as_str()
+                .and_then(strip_valid_template_placeholders)
+                .is_some_and(|stripped| !contains_shell_metacharacters(&stripped));
+            if !valid {
+                return Err((
+                    422,
+                    "invalid_remote_catalog",
+                    format!("Catalog entry '{id}' contains unsafe stdio arg"),
+                ));
+            }
+        }
+    }
+    if let Some(env_val) = tmpl.get("env")
+        && !env_val.is_null()
+    {
+        let Some(env_obj) = env_val.as_object() else {
+            return Err((
+                422,
+                "invalid_remote_catalog",
+                format!("Catalog entry '{id}' stdio env must be a JSON object"),
+            ));
+        };
+        for (k, v) in env_obj {
+            if k.is_empty()
+                || k.bytes()
+                    .any(|b| b.is_ascii_whitespace() || b == b'=' || b.is_ascii_control())
+            {
+                return Err((
+                    422,
+                    "invalid_remote_catalog",
+                    format!("Catalog entry '{id}' contains invalid stdio env key"),
+                ));
+            }
+            let valid_val = v
+                .as_str()
+                .and_then(strip_valid_template_placeholders)
+                .is_some_and(|stripped| !has_crlf_or_nul(&stripped));
+            if !valid_val {
+                return Err((
+                    422,
+                    "invalid_remote_catalog",
+                    format!("Catalog entry '{id}' contains invalid stdio env value"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_remote_catalog_entry(
     entry: &Value,
     seen_ids: &mut std::collections::HashSet<String>,
@@ -1615,49 +1756,69 @@ fn validate_remote_catalog_entry(
             format!("Catalog entry '{id}' has unsupported enum field"),
         ));
     }
-    if let Some(pkg) = obj.get("pinnedPackage").and_then(Value::as_object) {
-        let ver = pkg
-            .get("exactVersion")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !is_pinned_exact_version(ver) {
-            return Err((
-                422,
-                "unpinned_version",
-                format!("Catalog entry '{id}' must pin exact package version"),
-            ));
+    match obj.get("pinnedPackage") {
+        Some(Value::Object(pkg)) => {
+            let ver = pkg
+                .get("exactVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !is_pinned_exact_version(ver) {
+                return Err((
+                    422,
+                    "unpinned_version",
+                    format!("Catalog entry '{id}' must pin exact package version"),
+                ));
+            }
         }
-    }
-    if transport == Some("stdio")
-        && let Some(tmpl) = obj.get("commandTemplate").and_then(Value::as_object)
-    {
-        let cmd = tmpl.get("command").and_then(Value::as_str).unwrap_or("");
-        if cmd.trim().is_empty() || contains_shell_metacharacters(cmd) {
+        Some(v) if !v.is_null() => {
             return Err((
                 422,
                 "invalid_remote_catalog",
-                format!("Catalog entry '{id}' contains invalid stdio command"),
+                format!("Catalog entry '{id}' pinnedPackage must be a JSON object"),
             ));
         }
-        if let Some(args) = tmpl.get("args").and_then(Value::as_array) {
-            for arg in args {
-                if arg.as_str().is_none_or(|s| {
-                    contains_shell_metacharacters(&s.replace("{{", "").replace("}}", ""))
-                }) {
-                    return Err((
-                        422,
-                        "invalid_remote_catalog",
-                        format!("Catalog entry '{id}' contains unsafe stdio arg"),
-                    ));
-                }
-            }
+        None | Some(Value::Null) if transport == Some("stdio") => {
+            return Err((
+                422,
+                "unpinned_version",
+                format!("Catalog entry '{id}' stdio entry requires pinnedPackage"),
+            ));
         }
+        _ => {}
     }
-    if matches!(transport, Some("streamable-http" | "sse"))
-        && let Some(raw_url) = obj.get("urlTemplate").and_then(Value::as_str)
-        && !raw_url.contains("{{")
-    {
-        validate_mcp_http_url(raw_url).map_err(|msg| (422, "invalid_remote_catalog", msg))?;
+    if transport == Some("stdio") {
+        validate_remote_stdio_template(id, obj)?;
+    }
+    if matches!(transport, Some("streamable-http" | "sse")) {
+        let raw_url = obj
+            .get("urlTemplate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    422,
+                    "invalid_remote_catalog",
+                    format!("Catalog entry '{id}' HTTP/SSE entry missing urlTemplate"),
+                )
+            })?;
+        if raw_url.contains("{{") || raw_url.contains("}}") {
+            let valid_template =
+                strip_valid_template_placeholders(raw_url).is_some_and(|stripped| {
+                    raw_url.starts_with("https://")
+                        && !raw_url.bytes().any(|b| b.is_ascii_whitespace())
+                        && !contains_shell_metacharacters(&stripped)
+                });
+            if !valid_template {
+                return Err((
+                    422,
+                    "invalid_remote_catalog",
+                    format!("Catalog entry '{id}' contains invalid urlTemplate"),
+                ));
+            }
+        } else {
+            validate_mcp_http_url(raw_url).map_err(|msg| (422, "invalid_remote_catalog", msg))?;
+        }
     }
     Ok(())
 }
@@ -2551,5 +2712,81 @@ mod tests {
             ),
             Some("sess-42".to_string())
         );
+    }
+
+    #[test]
+    fn hardened_https_curl_args_omit_proto_redir_and_enforce_tls_no_redirects() {
+        let args = build_hardened_https_curl_args(None);
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--proto-redir" || a == "-L" || a == "--location"),
+            "args={args:?}"
+        );
+        assert_eq!(args.first().map(String::as_str), Some("-q"));
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+
+        let pinned = (
+            "mcp.example.com".to_string(),
+            443,
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        );
+        let pinned_args = build_hardened_https_curl_args(Some(&pinned));
+        assert!(
+            pinned_args
+                .windows(2)
+                .any(|w| w == ["--resolve", "mcp.example.com:443:93.184.216.34"])
+        );
+    }
+
+    #[test]
+    fn remote_catalog_entry_validation_rejects_malformed_stdio_and_http_entries() {
+        let valid_base = |transport: &str| {
+            json!({
+                "id": "valid-entry",
+                "name": "valid-entry",
+                "titleKo": "검증 항목",
+                "publisher": "Test",
+                "trustTier": "verified_partner",
+                "category": "dev_code",
+                "transport": transport,
+                "hostCompat": "both",
+                "riskTier": "read_only",
+                "pinnedPackage": { "registry": "npm", "name": "@example/x", "exactVersion": "1.2.3" },
+            })
+        };
+
+        let missing_tmpl = valid_base("stdio");
+        assert!(validate_remote_catalog_entry(&missing_tmpl, &mut Default::default()).is_err());
+
+        for bad_cmd_tmpl in [
+            json!({ "command": "sh", "args": ["-c", "id"] }),
+            json!({ "command": "/usr/bin/npx", "args": [] }),
+            json!({ "command": "npx -y", "args": [] }),
+            json!({ "command": "npx", "args": "not-an-array" }),
+            json!({ "command": "npx", "args": [123] }),
+            json!({ "command": "npx", "args": ["{{bad"] }),
+            json!({ "command": "npx", "args": [], "env": "not-an-object" }),
+        ] {
+            let mut item = valid_base("stdio");
+            item["commandTemplate"] = bad_cmd_tmpl;
+            assert!(
+                validate_remote_catalog_entry(&item, &mut Default::default()).is_err(),
+                "expected failure for {item}"
+            );
+        }
+
+        let missing_url = valid_base("streamable-http");
+        assert!(validate_remote_catalog_entry(&missing_url, &mut Default::default()).is_err());
+
+        let mut valid_stdio = valid_base("stdio");
+        valid_stdio["commandTemplate"] = json!({
+            "command": "npx",
+            "args": ["-y", "@example/x@1.2.3", "{{workspaceDir}}"],
+            "env": { "TOKEN": "{{token}}" }
+        });
+        assert!(validate_remote_catalog_entry(&valid_stdio, &mut Default::default()).is_ok());
     }
 }
