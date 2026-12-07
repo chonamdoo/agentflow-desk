@@ -184,17 +184,13 @@ pub fn bad_unguarded_plan(out: &str, slots: &[Slot]) {
 }
 
 #[test]
-fn current_repo_agy_descriptor_and_room_runner_satisfy_routing_boundary() {
+fn current_repo_satisfies_routing_boundary() {
     let root = repo_root();
     let payload =
         run_routing_boundary_check(&root, ROUTING_BOUNDARY_RULE_ID).expect("check repo root");
-    let non_locked_violations: Vec<_> = payload
-        .violations
-        .iter()
-        .filter(|v| !v.path.ends_with("bot_chat_runner.rs"))
-        .collect();
     assert!(
-        non_locked_violations.is_empty(),
-        "unexpected routing-boundary violations outside locked bot_chat_runner.rs: {non_locked_violations:?}"
+        payload.violations.is_empty(),
+        "unexpected routing-boundary violations: {:?}",
+        payload.violations
     );
 }

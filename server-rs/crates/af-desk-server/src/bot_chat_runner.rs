@@ -4364,10 +4364,11 @@ fn match_subagent_slot<'a>(
 fn parse_subagent_plan(
     output: &str,
     slots: &[ResolvedSubagentSlot],
+    routing: BotRouting,
 ) -> Option<Vec<SubagentTaskCall>> {
     const OPEN: &str = "<subagent_plan>";
     const CLOSE: &str = "</subagent_plan>";
-    if slots.is_empty() {
+    if slots.is_empty() || routing != BotRouting::ResponseTags {
         return None;
     }
     let (_, after_open) = output.split_once(OPEN)?;
@@ -4417,14 +4418,17 @@ fn planned_subagent_tasks(
     if slots.is_empty() {
         return None;
     }
-    let uses_mcp_routing = SupportedProvider::from_id(&out.used_provider)
-        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
-    if !uses_mcp_routing {
-        return parse_subagent_plan(&out.text, slots);
-    }
-    match &out.routing_call {
-        Some(RoutingCall::Subagents(items)) => subagent_tasks_from_items(items, slots),
-        _ => None,
+    let Ok(routing) = SupportedProvider::from_id(&out.used_provider)
+        .map(|p| p.descriptor().capabilities.bot_routing)
+    else {
+        return None;
+    };
+    match routing {
+        BotRouting::ResponseTags => parse_subagent_plan(&out.text, slots, routing),
+        BotRouting::DeskMcpTools => match &out.routing_call {
+            Some(RoutingCall::Subagents(items)) => subagent_tasks_from_items(items, slots),
+            _ => None,
+        },
     }
 }
 
@@ -7743,7 +7747,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         ];
 
         let fenced = "Plan:\n```xml\n<subagent_plan>\n```json\n{\"tasks\":[{\"slot\":0,\"task\":\"Check A\"},{\"harness\":\"claude\",\"role\":\"검증\",\"task\":\"Verify B\"},{\"slot\":1,\"task\":\"Extra C\"},{\"slot\":0,\"task\":\"Ignored 4th\"}]}\n```\n</subagent_plan>\n```";
-        let tasks = parse_subagent_plan(fenced, &slots).expect("parsed plan");
+        let tasks =
+            parse_subagent_plan(fenced, &slots, BotRouting::ResponseTags).expect("parsed plan");
         assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[0].slot.harness, "codex");
         assert_eq!(tasks[0].task, "Check A");
@@ -7766,16 +7771,24 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         };
         let tagged =
             "<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"Check A\"}]}</subagent_plan>";
+        assert!(parse_subagent_plan(tagged, &slots, BotRouting::DeskMcpTools).is_none());
         assert!(planned_subagent_tasks(&pass_out("agy", tagged, None), &slots).is_none());
         let claude_tasks = planned_subagent_tasks(&pass_out("claude", tagged, None), &slots)
             .expect("claude keeps the tag plan");
         assert_eq!(claude_tasks[0].task, "Check A");
+        let codex_tasks = planned_subagent_tasks(&pass_out("codex", tagged, None), &slots)
+            .expect("codex keeps the tag plan");
+        assert_eq!(codex_tasks[0].task, "Check A");
         let routed = RoutingCall::Subagents(vec![json!({ "slot": 1, "task": "Verify B" })]);
-        let agy_tasks = planned_subagent_tasks(&pass_out("agy", "", Some(routed)), &slots)
+        let agy_tasks = planned_subagent_tasks(&pass_out("agy", "", Some(routed.clone())), &slots)
             .expect("agy plans through the routing tool");
         assert_eq!(agy_tasks.len(), 1);
         assert_eq!(agy_tasks[0].slot.harness, "claude");
         assert_eq!(agy_tasks[0].task, "Verify B");
+        assert!(
+            planned_subagent_tasks(&pass_out("unknown-provider", tagged, Some(routed)), &slots)
+                .is_none()
+        );
 
         let mut events = Vec::new();
         let fenced = "```rust\nfn a() {}\n```\n\n```python\nprint(1)\n```";
