@@ -4120,10 +4120,11 @@ pub async fn prepare_session_turn_context_for_permission(
 pub struct SkillMcpSessionOptions {
     pub permission: ResolvedPermission,
     pub af_bin_override: Option<PathBuf>,
-    pub class_b_off: bool,
+    pub afdesk_b_off: bool,
+    pub af_b_off: bool,
 }
 
-/// Deterministic test seam for session turn preparation with explicit `af` binary path and Class B kill-switch state.
+/// Deterministic test seam for session turn preparation with explicit `af` binary path and Class B kill-switch states.
 pub async fn prepare_session_turn_context_with_skill_mcp_options(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4141,10 +4142,10 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
         chrono::Utc::now().date_naive(),
         TurnContextResolveOptions {
             dedup_turn_context: false,
-            auto_skills_class_b_off: false,
+            auto_skills_class_b_off: skill_mcp.afdesk_b_off,
             skill_mcp_permission: Some(skill_mcp.permission),
             skill_mcp_af_bin_override: skill_mcp.af_bin_override,
-            skill_mcp_class_b_off: skill_mcp.class_b_off,
+            skill_mcp_class_b_off: skill_mcp.afdesk_b_off || skill_mcp.af_b_off,
         },
     )
     .await

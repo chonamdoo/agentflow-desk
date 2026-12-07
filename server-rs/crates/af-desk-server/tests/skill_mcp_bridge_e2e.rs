@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
+use af_desk_server::agent_instructions::{
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, session_skill_receipts_path,
+};
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ReadOnlyMcpAttachment, ResolvedPermission,
     SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
@@ -25,7 +29,11 @@ use af_skill_bundle::auto_resolve::{
 };
 use af_skill_bundle::registry::find_reviewed_release;
 use af_skill_bundle::tree::sha256_lower_hex;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use uuid::Uuid;
 
 struct TempDirGuard {
@@ -229,7 +237,8 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         SkillMcpSessionOptions {
             permission: perm,
             af_bin_override: Some(fake_af.clone()),
-            class_b_off: false,
+            afdesk_b_off: false,
+            af_b_off: false,
         },
     )
     .await;
@@ -386,16 +395,28 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
         prompt,
         SkillMcpSessionOptions {
             permission: supervised,
-            af_bin_override: Some(fake_af.clone()),
-            class_b_off: true,
+            af_bin_override: Some(old_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
         },
     )
     .await;
     assert!(baseline_full.skill_mcp.is_none());
     assert!(!baseline_full.effective_prompt.contains("<<<skill-mcp "));
+    assert!(
+        baseline_full
+            .effective_prompt
+            .contains(AUTO_SKILLS_SECTION_HEADER)
+    );
+    assert!(
+        baseline_full
+            .effective_prompt
+            .contains("coding-and-review-principles@sha256:")
+    );
+    assert!(baseline_full.effective_prompt.contains("tdd@sha256:"));
 
     let cases: [(&str, ResolvedPermission, Option<PathBuf>, bool); 5] = [
-        ("AFDESK_B_OFF=1", supervised, Some(fake_af.clone()), true),
+        ("AF_B_OFF=1", supervised, Some(fake_af.clone()), true),
         (
             "NoTools",
             ResolvedPermission::from_parts(
@@ -425,7 +446,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
         ),
     ];
 
-    for (label, perm, af_bin, b_off) in cases {
+    for (label, perm, af_bin, af_b_off) in cases {
         let got = prepare_session_turn_context_with_skill_mcp_options(
             &db,
             &data_dir,
@@ -435,7 +456,8 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
             SkillMcpSessionOptions {
                 permission: perm,
                 af_bin_override: af_bin,
-                class_b_off: b_off,
+                afdesk_b_off: false,
+                af_b_off,
             },
         )
         .await;
@@ -449,6 +471,41 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
             "{label} instructions must remain byte-identical"
         );
     }
+
+    let afdesk_off = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(fake_af),
+            afdesk_b_off: true,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(
+        afdesk_off.skill_mcp.is_none(),
+        "AFDESK_B_OFF=1 must not attach skill_mcp"
+    );
+    assert!(
+        !afdesk_off
+            .effective_prompt
+            .contains(AUTO_SKILLS_SECTION_HEADER)
+            && !afdesk_off
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER)
+            && !afdesk_off.effective_prompt.contains("<<<skill-mcp "),
+        "AFDESK_B_OFF=1 must also bypass Class B pre-turn auto-skills dump per #352 F2"
+    );
+    assert!(afdesk_off.loaded_receipt.is_empty());
+    assert!(!afdesk_off.persist_loaded_receipt);
+    assert_eq!(
+        afdesk_off.instructions, baseline_full.instructions,
+        "AFDESK_B_OFF=1 must preserve Class A instructions byte-identically"
+    );
 }
 
 #[test]
@@ -826,6 +883,20 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
         "multi-file reviewed release tdd@1.0.0 must expose verified companions"
     );
 
+    let disabled = maybe_prepare_bot_skill_mcp_with_af_bin(
+        Arc::clone(&db),
+        data_dir.clone(),
+        bot_id,
+        fake_af.clone(),
+        SupportedProvider::Claude,
+        true,
+    )
+    .await;
+    assert!(
+        disabled.is_none(),
+        "Class B disable (AFDESK_B_OFF=1 / AF_B_OFF=1) must omit bot skill_mcp cleanly"
+    );
+
     let pinned_skill_md = bots_root
         .join(bot_id)
         .join("skills")
@@ -902,7 +973,8 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
                 SkillMcpSessionOptions {
                     permission: perm,
                     af_bin_override: Some(fake_af.clone()),
-                    class_b_off: true,
+                    afdesk_b_off: false,
+                    af_b_off: true,
                 },
             )
             .await;
@@ -915,7 +987,8 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
                 SkillMcpSessionOptions {
                     permission: perm,
                     af_bin_override: Some(fake_af.clone()),
-                    class_b_off: false,
+                    afdesk_b_off: false,
+                    af_b_off: false,
                 },
             )
             .await;
@@ -980,4 +1053,344 @@ fn sanitize_mcp_description_redacts_secrets_strips_delimiters_and_caps_utf8() {
     let capped = sanitize_mcp_description(&long_ko);
     assert!(capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES);
     assert!(capped.ends_with('…'));
+}
+
+const E2E_TEST_TOKEN: &str = "skill-mcp-e2e-token-0123456789abcdef";
+
+struct SubprocessServerGuard {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for SubprocessServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn http_json_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect to af-desk-server");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {E2E_TEST_TOKEN}"));
+    if !payload.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    (status, parsed)
+}
+
+async fn spawn_real_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_claude_bin: &Path,
+    af_bin: &Path,
+    extra_env: &[(&str, &str)],
+) -> SubprocessServerGuard {
+    let lock_home = root.join("lock-home");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(data_dir).expect("data dir");
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{E2E_TEST_TOKEN}\n")).expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_claude_bin)
+        .env("AF_BIN", af_bin)
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_home.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "af-desk-server exited before ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready json");
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+    let guard = SubprocessServerGuard { child, port };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let (StatusCode::OK, _) =
+            http_json_req(guard.port, Method::GET, "/api/health", None).await
+        {
+            return guard;
+        }
+        assert!(Instant::now() < deadline, "server did not become healthy");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn create_capturing_fake_claude(dir: &Path, capture_json: &Path) -> PathBuf {
+    let bin = dir.join("claude");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+instructions = ""
+mcp_servers = {{}}
+prompt = ""
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--append-system-prompt" and i + 1 < len(args):
+        instructions = args[i + 1]
+        i += 2
+        continue
+    if a == "--mcp-config" and i + 1 < len(args):
+        cfg_path = Path(args[i + 1])
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            mcp_servers = cfg.get("mcpServers", {{}})
+        i += 2
+        continue
+    if a == "-p" and i + 1 < len(args):
+        prompt = args[i + 1]
+        i += 2
+        continue
+    i += 1
+if not prompt and args and not args[-1].startswith("-"):
+    prompt = args[-1]
+
+Path({cap:?}).write_text(
+    json.dumps({{"prompt": prompt, "instructions": instructions, "mcpServers": mcp_servers}}),
+    encoding="utf-8",
+)
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-e2e-1"}}))
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}}))
+print(json.dumps({{"type": "result", "subtype": "success", "result": "ok"}}))
+"#,
+        cap = capture_json.display().to_string()
+    );
+    write_executable(&bin, &script);
+    bin
+}
+
+#[tokio::test]
+async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_disable() {
+    let tmp = TempDirGuard::new("af-skill-mcp-real-env");
+    let ws = create_rust_workspace(&tmp.root);
+    let pin_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let old_af = create_old_af_bin(&tmp.root);
+    let task_prompt = "Implement a Rust state machine with tdd unit tests";
+
+    let mut captures: BTreeMap<&str, (Value, bool)> = BTreeMap::new();
+    let matrix = [
+        ("old_af_ref", old_af.as_path(), &[][..]),
+        ("pin_af_default", pin_af.as_path(), &[][..]),
+        (
+            "pin_af_af_b_off",
+            pin_af.as_path(),
+            &[("AF_B_OFF", "1")][..],
+        ),
+        (
+            "pin_af_afdesk_b_off",
+            pin_af.as_path(),
+            &[("AFDESK_B_OFF", "1")][..],
+        ),
+    ];
+
+    for (label, af_bin, extra_env) in matrix {
+        let case_root = tmp.root.join(label);
+        let data_dir = case_root.join("data");
+        fs::create_dir_all(&data_dir).expect("case data dir");
+        fs::write(
+            data_dir.join("INSTRUCTIONS.md"),
+            "CLASS_A_SHARED_SENTINEL_V1",
+        )
+        .expect("write INSTRUCTIONS.md");
+        let capture_path = case_root.join("capture.json");
+        let fake_claude = create_capturing_fake_claude(&case_root, &capture_path);
+
+        let srv =
+            spawn_real_desk_server(&case_root, &data_dir, &fake_claude, af_bin, extra_env).await;
+        let (st, proj) = http_json_req(
+            srv.port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": format!("Proj-{label}"), "path": ws.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "label={label}: {proj}");
+        let pid = proj["project"]["id"].as_str().expect("project id");
+
+        let (st, sess) = http_json_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": ws.display().to_string(),
+                "prompt": task_prompt
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "label={label}: {sess}");
+        let sid = sess["session"]["id"].as_str().expect("session id");
+
+        let (st, msg) = http_json_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": task_prompt })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "label={label}: {msg}");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if capture_path.is_file() {
+                let (st_s, sess_now) =
+                    http_json_req(srv.port, Method::GET, &format!("/api/sessions/{sid}"), None)
+                        .await;
+                if st_s == StatusCode::OK
+                    && sess_now["session"]["status"].as_str() != Some("running")
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for provider capture on {label}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let captured: Value =
+            serde_json::from_str(&fs::read_to_string(&capture_path).expect("read capture"))
+                .expect("parse capture");
+        let receipt_exists = session_skill_receipts_path(&data_dir, sid).is_file();
+        captures.insert(label, (captured, receipt_exists));
+        drop(srv);
+    }
+
+    let (ref_cap, ref_receipt) = &captures["old_af_ref"];
+    let ref_prompt = ref_cap["prompt"].as_str().expect("ref prompt");
+    let ref_inst = ref_cap["instructions"].as_str().expect("ref inst");
+    assert!(ref_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_none());
+    assert!(ref_prompt.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(ref_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(ref_prompt.contains("tdd@sha256:"));
+    assert!(!ref_prompt.contains("<<<skill-mcp "));
+    assert!(ref_inst.contains("CLASS_A_SHARED_SENTINEL_V1"));
+    assert!(*ref_receipt, "old_af reference must persist skill receipts");
+
+    let (pin_cap, pin_receipt) = &captures["pin_af_default"];
+    let pin_prompt = pin_cap["prompt"].as_str().expect("pin prompt");
+    assert!(
+        pin_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_some(),
+        "pin-aware af must attach af_skills MCP server"
+    );
+    assert!(pin_prompt.contains("<<<skill-mcp tdd "));
+    assert!(pin_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(pin_prompt.len() < ref_prompt.len());
+    assert!(*pin_receipt);
+
+    let (af_off_cap, af_off_receipt) = &captures["pin_af_af_b_off"];
+    assert!(
+        af_off_cap["mcpServers"]
+            .get(SKILL_MCP_SERVER_NAME)
+            .is_none(),
+        "AF_B_OFF=1 must omit af_skills MCP server"
+    );
+    assert_eq!(
+        af_off_cap["prompt"].as_str().expect("af_b_off prompt"),
+        ref_prompt,
+        "AF_B_OFF=1 must match old_af full-injection reference byte for byte"
+    );
+    assert_eq!(
+        af_off_cap["instructions"]
+            .as_str()
+            .expect("af_b_off instructions"),
+        ref_inst,
+        "AF_B_OFF=1 instructions must match reference byte for byte"
+    );
+    assert!(*af_off_receipt);
+
+    let (desk_off_cap, desk_off_receipt) = &captures["pin_af_afdesk_b_off"];
+    let desk_off_prompt = desk_off_cap["prompt"]
+        .as_str()
+        .expect("afdesk_b_off prompt");
+    assert!(
+        desk_off_cap["mcpServers"]
+            .get(SKILL_MCP_SERVER_NAME)
+            .is_none(),
+        "AFDESK_B_OFF=1 must omit af_skills MCP server"
+    );
+    assert!(
+        !desk_off_prompt.contains(AUTO_SKILLS_SECTION_HEADER)
+            && !desk_off_prompt.contains(AUTO_SKILLS_REMINDER_HEADER)
+            && !desk_off_prompt.contains("<<<skill-mcp "),
+        "AFDESK_B_OFF=1 must inject 0 B of Class B auto-skills on sessions per #352 F2"
+    );
+    assert!(
+        !*desk_off_receipt,
+        "AFDESK_B_OFF=1 must persist 0 skill receipts on sessions per #352 F2"
+    );
+    assert_eq!(
+        desk_off_cap["instructions"]
+            .as_str()
+            .expect("afdesk_b_off instructions"),
+        ref_inst,
+        "AFDESK_B_OFF=1 must preserve Class A instructions byte for byte"
+    );
 }
