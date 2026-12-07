@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::settings::{AfAttachSettingsData, read_af_attach_settings, read_settings_json};
+use af_desk_db::settings::{
+    AfAttachSettingsData, read_af_attach_settings, read_settings_json, try_read_settings_json,
+};
 use af_desk_db::write::new_uuid;
 use af_desk_db::{DeskDb, ProjectRecord};
 use af_redact::redact_sensitive_text_untruncated;
@@ -945,6 +947,53 @@ impl AfAttachSupervisor {
         .unwrap_or(false)
     }
 
+    async fn resolve_suppression_flags(
+        &self,
+        board_projects: Vec<(String, Option<String>)>,
+    ) -> (bool, bool, BTreeSet<String>) {
+        let home_dir = self.home_dir.clone();
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut global_kill = match try_read_settings_json(&home_dir) {
+                Ok(settings) => settings
+                    .get("factory")
+                    .and_then(|f| f.get("killSwitch"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                Err(_) => true,
+            };
+            let mut estop_active = false;
+            let mut project_kills = BTreeSet::new();
+            if let Some(db) = db {
+                estop_active = match db.get_estop_state() {
+                    Ok((active, _, _)) => active,
+                    Err(_) => true,
+                };
+                match db.list_projects(true) {
+                    Ok(projects) => {
+                        for (board_id, board_path) in board_projects {
+                            let matched_kill = projects.iter().any(|p| {
+                                p.archived_at.is_none()
+                                    && p.kill_switch
+                                    && (p.id == board_id
+                                        || board_path.as_deref() == Some(p.path.as_str()))
+                            });
+                            if matched_kill {
+                                project_kills.insert(board_id);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        global_kill = true;
+                    }
+                }
+            }
+            (estop_active, global_kill, project_kills)
+        })
+        .await
+        .unwrap_or((true, true, BTreeSet::new()))
+    }
+
     pub fn now_ms(&self) -> u64 {
         self.config.clock.now_ms()
     }
@@ -1437,6 +1486,13 @@ impl AfAttachSupervisor {
         let board_meta = collect_board_run_meta(&board);
         let board_cards = collect_board_cards(&board);
         let b_off = self.is_class_b_off();
+        let project_hints: Vec<(String, Option<String>)> = board
+            .projects
+            .iter()
+            .map(|p| (p.id.clone(), p.path.clone()))
+            .collect();
+        let (estop_active, global_factory_kill_switch, project_factory_kill_switches) =
+            self.resolve_suppression_flags(project_hints).await;
 
         let local = {
             let Ok(mut guard) = self.inner.lock() else {
@@ -1470,6 +1526,9 @@ impl AfAttachSupervisor {
                 existing_worktrees,
                 backoff_until_ms,
                 b_off,
+                estop_active,
+                global_factory_kill_switch,
+                project_factory_kill_switches,
             }
         };
 

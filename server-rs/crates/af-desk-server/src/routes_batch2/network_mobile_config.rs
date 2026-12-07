@@ -16,10 +16,10 @@ use uuid::Uuid;
 use crate::agent_instructions::{
     AGENTFLOW_INSTRUCTIONS_FILENAME, AgentInstructionsError,
     clean_synced_instructions_from_installed_clis, compute_unified_diff,
-    discover_agent_config_files, discover_hooks_readonly, discover_loaded_session_config,
-    discover_skills_readonly, global_instructions_path, load_global_instructions_for_cli_sync,
-    preview_managed_instructions_diff_for_installed_clis, project_instructions_path,
-    sync_managed_instructions_to_installed_clis,
+    discover_agent_config_files, discover_agent_skills_with_overrides, discover_hooks_with_sources,
+    discover_loaded_session_config_with_context, global_instructions_path,
+    load_global_instructions_for_cli_sync, preview_managed_instructions_diff_for_installed_clis,
+    project_instructions_path, sync_managed_instructions_to_installed_clis,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
@@ -330,7 +330,6 @@ pub async fn handle(
         && *method == Method::GET
     {
         let id = sid.to_string();
-        let data_dir_for_db = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             let session = db.get_session(&id)?;
             let project = match session
@@ -342,33 +341,22 @@ pub async fn handle(
                 Some(pid) => db.get_project(pid).ok(),
                 None => None,
             };
-            let has_session_mcp = match &session.mcp_servers {
-                Some(Value::Array(arr)) => !arr.is_empty(),
-                Some(Value::Object(map)) => !map.is_empty(),
-                _ => false,
-            };
-            let effective_mcp = if has_session_mcp {
-                session.mcp_servers.clone().unwrap_or_else(|| json!([]))
-            } else {
-                let preview = db
-                    .preview_mcp_servers(&data_dir_for_db, session.project_id.as_deref(), None)
-                    .unwrap_or_default();
-                Value::Array(preview)
-            };
-            Ok((session, project, effective_mcp))
+            Ok((session, project))
         })
         .await;
         return Some(match res {
-            Ok((s, project, effective_mcp)) => {
+            Ok((s, project)) => {
                 let home = resolve_user_home_dir(ctx.data_dir);
+                let project_id = project.as_ref().map(|p| p.id.clone());
                 let project_dir = project.map(|p| PathBuf::from(p.path));
-                let payload = discover_loaded_session_config(
+                let payload = discover_loaded_session_config_with_context(
                     ctx.data_dir,
                     &home,
                     project_dir.as_deref(),
+                    project_id.as_deref(),
                     &s.id,
+                    Some(&s.cwd),
                     &s.provider,
-                    effective_mcp,
                 );
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
@@ -1127,11 +1115,19 @@ async fn handle_agent_config(
             Ok(p) => p,
             Err(resp) => return Some(resp),
         };
-        let proj_dir = resolved_proj.map(|(_, d)| d);
-        let items = discover_hooks_readonly(&home_path, proj_dir.as_deref());
+        let (pid_opt, proj_dir) = match resolved_proj {
+            Some((pid, dir)) => (Some(pid), Some(dir)),
+            None => (None, None),
+        };
+        let payload = discover_hooks_with_sources(
+            &home_path,
+            proj_dir.as_deref(),
+            proj_dir.as_deref(),
+            pid_opt.as_deref(),
+        );
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "items": items }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1147,11 +1143,18 @@ async fn handle_agent_config(
             Ok(p) => p,
             Err(resp) => return Some(resp),
         };
-        let proj_dir = resolved_proj.map(|(_, d)| d);
-        let items = discover_skills_readonly(ctx.data_dir, proj_dir.as_deref());
+        let (pid_opt, proj_dir) = match resolved_proj {
+            Some((pid, dir)) => (Some(pid), Some(dir)),
+            None => (None, None),
+        };
+        let skills = discover_agent_skills_with_overrides(
+            &home_path,
+            proj_dir.as_deref(),
+            pid_opt.as_deref(),
+        );
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "items": items }),
+            &json!({ "skills": skills }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1360,6 +1363,44 @@ async fn resolve_agent_config_file_target(
             ));
         };
         proj_dir
+    } else if root_name == "home" {
+        let allowed_home_prefix = normalized_rel.starts_with(".claude/")
+            || normalized_rel.starts_with(".codex/")
+            || normalized_rel.starts_with(".gemini/antigravity-cli/")
+            || normalized_rel.starts_with(".agents/");
+        if !allowed_home_prefix {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Home agent-config paths must stay under a provider directory",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        PathBuf::from(home)
+    } else if root_name == "auto_memory" {
+        let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Project id required for auto_memory root",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let home_path = PathBuf::from(home);
+        let cfg_snapshot =
+            discover_agent_config_files(ctx.data_dir, &home_path, Some(&proj_dir), project_id);
+        let Some(mem_dir) = cfg_snapshot.get("autoMemoryDir").and_then(Value::as_str) else {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "folder_not_found",
+                "Auto memory directory not configured",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        PathBuf::from(mem_dir)
     } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
         PathBuf::from(home).join(cr.dir)
     } else {
