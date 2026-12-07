@@ -1,0 +1,2092 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_db::write::now_millis;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex;
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+
+const TOKEN: &str = "channels-ops-g32-token-0123456789abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_data_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "af-g32-{label}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("mkdir temp data dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations")
+}
+
+struct Harness {
+    server: RunningServer,
+    data_dir: PathBuf,
+    keep_dir: bool,
+}
+
+impl Harness {
+    async fn start(label: &str) -> Self {
+        let data_dir = temp_data_dir(label);
+        Self::start_with_dir(data_dir, false).await
+    }
+
+    async fn start_with_dir(root: PathBuf, keep_dir: bool) -> Self {
+        let lock_home = root.join("home");
+        let data_dir = root.join("data");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
+        fs::create_dir_all(&lock_home).expect("lock home");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&discovery_home).expect("discovery home");
+        fs::create_dir_all(&discovery_bin).expect("discovery bin");
+
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.7.14-g32".to_string(),
+            instance_id: "g32-inst".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let server =
+            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+                .await
+                .expect("spawn test server");
+        let vault = Arc::new(ServerVault::with_backends(
+            Some(data_dir.clone()),
+            Arc::new(InMemoryKeyStore::new()),
+            Arc::new(MapEnvLookup::empty()),
+        ));
+        let _ = vault.load_persisted();
+        server.replace_test_vault(vault);
+        Self {
+            server,
+            data_dir,
+            keep_dir,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.server.local_addr.port()
+    }
+
+    fn db(&self) -> DeskDb {
+        DeskDb::open(&self.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db")
+    }
+
+    async fn shutdown(self) {
+        let data_dir = self.data_dir.clone();
+        let keep = self.keep_dir;
+        self.server.shutdown().await;
+        if !keep {
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+    }
+}
+
+async fn send_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    raw_body: Option<Vec<u8>>,
+) -> (StatusCode, http::HeaderMap, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect server");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).expect("valid method"))
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let bytes = match raw_body {
+        Some(b) => {
+            if !extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                builder = builder.header("content-type", "application/json");
+            }
+            Bytes::from(b)
+        }
+        None => Bytes::new(),
+    };
+    let req = builder.body(Full::new(bytes)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let val = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+    (status, headers, val)
+}
+
+async fn req_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, http::HeaderMap, Value) {
+    send_raw(
+        port,
+        method,
+        path,
+        Some(TOKEN),
+        &[],
+        body.map(|v| v.to_string().into_bytes()),
+    )
+    .await
+}
+
+struct MockUpstream {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl MockUpstream {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let addr = listener.local_addr().expect("mock addr");
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accept = listener.accept() => {
+                        let Ok((stream, _)) = accept else { break; };
+                        let seen_req = Arc::clone(&seen_clone);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let seen_inner = Arc::clone(&seen_req);
+                                async move {
+                                    let method = req.method().as_str().to_string();
+                                    let path = req.uri().path().to_string();
+                                    let bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|c| c.to_bytes())
+                                        .unwrap_or_default();
+                                    let body_str = String::from_utf8_lossy(&bytes).to_string();
+                                    if let Ok(mut g) = seen_inner.lock() {
+                                        g.push((method, path, body_str));
+                                    }
+                                    let resp = Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            json!({ "ok": true, "ts": "1700000001.000100" }).to_string(),
+                                        )))
+                                        .expect("mock resp");
+                                    Ok::<_, hyper::Error>(resp)
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            seen,
+            shutdown_tx: Some(tx),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.seen.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn pair_slack_sender(port: u16, sender_id: &str, scopes: Value, projects: Value) -> String {
+    let (st, _, req_body) = req_json(
+        port,
+        "POST",
+        "/api/channels/pairings/request",
+        Some(json!({
+            "provider": "slack",
+            "senderId": sender_id,
+            "displayName": "Test Operator",
+            "requestedScopes": scopes,
+            "allowedProjects": projects,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_body}");
+    let pairing_id = req_body["pairingId"]
+        .as_str()
+        .expect("pairingId")
+        .to_string();
+    let code = req_body["confirmationCode"]
+        .as_str()
+        .expect("confirmationCode")
+        .to_string();
+    let (st, _, conf) = req_json(
+        port,
+        "POST",
+        "/api/channels/pairings/confirm",
+        Some(json!({
+            "pairingId": pairing_id,
+            "confirmationCode": code,
+            "confirmedHuman": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conf}");
+    conf["pairing"]["id"]
+        .as_str()
+        .unwrap_or(&pairing_id)
+        .to_string()
+}
+
+#[tokio::test]
+async fn g32_channel_tickets_crud_restart_persistence_and_negative_codes() {
+    let data_dir = temp_data_dir("tickets-crud");
+    let h = Harness::start_with_dir(data_dir.clone(), true).await;
+    let p = h.port();
+
+    let (st, _, empty) = req_json(p, "GET", "/api/channels/tickets", None).await;
+    assert_eq!(st, StatusCode::OK, "{empty}");
+    assert_eq!(empty["ok"], true);
+    assert_eq!(empty["tickets"].as_array().map(Vec::len), Some(0));
+
+    let record_id = pair_slack_sender(
+        p,
+        "U_TKT_1",
+        json!(["action:approve"]),
+        json!(["proj-alpha"]),
+    )
+    .await;
+
+    let (st, hdrs, created) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "slack",
+            "channelId": "C_OPS_1",
+            "project": "proj-alpha",
+            "run": "run-101",
+            "actionKey": "deploy-prod",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        hdrs.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let action_id = created["ticket"]["actionId"]
+        .as_str()
+        .expect("actionId")
+        .to_string();
+    assert_eq!(created["tickets"].as_array().map(Vec::len), Some(1));
+
+    let (st, _, bad_verb) = req_json(p, "PUT", "/api/channels/tickets", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{bad_verb}");
+    assert_eq!(bad_verb["error"]["code"], "method_not_allowed");
+
+    let (st, _, bad_item_verb) = req_json(
+        p,
+        "GET",
+        &format!("/api/channels/tickets/{action_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{bad_item_verb}");
+    assert_eq!(bad_item_verb["error"]["code"], "method_not_allowed");
+
+    let (st, _, bad_prov) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": "r1",
+            "provider": "pigeon",
+            "channelId": "C1",
+            "project": "p1",
+            "run": "r1",
+            "actionKey": "k1",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_prov}");
+    assert_eq!(bad_prov["error"]["code"], "invalid_provider");
+
+    let (st, _, bad_op) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": "r1",
+            "provider": "slack",
+            "channelId": "C1",
+            "project": "p1",
+            "run": "r1",
+            "actionKey": "k1",
+            "op": "nuke",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_op}");
+    assert_eq!(bad_op["error"]["code"], "invalid_ticket_op");
+
+    let (st, _, bad_fields) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": "",
+            "provider": "slack",
+            "channelId": "",
+            "project": "",
+            "run": "",
+            "actionKey": "",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_fields}");
+    assert_eq!(bad_fields["error"]["code"], "invalid_ticket_fields");
+
+    h.shutdown().await;
+
+    let h2 = Harness::start_with_dir(data_dir.clone(), false).await;
+    let p2 = h2.port();
+
+    let (st, _, persisted) = req_json(p2, "GET", "/api/channels/tickets", None).await;
+    assert_eq!(st, StatusCode::OK, "{persisted}");
+    assert_eq!(persisted["tickets"].as_array().map(Vec::len), Some(1));
+    assert_eq!(persisted["tickets"][0]["actionId"], action_id);
+
+    let (st, _, revoked) = req_json(
+        p2,
+        "DELETE",
+        &format!("/api/channels/tickets/{action_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["ok"], true);
+
+    let (st, _, missing) = req_json(
+        p2,
+        "DELETE",
+        &format!("/api/channels/tickets/{action_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["error"]["code"], "ticket_not_found");
+
+    let (st, _, after_del) = req_json(p2, "GET", "/api/channels/tickets", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_del}");
+    assert_eq!(after_del["tickets"].as_array().map(Vec::len), Some(0));
+
+    h2.shutdown().await;
+}
+
+#[tokio::test]
+async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer() {
+    let h = Harness::start("bot-tickets").await;
+    let p = h.port();
+    let mock = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-g32.test:80", mock.addr);
+
+    let (st, _, bot_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "G32 Ops Bot",
+            "domain": "inbox",
+            "role": "ops",
+            "provider": "claude",
+            "model": "sonnet",
+            "systemPrompt": "Handle approvals",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+    let bot_id = bot_resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_resp["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (st, _, conn_resp) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-g32",
+            "kind": "slack",
+            "label": "Slack G32",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-g32.test/api" },
+            "secrets": { "botToken": "xoxb-g32-synthetic-token" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn_resp}");
+
+    let (st, _, bind_resp) = req_json(
+        p,
+        "PUT",
+        &format!("/api/connectors/bots/{bot_id}/bindings/slack-g32"),
+        Some(json!({
+            "mode": "send_with_approval",
+            "allowedChannels": ["C_DEPLOY"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bind_resp}");
+
+    let send_preview = json!({
+        "connectorId": "slack-g32",
+        "kind": "slack",
+        "accountLabel": "Slack G32",
+        "recipientsOrTarget": ["C_DEPLOY"],
+        "bodyPreview": "Release v2.0 approved via ActionTicket",
+    });
+    let (st, _, send_req) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g32/send-request",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g32-1",
+            "preview": send_preview,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{send_req}");
+    let approval_id = send_req["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    let payload_sha = send_req["preview"]["payloadSha256"]
+        .as_str()
+        .expect("payloadSha256")
+        .to_string();
+    let policy_epoch = send_req["policyEpoch"].as_i64().expect("policyEpoch");
+
+    let (st, _, bad_act) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "destroy",
+            "payloadSha256": payload_sha,
+            "policyEpoch": policy_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_act}");
+    assert_eq!(bad_act["error"]["code"], "invalid_ticket_action");
+
+    let (st, _, bad_sha) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": "not-hex",
+            "policyEpoch": policy_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_sha}");
+    assert_eq!(bad_sha["error"]["code"], "invalid_payload_sha256");
+
+    let (st, _, bad_epoch) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": payload_sha,
+            "policyEpoch": 0,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_epoch}");
+    assert_eq!(bad_epoch["error"]["code"], "invalid_policy_epoch");
+
+    let (st, _, missing_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": "appr-does-not-exist",
+            "action": "approve",
+            "payloadSha256": payload_sha,
+            "policyEpoch": policy_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_appr}");
+    assert_eq!(missing_appr["error"]["code"], "approval_not_found");
+
+    let (st, _, wrong_sha) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": "0".repeat(64),
+            "policyEpoch": policy_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{wrong_sha}");
+    assert_eq!(wrong_sha["error"]["code"], "payload_hash_mismatch");
+
+    let (st, _, wrong_epoch) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": payload_sha,
+            "policyEpoch": policy_epoch + 9,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{wrong_epoch}");
+    assert_eq!(wrong_epoch["error"]["code"], "policy_epoch_mismatch");
+
+    let (st, hdrs, issued) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": payload_sha,
+            "policyEpoch": policy_epoch,
+            "channel": "desktop",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{issued}");
+    assert_eq!(
+        hdrs.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let ticket_id = issued["ticket"]["ticketId"]
+        .as_str()
+        .expect("ticketId")
+        .to_string();
+    let mac = issued["ticket"]["mac"].as_str().expect("mac").to_string();
+
+    let (st, _, forged) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": {
+                "ticketId": ticket_id,
+                "mac": "f".repeat(64),
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{forged}");
+    assert_eq!(forged["error"]["code"], "invalid_ticket_mac");
+
+    let (st, _, dispatched) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": {
+                "ticketId": ticket_id,
+                "mac": mac,
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dispatched}");
+    assert_eq!(dispatched["ok"], true);
+    assert_eq!(dispatched["status"], "approved");
+
+    let (st, _, replayed) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": {
+                "ticketId": ticket_id,
+                "mac": mac,
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{replayed}");
+    assert_eq!(replayed["error"]["code"], "ticket_already_consumed");
+
+    let (st, _, not_pending) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": payload_sha,
+            "policyEpoch": policy_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{not_pending}");
+    assert_eq!(not_pending["error"]["code"], "approval_not_pending");
+
+    let (st, _, exec_resp) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g32/send-execute",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g32-1",
+            "approvalId": approval_id,
+            "policyEpoch": policy_epoch,
+            "preview": send_preview,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exec_resp}");
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, deny_req) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g32/send-request",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g32-2",
+            "preview": {
+                "connectorId": "slack-g32",
+                "kind": "slack",
+                "accountLabel": "Slack G32",
+                "recipientsOrTarget": ["C_DEPLOY"],
+                "bodyPreview": "Cancel this message",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{deny_req}");
+    let deny_appr_id = deny_req["approvalId"].as_str().expect("deny approvalId");
+    let deny_sha = deny_req["preview"]["payloadSha256"]
+        .as_str()
+        .expect("deny sha");
+    let deny_epoch = deny_req["policyEpoch"].as_i64().expect("deny epoch");
+    let (st, _, deny_tkt) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": deny_appr_id,
+            "action": "deny",
+            "payloadSha256": deny_sha,
+            "policyEpoch": deny_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{deny_tkt}");
+    let (st, _, deny_disp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "reason": "operator rejected",
+            "ticket": {
+                "ticketId": deny_tkt["ticket"]["ticketId"],
+                "mac": deny_tkt["ticket"]["mac"],
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deny_disp}");
+    assert_eq!(deny_disp["status"], "denied");
+
+    let db = h.db();
+    let outbound_status: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                [deny_appr_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query outbound status");
+    assert_eq!(outbound_status, "rejected");
+
+    let (st, _, exp_req) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g32/send-request",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g32-3",
+            "preview": {
+                "connectorId": "slack-g32",
+                "kind": "slack",
+                "accountLabel": "Slack G32",
+                "recipientsOrTarget": ["C_DEPLOY"],
+                "bodyPreview": "Expired approval test",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{exp_req}");
+    let exp_appr_id = exp_req["approvalId"].as_str().expect("exp approvalId");
+    let exp_sha = exp_req["preview"]["payloadSha256"]
+        .as_str()
+        .expect("exp sha");
+    let exp_epoch = exp_req["policyEpoch"].as_i64().expect("exp epoch");
+    let (st, _, exp_tkt) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": exp_appr_id,
+            "action": "approve",
+            "payloadSha256": exp_sha,
+            "policyEpoch": exp_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{exp_tkt}");
+    let exp_tid = exp_tkt["ticket"]["ticketId"].as_str().expect("exp tid");
+    let exp_mac = exp_tkt["ticket"]["mac"].as_str().expect("exp mac");
+
+    let actor_mismatch = db
+        .consume_bot_action_ticket(exp_tid, exp_mac, "mobile:standard", None)
+        .expect_err("cross-actor bot ticket dispatch must fail closed");
+    assert!(
+        matches!(
+            actor_mismatch,
+            af_desk_db::DbError::Forbidden {
+                code: "ticket_actor_mismatch",
+                ..
+            }
+        ),
+        "expected ticket_actor_mismatch, got {actor_mismatch:?}"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
+            [exp_appr_id],
+        )?;
+        Ok(())
+    })
+    .expect("expire approval while ticket still live");
+    let (st, _, disp_exp_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": { "ticketId": exp_tid, "mac": exp_mac },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{disp_exp_appr}");
+    assert_eq!(disp_exp_appr["error"]["code"], "approval_expired");
+
+    let (st, _, appr_exp_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": exp_appr_id,
+            "action": "approve",
+            "payloadSha256": exp_sha,
+            "policyEpoch": exp_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{appr_exp_resp}");
+    assert_eq!(appr_exp_resp["error"]["code"], "approval_expired");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE action_tickets SET exp = 1 WHERE ticket_id = ?1",
+            [exp_tid],
+        )?;
+        Ok(())
+    })
+    .expect("expire ticket");
+    let (st, _, tkt_exp_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "ticket",
+            "ticket": { "ticketId": exp_tid, "mac": exp_mac },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{tkt_exp_resp}");
+    assert_eq!(tkt_exp_resp["error"]["code"], "ticket_expired");
+
+    let now = now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES ('run-ny-1', ?1, 'inbox', 'chain-1', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, ?2, ?2)",
+            af_desk_db::rusqlite::params![&bot_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES ('run-ny-2', ?1, 'inbox', 'chain-2', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, ?2, ?2)",
+            af_desk_db::rusqlite::params![&bot_id, now],
+        )?;
+        Ok(())
+    })
+    .expect("seed NEEDS_YOU bot runs");
+
+    let (st, _, bad_opt) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": "run-ny-1",
+            "selectedOption": "maybe",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_opt}");
+    assert_eq!(bad_opt["error"]["code"], "invalid_answer_option");
+
+    let (st, _, bad_tgt) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": "",
+            "runId": "",
+            "selectedOption": "continue",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_tgt}");
+    assert_eq!(bad_tgt["error"]["code"], "invalid_answer_target");
+
+    let (st, _, ans_no_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": "run-ny-1",
+            "selectedOption": "continue",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ans_no_appr}");
+    assert_eq!(ans_no_appr["error"]["code"], "resume_approval_required");
+    let st_after_reject: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM bot_runs WHERE run_id = 'run-ny-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query run-ny-1 state");
+    assert_eq!(st_after_reject, "NEEDS_YOU");
+
+    let (st, _, resume_appr) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals"),
+        Some(json!({
+            "runId": "run-ny-1",
+            "stepId": "resume-ny-1",
+            "actionClass": "resume_run",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{resume_appr}");
+    let resume_appr_id = resume_appr["approvalId"]
+        .as_str()
+        .expect("resume approvalId")
+        .to_string();
+    let resume_sha = resume_appr["payloadSha256"]
+        .as_str()
+        .expect("resume payloadSha256")
+        .to_string();
+    let resume_epoch = resume_appr["policyEpoch"]
+        .as_i64()
+        .expect("resume policyEpoch");
+
+    let (st, _, ans_cont) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": "run-ny-1",
+            "selectedOption": "continue",
+            "approvalId": resume_appr_id,
+            "payloadSha256": resume_sha,
+            "policyEpoch": resume_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans_cont}");
+    assert_eq!(ans_cont["status"], "RUNNING");
+
+    let (st, _, ans_cancel) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": "run-ny-2",
+            "selectedOption": "cancel",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans_cancel}");
+    assert_eq!(ans_cancel["status"], "CANCELLED");
+
+    let (st, _, ans_missing) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": "run-ny-1",
+            "selectedOption": "continue",
+            "approvalId": resume_appr_id,
+            "payloadSha256": resume_sha,
+            "policyEpoch": resume_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{ans_missing}");
+    assert_eq!(ans_missing["error"]["code"], "needs_you_run_not_found");
+
+    let (st, _, bad_kind) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "mystery" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_kind}");
+    assert_eq!(bad_kind["error"]["code"], "invalid_dispatch_kind");
+
+    let (st, _, missing_tid) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_tid}");
+    assert_eq!(missing_tid["error"]["code"], "missing_ticket_id");
+
+    let (st, _, ch_tkt) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "recordId": "rec-fallback",
+            "provider": "slack",
+            "channelId": "C_FALLBACK",
+            "project": "proj-1",
+            "run": "run-1",
+            "actionKey": "act-1",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ch_tkt}");
+    let ch_aid = ch_tkt["ticket"]["actionId"].as_str().expect("actionId");
+    let (st, _, ch_disp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticketId": ch_aid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch_disp}");
+    let (st, _, ch_replay) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticketId": ch_aid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ch_replay}");
+    assert_eq!(ch_replay["error"]["code"], "ticket_already_consumed");
+
+    mock.shutdown();
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
+    let h = Harness::start("channels-delivery").await;
+    let p = h.port();
+    let mock = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-delivery.test:80", mock.addr);
+
+    for path in [
+        "/api/channels/ingress",
+        "/api/channels/status",
+        "/api/webhooks/status",
+    ] {
+        let (st, _, body) = req_json(p, "GET", path, None).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["emailApprovalEnabled"], false);
+        assert!(body["channels"].is_array());
+        assert!(body["webhookIngress"]["supportedProviders"].is_array());
+        assert_eq!(body["inboundEmail"]["approvalAllowed"], false);
+    }
+
+    let (st, _, bad_email_verb) =
+        req_json(p, "GET", "/api/channels/inbound/email/preview", None).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{bad_email_verb}");
+    assert_eq!(bad_email_verb["error"]["code"], "method_not_allowed");
+
+    let (st, _, bad_email) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound/email/preview",
+        Some(json!({ "from": "", "subject": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_email}");
+    assert_eq!(bad_email["error"]["code"], "invalid_email_preview");
+
+    let big_body = "x".repeat(300_000);
+    let (st, _, too_big_email) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound/email/preview",
+        Some(json!({
+            "from": "ops@example.com",
+            "subject": "Huge email",
+            "bodyText": big_body,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{too_big_email}");
+    assert_eq!(too_big_email["error"]["code"], "inbound_body_too_large");
+
+    let (st, _, email_ok) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound/email/preview",
+        Some(json!({
+            "messageId": "m-1",
+            "from": "alerts@example.com",
+            "to": "desk@example.com",
+            "subject": "Release alert",
+            "bodyText": "Can we deploy?",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{email_ok}");
+    assert_eq!(email_ok["approvalAllowed"], false);
+    assert_eq!(email_ok["trigger"]["canApprove"], false);
+    assert_eq!(email_ok["trigger"]["canConsumeTickets"], false);
+    assert_eq!(email_ok["trigger"]["canSendOutbound"], false);
+
+    let (st, _, email_forbidden) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "email",
+            "senderId": "alerts@example.com",
+            "channelId": "inbox",
+            "text": "/approve run-1",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{email_forbidden}");
+    assert_eq!(
+        email_forbidden["error"]["code"],
+        "email_approval_channel_forbidden"
+    );
+
+    let (st, _, bad_inb_verb) = req_json(p, "GET", "/api/channels/inbound", None).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{bad_inb_verb}");
+
+    let (st, _, bad_inb_prov) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "smoke_signal",
+            "senderId": "u1",
+            "channelId": "c1",
+            "text": "/board",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_inb_prov}");
+    assert_eq!(bad_inb_prov["error"]["code"], "invalid_provider");
+
+    let (st, _, bad_inb_msg) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "",
+            "channelId": "",
+            "text": "/board",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_inb_msg}");
+    assert_eq!(bad_inb_msg["error"]["code"], "invalid_inbound_message");
+
+    let (st, _, big_inb) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U1",
+            "channelId": "C1",
+            "text": big_body,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{big_inb}");
+    assert_eq!(big_inb["error"]["code"], "inbound_body_too_large");
+
+    let (st, _, unpaired) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_UNPAIRED",
+            "channelId": "C_OPS",
+            "text": "/board",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{unpaired}");
+    assert_eq!(unpaired["error"]["code"], "sender_not_paired");
+
+    let record_id = pair_slack_sender(
+        p,
+        "U_PAIRED_READONLY",
+        json!(["board:read"]),
+        json!(["proj-a"]),
+    )
+    .await;
+
+    let (st, _, bad_scope) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_PAIRED_READONLY",
+            "channelId": "C_OPS",
+            "text": "/approve run-1",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{bad_scope}");
+    assert_eq!(bad_scope["error"]["code"], "insufficient_channel_scope");
+
+    let (st, _, inb_ok) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_PAIRED_READONLY",
+            "channelId": "C_OPS",
+            "text": "/board proj-a",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inb_ok}");
+    assert_eq!(inb_ok["senderPaired"], true);
+    assert_eq!(inb_ok["wouldAllow"], true);
+
+    let (st, _, inb_test) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound/test",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_PAIRED_READONLY",
+            "channelId": "C_OPS",
+            "text": "/start proj-b",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inb_test}");
+    assert_eq!(inb_test["senderPaired"], true);
+    assert_eq!(inb_test["wouldAllow"], false);
+
+    let (st, _, bad_dlv_prov) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/matrix/test",
+        Some(json!({ "channelId": "C1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_dlv_prov}");
+    assert_eq!(bad_dlv_prov["error"]["code"], "invalid_provider");
+
+    let (st, _, bad_dlv_verb) =
+        req_json(p, "GET", "/api/channels/connectors/slack/test", None).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{bad_dlv_verb}");
+
+    let (st, _, bad_ch) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/test",
+        Some(json!({ "channelId": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ch}");
+    assert_eq!(bad_ch["error"]["code"], "invalid_channel_id");
+
+    let (st, _, dry_ok) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/test",
+        Some(json!({ "channelId": "C_DRY", "dryRun": true, "text": "Dry run ping" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dry_ok}");
+    assert_eq!(dry_ok["dryRun"], true);
+    assert_eq!(dry_ok["formattedPayload"]["channel"], "C_DRY");
+
+    let (st, _, bad_tid) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_tid}");
+    assert_eq!(bad_tid["error"]["code"], "invalid_ticket_id");
+
+    let (st, _, miss_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": "no-such-ticket" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{miss_tkt}");
+    assert_eq!(miss_tkt["error"]["code"], "ticket_not_found");
+
+    let (st, _, created_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "slack",
+            "channelId": "C_SEND",
+            "project": "proj-a",
+            "run": "run-send",
+            "actionKey": "ship-it",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_tkt}");
+    let send_tid = created_tkt["ticket"]["actionId"]
+        .as_str()
+        .expect("actionId")
+        .to_string();
+
+    let (st, _, no_conn) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": send_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{no_conn}");
+    assert_eq!(no_conn["error"]["code"], "connector_not_found");
+
+    let (st, _, unconf_wh) = req_json(p, "POST", "/api/webhooks/slack", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{unconf_wh}");
+    assert_eq!(unconf_wh["error"]["code"], "webhook_not_configured");
+
+    let (st, _, bad_wh_route) = req_json(p, "POST", "/api/webhooks/a/b", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{bad_wh_route}");
+    assert_eq!(bad_wh_route["error"]["code"], "webhook_route_not_found");
+
+    let (st, _, bad_wh_verb) = req_json(p, "GET", "/api/webhooks/slack", None).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{bad_wh_verb}");
+
+    let (st, _, bad_wh_prov) = req_json(p, "POST", "/api/webhooks/matrix", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_wh_prov}");
+    assert_eq!(bad_wh_prov["error"]["code"], "invalid_provider");
+
+    let (st, _, no_creds_conn) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack",
+            "kind": "slack",
+            "label": "Slack No Creds",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-delivery.test/api" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{no_creds_conn}");
+
+    let (st, _, miss_creds) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": send_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{miss_creds}");
+    assert_eq!(miss_creds["error"]["code"], "connector_credentials_missing");
+
+    let wh_secret = "whsec-g32-synthetic-signing-secret";
+    let (st, _, full_conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack Delivery",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-delivery.test/api" },
+            "secrets": {
+                "botToken": "xoxb-g32-delivery-token",
+                "webhookSecret": wh_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{full_conn}");
+
+    let (st, _, sent_ok) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": send_tid, "title": "Deploy", "summary": "Approve release" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_ok}");
+    assert_eq!(sent_ok["delivery"]["ok"], true);
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, consumed_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticketId": send_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{consumed_resp}");
+    let (st, _, send_consumed) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": send_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_consumed}");
+    assert_eq!(send_consumed["error"]["code"], "ticket_already_consumed");
+
+    let (st, _, rev_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "slack",
+            "channelId": "C_SEND",
+            "project": "proj-a",
+            "run": "run-rev",
+            "actionKey": "act-rev",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{rev_tkt}");
+    let rev_tid = rev_tkt["ticket"]["actionId"].as_str().expect("rev tid");
+    let (st, _, _) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/tickets/{rev_tid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, send_revoked) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": rev_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_revoked}");
+    assert_eq!(send_revoked["error"]["code"], "ticket_revoked");
+
+    let (st, _, exp_ch_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "slack",
+            "channelId": "C_SEND",
+            "project": "proj-a",
+            "run": "run-exp",
+            "actionKey": "act-exp",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{exp_ch_tkt}");
+    let exp_ch_tid = exp_ch_tkt["ticket"]["actionId"]
+        .as_str()
+        .expect("exp ch tid");
+    h.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE channel_action_tickets SET expires_at = '2000-01-01T00:00:00.000Z' WHERE action_id = ?1",
+                [exp_ch_tid],
+            )?;
+            Ok(())
+        })
+        .expect("expire channel ticket");
+    let (st, _, send_expired) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": exp_ch_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_expired}");
+    assert_eq!(send_expired["error"]["code"], "ticket_expired");
+
+    let (st, _, tg_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": record_id,
+            "provider": "telegram",
+            "channelId": "12345",
+            "project": "proj-a",
+            "run": "run-tg",
+            "actionKey": "act-tg",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tg_tkt}");
+    let tg_tid = tg_tkt["ticket"]["actionId"].as_str().expect("tg tid");
+    let (st, _, send_mismatch) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tg_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_mismatch}");
+    assert_eq!(send_mismatch["error"]["code"], "ticket_provider_mismatch");
+    assert_eq!(mock.count(), 1);
+
+    let wh_payload = br#"{"event":"ping","challenge":"ok"}"#.to_vec();
+    let raw_only_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(wh_secret.as_bytes(), &wh_payload)
+    );
+    let (st, _, no_ts) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[("x-agentflow-signature", &raw_only_sig)],
+        Some(wh_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{no_ts}");
+    assert_eq!(no_ts["error"]["code"], "invalid_webhook_signature");
+    let (st, _, bad_sig) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[("x-agentflow-signature", "sha256=deadbeef")],
+        Some(wh_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{bad_sig}");
+    assert_eq!(bad_sig["error"]["code"], "invalid_webhook_signature");
+
+    let now_secs = now_millis() / 1_000;
+    let stale_ts = (now_secs - 600).to_string();
+    let stale_signed = format!("{stale_ts}.{}", String::from_utf8_lossy(&wh_payload));
+    let stale_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(wh_secret.as_bytes(), stale_signed.as_bytes())
+    );
+    let (st, _, stale_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &stale_ts),
+            ("x-agentflow-signature", &stale_sig),
+        ],
+        Some(wh_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{stale_resp}");
+    assert_eq!(stale_resp["error"]["code"], "invalid_webhook_signature");
+
+    let fresh_ts = now_secs.to_string();
+    let fresh_signed = format!("{fresh_ts}.{}", String::from_utf8_lossy(&wh_payload));
+    let fresh_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(wh_secret.as_bytes(), fresh_signed.as_bytes())
+    );
+    for wh_path in [
+        "/api/webhooks/slack",
+        "/api/channels/connectors/slack/webhook",
+    ] {
+        let (st, _, ok_wh) = send_raw(
+            p,
+            "POST",
+            wh_path,
+            Some(TOKEN),
+            &[
+                ("x-agentflow-timestamp", &fresh_ts),
+                ("x-agentflow-signature", &fresh_sig),
+            ],
+            Some(wh_payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["verified"], true);
+    }
+
+    mock.shutdown();
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g32_local_confirmation_required_on_non_local_ticket_mutation() {
+    let h = Harness::start("local-gate").await;
+    let db = Arc::new(h.db());
+    let b2 = Arc::new(af_desk_server::routes_batch2::Batch2State::default());
+    let b3 = Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+    let b4 = Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let host_state = af_desk_server::routes_wave0::HostRuntimeState::new(HostMode::Normal);
+    let discovery =
+        af_desk_server::model_discovery::ModelDiscoveryCache::new_with_env(None, None, None);
+    let ingress = af_desk_server::auth::IngressMode::TailscaleServe {
+        host: "desk.example.ts.net".to_string(),
+    };
+    let body = json!({
+        "recordId": "r1",
+        "provider": "slack",
+        "channelId": "C1",
+        "project": "p1",
+        "run": "r1",
+        "actionKey": "k1",
+        "op": "approve",
+    })
+    .to_string()
+    .into_bytes();
+    let ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &discovery,
+        db: &db,
+        b2: &b2,
+        state: &b3,
+        realtime: &b4,
+        data_dir: &h.data_dir,
+        host_state: &host_state,
+        ingress_mode: &ingress,
+        actor: "mobile:standard",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: h.port(),
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        body: &body,
+    };
+    let resp = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::POST,
+        "/api/channels/tickets",
+        &ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let val: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(val["error"]["code"], "local_confirmation_required");
+
+    let resp2 = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::POST,
+        "/api/bots/tickets/issue",
+        &ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+    let bytes2 = resp2.into_body().collect().await.expect("body").to_bytes();
+    let val2: Value = serde_json::from_slice(&bytes2).expect("json");
+    assert_eq!(val2["error"]["code"], "local_confirmation_required");
+
+    let dispatch_body = json!({
+        "kind": "ticket",
+        "ticketId": "act_non_local_test",
+    })
+    .to_string()
+    .into_bytes();
+    let dispatch_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &discovery,
+        db: &db,
+        b2: &b2,
+        state: &b3,
+        realtime: &b4,
+        data_dir: &h.data_dir,
+        host_state: &host_state,
+        ingress_mode: &ingress,
+        actor: "mobile:standard",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: h.port(),
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        body: &dispatch_body,
+    };
+    let resp3 = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::POST,
+        "/api/bots/tickets/dispatch",
+        &dispatch_ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    let bytes3 = resp3.into_body().collect().await.expect("body").to_bytes();
+    let val3: Value = serde_json::from_slice(&bytes3).expect("json");
+    assert_eq!(val3["error"]["code"], "local_confirmation_required");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
+    let h = Harness::start("needs-you-resume-gate").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, _, created_bot) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "Recovery Gate Bot",
+            "role": "ops",
+            "provider": "claude",
+            "permissionTier": "T1",
+            "domains": ["inbox"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let bot_id = created_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| created_bot["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let now = now_millis();
+    let run_id = "run-recovered-ny-1";
+    let void_appr_id = "apr-void-pre-recovery";
+    let wrong_class_appr_id = "apr-wrong-class";
+    let expired_appr_id = "apr-expired-resume";
+    let valid_sha = "a".repeat(64);
+    let wrong_sha = "b".repeat(64);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET policy_epoch = 2 WHERE bot_id = ?1",
+            [&bot_id],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES (?1, ?2, 'inbox', 'chain-rec-1', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, ?3, ?3)",
+            af_desk_db::rusqlite::params![run_id, &bot_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, 'resume', 'resume_run', 0, 1, ?4, 1, 'void', ?5, ?6)",
+            af_desk_db::rusqlite::params![void_appr_id, &bot_id, run_id, &valid_sha, now, now + 600_000],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, 'act-write', 'write_external', 0, 1, ?4, 2, 'approved', ?5, ?6)",
+            af_desk_db::rusqlite::params![wrong_class_appr_id, &bot_id, run_id, &valid_sha, now, now + 600_000],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, 'resume-exp', 'resume_run', 0, 1, ?4, 2, 'approved', ?5, ?6)",
+            af_desk_db::rusqlite::params![expired_appr_id, &bot_id, run_id, &valid_sha, now - 10_000, now - 1_000],
+        )?;
+        Ok(())
+    })
+    .expect("seed recovered NEEDS_YOU run and approvals");
+
+    let run_state = || -> String {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM bot_runs WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read bot_runs.state")
+    };
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_required");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": void_appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_not_usable");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": wrong_class_appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_class_mismatch");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": expired_appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_expired");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, created_appr) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals"),
+        Some(json!({
+            "runId": run_id,
+            "stepId": "resume-recovered",
+            "actionClass": "resume_run",
+            "payloadSha256": valid_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_appr}");
+    assert_eq!(run_state(), "NEEDS_YOU");
+    let appr_id = created_appr["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    assert_eq!(created_appr["policyEpoch"], 2);
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": wrong_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_payload_mismatch");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_epoch_mismatch");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = ?1",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("enable estop");
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "estop_active");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE desk_flags SET value = '0', updated_at = ?1 WHERE key = 'estop'",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("disable estop");
+
+    let (st, _, ok_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["status"], "RUNNING");
+    assert_eq!(ok_resp["approvalId"], appr_id);
+    assert_eq!(run_state(), "RUNNING");
+
+    let (appr_status, consumed_at): (String, Option<i64>) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status, consumed_at FROM bot_approvals WHERE approval_id = ?1",
+                [&appr_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query consumed resume approval");
+    assert_eq!(appr_status, "consumed");
+    assert!(consumed_at.is_some());
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_runs SET state = 'NEEDS_YOU', updated_at = ?2 WHERE run_id = ?1",
+            af_desk_db::rusqlite::params![run_id, now + 1],
+        )?;
+        Ok(())
+    })
+    .expect("re-pause run to NEEDS_YOU");
+    let (st, _, replay_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{replay_resp}");
+    assert_eq!(replay_resp["error"]["code"], "resume_approval_not_usable");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    h.shutdown().await;
+}

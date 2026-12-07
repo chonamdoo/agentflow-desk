@@ -221,6 +221,7 @@ pub enum BackendMsg {
     },
     OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
     OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
+    HillClimbRunStarted(Result<desk_protocol::StartHillClimbResponse, String>),
     ScheduleCalendarLoaded {
         request_gen: u64,
         result: Result<ScheduleCalendarResponse, String>,
@@ -5564,6 +5565,23 @@ impl BackendController {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::OncallReproPlanDecided(res)).await;
+        });
+    }
+
+    pub fn start_hill_climb_run(&self, req: desk_protocol::StartHillClimbRequest) {
+        let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
+            let _ = self.ui_tx.try_send(BackendMsg::HillClimbRunStarted(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .start_hill_climb_run(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HillClimbRunStarted(res)).await;
         });
     }
 

@@ -1,5 +1,15 @@
 import { z } from "zod";
+import {
+  A2UiCallExpressionSchema,
+  type A2UiCheckRule,
+  coerceA2UiString,
+  evaluateA2UiExpression,
+  isA2UiCallExpression,
+  validateA2UiComponentPropsExpressions,
+} from "./a2ui-expressions";
 import { redactSecrets } from "./redact";
+
+export * from "./a2ui-expressions";
 
 export const A2UI_SPEC_VERSION = "1.0" as const;
 
@@ -115,6 +125,7 @@ export type A2UiPathBinding = z.infer<typeof A2UiPathBindingSchema>;
 
 export const A2UiBoundValueSchema = z.union([
   A2UiPathBindingSchema,
+  A2UiCallExpressionSchema,
   z.string(),
   z.number(),
   z.boolean(),
@@ -212,6 +223,9 @@ export interface A2UiNormalizedField {
   readonly placeholder: string;
   readonly required: boolean;
   readonly bindingPath?: string;
+  readonly checks?: readonly A2UiCheckRule[];
+  readonly labelExpr?: unknown;
+  readonly placeholderExpr?: unknown;
 }
 
 export interface A2UiNormalizedOption {
@@ -249,6 +263,7 @@ export interface A2UiNormalizedPreview {
 export interface A2UiCompiledBlock {
   readonly kind: A2UiGenUiKind;
   readonly title: string;
+  readonly titleExpr?: unknown;
   readonly subtitle?: string;
   readonly submitLabel?: string;
   readonly actionName?: string;
@@ -278,7 +293,8 @@ export type A2UiValidationResult =
         | "missing_root"
         | "invalid_composition"
         | "authority_mimicry"
-        | "secret_field_forbidden";
+        | "secret_field_forbidden"
+        | "invalid_expression";
       readonly message: string;
       readonly fallbackText: string;
     };
@@ -357,20 +373,17 @@ export function resolveBoundValue(
   bound: unknown,
   dataModel: Readonly<Record<string, unknown>>,
 ): unknown {
-  if (isA2UiPathBinding(bound)) {
-    return resolveJsonPointer(dataModel, bound["@path"]);
-  }
-  return bound;
+  const evaluated = evaluateA2UiExpression(bound, dataModel);
+  return evaluated.ok ? evaluated.value : undefined;
 }
 
 export function resolveBoundString(
   bound: unknown,
   dataModel: Readonly<Record<string, unknown>>,
 ): string {
-  const resolved = resolveBoundValue(bound, dataModel);
-  if (typeof resolved === "string") return resolved;
-  if (typeof resolved === "number" || typeof resolved === "boolean") return String(resolved);
-  return "";
+  const evaluated = evaluateA2UiExpression(bound, dataModel);
+  if (!evaluated.ok) return "";
+  return coerceA2UiString(evaluated.value);
 }
 
 export function resolveBoundBoolean(
@@ -670,12 +683,12 @@ function mimicsAuthorityLabel(label: string): boolean {
   return FORBIDDEN_APPROVAL_WORDS.some((word) => lowered.includes(word));
 }
 
-function mimicsAuthorityTitle(title: string): boolean {
+export function mimicsAuthorityTitle(title: string): boolean {
   const lowered = title.trim().toLowerCase();
   return FORBIDDEN_TITLE_MIMICRY.some((phrase) => lowered.includes(phrase));
 }
 
-function asksForSecret(...parts: readonly string[]): boolean {
+export function asksForSecret(...parts: readonly string[]): boolean {
   return parts.some((part) => SECRET_FIELD_RE.test(part));
 }
 
@@ -740,6 +753,12 @@ function resolveChildNodes(
   return out;
 }
 
+const exprOf = (v: unknown) => (isA2UiPathBinding(v) || isA2UiCallExpression(v) ? v : undefined);
+const checksOf = (n: A2UiComponentNode) =>
+  Array.isArray(n.props["@checks"]) && n.props["@checks"].length > 0
+    ? (n.props["@checks"] as readonly A2UiCheckRule[])
+    : undefined;
+
 function extractNodeText(
   node: A2UiComponentNode,
   dataModel: Readonly<Record<string, unknown>>,
@@ -798,6 +817,7 @@ function tryClassifyChoiceList(
 ): A2UiCompiledBlock | null {
   const cardChildren = resolveChildNodes(card, byId);
   let title = "";
+  let titleExpr: unknown;
   let listNode: A2UiComponentNode | undefined;
 
   if (cardChildren.length === 1 && cardChildren[0]?.component === "List") {
@@ -807,6 +827,7 @@ function tryClassifyChoiceList(
     for (const child of colChildren) {
       if (child.component === "Text" && !title) {
         title = extractNodeText(child, dataModel);
+        titleExpr = exprOf(child.props.text ?? child.props.label ?? child.props.title);
       } else if (child.component === "List" && !listNode) {
         listNode = child;
       } else {
@@ -879,6 +900,7 @@ function tryClassifyChoiceList(
   return {
     kind: "choice_list",
     title: title || "선택 목록",
+    ...(titleExpr !== undefined ? { titleExpr } : {}),
     fields: [],
     options,
     progress: [],
@@ -1005,11 +1027,13 @@ function tryClassifyToggleGroup(
   if (children.length === 0) return null;
 
   let title = "";
+  let titleExpr: unknown;
   const toggles: A2UiNormalizedToggleItem[] = [];
 
   for (const child of children) {
     if (child.component === "Text" && toggles.length === 0 && !title) {
       title = extractNodeText(child, dataModel);
+      titleExpr = exprOf(child.props.text ?? child.props.label ?? child.props.title);
       continue;
     }
     if (child.component !== "Row") return null;
@@ -1053,6 +1077,7 @@ function tryClassifyToggleGroup(
   return {
     kind: "toggle_group",
     title: title || "토글 묶음",
+    ...(titleExpr !== undefined ? { titleExpr } : {}),
     fields: [],
     options: [],
     progress: [],
@@ -1182,7 +1207,9 @@ function tryClassifyForm(
   if (buttons.length > 1) return null;
 
   let title = "";
+  let titleExpr: unknown;
   let pendingLabel: string | undefined;
+  let pendingLabelExpr: unknown;
   const fields: A2UiNormalizedField[] = [];
   let submitLabel: string | undefined;
   let actionName: string | undefined;
@@ -1190,20 +1217,27 @@ function tryClassifyForm(
   for (const child of children) {
     if (child.component === "Text") {
       const txt = extractNodeText(child, dataModel);
+      const rawText = child.props.text ?? child.props.label ?? child.props.title;
       if (!title && fields.length === 0 && pendingLabel === undefined) {
         title = txt;
+        titleExpr = exprOf(rawText);
       } else {
         pendingLabel = txt;
+        pendingLabelExpr = exprOf(rawText);
       }
     } else if (child.component === "TextField") {
       const boundValue = child.props.value ?? child.props.text;
       const bindingPath = isA2UiPathBinding(boundValue) ? boundValue["@path"] : undefined;
       const label =
         cleanText(resolveBoundString(child.props.label, dataModel)) || pendingLabel || child.id;
+      const labelExpr = exprOf(child.props.label) ?? pendingLabelExpr;
       pendingLabel = undefined;
+      pendingLabelExpr = undefined;
       const placeholder = cleanText(resolveBoundString(child.props.placeholder, dataModel));
+      const placeholderExpr = exprOf(child.props.placeholder);
       const value = cleanText(resolveBoundString(boundValue, dataModel));
-      const required = Boolean(child.props.required);
+      const required = resolveBoundBoolean(child.props.required, dataModel);
+      const checks = checksOf(child);
       if (asksForSecret(label, child.id, placeholder)) {
         return {
           ok: false,
@@ -1226,14 +1260,20 @@ function tryClassifyForm(
         placeholder,
         required,
         ...(bindingPath !== undefined ? { bindingPath } : {}),
+        ...(checks !== undefined ? { checks } : {}),
+        ...(labelExpr !== undefined ? { labelExpr } : {}),
+        ...(placeholderExpr !== undefined ? { placeholderExpr } : {}),
       });
     } else if (child.component === "CheckBox") {
       const bound = child.props.value ?? child.props.checked;
       const bindingPath = isA2UiPathBinding(bound) ? bound["@path"] : undefined;
       const label =
         cleanText(resolveBoundString(child.props.label, dataModel)) || pendingLabel || child.id;
+      const labelExpr = exprOf(child.props.label) ?? pendingLabelExpr;
       pendingLabel = undefined;
+      pendingLabelExpr = undefined;
       const checked = resolveBoundBoolean(bound, dataModel);
+      const checks = checksOf(child);
       fields.push({
         id: child.id,
         label,
@@ -1241,6 +1281,8 @@ function tryClassifyForm(
         placeholder: "",
         required: false,
         ...(bindingPath !== undefined ? { bindingPath } : {}),
+        ...(checks !== undefined ? { checks } : {}),
+        ...(labelExpr !== undefined ? { labelExpr } : {}),
       });
     } else if (child.component === "Button") {
       submitLabel = extractButtonLabel(child, byId, dataModel) || undefined;
@@ -1276,6 +1318,7 @@ function tryClassifyForm(
     block: {
       kind: "form",
       title: resolvedTitle,
+      ...(titleExpr !== undefined ? { titleExpr } : {}),
       ...(submitLabel !== undefined ? { submitLabel } : {}),
       ...(actionName !== undefined ? { actionName } : {}),
       fields,
@@ -1356,6 +1399,11 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
       message: "A2UI component reference graph contains a cycle",
       fallbackText,
     };
+  }
+
+  for (const node of surface.components) {
+    const r = validateA2UiComponentPropsExpressions(node.props, surface.dataModel);
+    if (!r.ok) return { ok: false, code: "invalid_expression", message: r.message, fallbackText };
   }
 
   if (rootNode.component !== "Card") {
@@ -1457,6 +1505,26 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
     message: "A2UI component tree does not match any of the 6 allowed AgentFlow compositions",
     fallbackText,
   };
+}
+
+export function reevaluateA2UiSurface(
+  surface: A2UiSurfaceDocument,
+  nextDataModel: Readonly<Record<string, unknown>>,
+): A2UiValidationResult {
+  return validateAndClassifyA2UiSurface({
+    surfaceId: surface.surfaceId,
+    root: surface.root,
+    ...(surface.catalogId !== undefined ? { catalogId: surface.catalogId } : {}),
+    ...(surface.kindHint !== undefined ? { kind: surface.kindHint } : {}),
+    components: surface.components.map((n) => ({
+      id: n.id,
+      component: n.component,
+      ...(n.child !== undefined ? { child: n.child } : {}),
+      ...(n.children !== undefined ? { children: n.children } : {}),
+      ...n.props,
+    })),
+    dataModel: nextDataModel,
+  });
 }
 
 export interface A2UiCompilableBlock {

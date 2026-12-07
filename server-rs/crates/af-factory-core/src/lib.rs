@@ -18,7 +18,7 @@ pub use checks::{
 };
 pub use events::{
     BoardRunCheck, BoardRunObs, CiStatus, ItemEvent, Rejected, RunDesired, RunEndOutcome,
-    WaitingKind, admit_issue, next,
+    SpecDecision, WaitingKind, admit_issue, next,
 };
 pub use limits::{
     AutonomyMode, DEFAULT_CI_GRACE_SECONDS, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
@@ -38,7 +38,8 @@ pub use plan::{
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,
-    RejectedReason, StageData, Timestamp, TrustKind, VerifySubstage, WorkType,
+    RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
+    VerifySubstage, WorkType,
 };
 pub use vision::{
     MAX_PROTECTED_GLOB_LEN, MAX_PROTECTED_GLOB_SEGMENTS, MAX_PROTECTED_GLOB_WILDCARDS,

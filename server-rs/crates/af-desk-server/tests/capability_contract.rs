@@ -84,6 +84,14 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/remote-image", "images.remote_fetch"),
     ("POST", "/api/connectors/c-1/sync", "connectors.runtime"),
     ("POST", "/api/connectors/c-1/test", "connectors.runtime"),
+    ("POST", "/api/bots/tickets/issue", "bots.action_tickets"),
+    ("POST", "/api/bots/tickets/dispatch", "bots.action_tickets"),
+    ("GET", "/api/channels/tickets", "bots.action_tickets"),
+    ("POST", "/api/channels/tickets", "bots.action_tickets"),
+    ("POST", "/api/webhooks/slack", "channels.delivery"),
+    ("POST", "/api/channels/inbound", "channels.delivery"),
+    ("GET", "/api/channels/ingress", "channels.delivery"),
+    ("GET", "/api/channels/status", "channels.delivery"),
     ("GET", "/api/agent-config/diff", "agent_config.diff"),
     (
         "POST",
@@ -107,30 +115,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/prs/pr-1/merge",
         "github.pr_merge",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/tickets/issue",
-        "bots.action_tickets",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/tickets/dispatch",
-        "bots.action_tickets",
-        "not_built",
-    ),
-    (
-        "GET",
-        "/api/channels/tickets",
-        "bots.action_tickets",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/channels/tickets",
-        "bots.action_tickets",
         "not_built",
     ),
     (
@@ -171,18 +155,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "not_built",
     ),
     ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
-    (
-        "POST",
-        "/api/webhooks/slack",
-        "channels.delivery",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/channels/inbound",
-        "channels.delivery",
-        "not_built",
-    ),
     ("GET", "/api/github/connection", "github.sync", "not_built"),
     (
         "POST",
@@ -232,18 +204,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     ("GET", "/api/prs/", "github.sync", "not_built"),
     (
         "POST",
-        "/api/channels/connectors//send",
-        "channels.delivery",
-        "not_built",
-    ),
-    (
-        "PUT",
-        "/api/channels/connectors/slack/send",
-        "channels.delivery",
-        "not_built",
-    ),
-    (
-        "POST",
         "/api/projects//github/sync",
         "github.sync",
         "not_built",
@@ -272,7 +232,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "github.sync",
         "not_built",
     ),
-    ("POST", "/api/webhooksx", "channels.delivery", "not_built"),
     (
         "POST",
         "/api/sessions//review",
@@ -622,9 +581,9 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
     for (method, path) in [
         ("HEAD", "/api/bots/library"),
         ("HEAD", "/api/prs/pr-1"),
-        ("PUT", "/api/channels/tickets"),
+        ("PUT", "/api/bots/packs"),
         ("DELETE", "/api/bots/packs/p-1"),
-        ("PATCH", "/api/webhooks/w-1"),
+        ("PATCH", "/api/bots/b-1/workflows/w-1"),
         ("OPTIONS", "/api/stt"),
     ] {
         let row = rows()
@@ -833,16 +792,11 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
         ),
         (
             "POST",
-            "/api/bots/tickets/issue",
-            "bots.action_tickets",
+            "/api/bots/packs/preview",
+            "bots.templates",
             "not_built",
         ),
-        (
-            "POST",
-            "/api/webhooks/slack",
-            "channels.delivery",
-            "not_built",
-        ),
+        ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
     ] {
         let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
         assert_rejected(

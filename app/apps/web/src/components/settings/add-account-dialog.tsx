@@ -146,7 +146,7 @@ export function AddAccountDialog({
                 <option value="subscription_cli" disabled={hostKind === "cloud_vm"}>
                   CLI 구독 로그인 {hostKind === "cloud_vm" ? "(로컬 전용)" : "(격리 프로필)"}
                 </option>
-                <option value="api_key">API 키 (금고 암호화 저장)</option>
+                <option value="api_key">API 키 (소유자 전용 0600 저장)</option>
               </select>
             </label>
           )}

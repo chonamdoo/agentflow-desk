@@ -1037,8 +1037,13 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     }
     if !is_read
         && (matches_path_prefix(path, "/api/connectors")
-            || matches_path_prefix(path, "/api/channels/connectors"))
+            || matches_path_prefix(path, "/api/channels/connectors")
+            || matches_path_prefix(path, "/api/channels/tickets")
+            || matches_path_prefix(path, "/api/channels/inbound"))
     {
+        return true;
+    }
+    if matches_path_prefix(path, "/api/webhooks") {
         return true;
     }
     if !is_read && matches_path_prefix(path, "/api/mcp-marketplace") {
@@ -1878,12 +1883,40 @@ mod cds_denied_path_tests {
                 ),
                 (Method::PUT, "/api/channels/connectors/slack"),
                 (Method::DELETE, "/api/channels/connectors/slack"),
+                (Method::POST, "/api/channels/tickets"),
+                (Method::DELETE, "/api/channels/tickets/t-1"),
+                (Method::POST, "/api/channels/inbound"),
+                (Method::POST, "/api/channels/inbound/test"),
+                (Method::POST, "/api/channels/inbound/email/preview"),
+                (Method::GET, "/api/webhooks/status"),
+                (Method::POST, "/api/webhooks/slack"),
             ] {
                 assert!(
                     is_cds_denied_path(&method, path, scope),
                     "expected {method} {path} denied for {scope}"
                 );
             }
+        }
+        for (method, path) in [
+            (Method::GET, "/api/channels/tickets"),
+            (Method::GET, "/api/channels/ingress"),
+            (Method::GET, "/api/channels/status"),
+            (Method::POST, "/api/bots/tickets/issue"),
+            (Method::POST, "/api/bots/tickets/dispatch"),
+        ] {
+            assert!(
+                !is_cds_denied_path(&method, path, "mobile:standard"),
+                "expected {method} {path} allowed for mobile:standard"
+            );
+        }
+        for (method, path) in [
+            (Method::POST, "/api/bots/tickets/issue"),
+            (Method::POST, "/api/bots/tickets/dispatch"),
+        ] {
+            assert!(
+                is_cds_denied_path(&method, path, "mobile:readonly"),
+                "expected {method} {path} denied for mobile:readonly"
+            );
         }
     }
 

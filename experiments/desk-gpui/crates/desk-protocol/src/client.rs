@@ -536,6 +536,20 @@ impl DeskClient {
             .await
     }
 
+    pub async fn start_hill_climb_run(
+        &self,
+        req: &crate::StartHillClimbRequest,
+    ) -> Result<crate::StartHillClimbResponse, DeskError> {
+        let url = self.config.http_url("api/bots/hill-climb-runs")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Calls `POST /api/host/resume` to transition a `boot-hold` host back to `normal`.
     pub async fn resume_host(&self) -> Result<HostResumeResponse, DeskError> {
         let url = self.config.http_url("api/host/resume")?;

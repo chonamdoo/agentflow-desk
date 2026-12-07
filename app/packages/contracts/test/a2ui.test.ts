@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   A2UI_ALLOWED_COMPONENTS,
+  A2UI_MAX_EXPR_DEPTH,
   A2UI_REJECTED_CATALOG_COMPONENTS,
   A2UI_SPEC_VERSION,
   A2UiActionPayloadSchema,
   buildA2UiActionEvent,
   compileGenUiBlockToA2UiSurface,
+  evaluateA2UiChecks,
+  evaluateA2UiExpression,
   reduceA2UiMessages,
+  reevaluateA2UiSurface,
   resolveA2UiActionName,
   resolveJsonPointer,
   setJsonPointer,
@@ -262,5 +266,427 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     });
     expect(built.action.name).toBe("genui.submit");
     expect(built.action.event?.name).toBe("genui.submit");
+  });
+});
+
+const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
+
+function ifCall(condition: unknown, whenTrue: unknown, whenFalse?: unknown) {
+  const entries: Array<[string, unknown]> = [
+    ["condition", condition],
+    ["then", whenTrue],
+  ];
+  if (whenFalse !== undefined) entries.push(["else", whenFalse]);
+  return { "@call": "if", args: Object.fromEntries(entries) };
+}
+
+function buildNestedNot(depth: number): unknown {
+  let expr: unknown = true;
+  for (let i = 0; i < depth; i += 1) {
+    expr = { "@call": "not", args: { value: expr } };
+  }
+  return expr;
+}
+
+describe("A2UI v1.0 official expressions parity, @checks, and fail-closed security", () => {
+  const parityDataModel = {
+    user: { name: "Sunny", email: "user.name+tag@example.co.kr", count: 3 },
+    price: 1234.5,
+    negPrice: -42.1,
+    krw: 12500,
+    flag: true,
+    empty: null,
+    meta: { b: 1, a: 2 },
+    tags: ["alpha", "beta"],
+    ts: "2026-03-15T01:30:00+09:00",
+    epochMs: 1773532800000,
+    unicode: "가나다😀",
+    tiny: 1e-7,
+    negZero: -0,
+  };
+
+  it("evaluates all 23 built-in functions and canonical coercions matching Rust parity vectors", () => {
+    const vectors: ReadonlyArray<readonly [unknown, unknown]> = [
+      [
+        {
+          "@call": "formatString",
+          args: { value: tpl("Hello #{/user/name} (#{tier})"), tier: "Pro" },
+        },
+        "Hello Sunny (Pro)",
+      ],
+      [
+        {
+          "@call": "formatString",
+          args: {
+            value: tpl("Escaped \\#{/user/name} / #{/missing} / #{/flag} / #{/negZero} / #{/tiny}"),
+          },
+        },
+        tpl("Escaped #{/user/name} /  / true / 0 / 0.0000001"),
+      ],
+      [
+        { "@call": "formatString", args: { value: tpl("#{/meta}|#{/tags}") } },
+        '{"a":2,"b":1}|["alpha","beta"]',
+      ],
+      [
+        {
+          "@call": "formatString",
+          args: {
+            value: tpl("Hi #{who}"),
+            who: { "@call": "upper", args: { value: { "@path": "/user/name" } } },
+          },
+        },
+        "Hi SUNNY",
+      ],
+      [{ "@call": "formatNumber", args: { value: 1234.565, decimals: 2 } }, "1,234.57"],
+      [{ "@call": "formatNumber", args: { value: 1234.5, decimals: 0, grouping: false } }, "1235"],
+      [{ "@call": "formatNumber", args: { value: -0.001, decimals: 2 } }, "0.00"],
+      [{ "@call": "formatNumber", args: { value: 1000000 } }, "1,000,000"],
+      [
+        { "@call": "formatCurrency", args: { value: { "@path": "/price" }, currency: "USD" } },
+        "$1,234.50",
+      ],
+      [
+        { "@call": "formatCurrency", args: { value: { "@path": "/krw" }, currency: "KRW" } },
+        "₩12,500",
+      ],
+      [{ "@call": "formatCurrency", args: { value: 99.9, currency: "EUR" } }, "€99.90"],
+      [{ "@call": "formatCurrency", args: { value: 10, currency: "GBP" } }, "£10.00"],
+      [{ "@call": "formatCurrency", args: { value: 500, currency: "JPY" } }, "¥500"],
+      [
+        { "@call": "formatCurrency", args: { value: { "@path": "/negPrice" }, currency: "USD" } },
+        "-$42.10",
+      ],
+      [
+        { "@call": "formatCurrency", args: { value: 12.345, currency: "CAD", decimals: 2 } },
+        "CAD 12.35",
+      ],
+      [{ "@call": "formatDate", args: { value: "2026-03-15" } }, "2026-03-15"],
+      [{ "@call": "formatDate", args: { value: "0050-01-01" } }, "0050-01-01"],
+      [
+        { "@call": "formatDate", args: { value: { "@path": "/ts" }, format: "datetime" } },
+        "2026-03-14 16:30",
+      ],
+      [
+        { "@call": "formatDate", args: { value: "2024-02-29T23:59:59Z", format: "iso" } },
+        "2024-02-29T23:59:59Z",
+      ],
+      [
+        {
+          "@call": "formatDate",
+          args: { value: { "@path": "/epochMs" }, format: "yyyy/MM/dd 100%" },
+        },
+        "2026/03/15 100%",
+      ],
+      [{ "@call": "formatDate", args: { value: "2026-03-15T08:05:09Z", format: "time" } }, "08:05"],
+      [{ "@call": "upper", args: { value: "abc-123" } }, "ABC-123"],
+      [{ "@call": "lower", args: { value: "AbC" } }, "abc"],
+      [{ "@call": "trim", args: { value: "  hello  " } }, "hello"],
+      [
+        {
+          "@call": "pluralize",
+          args: { count: 0, zero: "none", one: "{count} item", other: "{count} items" },
+        },
+        "none",
+      ],
+      [
+        {
+          "@call": "pluralize",
+          args: { count: 1, zero: "none", one: "{count} item", other: "{count} items" },
+        },
+        "1 item",
+      ],
+      [
+        {
+          "@call": "pluralize",
+          args: { count: { "@path": "/user/count" }, one: "{count} item", other: "{count} items" },
+        },
+        "3 items",
+      ],
+      [{ "@call": "required", args: { value: " ok " } }, true],
+      [{ "@call": "required", args: { value: "   " } }, false],
+      [{ "@call": "required", args: { value: 0 } }, true],
+      [{ "@call": "required", args: { value: false } }, false],
+      [{ "@call": "required", args: { value: { "@path": "/empty" } } }, false],
+      [{ "@call": "required", args: { value: { "@path": "/tags" } } }, true],
+      [{ "@call": "length", args: { value: { "@path": "/unicode" }, min: 4, max: 4 } }, true],
+      [{ "@call": "length", args: { value: { "@path": "/tags" }, min: 2, max: 3 } }, true],
+      [{ "@call": "length", args: { value: { "@path": "/empty" }, min: 1 } }, false],
+      [{ "@call": "regex", args: { value: "order_42", pattern: "^[a-z0-9_]+$" } }, true],
+      [{ "@call": "regex", args: { value: "Order!", pattern: "^[a-z0-9_]+$" } }, false],
+      [{ "@call": "regex", args: { value: "foo", pattern: "^(foo|bar)?$" } }, true],
+      [{ "@call": "regex", args: { value: "\\1", pattern: "^\\\\1$" } }, true],
+      [{ "@call": "email", args: { value: { "@path": "/user/email" } } }, true],
+      [{ "@call": "email", args: { value: "a..b@example.com" } }, false],
+      [{ "@call": "email", args: { value: ".lead@example.com" } }, false],
+      [{ "@call": "numeric", args: { value: " 42.5 ", min: 10, max: 50 } }, true],
+      [{ "@call": "numeric", args: { value: "42.5", integer: true } }, false],
+      [{ "@call": "numeric", args: { value: 42, integer: true, min: 42, max: 42 } }, true],
+      [{ "@call": "numeric", args: { value: "abc" } }, false],
+      [{ "@call": "and", args: { values: [true, { "@call": "gt", args: { a: 5, b: 3 } }] } }, true],
+      [
+        {
+          "@call": "or",
+          args: { values: [false, { "@call": "lte", args: { left: 3, right: 3 } }] },
+        },
+        true,
+      ],
+      [{ "@call": "not", args: { value: false } }, true],
+      [{ "@call": "eq", args: { a: 1, b: 1.0 } }, true],
+      [{ "@call": "eq", args: { left: { b: 1, a: 2 }, right: { a: 2, b: 1 } } }, true],
+      [{ "@call": "eq", args: { a: { "@path": "/missing" }, b: null } }, true],
+      [{ "@call": "neq", args: { a: 1, b: "1" } }, true],
+      [{ "@call": "gt", args: { a: 10, b: 2 } }, true],
+      [{ "@call": "gte", args: { a: 2, b: 2 } }, true],
+      [{ "@call": "lt", args: { a: 1, b: 2 } }, true],
+      [{ "@call": "lte", args: { a: 3, b: 2 } }, false],
+      [
+        ifCall({ "@call": "gt", args: { a: { "@path": "/user/count" }, b: 2 } }, "many", "few"),
+        "many",
+      ],
+      [ifCall(false, "yes"), null],
+    ];
+
+    for (const [expr, expected] of vectors) {
+      const res = evaluateA2UiExpression(expr, parityDataModel);
+      expect(res).toEqual({ ok: true, value: expected });
+    }
+
+    expect(A2UI_MAX_EXPR_DEPTH).toBe(8);
+    expect(evaluateA2UiExpression(buildNestedNot(8), parityDataModel)).toEqual({
+      ok: true,
+      value: true,
+    });
+  });
+
+  it("fails closed on unregistered functions, prototype pollution, ReDoS, depth > 8, size caps, and invalid args", () => {
+    const protoArg = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+    const badVectors: ReadonlyArray<readonly [unknown, string]> = [
+      [{ "@call": "eval", args: { value: "1+1" } }, "unregistered_function"],
+      [{ "@call": "fetch", args: { value: "https://example.com" } }, "unregistered_function"],
+      [{ "@call": "require", args: { value: "fs" } }, "unregistered_function"],
+      [{ "@call": "constructor", args: {} }, "unregistered_function"],
+      [{ "@call": "__proto__", args: {} }, "unregistered_function"],
+      [{ "@call": "", args: {} }, "unregistered_function"],
+      [{ "@path": "/__proto__/polluted" }, "unsafe_path"],
+      [{ "@path": "/a/constructor/b" }, "unsafe_path"],
+      [{ "@path": "/prototype/x" }, "unsafe_path"],
+      [{ "@call": "formatString", args: protoArg }, "unsafe_path"],
+      [{ "@call": "formatString", args: { value: tpl("#{" + "/__proto__/x}") } }, "unsafe_path"],
+      [{ "@call": "formatString", args: { value: tpl("#{constructor}") } }, "unsafe_path"],
+      [ifCall(true, "ok", { "@call": "eval", args: {} }), "unregistered_function"],
+      [
+        ifCall(true, "ok", {
+          "@call": "formatString",
+          args: { value: tpl("#{" + "/__proto__/x}") },
+        }),
+        "unsafe_path",
+      ],
+      [buildNestedNot(9), "depth_exceeded"],
+      [{ "@path": "/user/name", "@call": "upper" }, "invalid_expression"],
+      [
+        { "@call": "regex", args: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!", pattern: "(a+)+$" } },
+        "invalid_args",
+      ],
+      [
+        {
+          "@call": "regex",
+          args: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!", pattern: "([a-z]+)*b" },
+        },
+        "invalid_args",
+      ],
+      [
+        { "@call": "regex", args: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!", pattern: "(a|aa)+$" } },
+        "invalid_args",
+      ],
+      [{ "@call": "regex", args: { value: "aaaa", pattern: "(a{2,5}){2,5}" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "aaaa", pattern: "a{99}" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "aaaa", pattern: "a{5,2}" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "aa", pattern: "(a)\\1" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "ab", pattern: "(?=a)ab" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "a", pattern: "[]" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "a", pattern: "a++" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "a", pattern: "a+?" } }, "invalid_args"],
+      [{ "@call": "regex", args: { value: "a", pattern: "a".repeat(129) } }, "size_limit_exceeded"],
+      [
+        { "@call": "regex", args: { value: "a".repeat(513), pattern: "^a+$" } },
+        "size_limit_exceeded",
+      ],
+      [{ "@call": "upper", args: { value: "a".repeat(4097) } }, "size_limit_exceeded"],
+      [
+        { "@call": "formatString", args: { value: tpl("#{/a}").repeat(65) } },
+        "size_limit_exceeded",
+      ],
+      [{ "@call": "formatNumber", args: { value: 2e15 } }, "size_limit_exceeded"],
+      [{ "@call": "formatDate", args: { value: "2026-02-30" } }, "invalid_args"],
+      [{ "@call": "formatCurrency", args: { value: 10, currency: "usd" } }, "invalid_args"],
+      [{ "@call": "formatNumber", args: { value: 10, decimals: null } }, "invalid_args"],
+      [{ "@call": "length", args: { value: "abc", min: 5, max: 2 } }, "invalid_args"],
+      [{ "@call": "numeric", args: { value: 5, min: 10, max: 2 } }, "invalid_args"],
+      [{ "@call": "and", args: { values: [false, 123] } }, "invalid_args"],
+      [ifCall("not-bool", 1), "invalid_args"],
+      [{ "@call": "upper", args: { value: "hi", extra: true } }, "invalid_args"],
+    ];
+
+    for (const [expr, expectedCode] of badVectors) {
+      const res = evaluateA2UiExpression(expr, parityDataModel);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.code).toBe(expectedCode);
+    }
+
+    const tooManyChecks = Array.from({ length: 33 }, () => ({ condition: true, message: "m" }));
+    const chkCap = evaluateA2UiChecks(tooManyChecks, parityDataModel);
+    expect(chkCap.ok).toBe(false);
+    if (!chkCap.ok) expect(chkCap.code).toBe("size_limit_exceeded");
+  });
+
+  it("preserves authority mimicry, secret-field, and secret-redaction guards on computed expressions and supports reactive reevaluation", () => {
+    const computedApprove = validateAndClassifyA2UiSurface({
+      surfaceId: "expr_spoof_btn",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t", "f1", "btn"] },
+        { id: "t", component: "Text", text: "가게 정보" },
+        { id: "f1", component: "TextField", label: "이름", value: { "@path": "/name" } },
+        {
+          id: "btn",
+          component: "Button",
+          label: { "@call": "upper", args: { value: "approve" } },
+          action: { name: "submit" },
+        },
+      ],
+      dataModel: { name: "써니" },
+    });
+    expect(computedApprove.ok).toBe(false);
+    if (!computedApprove.ok) expect(computedApprove.code).toBe("authority_mimicry");
+
+    const computedSecretField = validateAndClassifyA2UiSurface({
+      surfaceId: "expr_secret_field",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t", "f1"] },
+        { id: "t", component: "Text", text: "입력" },
+        {
+          id: "f1",
+          component: "TextField",
+          label: { "@call": "formatString", args: { value: tpl("#{/lbl}") } },
+          value: { "@path": "/v" },
+        },
+      ],
+      dataModel: { lbl: "비밀번호", v: "" },
+    });
+    expect(computedSecretField.ok).toBe(false);
+    if (!computedSecretField.ok) expect(computedSecretField.code).toBe("secret_field_forbidden");
+
+    const computedAuthorityTitle = validateAndClassifyA2UiSurface({
+      surfaceId: "expr_spoof_title",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t", "f1"] },
+        {
+          id: "t",
+          component: "Text",
+          text: { "@call": "formatString", args: { value: tpl("AgentFlow #{/w}") } },
+        },
+        { id: "f1", component: "TextField", label: "메모", value: { "@path": "/m" } },
+      ],
+      dataModel: { w: "ActionDescriptor", m: "" },
+    });
+    expect(computedAuthorityTitle.ok).toBe(false);
+    if (!computedAuthorityTitle.ok) expect(computedAuthorityTitle.code).toBe("authority_mimicry");
+
+    const badExprSurface = validateAndClassifyA2UiSurface({
+      surfaceId: "expr_invalid",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t", "f1"] },
+        { id: "t", component: "Text", text: { "@call": "eval", args: { value: "1" } } },
+        { id: "f1", component: "TextField", label: "메모", value: { "@path": "/m" } },
+      ],
+      dataModel: { m: "" },
+    });
+    expect(badExprSurface.ok).toBe(false);
+    if (!badExprSurface.ok) expect(badExprSurface.code).toBe("invalid_expression");
+
+    const secretRedacted = validateAndClassifyA2UiSurface({
+      surfaceId: "expr_redact",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t", "f1"] },
+        {
+          id: "t",
+          component: "Text",
+          text: { "@call": "formatString", args: { value: tpl("요약: #{/tok}") } },
+        },
+        { id: "f1", component: "TextField", label: "메모", value: { "@path": "/m" } },
+      ],
+      dataModel: { tok: "ghp_1234567890abcdef1234567890abcdef1234", m: "" },
+    });
+    expect(secretRedacted.ok).toBe(true);
+    if (secretRedacted.ok) {
+      expect(secretRedacted.block.title).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+    }
+
+    const reactiveSurface = validateAndClassifyA2UiSurface({
+      surfaceId: "expr_reactive",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t", "email", "btn"] },
+        {
+          id: "t",
+          component: "Text",
+          text: { "@call": "formatString", args: { value: tpl("주문: #{/shop}") } },
+        },
+        {
+          id: "email",
+          component: "TextField",
+          label: "이메일",
+          value: { "@path": "/email" },
+          "@checks": [
+            {
+              condition: { "@call": "email", args: { value: { "@path": "/email" } } },
+              message: {
+                "@call": "formatString",
+                args: { value: tpl("잘못된 이메일: #{/email}") },
+              },
+            },
+          ],
+        },
+        { id: "btn", component: "Button", label: "보내기", action: { name: "submit" } },
+      ],
+      dataModel: { shop: "써니", email: "bad" },
+    });
+    expect(reactiveSurface.ok).toBe(true);
+    if (reactiveSurface.ok) {
+      expect(reactiveSurface.block.title).toBe("주문: 써니");
+      const chkFail = evaluateA2UiChecks(
+        reactiveSurface.block.fields[0]?.checks,
+        reactiveSurface.surface.dataModel,
+      );
+      expect(chkFail).toEqual({
+        ok: true,
+        valid: false,
+        failures: [{ message: "잘못된 이메일: bad" }],
+      });
+
+      const updated = reevaluateA2UiSurface(reactiveSurface.surface, {
+        shop: "베이커리",
+        email: "ok@example.com",
+      });
+      expect(updated.ok).toBe(true);
+      if (updated.ok) {
+        expect(updated.block.title).toBe("주문: 베이커리");
+        const chkPass = evaluateA2UiChecks(
+          updated.block.fields[0]?.checks,
+          updated.surface.dataModel,
+        );
+        expect(chkPass).toEqual({ ok: true, valid: true, failures: [] });
+      }
+    }
   });
 });

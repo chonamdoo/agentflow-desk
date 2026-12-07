@@ -1126,9 +1126,53 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                                 created_at: "2026-12-02T10:00:00Z".to_string(),
                                 updated_at: "2026-12-02T11:30:00Z".to_string(),
                             },
+                            FactoryItemRecord {
+                                id: "item-3".to_string(),
+                                stage: "building".to_string(),
+                                work_key: "issue:44".to_string(),
+                                item: json!({
+                                    "title": "구현 전 작업 계획 검토 및 피드백 메모 줄바꿈 검증",
+                                    "specApproval": {
+                                        "state": "changes_requested",
+                                        "feedback": "변경 범위를 두 단계로 나누어 다시 제안해 주세요.",
+                                        "rounds": 1
+                                    }
+                                }),
+                                created_at: "2026-12-03T09:00:00Z".to_string(),
+                                updated_at: "2026-12-03T09:30:00Z".to_string(),
+                            },
                         ],
                         held: Vec::new(),
-                        digests: Vec::new(),
+                        digests: vec![
+                            desk_protocol::FactoryDigestRecord {
+                                id: "dig-1".to_string(),
+                                day: "2026-12-03".to_string(),
+                                digest: json!({
+                                    "shipped": [
+                                        { "itemId": "item-2", "title": "비전 문서 편집기 멀티라인 표시 수정" }
+                                    ],
+                                    "waiting": [
+                                        { "itemId": "item-3", "title": "구현 전 작업 계획 검토 및 피드백 메모 줄바꿈 검증", "stage": "building" }
+                                    ],
+                                    "rejected": [],
+                                    "totalItems": 2
+                                }),
+                                created_at: "2026-12-03T10:00:00Z".to_string(),
+                            },
+                            desk_protocol::FactoryDigestRecord {
+                                id: "dig-2".to_string(),
+                                day: "2026-12-02".to_string(),
+                                digest: json!({
+                                    "shipped": [],
+                                    "waiting": [],
+                                    "rejected": [
+                                        { "itemId": "item-0", "title": "오래된 초안 정리", "stage": "rejected" }
+                                    ],
+                                    "totalItems": 1
+                                }),
+                                created_at: "2026-12-02T18:00:00Z".to_string(),
+                            },
+                        ],
                         lessons: Vec::new(),
                         worker: None,
                     }),

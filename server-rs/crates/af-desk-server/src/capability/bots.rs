@@ -1,4 +1,6 @@
-use super::{Capability, Row, Verb, computer_control, live_browser_available, not_built, route};
+use super::{
+    Capability, Row, Verb, available, computer_control, live_browser_available, not_built, route,
+};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -44,7 +46,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/channels/tickets"),
             route(Verb::Any, "/api/channels/tickets/**"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsBackupRestore,
