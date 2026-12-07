@@ -1,6 +1,26 @@
 # 이 저장소에서 일하는 에이전트를 위한 지침
 
-1. **개발 착수 시 가장 먼저 확인한다.** `design/SPEC/IMPLEMENTER-GUIDE.md` → `design/SPEC/CONTRACTS.md` → 맡은 단계의 `design/SPEC/M<n>.md` → `docs/adr/0001-coding-and-design-principles.md`(10항목·8원칙·주석 금지·레이아웃 실측·`write-for-work`) → `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`(삭제 가능한 하네스 Class A/B 경계) → `docs/adr/0008-design-system-ssot-and-shared-components.md`(SSOT 토큰·외부 경쟁 제품명 0건) → `docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`(대규모 코드베이스 스코핑·CLI 위임·주기적 Unship) → `docs/adr/0029-end-to-end-wiring-gates.md`(UI–서버 배선·계약·설정 효과·릴리스 관문 G1–G5) → `REVIEW.md`(최대 3라운드). 배경이 필요할 때만 `design/DESIGN.md`를 본다. 커밋 전에는 반드시 변경분만 `sh tools/lint-diff.sh --staged`로 0 위반을 확인한다.
+1. **개발 착수 시 맡은 영역의 하위 지침과 해당 정본 §만 먼저 확인한다(전체 선행 일괄 읽기 금지).** 루트 문서는 포인터·공통 불변식·필수 명령만 유지하고, 작업 범위가 속한 디렉터리의 `AGENTS.md`(`CLAUDE.md`는 `@AGENTS.md`로 위임)와 아래 정본 `§` 색인만 읽는다.
+   - **공통 필수 기준**: [`docs/adr/0001-coding-and-design-principles.md`](docs/adr/0001-coding-and-design-principles.md)(10항목·8원칙·주석 금지·레이아웃 실측·`write-for-work`) · [`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`](docs/adr/0002-deletable-harness-working-bots-and-rust-core.md)(Class A/B 경계) · [`docs/adr/0008-design-system-ssot-and-shared-components.md`](docs/adr/0008-design-system-ssot-and-shared-components.md)(SSOT 토큰·외부 경쟁 제품명 0건) · [`docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`](docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md)(컨텍스트 스코핑·CLI 위임·3~6개월 주기 Unship 점검) · [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029-end-to-end-wiring-gates.md)(`G1`–`G5`) · [`REVIEW.md`](REVIEW.md)(최대 3라운드).
+   - **영역별 하위 지침 · 수락 명령 포인터**
+
+     | 작업 영역 | 하위 지침 (`CLAUDE.md` `@AGENTS.md`) | 범위 비고 |
+     |---|---|---|
+     | Rust 서버·DB·도구·린트 (`server-rs/`) | [`server-rs/AGENTS.md`](server-rs/AGENTS.md) | 17개 크레이트 워크스페이스 |
+     | 웹 클라이언트·TS 계약 (`app/`) | [`app/AGENTS.md`](app/AGENTS.md) | Vite React + Zod 계약 |
+     | Mac GPUI 데스크톱 (`experiments/desk-gpui/`) | [`experiments/desk-gpui/AGENTS.md`](experiments/desk-gpui/AGENTS.md) | `desk-protocol` + `desk-gpui` |
+     | 모바일 (`mobile/`) | [`mobile/AGENTS.md`](mobile/AGENTS.md) | Android Gradle + iOS Swift/Xcode |
+     | zero-deps 실행기 (`crates/af-provider-exec/`) | 루트 [`Cargo.toml`](Cargo.toml) + [`tools/check-adr-ci.sh`](tools/check-adr-ci.sh) Stage 6 | 외부 의존성 0개·릴리스 벤치 |
+
+   - **정본 `§` 색인 (필요한 절만 직접 읽기)**
+
+     | 정본 문서 | 작업별 확인할 절(`§`) |
+     |---|---|
+     | [`design/SPEC/IMPLEMENTER-GUIDE.md`](design/SPEC/IMPLEMENTER-GUIDE.md) | `§3` 금지 규칙 · `§4` 작업 방식 · `§5` 멈추고 묻는 조건 · `§6` 용어집 · `§8` 설계 변경 절차 |
+     | [`design/SPEC/CONTRACTS.md`](design/SPEC/CONTRACTS.md) | `§0`–`§6` 고장 모델·원장·`af` 동사·게이트·조정 · `§7` 데스크톱·사설 tailnet 전용 원격 진입(`§7.6:703`) · `§9`·`§20` DB·저장 · `§11` 거부와 오류 코드 · `§16`·`§18`·`§19` M1+ 동사·보드 · `§26` 비코딩 봇 플랫폼(P4) · `§27` 모바일 QA · `§28` 기능 표지(`capabilities`) |
+     | `design/SPEC/M<n>.md` · [`design/DESIGN.md`](design/DESIGN.md) | 맡은 단계의 `M<n>.md`만 확인 · `DESIGN.md`는 배경이 필요할 때만 확인 |
+
+   - 커밋 전에는 반드시 변경분만 `sh tools/lint-diff.sh --staged`로 0 위반을 확인한다. 이 색인·포인터와 ADR 규칙은 [`ADR-0023`](docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md)에 따라 3~6개월마다 다시 검토한다.
 2. **일은 이슈 단위로 한다.** 에픽 이슈의 하위 이슈 하나 = 패키지 하나 = 브랜치 하나 = PR 하나. 하위 이슈 본문의 "수락 명령"과 그 출력을 PR에 붙인다.
 3. **절대 규칙**(전체는 IMPLEMENTER-GUIDE §3에 있다)
    - 상태를 바꾸는 것은 `af` 동사뿐이다. 원장 파일을 직접 고치지 않는다. TypeScript 쪽에 두 번째 코어를 만들지 않는다.
