@@ -1295,6 +1295,42 @@ async fn workbench_screencast_streams_viewport_resize_and_click_frames_e2e() {
         .expect("valid second resize base64");
     assert_eq!(read_jpeg_dimensions(&second_bytes), Some((609, 812)));
 
+    async fn drain_ws(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) {
+        while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(80), ws.next()).await
+        {
+        }
+    }
+
+    async fn expect_tab_jpeg_dims(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tab_id: &str,
+        expected: (u32, u32),
+        context: &str,
+    ) {
+        let frame = recv_matching_frame(ws, Duration::from_secs(5), |msg| {
+            if msg["tabId"].as_str() != Some(tab_id) {
+                return false;
+            }
+            assert_eq!(
+                (msg["width"].as_u64(), msg["height"].as_u64()),
+                (Some(u64::from(expected.0)), Some(u64::from(expected.1))),
+                "{context} reverted frame dimensions: {msg}"
+            );
+            msg["mediaType"] == "image/jpeg"
+        })
+        .await
+        .unwrap_or_else(|| panic!("{context} must emit {expected:?} jpeg frame for {tab_id}"));
+        let bytes = decode_test_base64(frame["data"].as_str().unwrap_or_default())
+            .expect("valid screencast base64");
+        assert_eq!(read_jpeg_dimensions(&bytes), Some(expected), "{context}");
+    }
+
     let (st, tab2) = h
         .json_req(
             Method::POST,
@@ -1304,12 +1340,37 @@ async fn workbench_screencast_streams_viewport_resize_and_click_frames_e2e() {
         .await;
     assert_eq!(st, StatusCode::OK, "{tab2}");
     let tab2_id = tab2["tab"]["tabId"].as_str().expect("tab2 id").to_string();
-    let tab2_frame = recv_matching_frame(&mut ws, Duration::from_secs(5), |msg| {
-        msg["mediaType"] == "image/jpeg" && msg["tabId"].as_str() == Some(tab2_id.as_str())
-    })
-    .await
-    .expect("opening new active tab must stream screencast frames for that tab");
-    assert_eq!(tab2_frame["width"].as_u64(), Some(609));
+    expect_tab_jpeg_dims(&mut ws, &tab2_id, (609, 812), "open_tab").await;
+
+    for target_tab in ["t1", tab2_id.as_str()] {
+        drain_ws(&mut ws).await;
+        let (st, act) = h
+            .json_req(
+                Method::POST,
+                &format!("/api/sessions/{sid}/browser/tabs/{target_tab}/activate"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{act}");
+        expect_tab_jpeg_dims(
+            &mut ws,
+            target_tab,
+            (609, 812),
+            &format!("activate_tab({target_tab})"),
+        )
+        .await;
+    }
+
+    drain_ws(&mut ws).await;
+    let (st, closed_tab2) = h
+        .json_req(
+            Method::DELETE,
+            &format!("/api/sessions/{sid}/browser/tabs/{tab2_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{closed_tab2}");
+    expect_tab_jpeg_dims(&mut ws, "t1", (609, 812), &format!("close_tab({tab2_id})")).await;
 
     let _ = ws.close(None).await;
     h.shutdown().await;

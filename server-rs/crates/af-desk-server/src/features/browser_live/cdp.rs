@@ -380,13 +380,14 @@ impl LiveCdpClient {
             .await?;
         if let Some(target_url) = url {
             let _ = self.navigate(Some(&dto.tab_id), target_url).await?;
-            self.restart_active_screencast_if_watching().await;
+        }
+        self.sync_viewport_and_screencast(false).await;
+        if url.is_some() {
             let tabs = self.list_tabs().await;
             if let Some(updated) = tabs.into_iter().find(|t| t.tab_id == dto.tab_id) {
                 return Ok(updated);
             }
         }
-        self.restart_active_screencast_if_watching().await;
         Ok(dto)
     }
 
@@ -412,7 +413,7 @@ impl LiveCdpClient {
             .await;
         self.broadcast_tabs().await;
         if remaining_after > 0 {
-            self.restart_active_screencast_if_watching().await;
+            self.sync_viewport_and_screencast(false).await;
         }
         Ok(remaining_after == 0)
     }
@@ -440,7 +441,7 @@ impl LiveCdpClient {
             )
             .await;
         self.broadcast_tabs().await;
-        self.restart_active_screencast_if_watching().await;
+        self.sync_viewport_and_screencast(false).await;
         Ok(())
     }
 
@@ -576,18 +577,39 @@ impl LiveCdpClient {
                 1.0
             },
         };
-        let (sessions, watching, sc_session) = {
+        {
             let mut state = self.shared.lock().await;
             state.viewport = vp;
-            (
+        }
+        self.sync_viewport_and_screencast(true).await;
+        Ok(vp)
+    }
+
+    async fn sync_viewport_and_screencast(&self, apply_to_all: bool) {
+        let (vp, sessions, watching, sc_session) = {
+            let mut state = self.shared.lock().await;
+            let vp = state.viewport;
+            let watching = state.screencast.is_some();
+            let prev = state
+                .screencast_session
+                .take()
+                .filter(|prev_sess| state.tabs.iter().any(|t| t.session_id == *prev_sess));
+            let sessions = if apply_to_all {
                 state
                     .tabs
                     .iter()
                     .map(|t| t.session_id.clone())
-                    .collect::<Vec<_>>(),
-                state.screencast.is_some(),
-                state.screencast_session.take(),
-            )
+                    .collect::<Vec<_>>()
+            } else {
+                state
+                    .tabs
+                    .iter()
+                    .find(|t| t.active)
+                    .or_else(|| state.tabs.first())
+                    .map(|t| vec![t.session_id.clone()])
+                    .unwrap_or_default()
+            };
+            (vp, sessions, watching, prev)
         };
         if let Some(prev_session) = sc_session {
             let _ = self
@@ -603,7 +625,6 @@ impl LiveCdpClient {
             }
             self.restart_active_screencast_if_watching().await;
         }
-        Ok(vp)
     }
 
     async fn restart_active_screencast_if_watching(&self) {
