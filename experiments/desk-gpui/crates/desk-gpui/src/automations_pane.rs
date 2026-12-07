@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AutomationRecord, AutomationRunRecord, CreateAutomationRequest, DeskClient,
-    ProjectAutomationSettings, UpdateAutomationRequest,
+    ProjectAutomationSettings, RunAutomationOutcome, UpdateAutomationRequest,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -673,17 +673,37 @@ impl AutomationsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(run) => {
+                        Ok(RunAutomationOutcome::Started { run, session_id }) => {
                             pane.error_message = None;
-                            pane.status_message = Some(if run.session_id.is_some() {
-                                format!(
-                                    "실행 시작됨 ({}) — 실행 기록에서 세션을 열 수 있습니다.",
-                                    run.id
-                                )
-                            } else {
-                                format!("실행 시작됨 ({})", run.id)
-                            });
+                            pane.status_message =
+                                Some(if session_id.is_some() || run.session_id.is_some() {
+                                    format!(
+                                        "실행 시작됨 ({}) — 실행 기록에서 세션을 열 수 있습니다.",
+                                        run.id
+                                    )
+                                } else {
+                                    format!("실행 시작됨 ({})", run.id)
+                                });
                             pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Queued { run, .. }) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("대기열 추가됨 ({})", run.id));
+                            pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Skipped { run }) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("실행 건너뜀 ({})", run.id));
+                            pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Joined { session_id }) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("기존 세션 합류 ({session_id})"));
+                            pane.reload(cx);
+                        }
+                        Ok(RunAutomationOutcome::Conflict { .. }) => {
+                            pane.error_message =
+                                Some("이미 실행 중인 자동화 작업과 충돌했습니다.".to_string());
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
