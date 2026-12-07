@@ -3540,6 +3540,7 @@ async fn dispatch_authenticated(
             port: state.auth.port,
             csp_host: csp_host_ref,
             skip_csp,
+            bearer_token,
             raw_query: parts.uri.query(),
             body: &body_bytes,
         };
