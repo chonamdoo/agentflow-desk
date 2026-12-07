@@ -108,6 +108,12 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
+    (
+        "GET",
+        "/api/sessions/s-1/checkpoints",
+        "sessions.checkpoints",
+    ),
+    ("POST", "/api/sessions/s-1/restore", "sessions.checkpoints"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -163,12 +169,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "not_built",
     ),
     ("GET", "/api/prs/pr-1", "github.sync", "not_built"),
-    (
-        "POST",
-        "/api/sessions/s-1/restore",
-        "sessions.checkpoints",
-        "not_built",
-    ),
     (
         "POST",
         "/api/sessions/s-1/side-chat",

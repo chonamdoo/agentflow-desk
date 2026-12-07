@@ -144,7 +144,6 @@ web POST /api/sessions/{param}/browser/tabs/{param}/activate | unguarded_capabil
 web POST /api/sessions/{param}/browser/viewport | unguarded_capability:workbench.browser
 web POST /api/sessions/{param}/handoff | unguarded_capability:sessions.handoff
 web POST /api/sessions/{param}/promote | unguarded_capability:sessions.promote
-web POST /api/sessions/{param}/restore | unguarded_capability:sessions.checkpoints
 web POST /api/sessions/{param}/review | unguarded_capability:sessions.review
 web POST /api/sessions/{param}/side-chat | unguarded_capability:sessions.side_chat
 web POST /api/setup/claude-sdk/install | unguarded_capability:setup.claude_sdk

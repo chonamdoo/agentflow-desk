@@ -763,7 +763,7 @@ fn is_safe_git_ref(raw: &str) -> bool {
         && raw.chars().all(|c| !c.is_control() && !c.is_whitespace())
 }
 
-fn is_safe_repo_rel_path(raw: &str) -> bool {
+pub(crate) fn is_safe_repo_rel_path(raw: &str) -> bool {
     if raw.is_empty() || raw.starts_with('-') || raw.contains('\0') {
         return false;
     }
@@ -1471,7 +1471,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn run_with_workspace_write_lease<T, F, Fut>(
+pub(crate) async fn run_with_workspace_write_lease<T, F, Fut>(
     ctx: &Batch3Context<'_>,
     workdir: &Path,
     err_code: &'static str,

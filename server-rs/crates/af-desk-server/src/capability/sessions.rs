@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, not_built, route};
+use super::{Capability, Row, Verb, available, not_built, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -27,6 +27,6 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/sessions/*/checkpoints"),
             route(Verb::Post, "/api/sessions/*/restore"),
         ],
-        state: not_built,
+        state: available,
     },
 ];
