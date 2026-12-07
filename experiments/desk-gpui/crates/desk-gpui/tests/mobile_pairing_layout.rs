@@ -1080,7 +1080,7 @@ fn run_real_server_simulator_and_tailscale_journey(
         ));
     }
 
-    let sim_calls: Arc<Mutex<Vec<(MobileScope, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sim_calls: Arc<Mutex<Vec<(MobileScope, bool, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let sim_calls_hook = Arc::clone(&sim_calls);
     let sim_measured: Rc<RefCell<Option<MobilePairingMeasuredBounds>>> =
         Rc::new(RefCell::new(None));
@@ -1094,8 +1094,11 @@ fn run_real_server_simulator_and_tailscale_journey(
         }));
         v.set_scoped_callbacks(
             Arc::new(|_, _, _| {}),
-            Arc::new(move |scope, req_gen| {
-                sim_calls_hook.lock().expect("lock").push((scope, req_gen));
+            Arc::new(move |scope, allow_loopback, req_gen| {
+                sim_calls_hook
+                    .lock()
+                    .expect("lock")
+                    .push((scope, allow_loopback, req_gen));
             }),
             Arc::new(|_, _| {}),
         );
@@ -1133,13 +1136,19 @@ fn run_real_server_simulator_and_tailscale_journey(
     sim_view.update(cx, |v, cx| sim_click(v, cx));
 
     let sim_req = sim_calls.lock().expect("sim_calls").last().copied();
-    let Some((sim_scope, sim_gen)) = sim_req else {
+    let Some((sim_scope, sim_allow_loopback, sim_gen)) = sim_req else {
         return Some("sim link button click did not trigger simulator pair callback".to_string());
     };
+    if !sim_allow_loopback {
+        return Some(
+            "mobile-issue-sim-link button must emit allow_loopback=true to scoped callback"
+                .to_string(),
+        );
+    }
     let sim_pair_res = rt
         .block_on(async {
             client
-                .issue_mobile_pair_with_loopback(Some(sim_scope), true)
+                .issue_mobile_pair_with_loopback(Some(sim_scope), sim_allow_loopback)
                 .await
         })
         .map_err(|e| e.to_string());
@@ -1413,7 +1422,7 @@ fn main() {
                                 .expect("lock")
                                 .push((enabled, scope, req_gen));
                         }),
-                        Arc::new(|_, _| {}),
+                        Arc::new(|_, _, _| {}),
                         Arc::new(|_, _| {}),
                     );
                     let prep_gen = v.begin_tailscale_toggle(false, cx);

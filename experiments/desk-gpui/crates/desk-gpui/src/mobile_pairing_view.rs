@@ -1478,6 +1478,7 @@ pub struct MobilePairingCallbacks {
 }
 
 pub type ScopedTailscaleToggleCallback = Arc<dyn Fn(bool, MobileScope, u64) + Send + Sync>;
+pub type ScopedMobilePairCallback = Arc<dyn Fn(MobileScope, bool, u64) + Send + Sync>;
 pub type ScopedPairCallback = Arc<dyn Fn(MobileScope, u64) + Send + Sync>;
 
 /// Standalone GPUI modal view for mobile QR pairing, Tailscale ingress, and paired-device management.
@@ -1505,7 +1506,7 @@ pub struct MobilePairingView {
     pub(crate) scroll: ScrollHandle,
     callbacks: MobilePairingCallbacks,
     on_toggle_tailscale_scoped: Option<ScopedTailscaleToggleCallback>,
-    on_issue_mobile_pair_gen: Option<ScopedPairCallback>,
+    on_issue_mobile_pair_gen: Option<ScopedMobilePairCallback>,
     on_issue_tailscale_pair_gen: Option<ScopedPairCallback>,
     pub layout_observer: Option<MobilePairingBoundsObserver>,
 }
@@ -1562,7 +1563,7 @@ impl MobilePairingView {
     pub fn set_scoped_callbacks(
         &mut self,
         on_toggle_tailscale_scoped: Arc<dyn Fn(bool, MobileScope, u64) + Send + Sync>,
-        on_issue_mobile_pair_gen: Arc<dyn Fn(MobileScope, u64) + Send + Sync>,
+        on_issue_mobile_pair_gen: ScopedMobilePairCallback,
         on_issue_tailscale_pair_gen: Arc<dyn Fn(MobileScope, u64) + Send + Sync>,
     ) {
         self.on_toggle_tailscale_scoped = Some(on_toggle_tailscale_scoped);
@@ -2377,7 +2378,7 @@ impl MobilePairingView {
                                         if ts_enabled {
                                             let req_gen = this.begin_local_pair_request(cx);
                                             if let Some(cb) = on_issue_gen.as_ref() {
-                                                cb(ISSUED_PAIR_SCOPE, req_gen);
+                                                cb(ISSUED_PAIR_SCOPE, false, req_gen);
                                             } else {
                                                 on_issue(ISSUED_PAIR_SCOPE);
                                             }
@@ -2558,7 +2559,7 @@ impl MobilePairingView {
                             move |this, cx| {
                                 let req_gen = this.begin_local_pair_request(cx);
                                 if let Some(cb) = on_issue_gen_sim_fallback.as_ref() {
-                                    cb(ISSUED_PAIR_SCOPE, req_gen);
+                                    cb(ISSUED_PAIR_SCOPE, true, req_gen);
                                 } else {
                                     on_issue_sim_fallback(ISSUED_PAIR_SCOPE);
                                 }
