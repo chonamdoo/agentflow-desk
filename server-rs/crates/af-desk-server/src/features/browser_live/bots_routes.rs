@@ -15,9 +15,7 @@ use crate::features::browser_core::redaction::{
     apply_redaction_masks_rgba, has_active_sensitive_fields, has_sensitive_inputs_in_html,
     validate_screenshot_redaction,
 };
-use crate::features::browser_core::sanitizer::{
-    canonicalize_http_origin, wrap_untrusted_web_content,
-};
+use crate::features::browser_core::sanitizer::wrap_untrusted_web_content;
 use crate::features::browser_core::wall::{
     WallDetection, WallDetectionInput, WallDetector, WallResolveAction, guard_browser_interaction,
     resolve_human_wall,
@@ -428,78 +426,17 @@ async fn execute_bot_tool(
                 .ok_or_else(|| {
                     LiveBrowserError::bad_request("missing_url", "url is required for browser_open")
                 })?;
-            let (validated_url, origin) = exec
+            let (validated_url, _) = exec
                 .manager
                 .validate_bot_url(raw_url, &exec.cap_cfg.allowed_origins)?;
             let sess = exec.manager.ensure_bot_session(guard).await?;
-            let (final_url, _) = sess.cdp.navigate(None, &validated_url).await?;
+            let _ = sess.cdp.navigate(None, &validated_url).await?;
             let inspection = sess.cdp.inspect_page().await?;
-            let effective_origin = canonicalize_http_origin(&final_url).unwrap_or(origin);
-            sess.last_url = final_url.clone();
-            sess.last_origin = effective_origin.clone();
-
-            if let Some(wall) = detect_wall_from_inspection(&inspection) {
-                let artifact_id = capture_and_save_redacted_screenshot(
-                    exec.manager,
-                    exec.bot_id,
-                    sess,
-                    &inspection,
-                )
-                .await
-                .ok()
-                .map(|(id, w, h, redacted)| {
-                    emit_browser_screenshot(
-                        ctx,
-                        ScreenshotEmit {
-                            bot_id: exec.bot_id,
-                            run_id: exec.run_id,
-                            artifact_id: &id,
-                            url: &final_url,
-                            origin: &effective_origin,
-                            width: w,
-                            height: h,
-                            redacted,
-                        },
-                    );
-                    id
-                });
-                sess.active_wall = Some(wall.clone());
-                sess.latest_artifact_id = artifact_id.clone();
-                let run_state =
-                    pause_run_on_wall(ctx, exec.bot_id, exec.run_id, &wall, &final_url).await;
-                emit_browser_wall(
-                    ctx,
-                    exec.bot_id,
-                    exec.run_id,
-                    &wall,
-                    &final_url,
-                    &effective_origin,
-                    artifact_id.as_deref(),
-                );
-                emit_browser_step(
-                    ctx,
-                    StepEmit {
-                        bot_id: exec.bot_id,
-                        run_id: exec.run_id,
-                        kind: "open",
-                        url: &final_url,
-                        origin: &effective_origin,
-                        title: Some(&inspection.title),
-                        status: "blocked_wall",
-                        summary: Some(&wall.message),
-                        artifact_id: artifact_id.as_deref(),
-                        wall_kind: Some(wall.kind.as_str()),
-                    },
-                );
-                return Ok(json!({
-                    "ok": false,
-                    "blockedByWall": true,
-                    "wall": wall,
-                    "url": final_url,
-                    "origin": effective_origin,
-                    "artifactId": artifact_id,
-                    "runState": run_state,
-                }));
+            let effective_origin = enforce_allowed_page_origin(exec, sess, &inspection).await?;
+            if let Some(wall_resp) =
+                handle_detected_wall(exec, sess, &inspection, &effective_origin, "open", ctx).await
+            {
+                return Ok(wall_resp);
             }
 
             sess.active_wall = None;
@@ -509,7 +446,7 @@ async fn execute_bot_tool(
                     bot_id: exec.bot_id,
                     run_id: exec.run_id,
                     kind: "open",
-                    url: &final_url,
+                    url: &inspection.url,
                     origin: &effective_origin,
                     title: Some(&inspection.title),
                     status: "succeeded",
@@ -520,7 +457,7 @@ async fn execute_bot_tool(
             );
             Ok(json!({
                 "ok": true,
-                "url": final_url,
+                "url": inspection.url,
                 "origin": effective_origin,
                 "title": inspection.title,
             }))
@@ -530,7 +467,7 @@ async fn execute_bot_tool(
                 LiveBrowserError::conflict("browser_not_open", "Bot browser is not open")
             })?;
             let inspection = sess.cdp.inspect_page().await?;
-            let origin = effective_origin_for_session(sess, &inspection);
+            let origin = enforce_allowed_page_origin(exec, sess, &inspection).await?;
             let wrapped = wrap_untrusted_web_content(&inspection.text, &origin)
                 .map_err(|e| LiveBrowserError::gateway(e.to_string()))?;
             let summary = truncate_summary(&wrapped.wrapped);
@@ -573,8 +510,8 @@ async fn execute_bot_tool(
                 ));
             }
             let inspection = sess.cdp.inspect_page().await?;
+            let origin = enforce_allowed_page_origin(exec, sess, &inspection).await?;
             let raw_text = sess.cdp.extract_content(mode).await?;
-            let origin = effective_origin_for_session(sess, &inspection);
             let wrapped = wrap_untrusted_web_content(&raw_text, &origin)
                 .map_err(|e| LiveBrowserError::gateway(e.to_string()))?;
             let summary = truncate_summary(&wrapped.wrapped);
@@ -606,7 +543,7 @@ async fn execute_bot_tool(
                 LiveBrowserError::conflict("browser_not_open", "Bot browser is not open")
             })?;
             let inspection = sess.cdp.inspect_page().await?;
-            let origin = effective_origin_for_session(sess, &inspection);
+            let origin = enforce_allowed_page_origin(exec, sess, &inspection).await?;
             let (artifact_id, width, height, redacted) =
                 capture_and_save_redacted_screenshot(exec.manager, exec.bot_id, sess, &inspection)
                     .await?;
@@ -665,6 +602,8 @@ async fn execute_bot_tool(
             let sess = guard.as_mut().ok_or_else(|| {
                 LiveBrowserError::conflict("browser_not_open", "Bot browser is not open")
             })?;
+            let before_inspection = sess.cdp.inspect_page().await?;
+            enforce_allowed_page_origin(exec, sess, &before_inspection).await?;
             let clicked = sess.cdp.click_selector(selector).await?;
             if !clicked {
                 return Err(LiveBrowserError::not_found(
@@ -673,7 +612,13 @@ async fn execute_bot_tool(
                 ));
             }
             let inspection = sess.cdp.inspect_page().await?;
-            let origin = effective_origin_for_session(sess, &inspection);
+            let origin = enforce_allowed_page_origin(exec, sess, &inspection).await?;
+            if let Some(wall_resp) =
+                handle_detected_wall(exec, sess, &inspection, &origin, "click", ctx).await
+            {
+                return Ok(wall_resp);
+            }
+            sess.active_wall = None;
             emit_browser_step(
                 ctx,
                 StepEmit {
@@ -721,6 +666,8 @@ async fn execute_bot_tool(
             let sess = guard.as_mut().ok_or_else(|| {
                 LiveBrowserError::conflict("browser_not_open", "Bot browser is not open")
             })?;
+            let before_inspection = sess.cdp.inspect_page().await?;
+            enforce_allowed_page_origin(exec, sess, &before_inspection).await?;
             let typed = sess.cdp.type_selector(selector, text).await?;
             if !typed {
                 return Err(LiveBrowserError::not_found(
@@ -729,7 +676,13 @@ async fn execute_bot_tool(
                 ));
             }
             let inspection = sess.cdp.inspect_page().await?;
-            let origin = effective_origin_for_session(sess, &inspection);
+            let origin = enforce_allowed_page_origin(exec, sess, &inspection).await?;
+            if let Some(wall_resp) =
+                handle_detected_wall(exec, sess, &inspection, &origin, "type", ctx).await
+            {
+                return Ok(wall_resp);
+            }
+            sess.active_wall = None;
             emit_browser_step(
                 ctx,
                 StepEmit {
@@ -752,6 +705,97 @@ async fn execute_bot_tool(
             }))
         }
     }
+}
+
+async fn enforce_allowed_page_origin(
+    exec: &BotToolExecContext<'_>,
+    sess: &mut super::BotBrowserSession,
+    inspection: &PageInspection,
+) -> LiveBrowserResult<String> {
+    match exec
+        .manager
+        .validate_bot_url(&inspection.url, &exec.cap_cfg.allowed_origins)
+    {
+        Ok((validated_url, origin)) => {
+            sess.last_url = validated_url;
+            sess.last_origin = origin.clone();
+            Ok(origin)
+        }
+        Err(err) => {
+            let _ = sess.cdp.navigate(None, "about:blank").await;
+            sess.last_url = "about:blank".to_string();
+            sess.last_origin.clear();
+            sess.active_wall = None;
+            Err(err)
+        }
+    }
+}
+
+async fn handle_detected_wall(
+    exec: &BotToolExecContext<'_>,
+    sess: &mut super::BotBrowserSession,
+    inspection: &PageInspection,
+    effective_origin: &str,
+    step_kind: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Value> {
+    let wall = detect_wall_from_inspection(inspection)?;
+    let artifact_id =
+        capture_and_save_redacted_screenshot(exec.manager, exec.bot_id, sess, inspection)
+            .await
+            .ok()
+            .map(|(id, w, h, redacted)| {
+                emit_browser_screenshot(
+                    ctx,
+                    ScreenshotEmit {
+                        bot_id: exec.bot_id,
+                        run_id: exec.run_id,
+                        artifact_id: &id,
+                        url: &inspection.url,
+                        origin: effective_origin,
+                        width: w,
+                        height: h,
+                        redacted,
+                    },
+                );
+                id
+            });
+    sess.active_wall = Some(wall.clone());
+    sess.latest_artifact_id = artifact_id.clone();
+    let run_state = pause_run_on_wall(ctx, exec.bot_id, exec.run_id, &wall, &inspection.url).await;
+    emit_browser_wall(
+        ctx,
+        exec.bot_id,
+        exec.run_id,
+        &wall,
+        &inspection.url,
+        effective_origin,
+        artifact_id.as_deref(),
+    );
+    emit_browser_step(
+        ctx,
+        StepEmit {
+            bot_id: exec.bot_id,
+            run_id: exec.run_id,
+            kind: step_kind,
+            url: &inspection.url,
+            origin: effective_origin,
+            title: Some(&inspection.title),
+            status: "blocked_wall",
+            summary: Some(&wall.message),
+            artifact_id: artifact_id.as_deref(),
+            wall_kind: Some(wall.kind.as_str()),
+        },
+    );
+    Some(json!({
+        "ok": false,
+        "blockedByWall": true,
+        "wall": wall,
+        "url": inspection.url,
+        "origin": effective_origin,
+        "artifactId": artifact_id,
+        "runState": run_state,
+    }))
 }
 
 fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetection> {
@@ -831,16 +875,6 @@ async fn pause_run_on_wall(
     } else {
         None
     }
-}
-
-fn effective_origin_for_session(
-    sess: &super::BotBrowserSession,
-    inspection: &PageInspection,
-) -> String {
-    canonicalize_http_origin(&inspection.url)
-        .ok()
-        .or_else(|| (!sess.last_origin.is_empty()).then(|| sess.last_origin.clone()))
-        .unwrap_or_else(|| "http://localhost".to_string())
 }
 
 fn truncate_summary(raw: &str) -> String {

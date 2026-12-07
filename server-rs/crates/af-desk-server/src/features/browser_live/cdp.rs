@@ -818,8 +818,9 @@ impl LiveCdpClient {
             const liveBoxes = [];
             const controls = document.querySelectorAll("input, select, textarea");
             for (const el of controls) {
-                const inputType = (el.getAttribute("type") || "").toLowerCase();
-                const autocomplete = el.getAttribute("autocomplete") || null;
+                const inputType = (el.type || el.getAttribute("type") || "").trim().toLowerCase();
+                const autocompleteRaw = (el.autocomplete || el.getAttribute("autocomplete") || "").trim();
+                const autocomplete = autocompleteRaw || null;
                 const rect = el.getBoundingClientRect();
                 const active = rect.width > 0 && rect.height > 0 && !el.disabled;
                 sensitiveFields.push({
@@ -829,7 +830,7 @@ impl LiveCdpClient {
                     id: el.getAttribute("id") || null,
                     active,
                 });
-                const acTokens = (autocomplete || "").toLowerCase().split(/\s+/);
+                const acTokens = autocompleteRaw ? autocompleteRaw.toLowerCase().split(/\s+/) : [];
                 const sensitive = active && (
                     inputType === "password" ||
                     acTokens.some(t => t === "one-time-code" || t === "current-password" || t === "new-password" || t.startsWith("cc-"))
@@ -868,7 +869,7 @@ impl LiveCdpClient {
     }
 
     pub(super) async fn click_selector(&self, selector: &str) -> LiveBrowserResult<bool> {
-        let (_, session_id) = self.resolve_tab_session(None).await?;
+        let (resolved_tab_id, session_id) = self.resolve_tab_session(None).await?;
         let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
         let script = format!(
             r#"(() => {{
@@ -876,7 +877,13 @@ impl LiveCdpClient {
                 if (!el) return null;
                 const r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) return null;
-                return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+                const link = el.closest ? el.closest("a[href]") : null;
+                return {{
+                    x: r.left + r.width / 2,
+                    y: r.top + r.height / 2,
+                    beforeUrl: location.href || "",
+                    expectedHref: link ? (link.href || null) : null
+                }};
             }})()"#
         );
         let value = self.evaluate_in_session(&session_id, &script).await?;
@@ -886,6 +893,15 @@ impl LiveCdpClient {
         let Some(y) = value.get("y").and_then(Value::as_f64) else {
             return Ok(false);
         };
+        let before_url = value
+            .get("beforeUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let expects_nav = value
+            .get("expectedHref")
+            .and_then(Value::as_str)
+            .is_some_and(|href| !href.is_empty() && href != before_url);
         for ev in ["mousePressed", "mouseReleased"] {
             self.send(
                 "Input.dispatchMouseEvent",
@@ -900,6 +916,25 @@ impl LiveCdpClient {
             )
             .await?;
         }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if expects_nav {
+            let nav_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < nav_deadline {
+                let current = self
+                    .evaluate_in_session(&session_id, "location.href || ''")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string));
+                if current.as_deref().is_some_and(|u| u != before_url) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.wait_ready_state(&session_id).await;
+        let _ = self
+            .refresh_tab_metadata(&resolved_tab_id, &session_id)
+            .await;
         Ok(true)
     }
 
@@ -914,17 +949,25 @@ impl LiveCdpClient {
             r#"(() => {{
                 const el = document.querySelector({sel_json});
                 if (!el) return false;
-                const inputType = (el.getAttribute("type") || "").toLowerCase();
-                if (inputType === "password") return "forbidden_password";
+                const inputType = (el.type || el.getAttribute("type") || "").trim().toLowerCase();
+                const acRaw = (el.autocomplete || el.getAttribute("autocomplete") || "").trim().toLowerCase();
+                const acTokens = acRaw ? acRaw.split(/\s+/) : [];
+                const isSensitive = inputType === "password" || acTokens.some(t =>
+                    t === "one-time-code" ||
+                    t === "current-password" ||
+                    t === "new-password" ||
+                    t.startsWith("cc-")
+                );
+                if (isSensitive) return "forbidden_sensitive";
                 el.focus();
                 return true;
             }})()"#
         );
         let value = self.evaluate_in_session(&session_id, &script).await?;
-        if value.as_str() == Some("forbidden_password") {
+        if value.as_str() == Some("forbidden_sensitive") {
             return Err(LiveBrowserError::forbidden(
                 "credential_fill_headless_forbidden",
-                "Typing into password fields is disabled",
+                "Typing into password, OTP, or payment fields is disabled",
             ));
         }
         if value.as_bool() != Some(true) {
