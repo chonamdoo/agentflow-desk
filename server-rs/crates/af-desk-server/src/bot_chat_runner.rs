@@ -2432,7 +2432,12 @@ impl BotCliTurn {
                 let base_instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
                 let instructions = match pinned_skill {
                     Some((skill_label, skill_body)) => {
-                        push_activity_event(&mut skill_events, "skill", &skill_label, "고정 릴리스");
+                        push_activity_event(
+                            &mut skill_events,
+                            "skill",
+                            &skill_label,
+                            "고정 릴리스",
+                        );
                         let section = format!("[Active Pinned Skill: {skill_label}]\n{skill_body}");
                         Some(match base_instructions {
                             Some(base) if !base.trim().is_empty() => format!("{base}\n\n{section}"),
