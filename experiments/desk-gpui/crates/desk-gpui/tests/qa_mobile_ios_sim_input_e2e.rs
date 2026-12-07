@@ -600,16 +600,22 @@ async fn real_ios_simulator_executes_tap_and_text_end_to_end_and_shuts_down() {
     };
 
     let (http_port, events, got_html) = start_safari_event_server();
-    let openurl_status = Command::new("xcrun")
-        .args([
-            "simctl",
-            "openurl",
-            &udid,
-            &format!("http://127.0.0.1:{http_port}/"),
-        ])
-        .status()
-        .expect("simctl openurl");
-    assert!(openurl_status.success(), "simctl openurl failed");
+    let probe_url = format!("http://127.0.0.1:{http_port}/");
+    let mut opened = false;
+    for attempt in 0..3 {
+        let openurl_status = Command::new("xcrun")
+            .args(["simctl", "openurl", &udid, &probe_url])
+            .status()
+            .expect("simctl openurl");
+        if openurl_status.success() {
+            opened = true;
+            break;
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    assert!(opened, "simctl openurl failed after retries");
 
     let wait_start = Instant::now();
     while !got_html.load(std::sync::atomic::Ordering::SeqCst) {
