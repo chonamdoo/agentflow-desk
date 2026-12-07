@@ -5,6 +5,7 @@ import AgentFlowDomain
 import Foundation
 import XCTest
 
+#if os(macOS)
 private final class RealServerTokenStore: SecureTokenStore, @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [String: String] = [:]
@@ -35,6 +36,24 @@ private struct RealServerStubSigner: BiometricSigner {
     func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("sig") }
 }
 
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        storage.append(data)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
 private final class RealAfDeskServerHandle {
     let baseURL: URL
     let token: String
@@ -45,6 +64,8 @@ private final class RealAfDeskServerHandle {
     let powerStateFile: URL
     private let rootDir: URL
     private let process: Process
+    private let stdoutHandle: FileHandle
+    private let stderrHandle: FileHandle
 
     private init(
         baseURL: URL,
@@ -55,7 +76,9 @@ private final class RealAfDeskServerHandle {
         holdingFile: URL,
         releaseFile: URL,
         powerStateFile: URL,
-        process: Process
+        process: Process,
+        stdoutHandle: FileHandle,
+        stderrHandle: FileHandle
     ) {
         self.baseURL = baseURL
         self.token = token
@@ -66,6 +89,8 @@ private final class RealAfDeskServerHandle {
         self.releaseFile = releaseFile
         self.powerStateFile = powerStateFile
         self.process = process
+        self.stdoutHandle = stdoutHandle
+        self.stderrHandle = stderrHandle
     }
 
     static func start(serverBinPath: String, migrationsDir: URL) throws -> RealAfDeskServerHandle {
@@ -105,13 +130,13 @@ private final class RealAfDeskServerHandle {
         let providerScript = """
         #!/bin/sh
         set -eu
+        CLI_ARGS="$*"
         INPUT=$(cat 2>/dev/null || true)
-        ALL="$* $INPUT"
-        emit() {
+        ALL="$CLI_ARGS $INPUT"
+        emit_rest() {
           TEXT="$1"
-          case "$*" in
+          case "$CLI_ARGS" in
             *exec*)
-              printf '{"type":"thread.started","thread_id":"ios-410-thread"}\\n'
               printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"%s"}}\\n' "$TEXT"
               printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\\n'
               ;;
@@ -122,19 +147,28 @@ private final class RealAfDeskServerHandle {
         }
         case "$ALL" in
           *AFTER_RETRACT_SURVIVES*)
-            emit "FOLLOWUP_COMPLETED"
+            case "$CLI_ARGS" in
+              *exec*) printf '{"type":"thread.started","thread_id":"ios-410-thread"}\\n' ;;
+            esac
+            emit_rest "FOLLOWUP_COMPLETED"
             exit 0
             ;;
           *HOLD_TURN_MARKER*)
+            case "$CLI_ARGS" in
+              *exec*) printf '{"type":"thread.started","thread_id":"ios-410-thread"}\\n' ;;
+            esac
             : > "\(holdingFile.path)"
             while [ ! -f "\(releaseFile.path)" ]; do
               sleep 0.05
             done
-            emit "HOLD_COMPLETED"
+            emit_rest "HOLD_COMPLETED"
             exit 0
             ;;
           *)
-            emit "SEED_COMPLETED"
+            case "$CLI_ARGS" in
+              *exec*) printf '{"type":"thread.started","thread_id":"ios-410-thread"}\\n' ;;
+            esac
+            emit_rest "SEED_COMPLETED"
             exit 0
             ;;
         esac
@@ -169,15 +203,59 @@ private final class RealAfDeskServerHandle {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        try process.run()
+
+        let stdoutBuffer = LockedDataBuffer()
+        let stderrBuffer = LockedDataBuffer()
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        let stderrHandle = stderrPipe.fileHandleForReading
+        stdoutHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                stdoutBuffer.append(chunk)
+            }
+        }
+        stderrHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                stderrBuffer.append(chunk)
+            }
+        }
+
+        do {
+            try process.run()
+        } catch {
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            try? fm.removeItem(at: rootDir)
+            throw error
+        }
 
         let deadline = Date().addingTimeInterval(20)
-        var collected = Data()
         var discoveredPort: Int?
-        let handle = stdoutPipe.fileHandleForReading
         while Date() < deadline {
+            if let text = String(data: stdoutBuffer.snapshot(), encoding: .utf8) {
+                for line in text.split(whereSeparator: \.isNewline) {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("{"),
+                          let data = trimmed.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let port = obj["port"] as? Int,
+                          port > 0 else {
+                        continue
+                    }
+                    discoveredPort = port
+                    break
+                }
+            }
+            if discoveredPort != nil { break }
             if !process.isRunning {
-                let errText = String(data: stderrPipe.fileHandleForReading.availableData, encoding: .utf8) ?? ""
+                stdoutHandle.readabilityHandler = nil
+                stderrHandle.readabilityHandler = nil
+                let errText = String(data: stderrBuffer.snapshot(), encoding: .utf8) ?? ""
                 try? fm.removeItem(at: rootDir)
                 throw NSError(
                     domain: "RealAfDeskServerHandle",
@@ -185,36 +263,23 @@ private final class RealAfDeskServerHandle {
                     userInfo: [NSLocalizedDescriptionKey: "af-desk-server exited early: \(errText)"]
                 )
             }
-            let chunk = handle.availableData
-            if !chunk.isEmpty {
-                collected.append(chunk)
-                if let text = String(data: collected, encoding: .utf8) {
-                    for line in text.split(whereSeparator: \.isNewline) {
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard trimmed.hasPrefix("{"),
-                              let data = trimmed.data(using: .utf8),
-                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              let port = obj["port"] as? Int,
-                              port > 0 else {
-                            continue
-                        }
-                        discoveredPort = port
-                        break
-                    }
-                }
-            }
-            if discoveredPort != nil { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
 
         guard let port = discoveredPort,
               let baseURL = URL(string: "http://127.0.0.1:\(port)") else {
-            process.terminate()
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+            let errText = String(data: stderrBuffer.snapshot(), encoding: .utf8) ?? ""
             try? fm.removeItem(at: rootDir)
             throw NSError(
                 domain: "RealAfDeskServerHandle",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for af-desk-server ready port"]
+                userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for af-desk-server ready port: \(errText)"]
             )
         }
 
@@ -227,7 +292,9 @@ private final class RealAfDeskServerHandle {
             holdingFile: holdingFile,
             releaseFile: releaseFile,
             powerStateFile: powerStateFile,
-            process: process
+            process: process,
+            stdoutHandle: stdoutHandle,
+            stderrHandle: stderrHandle
         )
     }
 
@@ -247,6 +314,8 @@ private final class RealAfDeskServerHandle {
             process.terminate()
             process.waitUntilExit()
         }
+        stdoutHandle.readabilityHandler = nil
+        stderrHandle.readabilityHandler = nil
         try? FileManager.default.removeItem(at: rootDir)
     }
 }
@@ -346,26 +415,25 @@ final class BotPowerGateRealServerTests: XCTestCase {
             baseURL: server.baseURL
         )
 
-        try await profileStore.saveProfile(profile, bearerToken: server.token)
-        _ = try await profileStore.selectProfile(id: profile.id)
-
-        let botRepo = LiveAgentFlowRepository(
-            apiClient: AgentFlowAPIClient(),
-            profileStore: profileStore,
-            signer: RealServerStubSigner()
-        )
-        let realtimeClient = LiveDeskRoomRealtimeClient(profileStore: profileStore)
-        let streamClient = URLSessionAgUiStreamClient()
-        let viewModel = BotLiveStreamViewModel(
-            client: streamClient,
-            progressClient: realtimeClient,
-            profileStore: profileStore
-        )
-        defer {
-            viewModel.disconnect()
-        }
-
+        var viewModel: BotLiveStreamViewModel?
         do {
+            try await profileStore.saveProfile(profile, bearerToken: server.token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+
+            let botRepo = LiveAgentFlowRepository(
+                apiClient: AgentFlowAPIClient(),
+                profileStore: profileStore,
+                signer: RealServerStubSigner()
+            )
+            let realtimeClient = LiveDeskRoomRealtimeClient(profileStore: profileStore)
+            let streamClient = URLSessionAgUiStreamClient()
+            let activeViewModel = BotLiveStreamViewModel(
+                client: streamClient,
+                progressClient: realtimeClient,
+                profileStore: profileStore
+            )
+            viewModel = activeViewModel
+
             _ = try await Self.postJSON(
                 url: server.baseURL.appendingPathComponent("/api/setup/complete"),
                 token: server.token,
@@ -424,12 +492,12 @@ final class BotPowerGateRealServerTests: XCTestCase {
             }
 
             let convId = try XCTUnwrap(botsState.chatConversationIdByBotId[botId])
-            viewModel.updateActiveConversationId(convId)
-            viewModel.reconcileStream(with: botsState.chatMessagesByBotId[botId] ?? [], conversationId: convId)
-            viewModel.connect(botId: botId, runId: nil)
+            activeViewModel.updateActiveConversationId(convId)
+            activeViewModel.reconcileStream(with: botsState.chatMessagesByBotId[botId] ?? [], conversationId: convId)
+            activeViewModel.connect(botId: botId, runId: nil)
 
             try await waitUntil(description: "AgUi stream connection established") {
-                viewModel.sessionState.connectionStatus == .connected
+                activeViewModel.sessionState.connectionStatus == .connected
             }
             try await Task.sleep(for: .milliseconds(250))
 
@@ -462,12 +530,12 @@ final class BotPowerGateRealServerTests: XCTestCase {
             }
 
             let preRetractMessages = botsState.chatMessagesByBotId[botId] ?? []
-            viewModel.reconcileStream(with: preRetractMessages, conversationId: convId)
+            activeViewModel.reconcileStream(with: preRetractMessages, conversationId: convId)
             let pendingAssistant = try XCTUnwrap(
                 preRetractMessages.last(where: { $0.role == .assistant && $0.phase == .pending })
             )
-            XCTAssertTrue(viewModel.sessionState.activeChatMessageIds.contains(pendingAssistant.messageId))
-            let revisionBeforeRetract = viewModel.sessionState.botChatRevision
+            XCTAssertTrue(activeViewModel.sessionState.activeChatMessageIds.contains(pendingAssistant.messageId))
+            let revisionBeforeRetract = activeViewModel.sessionState.botChatRevision
 
             try #"{"darkWake":true,"settled":true,"epoch":1}"#.write(
                 to: server.powerStateFile,
@@ -477,10 +545,10 @@ final class BotPowerGateRealServerTests: XCTestCase {
             try "go\n".write(to: server.releaseFile, atomically: true, encoding: .utf8)
 
             try await waitUntil(description: "real server WS retraction event increments botChatRevision and records terminal event") {
-                viewModel.sessionState.botChatRevision > revisionBeforeRetract
-                    && viewModel.sessionState.lastTerminalBotChatMessage?.messageId == pendingAssistant.messageId
-                    && viewModel.sessionState.lastTerminalBotChatMessage?.phase == .pending
-                    && viewModel.sessionState.lastTerminalBotChatMessage?.isFinal == true
+                activeViewModel.sessionState.botChatRevision > revisionBeforeRetract
+                    && activeViewModel.sessionState.lastTerminalBotChatMessage?.messageId == pendingAssistant.messageId
+                    && activeViewModel.sessionState.lastTerminalBotChatMessage?.phase == .pending
+                    && activeViewModel.sessionState.lastTerminalBotChatMessage?.isFinal == true
             }
 
             try await fetchViaProductionEffect(
@@ -491,7 +559,7 @@ final class BotPowerGateRealServerTests: XCTestCase {
                 state: &botsState
             )
             let postRetractMessages = botsState.chatMessagesByBotId[botId] ?? []
-            viewModel.reconcileStream(with: postRetractMessages, conversationId: convId)
+            activeViewModel.reconcileStream(with: postRetractMessages, conversationId: convId)
 
             XCTAssertTrue(postRetractMessages.contains(where: { $0.content.contains("OLDER_HISTORY_SEED") }))
             XCTAssertTrue(postRetractMessages.contains(where: { $0.content.contains("SEED_COMPLETED") }))
@@ -500,7 +568,7 @@ final class BotPowerGateRealServerTests: XCTestCase {
             XCTAssertFalse(postRetractMessages.contains(where: { $0.content.contains("DEFER_ROUTINE_PROMPT") }))
             XCTAssertFalse(postRetractMessages.contains(where: { $0.phase == .pending }))
             XCTAssertFalse(postRetractMessages.contains(where: { $0.phase == .failed || $0.content.contains("실행 실패") }))
-            XCTAssertTrue(viewModel.sessionState.activeChatMessageIds.isEmpty)
+            XCTAssertTrue(activeViewModel.sessionState.activeChatMessageIds.isEmpty)
             XCTAssertTrue(BotChatPollPolicy.activeMessageIds(in: postRetractMessages).isEmpty)
 
             try #"{"darkWake":false,"settled":true,"epoch":1}"#.write(
@@ -525,12 +593,15 @@ final class BotPowerGateRealServerTests: XCTestCase {
                 return msgs.contains(where: { $0.content.contains("FOLLOWUP_COMPLETED") && $0.phase == .done })
             }
         } catch {
+            viewModel?.disconnect()
             await server.stop()
             try? await profileStore.deleteProfile(id: profile.id)
             throw error
         }
 
+        viewModel?.disconnect()
         await server.stop()
         try? await profileStore.deleteProfile(id: profile.id)
     }
 }
+#endif
