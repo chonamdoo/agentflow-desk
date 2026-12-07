@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, available, not_built, route};
+use super::{Capability, Row, Verb, available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
