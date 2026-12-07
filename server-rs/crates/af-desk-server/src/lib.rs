@@ -34,6 +34,7 @@ pub mod power_gate;
 pub mod prompt_compaction;
 pub mod providers;
 pub mod proxy;
+pub mod pty_registry;
 pub mod publish_credential;
 mod qa_browser;
 pub mod readonly_brief_mcp;
