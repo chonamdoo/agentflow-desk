@@ -5,7 +5,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  DEFAULT_MAIN_SYNC_IO_ALLOWLIST,
   ELECTRON_BOUNDARY_RULES,
   scanElectronBoundaries,
   scanSourceForElectronBoundaries,
@@ -40,7 +39,7 @@ function runCli(args) {
 }
 
 describe("lint-electron-boundaries static AST analyzer", () => {
-  it("allows clean layered imports across renderer, preload, and main and ignores shadowed parameter names", () => {
+  it("allows clean browser renderer imports and skips legacy desktop/preload/main paths", () => {
     const root = createTempTree({
       "apps/web/src/components/view.tsx": [
         'import type { CodedenDesktopApi } from "@codeden/contracts";',
@@ -50,34 +49,13 @@ describe("lint-electron-boundaries static AST analyzer", () => {
         "export function View() { return <Streamdown>{helper() + guide}</Streamdown>; }",
       ].join("\n"),
       "apps/web/src/lib/helper.ts": 'export function helper() { return "ok"; }\n',
-      "apps/desktop/src/preload/preload.ts": [
-        'import type { CodedenDesktopApi } from "@codeden/contracts";',
-        'import { contextBridge, ipcRenderer } from "electron";',
-        'import { CHANNELS } from "../shared/channels";',
-        'contextBridge.exposeInMainWorld("api", { info: () => ipcRenderer.invoke(CHANNELS.info) });',
-      ].join("\n"),
-      "apps/desktop/src/main/ipc.ts": [
-        'import { readFile } from "node:fs/promises";',
-        'import * as cp from "node:child_process";',
-        'import { ipcMain } from "electron";',
-        'import { CHANNELS } from "../shared/channels";',
-        "export function helperWithShadowedParam(cp: { execSync: () => void }) {",
-        "  cp.execSync();",
-        "}",
-        "export function wire() {",
-        "  ipcMain.handle(CHANNELS.info, () => readFile('/tmp/x', 'utf8'));",
-        "  return cp.spawn;",
-        "}",
-      ].join("\n"),
-      "apps/desktop/src/main/first-run.ts": [
-        'import { readFileSync } from "node:fs";',
-        'export function loadInit() { return readFileSync("/tmp/init", "utf8"); }',
-      ].join("\n"),
+      "apps/desktop/src/main/legacy.ts":
+        'import { readFileSync } from "node:fs";\nexport { readFileSync };\n',
     });
 
     const report = scanElectronBoundaries({ rootDir: root });
     expect(report.ok).toBe(true);
-    expect(report.scannedFiles).toBe(5);
+    expect(report.scannedFiles).toBe(2);
     expect(report.violations).toEqual([]);
   });
 
@@ -216,142 +194,17 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     ]);
   });
 
-  it("enforces strict preload allowlist, main sync IO aliasing/original-fs/dynamic createRequire, and syntax parse-error fail-closed", () => {
-    const badPreload = [
-      'import { readFileSync } from "original-fs";',
-      'import os from "os";',
-      'import { execa } from "execa";',
-      'import { prov } from "@codeden/providers";',
-      'import { app } from "../../../web/src/App";',
-      'import { startServer } from "../../../server/src/server";',
-      "export const p = [readFileSync, os, execa, prov, app, startServer];",
-    ].join("\n");
-
-    const preloadViolations = scanSourceForElectronBoundaries(
-      badPreload,
-      "apps/desktop/src/preload/bad.ts",
-    );
-    expect(preloadViolations.map((v) => ({ ruleId: v.ruleId, specifier: v.specifier }))).toEqual([
-      { ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_NODE_IO, specifier: "original-fs" },
-      { ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_NODE_IO, specifier: "os" },
-      { ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT, specifier: "execa" },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-        specifier: "@codeden/providers",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-        specifier: "../../../web/src/App",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-        specifier: "../../../server/src/server",
-      },
-    ]);
-
-    const badMain = [
-      'import React from "react";',
-      'import { createRoot } from "react-dom/client";',
-      'import { Shell } from "../../../web/src/Shell";',
-      'import * as fsMod from "node:fs";',
-      'import * as origFs from "original-fs";',
-      "export async function hotIpc() {",
-      '  fsMod.default.readFileSync("/tmp/a", "utf8");',
-      '  fsMod.writeFileSync.call(fsMod, "/tmp/b", "x");',
-      '  origFs.readFileSync("/tmp/orig", "utf8");',
-      "  const { readFileSync: rf = () => '' } = fsMod;",
-      '  rf("/tmp/c");',
-      '  const { createRequire } = await import("module");',
-      "  const r = createRequire(import.meta.url);",
-      '  r("fs").readFileSync("/tmp/d", "utf8");',
-      "  let execRef;",
-      '  execRef = r("child_process").execSync;',
-      '  execRef("true");',
-      "  return [React, createRoot, Shell];",
-      "}",
-    ].join("\n");
-
-    const mainViolations = scanSourceForElectronBoundaries(
-      badMain,
-      "apps/desktop/src/main/ipc-hot.ts",
-    );
-    expect(
-      mainViolations.map((v) => ({ ruleId: v.ruleId, line: v.line, specifier: v.specifier })),
-    ).toEqual([
-      { ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT, line: 1, specifier: "react" },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT,
-        line: 2,
-        specifier: "react-dom/client",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT,
-        line: 3,
-        specifier: "../../../web/src/Shell",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        line: 7,
-        specifier: "readFileSync",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        line: 8,
-        specifier: "writeFileSync",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        line: 9,
-        specifier: "readFileSync",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        line: 11,
-        specifier: "readFileSync",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        line: 14,
-        specifier: "readFileSync",
-      },
-      {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        line: 17,
-        specifier: "execSync",
-      },
-    ]);
-
+  it("fails closed on renderer syntax parse errors", () => {
     const syntaxErr = scanSourceForElectronBoundaries(
       "import { from ;;;",
       "apps/web/src/broken.ts",
     );
     expect(syntaxErr).toHaveLength(1);
     expect(syntaxErr[0]?.ruleId).toBe(ELECTRON_BOUNDARY_RULES.PARSE_ERROR);
-
-    const allowlistedCheck = scanSourceForElectronBoundaries(
-      'import { readFileSync } from "node:fs";\nexport const x = readFileSync("/tmp/a", "utf8");\n',
-      "apps/desktop/src/main/window-state.ts",
-      { mainSyncIoAllowlist: DEFAULT_MAIN_SYNC_IO_ALLOWLIST },
-    );
-    expect(allowlistedCheck).toEqual([]);
-
-    const disabledAllowlistCheck = scanSourceForElectronBoundaries(
-      'import { readFileSync } from "node:fs";\nexport const x = readFileSync("/tmp/a", "utf8");\n',
-      "apps/desktop/src/main/window-state.ts",
-      { mainSyncIoAllowlist: new Set() },
-    );
-    expect(disabledAllowlistCheck).toHaveLength(1);
-    expect(disabledAllowlistCheck[0]?.ruleId).toBe(
-      ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-    );
   });
 
-  it("supports --diff under nested app/ subdir for untracked + tracked edits, human/JSON output, --no-default-allowlist, and rejects unsafe refs", () => {
+  it("supports --diff under nested app/ subdir for untracked + tracked edits, human/JSON output, and rejects unsafe refs", () => {
     const repo = createTempTree({
-      "app/apps/desktop/src/main/window-state.ts": [
-        'import { readFileSync } from "node:fs";',
-        'export function loadState() { return readFileSync("/tmp/state", "utf8"); }',
-      ].join("\n"),
       "app/apps/web/src/tracked.ts": "export const ok = true;\n",
     });
     const appDir = join(repo, "app");
@@ -368,11 +221,6 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     const cleanHuman = runCli(["--root", appDir, "--diff", "HEAD"]);
     expect(cleanHuman.status).toBe(0);
     expect(cleanHuman.stdout).toContain("lint-electron-boundaries: OK");
-
-    const noAllowlistRes = runCli(["--root", appDir, "--no-default-allowlist"]);
-    expect(noAllowlistRes.status).toBe(1);
-    expect(noAllowlistRes.stderr).toContain("main-no-blocking-sync-io");
-    expect(noAllowlistRes.stderr).toContain("Hint:");
 
     writeFileSync(
       join(appDir, "apps/web/src/tracked.ts"),
