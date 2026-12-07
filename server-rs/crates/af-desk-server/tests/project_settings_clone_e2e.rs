@@ -424,7 +424,7 @@ async fn subprocess_server_expands_owner_repo_and_injects_ci_non_interactive_env
     let env_log = root.join("git-env.log");
     let git_shim = bin_dir.join("git");
     let shim_body = format!(
-        "#!/bin/sh\n{{ printf 'CI=%s\\nGIT_TERMINAL_PROMPT=%s\\nGCM_INTERACTIVE=%s\\nSSH_ASKPASS_REQUIRE=%s\\nGIT_ASKPASS=%s\\nSSH_ASKPASS=%s\\nAF_PUBLISH_GIT_USERNAME=%s\\nAF_PUBLISH_GIT_PASSWORD=%s\\nARGS=%s\\n' \"${{CI:-}}\" \"${{GIT_TERMINAL_PROMPT:-}}\" \"${{GCM_INTERACTIVE:-}}\" \"${{SSH_ASKPASS_REQUIRE:-}}\" \"${{GIT_ASKPASS:-}}\" \"${{SSH_ASKPASS:-}}\" \"${{AF_PUBLISH_GIT_USERNAME:-}}\" \"${{AF_PUBLISH_GIT_PASSWORD:-}}\" \"$*\"; }} >> \"{}\"\nexec \"{}\" \"$@\"\n",
+        "#!/bin/sh\n{{ printf 'CI=%s\\nGIT_TERMINAL_PROMPT=%s\\nGCM_INTERACTIVE=%s\\nSSH_ASKPASS_REQUIRE=%s\\nGIT_ASKPASS=%s\\nSSH_ASKPASS=%s\\nAF_PUBLISH_GIT_USERNAME=%s\\nAF_PUBLISH_GIT_PASSWORD=%s\\nAFDESK_TOKEN=%s\\nARGS=%s\\n' \"${{CI:-}}\" \"${{GIT_TERMINAL_PROMPT:-}}\" \"${{GCM_INTERACTIVE:-}}\" \"${{SSH_ASKPASS_REQUIRE:-}}\" \"${{GIT_ASKPASS:-}}\" \"${{SSH_ASKPASS:-}}\" \"${{AF_PUBLISH_GIT_USERNAME:-}}\" \"${{AF_PUBLISH_GIT_PASSWORD:-}}\" \"${{AFDESK_TOKEN:-}}\" \"$*\"; }} >> \"{}\"\nexec \"{}\" \"$@\"\n",
         env_log.display(),
         real_git.display()
     );
@@ -506,31 +506,48 @@ async fn subprocess_server_expands_owner_repo_and_injects_ci_non_interactive_env
     );
 
     let logged = fs::read_to_string(&env_log).expect("read git env log");
-    assert!(logged.contains("CI=true\n"), "logged: {logged}");
+    let clone_stanza = logged
+        .split("CI=")
+        .skip(1)
+        .map(|part| format!("CI={part}"))
+        .find(|stanza| stanza.contains("ARGS=clone -- "))
+        .unwrap_or_else(|| panic!("missing git clone stanza in log: {logged}"));
+    assert!(clone_stanza.contains("CI=true\n"), "logged: {clone_stanza}");
     assert!(
-        logged.contains("GIT_TERMINAL_PROMPT=0\n"),
-        "logged: {logged}"
+        clone_stanza.contains("GIT_TERMINAL_PROMPT=0\n"),
+        "logged: {clone_stanza}"
     );
     assert!(
-        logged.contains("GCM_INTERACTIVE=never\n"),
-        "logged: {logged}"
+        clone_stanza.contains("GCM_INTERACTIVE=never\n"),
+        "logged: {clone_stanza}"
     );
     assert!(
-        logged.contains("SSH_ASKPASS_REQUIRE=never\n"),
-        "logged: {logged}"
-    );
-    assert!(logged.contains("GIT_ASKPASS=\n"), "logged: {logged}");
-    assert!(logged.contains("SSH_ASKPASS=\n"), "logged: {logged}");
-    assert!(
-        logged.contains("AF_PUBLISH_GIT_USERNAME=\n"),
-        "logged: {logged}"
+        clone_stanza.contains("SSH_ASKPASS_REQUIRE=never\n"),
+        "logged: {clone_stanza}"
     );
     assert!(
-        logged.contains("AF_PUBLISH_GIT_PASSWORD=\n"),
-        "logged: {logged}"
+        clone_stanza.contains("GIT_ASKPASS=\n"),
+        "logged: {clone_stanza}"
     );
     assert!(
-        logged.contains("https://github.com/agentflow/shorthand-fixture.git"),
-        "logged: {logged}"
+        clone_stanza.contains("SSH_ASKPASS=\n"),
+        "logged: {clone_stanza}"
+    );
+    assert!(
+        clone_stanza.contains("AF_PUBLISH_GIT_USERNAME=\n"),
+        "logged: {clone_stanza}"
+    );
+    assert!(
+        clone_stanza.contains("AF_PUBLISH_GIT_PASSWORD=\n"),
+        "logged: {clone_stanza}"
+    );
+    assert!(
+        clone_stanza.contains("AFDESK_TOKEN=\n"),
+        "logged: {clone_stanza}"
+    );
+    assert!(!clone_stanza.contains(TEST_TOKEN), "logged: {clone_stanza}");
+    assert!(
+        clone_stanza.contains("https://github.com/agentflow/shorthand-fixture.git"),
+        "logged: {clone_stanza}"
     );
 }

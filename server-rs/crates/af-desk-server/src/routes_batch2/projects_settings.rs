@@ -664,7 +664,8 @@ async fn run_non_interactive_git_clone(
         .env("GCM_INTERACTIVE", "never")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS");
+        .env_remove("SSH_ASKPASS")
+        .env_remove(crate::config::TOKEN_ENV_VAR);
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         git_cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
