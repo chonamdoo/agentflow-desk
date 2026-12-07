@@ -1198,6 +1198,11 @@ pub fn incident_action_badge(action: &str) -> (&'static str, StatusTone) {
     match action.trim() {
         "report" => ("초안 등록", StatusTone::Needs),
         "forward-diagnostic" => ("진단 전달", StatusTone::Running),
+        "reassign" => ("담당자 변경", StatusTone::Running),
+        "merge" => ("합치기", StatusTone::Needs),
+        "split" => ("나누기", StatusTone::Needs),
+        "link" => ("항목 연결", StatusTone::Running),
+        "publish-config" => ("게시 설정", StatusTone::Idle),
         "approve" => ("승인됨", StatusTone::Done),
         "publish" => ("게시됨", StatusTone::Merged),
         "tracking" => ("추적 중", StatusTone::Running),
@@ -1567,6 +1572,25 @@ impl FactoryIncidentsPane {
         self.has_snapshot_limits || self.factory_limits.is_some() || self.factory_state.is_some()
     }
 
+    pub fn incident_entries(&self) -> Vec<IncidentRecordEntry> {
+        self.incidents_store
+            .as_ref()
+            .map(IncidentsStoreResponse::merged_records)
+            .unwrap_or_default()
+    }
+
+    pub fn selected_incident_id(&self) -> Option<&str> {
+        self.selected_incident_id.as_deref()
+    }
+
+    pub fn incident_row_summary_text(entry: &IncidentRecordEntry) -> String {
+        let summary = entry.resolved_summary().unwrap_or("요약 없음");
+        match entry.resolved_target() {
+            Some(target) if target != summary => format!("{summary} · {target}"),
+            _ => summary.to_string(),
+        }
+    }
+
     /// Seeds fixture state for deterministic layout and unit tests.
     #[allow(dead_code)]
     pub fn seed_fixtures(
@@ -1582,7 +1606,7 @@ impl FactoryIncidentsPane {
         self.vision_editor.reset(vision);
         self.selected_incident_id = incidents
             .as_ref()
-            .and_then(|s| s.drafts.keys().next().cloned());
+            .and_then(|s| s.merged_records().into_iter().next().map(|r| r.id));
         self.incidents_store = incidents;
         if !self.has_snapshot_limits && !self.daily_budget_dirty {
             let formatted = format_daily_budget_input(self.saved_daily_budget_usd());
@@ -1623,8 +1647,13 @@ impl FactoryIncidentsPane {
                     pane.loading = false;
                     match incidents {
                         Ok(store) => {
-                            if pane.selected_incident_id.is_none() {
-                                pane.selected_incident_id = store.drafts.keys().next().cloned();
+                            let merged = store.merged_records();
+                            let keep_selected = pane
+                                .selected_incident_id
+                                .as_deref()
+                                .is_some_and(|sel| merged.iter().any(|r| r.id == sel));
+                            if !keep_selected {
+                                pane.selected_incident_id = merged.into_iter().next().map(|r| r.id);
                             }
                             pane.incidents_store = Some(store);
                         }
@@ -2245,7 +2274,7 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn submit_incident_action(
+    pub fn submit_incident_action(
         &mut self,
         action: &'static str,
         draft_id: Option<String>,
@@ -2295,6 +2324,10 @@ impl FactoryIncidentsPane {
                             if action == "report" {
                                 set_composer(&mut pane.incident_summary, "");
                             }
+                            let store = pane
+                                .incidents_store
+                                .get_or_insert_with(IncidentsStoreResponse::default);
+                            store.upsert_record_value(&ack.record);
                             pane.selected_incident_id = Some(ack.id.clone());
                             pane.status_message = Some(format!(
                                 "{} 처리를 기록했습니다 ({}).",
@@ -3885,16 +3918,11 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
-        let drafts: Vec<&IncidentRecordEntry> = self
-            .incidents_store
-            .as_ref()
-            .map(|s| s.drafts.values().collect())
-            .unwrap_or_default();
+        let entries = self.incident_entries();
         let selected = self
-            .selected_incident_id
-            .as_deref()
-            .and_then(|id| drafts.iter().copied().find(|d| d.id == id))
-            .or_else(|| drafts.first().copied());
+            .selected_incident_id()
+            .and_then(|id| entries.iter().find(|d| d.id == id))
+            .or_else(|| entries.first());
 
         let mut col = div()
             .w_full()
@@ -3982,7 +4010,7 @@ impl FactoryIncidentsPane {
                     ),
             );
 
-        if drafts.is_empty() {
+        if entries.is_empty() {
             let steps = [
                 (
                     "1. 초안 등록",
@@ -4062,16 +4090,10 @@ impl FactoryIncidentsPane {
             );
         }
 
-        for (ix, entry) in drafts.iter().enumerate() {
+        for (ix, entry) in entries.iter().enumerate() {
             let is_selected = selected.is_some_and(|s| s.id == entry.id);
             let (action_label, tone) = incident_action_badge(&entry.action);
-            let summary = entry
-                .data
-                .get("summary")
-                .or_else(|| entry.data.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("요약 없음")
-                .to_string();
+            let summary = Self::incident_row_summary_text(entry);
             let entry_id = entry.id.clone();
 
             col = col.child(
@@ -4162,6 +4184,15 @@ impl FactoryIncidentsPane {
                             .text_color(rgb(palette.fg))
                             .child(format!("선택한 초안 처리 · {}", sel.id)),
                     )
+                    .when_some(sel.resolved_summary(), |d, summary_text| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(summary_text.to_string()),
+                        )
+                    })
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
@@ -5208,6 +5239,50 @@ mod tests {
         assert_eq!(
             super::incident_action_badge("report").1,
             super::StatusTone::Needs
+        );
+        assert_eq!(
+            super::incident_action_badge("reassign"),
+            ("담당자 변경", super::StatusTone::Running)
+        );
+        assert_eq!(
+            super::incident_action_badge("publish"),
+            ("게시됨", super::StatusTone::Merged)
+        );
+
+        let with_summary = super::IncidentRecordEntry {
+            id: "inc-a".to_string(),
+            action: "approve".to_string(),
+            updated_at: "2026-12-07T00:00:00Z".to_string(),
+            data: serde_json::json!({
+                "summary": "Real incident summary",
+                "target": "org/repo#9"
+            }),
+        };
+        assert_eq!(
+            super::FactoryIncidentsPane::incident_row_summary_text(&with_summary),
+            "Real incident summary · org/repo#9"
+        );
+
+        let with_title_only = super::IncidentRecordEntry {
+            id: "inc-b".to_string(),
+            action: "reassign".to_string(),
+            updated_at: "2026-12-07T00:00:00Z".to_string(),
+            data: serde_json::json!({ "summary": "   ", "title": "Title fallback" }),
+        };
+        assert_eq!(
+            super::FactoryIncidentsPane::incident_row_summary_text(&with_title_only),
+            "Title fallback"
+        );
+
+        let empty_entry = super::IncidentRecordEntry {
+            id: "inc-c".to_string(),
+            action: "report".to_string(),
+            updated_at: "2026-12-07T00:00:00Z".to_string(),
+            data: serde_json::json!({}),
+        };
+        assert_eq!(
+            super::FactoryIncidentsPane::incident_row_summary_text(&empty_entry),
+            "요약 없음"
         );
     }
 
