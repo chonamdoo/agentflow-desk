@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use af_desk_db::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, DecisionEffect, TargetKind, ToolRoute,
@@ -641,32 +641,132 @@ fn resolve_strict_dir_under(
     }
 }
 
-fn resolve_strict_file_under(
+fn json_strings_clean(val: &Value) -> bool {
+    match val {
+        Value::String(s) => af_redact::inspect_text_clean(s).is_ok(),
+        Value::Array(items) => items.iter().all(json_strings_clean),
+        Value::Object(map) => map
+            .iter()
+            .all(|(k, v)| af_redact::inspect_text_clean(k).is_ok() && json_strings_clean(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn hill_climb_eval_locks() -> &'static StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn lock_for_eval_root(eval_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = eval_root.to_path_buf();
+    let mut guard = hill_climb_eval_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn strip_eval_root_prefix(
     lex_root: &Path,
     canon_root: &Path,
+    eval_lex_root: &Path,
+    eval_canon_root: Option<&Path>,
     raw: &str,
     empty_code: &'static str,
 ) -> Result<PathBuf, PathGuardError> {
     validate_raw_path_text(raw, empty_code)?;
     let candidate = Path::new(raw);
-    let rel = if candidate.is_relative() {
-        normalize_lexical_components(candidate)
+    let rel_from_eval = if candidate.is_relative() {
+        let norm_rel = normalize_lexical_components(candidate);
+        norm_rel
+            .strip_prefix("skill-eval-loop")
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                (
+                    StatusCode::FORBIDDEN,
+                    "path_escape",
+                    "Path must stay inside skill-eval-loop".to_string(),
+                )
+            })?
     } else {
         let norm_cand = normalize_lexical_components(candidate);
+        let norm_eval_lex = normalize_lexical_components(eval_lex_root);
         let norm_lex = normalize_lexical_components(lex_root);
         let norm_canon = normalize_lexical_components(canon_root);
-        if let Ok(r) = norm_cand.strip_prefix(&norm_lex) {
+        if let Ok(r) = norm_cand.strip_prefix(&norm_eval_lex) {
             r.to_path_buf()
+        } else if let Some(ec) = eval_canon_root
+            && let Ok(r) = norm_cand.strip_prefix(normalize_lexical_components(ec))
+        {
+            r.to_path_buf()
+        } else if let Ok(r) = norm_cand.strip_prefix(&norm_lex) {
+            r.strip_prefix("skill-eval-loop")
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "path_escape",
+                        "Path must stay inside skill-eval-loop".to_string(),
+                    )
+                })?
         } else if let Ok(r) = norm_cand.strip_prefix(&norm_canon) {
-            r.to_path_buf()
+            r.strip_prefix("skill-eval-loop")
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "path_escape",
+                        "Path must stay inside skill-eval-loop".to_string(),
+                    )
+                })?
         } else {
             return Err((
                 StatusCode::FORBIDDEN,
                 "path_escape",
-                "Path is outside allowed Desk root".to_string(),
+                "Path is outside allowed skill-eval-loop root".to_string(),
             ));
         }
     };
+    Ok(rel_from_eval)
+}
+
+fn resolve_eval_file_under(
+    lex_root: &Path,
+    canon_root: &Path,
+    raw: &str,
+    empty_code: &'static str,
+    require_subdir: bool,
+) -> Result<(PathBuf, PathBuf), PathGuardError> {
+    let eval_lex_root = lex_root.join("skill-eval-loop");
+    let eval_raw_root = canon_root.join("skill-eval-loop");
+    let eval_lex_exists = check_existing_dir_no_symlink(&eval_lex_root)?;
+    let eval_canon_opt = if check_existing_dir_no_symlink(&eval_raw_root)? {
+        let resolved = fs::canonicalize(&eval_raw_root)
+            .map_err(|err| (StatusCode::BAD_REQUEST, empty_code, err.to_string()))?;
+        if !resolved.starts_with(canon_root) || resolved == canon_root {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_escape",
+                "Canonical skill-eval-loop path escapes allowed Desk root".to_string(),
+            ));
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+
+    let rel = strip_eval_root_prefix(
+        lex_root,
+        canon_root,
+        &eval_lex_root,
+        eval_canon_opt.as_deref(),
+        raw,
+        empty_code,
+    )?;
 
     let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
     for comp in rel.components() {
@@ -677,7 +777,7 @@ fn resolve_strict_file_under(
                 return Err((
                     StatusCode::FORBIDDEN,
                     "path_escape",
-                    "Path escapes allowed Desk root".to_string(),
+                    "Path escapes allowed skill-eval-loop root".to_string(),
                 ));
             }
         }
@@ -686,18 +786,72 @@ fn resolve_strict_file_under(
         return Err((
             StatusCode::FORBIDDEN,
             "path_escape",
-            "File path cannot equal allowed Desk root".to_string(),
+            "File path cannot equal skill-eval-loop root".to_string(),
         ));
     };
+    if require_subdir {
+        if parent_segs.is_empty() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_escape",
+                "Skill path must reside in a subdirectory under skill-eval-loop".to_string(),
+            ));
+        }
+        if parent_segs
+            .first()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("runs") || s.eq_ignore_ascii_case("tmp"))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_escape",
+                "Skill path cannot target runs or tmp directories".to_string(),
+            ));
+        }
+    }
+
+    let Some(eval_canon) = eval_canon_opt else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            empty_code,
+            "Input file does not exist.".to_string(),
+        ));
+    };
+    if !eval_lex_exists {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            empty_code,
+            "Input file does not exist.".to_string(),
+        ));
+    }
+
     let parent_dir = if parent_segs.is_empty() {
-        canon_root.to_path_buf()
+        eval_canon.clone()
     } else {
         let mut rel_parent = PathBuf::new();
         for seg in parent_segs {
             rel_parent.push(seg);
         }
         let parent_raw = rel_parent.to_string_lossy().replace('\\', "/");
-        resolve_strict_dir_under(lex_root, canon_root, &parent_raw, empty_code, false, true)?
+        resolve_strict_dir_under(
+            &eval_lex_root,
+            &eval_canon,
+            &parent_raw,
+            empty_code,
+            false,
+            true,
+        )
+        .map_err(|(status, code, msg)| {
+            if status == StatusCode::BAD_REQUEST {
+                (
+                    status,
+                    code,
+                    "Input directory does not exist under skill-eval-loop.".to_string(),
+                )
+            } else {
+                (status, code, msg)
+            }
+        })?
     };
 
     let file_path = parent_dir.join(file_name);
@@ -706,36 +860,93 @@ fn resolve_strict_file_under(
             (
                 StatusCode::BAD_REQUEST,
                 empty_code,
-                format!("File does not exist: {}", file_path.display()),
+                "Input file does not exist.".to_string(),
             )
         } else {
-            (StatusCode::BAD_REQUEST, empty_code, err.to_string())
+            (
+                StatusCode::BAD_REQUEST,
+                empty_code,
+                "Failed to inspect input file.".to_string(),
+            )
         }
     })?;
     if meta.file_type().is_symlink() {
         return Err((
             StatusCode::FORBIDDEN,
             "symlink_rejected",
-            format!("Symlink is forbidden in path: {}", file_path.display()),
+            "Symlink is forbidden in input path.".to_string(),
         ));
     }
     if !meta.file_type().is_file() {
         return Err((
             StatusCode::BAD_REQUEST,
             empty_code,
-            format!("Expected regular file: {}", file_path.display()),
+            "Expected a regular input file.".to_string(),
         ));
     }
-    let resolved = fs::canonicalize(&file_path)
-        .map_err(|err| (StatusCode::BAD_REQUEST, empty_code, err.to_string()))?;
-    if !resolved.starts_with(canon_root) || resolved == canon_root {
+    let resolved = fs::canonicalize(&file_path).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            empty_code,
+            "Failed to resolve input file.".to_string(),
+        )
+    })?;
+    if !resolved.starts_with(&eval_canon) || resolved == eval_canon {
         return Err((
             StatusCode::FORBIDDEN,
             "path_escape",
-            "Canonical file path escapes allowed Desk root".to_string(),
+            "Canonical file path escapes allowed skill-eval-loop root".to_string(),
         ));
     }
-    Ok(resolved)
+    Ok((resolved, eval_canon))
+}
+
+fn check_adjacent_benchmark_seal(
+    benchmark_path: &Path,
+    eval_canon: &Path,
+) -> Result<(), PathGuardError> {
+    let mut os = benchmark_path.as_os_str().to_os_string();
+    os.push(".sha256");
+    let adj_seal = PathBuf::from(os);
+    match fs::symlink_metadata(&adj_seal) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "symlink_rejected",
+                    "Symlink is forbidden in benchmark seal path.".to_string(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_seal_path",
+                    "Adjacent benchmark seal must be a regular file.".to_string(),
+                ));
+            }
+            let resolved = fs::canonicalize(&adj_seal).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_seal_path",
+                    "Failed to resolve adjacent benchmark seal.".to_string(),
+                )
+            })?;
+            if !resolved.starts_with(eval_canon) || resolved == eval_canon {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "path_escape",
+                    "Adjacent benchmark seal escapes allowed skill-eval-loop root.".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_seal_path",
+            "Failed to inspect adjacent benchmark seal.".to_string(),
+        )),
+    }
 }
 
 fn resolve_skill_eval_loop_bin() -> Option<PathBuf> {
@@ -778,7 +989,19 @@ fn is_valid_hill_climb_skill_id(raw: &str) -> bool {
         && !raw.contains("..")
 }
 
+enum ResolvedSkillSource {
+    ExistingFile(PathBuf),
+    BundledBytes(&'static [u8]),
+}
+
 async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_approval_required",
+            "Only a desktop owner or ssh-attach session may run hill-climb evaluations.",
+        );
+    }
     if ctx.host_state.current_mode() == crate::config::HostMode::BootHold {
         return crate::boot_hold::boot_hold_response(ctx.csp_host, ctx.skip_csp);
     }
@@ -853,19 +1076,6 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
         }
     };
 
-    let Some(runner_bin) = resolve_skill_eval_loop_bin() else {
-        return ctx.err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "skill_eval_runner_unavailable",
-            "af-skill-eval-loop runner binary is not available on this host.",
-        );
-    };
-
-    let (lex_root, canon_root) = match desk_storage_root(ctx) {
-        Ok(pair) => pair,
-        Err((status, code, msg)) => return ctx.err(status, code, &msg),
-    };
-
     let skill_id_opt = body
         .get("skillId")
         .and_then(Value::as_str)
@@ -895,111 +1105,113 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let eval_root = canon_root.join("skill-eval-loop");
-    let runs_dir = eval_root.join("runs");
-    if let Err(err) = fs::create_dir_all(&runs_dir) {
-        return ctx.err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "hill_climb_exec_failed",
-            &format!("Failed to prepare runs directory: {err}"),
-        );
-    }
+    let (lex_root, canon_root) = match desk_storage_root(ctx) {
+        Ok(pair) => pair,
+        Err((status, code, msg)) => return ctx.err(status, code, &msg),
+    };
 
-    let mut temp_skill_cleanup: Option<PathBuf> = None;
-    let skill_path = if let Some(ref raw) = skill_path_raw {
-        match resolve_strict_file_under(&lex_root, &canon_root, raw, "missing_hill_climb_inputs") {
-            Ok(p) => p,
+    let skill_source = if let Some(ref raw) = skill_path_raw {
+        match resolve_eval_file_under(
+            &lex_root,
+            &canon_root,
+            raw,
+            "missing_hill_climb_inputs",
+            true,
+        ) {
+            Ok((p, _)) => ResolvedSkillSource::ExistingFile(p),
             Err((status, code, msg)) => return ctx.err(status, code, &msg),
         }
     } else if let Some(ref sid) = skill_id_opt {
         let local_rel = format!("skill-eval-loop/inputs/{sid}/SKILL.md");
-        if let Ok(p) = resolve_strict_file_under(
+        match resolve_eval_file_under(
             &lex_root,
             &canon_root,
             &local_rel,
             "missing_hill_climb_inputs",
+            true,
         ) {
-            p
-        } else if let Some(rel) = af_skill_bundle::registry::reviewed_releases()
-            .ok()
-            .and_then(|list| {
-                list.iter()
-                    .find(|r| r.id == *sid && !r.release.purged && !r.release.revoked)
-            })
-        {
-            let tmp_dir = eval_root.join("tmp").join(new_uuid());
-            if let Err(err) = fs::create_dir_all(&tmp_dir) {
-                return ctx.err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "hill_climb_exec_failed",
-                    &format!("Failed to prepare temporary skill dir: {err}"),
-                );
+            Ok((p, _)) => ResolvedSkillSource::ExistingFile(p),
+            Err((status, code, msg)) if status == StatusCode::FORBIDDEN => {
+                return ctx.err(status, code, &msg);
             }
-            let tmp_skill = tmp_dir.join("SKILL.md");
-            if let Err(err) = fs::write(&tmp_skill, rel.raw_skill_md) {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return ctx.err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "hill_climb_exec_failed",
-                    &format!("Failed to write temporary skill file: {err}"),
-                );
+            Err(_) => {
+                if let Some(rel) = af_skill_bundle::registry::reviewed_releases()
+                    .ok()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|r| r.id == *sid && !r.release.purged && !r.release.revoked)
+                    })
+                {
+                    ResolvedSkillSource::BundledBytes(rel.raw_skill_md)
+                } else {
+                    return ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "missing_hill_climb_inputs",
+                        "skillPath or a known skillId with local skill inputs is required.",
+                    );
+                }
             }
-            temp_skill_cleanup = Some(tmp_dir);
-            tmp_skill
-        } else {
-            return ctx.err(
-                StatusCode::BAD_REQUEST,
-                "missing_hill_climb_inputs",
-                "skillPath or a known skillId with local skill inputs is required.",
-            );
         }
     } else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "missing_hill_climb_inputs",
-            "skillPath and benchmarkPath (under Desk data directory) are required.",
+            "skillPath and benchmarkPath (under skill-eval-loop) are required.",
         );
     };
 
-    let benchmark_path = if let Some(ref raw) = benchmark_path_raw {
-        match resolve_strict_file_under(&lex_root, &canon_root, raw, "missing_hill_climb_inputs") {
-            Ok(p) => p,
-            Err((status, code, msg)) => {
-                if let Some(ref tmp) = temp_skill_cleanup {
-                    let _ = fs::remove_dir_all(tmp);
-                }
-                return ctx.err(status, code, &msg);
-            }
+    let (benchmark_path, eval_canon) = if let Some(ref raw) = benchmark_path_raw {
+        match resolve_eval_file_under(
+            &lex_root,
+            &canon_root,
+            raw,
+            "missing_hill_climb_inputs",
+            false,
+        ) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) => return ctx.err(status, code, &msg),
         }
     } else if let Some(ref sid) = skill_id_opt {
         let cand_a = format!("skill-eval-loop/inputs/{sid}.benchmark.json");
         let cand_b = format!("skill-eval-loop/benchmarks/{sid}.benchmark.json");
-        if let Ok(p) =
-            resolve_strict_file_under(&lex_root, &canon_root, &cand_a, "missing_hill_climb_inputs")
-        {
-            p
-        } else if let Ok(p) =
-            resolve_strict_file_under(&lex_root, &canon_root, &cand_b, "missing_hill_climb_inputs")
-        {
-            p
-        } else {
-            if let Some(ref tmp) = temp_skill_cleanup {
-                let _ = fs::remove_dir_all(tmp);
+        match resolve_eval_file_under(
+            &lex_root,
+            &canon_root,
+            &cand_a,
+            "missing_hill_climb_inputs",
+            false,
+        ) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) if status == StatusCode::FORBIDDEN => {
+                return ctx.err(status, code, &msg);
             }
-            return ctx.err(
-                StatusCode::BAD_REQUEST,
-                "missing_hill_climb_inputs",
-                "benchmarkPath (under Desk data directory) is required.",
-            );
+            Err(_) => {
+                match resolve_eval_file_under(
+                    &lex_root,
+                    &canon_root,
+                    &cand_b,
+                    "missing_hill_climb_inputs",
+                    false,
+                ) {
+                    Ok(pair) => pair,
+                    Err((status, code, msg)) if status == StatusCode::FORBIDDEN => {
+                        return ctx.err(status, code, &msg);
+                    }
+                    Err(_) => {
+                        return ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "missing_hill_climb_inputs",
+                            "benchmarkPath (under skill-eval-loop) is required.",
+                        );
+                    }
+                }
+            }
         }
     } else {
-        if let Some(ref tmp) = temp_skill_cleanup {
-            let _ = fs::remove_dir_all(tmp);
-        }
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "missing_hill_climb_inputs",
-            "benchmarkPath (under Desk data directory) is required.",
+            "benchmarkPath (under skill-eval-loop) is required.",
         );
     };
 
@@ -1010,17 +1222,19 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
         .filter(|s| !s.is_empty())
     {
         Some(raw) => {
-            match resolve_strict_file_under(&lex_root, &canon_root, raw, "invalid_seal_path") {
-                Ok(p) => Some(p),
-                Err((status, code, msg)) => {
-                    if let Some(ref tmp) = temp_skill_cleanup {
-                        let _ = fs::remove_dir_all(tmp);
-                    }
-                    return ctx.err(status, code, &msg);
-                }
+            match resolve_eval_file_under(&lex_root, &canon_root, raw, "invalid_seal_path", false) {
+                Ok((p, _)) => Some(p),
+                Err((status, code, msg)) => return ctx.err(status, code, &msg),
             }
         }
-        None => None,
+        None => {
+            if let Err((status, code, msg)) =
+                check_adjacent_benchmark_seal(&benchmark_path, &eval_canon)
+            {
+                return ctx.err(status, code, &msg);
+            }
+            None
+        }
     };
 
     let traces_path = match body
@@ -1030,14 +1244,10 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
         .filter(|s| !s.is_empty())
     {
         Some(raw) => {
-            match resolve_strict_file_under(&lex_root, &canon_root, raw, "invalid_traces_path") {
-                Ok(p) => Some(p),
-                Err((status, code, msg)) => {
-                    if let Some(ref tmp) = temp_skill_cleanup {
-                        let _ = fs::remove_dir_all(tmp);
-                    }
-                    return ctx.err(status, code, &msg);
-                }
+            match resolve_eval_file_under(&lex_root, &canon_root, raw, "invalid_traces_path", false)
+            {
+                Ok((p, _)) => Some(p),
+                Err((status, code, msg)) => return ctx.err(status, code, &msg),
             }
         }
         None => None,
@@ -1045,16 +1255,57 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
 
     let mut candidate_paths = Vec::with_capacity(candidate_raws.len());
     for raw in &candidate_raws {
-        match resolve_strict_file_under(&lex_root, &canon_root, raw, "invalid_candidates") {
-            Ok(p) => candidate_paths.push(p),
-            Err((status, code, msg)) => {
-                if let Some(ref tmp) = temp_skill_cleanup {
-                    let _ = fs::remove_dir_all(tmp);
-                }
-                return ctx.err(status, code, &msg);
-            }
+        match resolve_eval_file_under(&lex_root, &canon_root, raw, "invalid_candidates", true) {
+            Ok((p, _)) => candidate_paths.push(p),
+            Err((status, code, msg)) => return ctx.err(status, code, &msg),
         }
     }
+
+    let Some(runner_bin) = resolve_skill_eval_loop_bin() else {
+        return ctx.err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "skill_eval_runner_unavailable",
+            "af-skill-eval-loop runner binary is not available on this host.",
+        );
+    };
+
+    let eval_lock = lock_for_eval_root(&eval_canon);
+    let _eval_guard = eval_lock.lock().await;
+
+    let runs_dir = eval_canon.join("runs");
+    if let Err(err) = fs::create_dir_all(&runs_dir) {
+        return ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "hill_climb_exec_failed",
+            &format!("Failed to prepare runs directory: {err}"),
+        );
+    }
+
+    let mut temp_skill_cleanup: Option<PathBuf> = None;
+    let skill_path = match skill_source {
+        ResolvedSkillSource::ExistingFile(p) => p,
+        ResolvedSkillSource::BundledBytes(raw_md) => {
+            let tmp_dir = eval_canon.join("tmp").join(new_uuid());
+            if let Err(err) = fs::create_dir_all(&tmp_dir) {
+                return ctx.err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "hill_climb_exec_failed",
+                    &format!("Failed to prepare temporary skill dir: {err}"),
+                );
+            }
+            let tmp_skill = tmp_dir.join("SKILL.md");
+            if let Err(err) = fs::write(&tmp_skill, raw_md) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return ctx.err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "hill_climb_exec_failed",
+                    &format!("Failed to write temporary skill file: {err}"),
+                );
+            }
+            temp_skill_cleanup = Some(tmp_dir);
+            tmp_skill
+        }
+    };
 
     let run_slug = skill_id_opt
         .as_deref()
@@ -1063,10 +1314,11 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
     let run_stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let short_id = new_uuid().chars().take(8).collect::<String>();
     let output_path = runs_dir.join(format!("{run_stamp}-{run_slug}-{short_id}.json"));
-    let ledger_path = eval_root.join("rounds-ledger.json");
+    let ledger_path = eval_canon.join("rounds-ledger.json");
 
     let mut cmd = tokio::process::Command::new(&runner_bin);
-    cmd.env_remove("CI")
+    cmd.kill_on_drop(true)
+        .env_remove("CI")
         .arg("hill-climb")
         .arg("--skill")
         .arg(&skill_path)
@@ -1103,6 +1355,7 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
     let output = match exec_result {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => {
+            let _ = fs::remove_file(&output_path);
             return ctx.err(
                 StatusCode::BAD_GATEWAY,
                 "hill_climb_exec_failed",
@@ -1110,6 +1363,7 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
             );
         }
         Err(_) => {
+            let _ = fs::remove_file(&output_path);
             return ctx.err(
                 StatusCode::GATEWAY_TIMEOUT,
                 "hill_climb_exec_failed",
@@ -1121,31 +1375,44 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
     let exit_code = output.status.code().unwrap_or(-1);
     if let Ok(raw_report) = fs::read_to_string(&output_path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw_report)
-        && let Some(summary) =
-            crate::hill_climb_runs::parse_hill_climb_run_value(&output_path, &val)
     {
-        let payload = json!({
-            "run": summary,
-            "exitCode": exit_code,
-        });
-        let resp = crate::hill_climb_runs::encode_clean_hill_climb_json(
-            StatusCode::CREATED,
-            &payload,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-        if resp.status() == StatusCode::UNPROCESSABLE_ENTITY {
+        if !json_strings_clean(&val) {
             let _ = fs::remove_file(&output_path);
+            return ctx.err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "secret_redaction_failed",
+                "Refused to return or retain hill-climb report containing unredacted secrets.",
+            );
         }
-        return resp;
+        if let Some(summary) =
+            crate::hill_climb_runs::parse_hill_climb_run_value(&output_path, &val)
+        {
+            let payload = json!({
+                "run": summary,
+                "exitCode": exit_code,
+            });
+            let resp = crate::hill_climb_runs::encode_clean_hill_climb_json(
+                StatusCode::CREATED,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            if resp.status() == StatusCode::UNPROCESSABLE_ENTITY {
+                let _ = fs::remove_file(&output_path);
+            }
+            return resp;
+        }
     }
 
+    let _ = fs::remove_file(&output_path);
     let stderr_clean =
         redact_sensitive_text_untruncated(String::from_utf8_lossy(&output.stderr).trim());
-    let msg = if stderr_clean.is_empty() {
+    let candidate_msg: String = stderr_clean.chars().take(240).collect();
+    let msg = if candidate_msg.is_empty() || af_redact::inspect_text_clean(&candidate_msg).is_err()
+    {
         format!("af-skill-eval-loop exited with status {exit_code}")
     } else {
-        stderr_clean.chars().take(240).collect()
+        candidate_msg
     };
     ctx.err(StatusCode::BAD_REQUEST, "hill_climb_exec_failed", &msg)
 }
@@ -6072,6 +6339,13 @@ async fn handle_bot_subroute(
     }
 
     if tail == "skills/promote" && *method == Method::POST {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may promote staged bot skills.",
+            ));
+        }
         let body = match ctx.parse_json() {
             Ok(v) => v,
             Err(r) => return Some(*r),

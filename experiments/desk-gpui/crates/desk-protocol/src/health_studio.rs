@@ -269,6 +269,10 @@ pub struct StartHillClimbRequest {
     pub skill_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub benchmark_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traces_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

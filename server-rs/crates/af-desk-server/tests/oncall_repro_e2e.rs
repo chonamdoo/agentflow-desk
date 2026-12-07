@@ -726,11 +726,11 @@ async fn hill_climb_runs_reads_offline_reports_on_dedicated_bots_route_and_redac
 
 fn ensure_skill_eval_loop_bin() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    let target_debug = exe
+    let target_dir = exe
         .parent()
         .and_then(|p| p.parent())
-        .expect("target debug dir");
-    let bin = target_debug.join("af-skill-eval-loop");
+        .expect("target profile dir");
+    let bin = target_dir.join("af-skill-eval-loop");
     if bin.is_file() {
         return bin;
     }
@@ -739,19 +739,26 @@ fn ensure_skill_eval_loop_bin() -> PathBuf {
         .and_then(|p| p.parent())
         .expect("server-rs root")
         .join("Cargo.toml");
-    let status = std::process::Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            &manifest.display().to_string(),
-            "-p",
-            "af-desk-tools",
-            "--bin",
-            "af-skill-eval-loop",
-        ])
-        .status()
-        .expect("build af-skill-eval-loop");
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args([
+        "build",
+        "--locked",
+        "--manifest-path",
+        &manifest.display().to_string(),
+        "-p",
+        "af-desk-tools",
+        "--bin",
+        "af-skill-eval-loop",
+    ]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let status = cmd.status().expect("build af-skill-eval-loop");
     assert!(status.success(), "af-skill-eval-loop build failed");
+    assert!(
+        bin.is_file(),
+        "af-skill-eval-loop binary missing after build"
+    );
     bin
 }
 
@@ -1032,6 +1039,109 @@ async fn hill_climb_real_cli_journey_and_pin_swap_owner_gate() {
     assert_eq!(st_esc, StatusCode::FORBIDDEN);
     assert_eq!(esc_body["error"]["code"], "path_escape");
 
+    fs::write(
+        root.join("data/secrets.json"),
+        "{\"apiKey\":\"sk-ant-api03-TESTSECRET\"}\n",
+    )
+    .expect("write secrets fixture");
+    let (st_sec_skill, _, sec_skill_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "secrets.json",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_sec_skill, StatusCode::FORBIDDEN);
+    assert_eq!(sec_skill_body["error"]["code"], "path_escape");
+
+    let (st_sec_seal, _, sec_seal_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "sealPath": "secrets.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_sec_seal, StatusCode::FORBIDDEN);
+    assert_eq!(sec_seal_body["error"]["code"], "path_escape");
+
+    let (st_dir_seal, _, dir_seal_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "sealPath": "skill-eval-loop/inputs/base"
+        })),
+    )
+    .await;
+    assert_eq!(st_dir_seal, StatusCode::BAD_REQUEST);
+    assert_eq!(dir_seal_body["error"]["code"], "invalid_seal_path");
+
+    fs::write(root.join("data/skill-eval-loop/root-skill.md"), base_md).expect("write root skill");
+    let (st_root_skill, _, root_skill_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/root-skill.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_root_skill, StatusCode::FORBIDDEN);
+    assert_eq!(root_skill_body["error"]["code"], "path_escape");
+
+    #[cfg(unix)]
+    {
+        let sym_skill = inputs_dir.join("base/symlink-SKILL.md");
+        std::os::unix::fs::symlink(root.join("data/secrets.json"), &sym_skill)
+            .expect("symlink skill");
+        let (st_sym_skill, _, sym_skill_body) = send_request_raw(
+            port,
+            "POST",
+            "/api/bots/hill-climb-runs",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "skillPath": "skill-eval-loop/inputs/base/symlink-SKILL.md",
+                "benchmarkPath": "skill-eval-loop/inputs/bench.json"
+            })),
+        )
+        .await;
+        assert_eq!(st_sym_skill, StatusCode::FORBIDDEN);
+        assert_eq!(sym_skill_body["error"]["code"], "symlink_rejected");
+
+        let sym_bench = inputs_dir.join("sym-bench.json");
+        fs::copy(&bench_path, &sym_bench).expect("copy bench");
+        let sym_seal = inputs_dir.join("sym-bench.json.sha256");
+        std::os::unix::fs::symlink(root.join("data/secrets.json"), &sym_seal)
+            .expect("symlink default seal");
+        let (st_sym_seal, _, sym_seal_body) = send_request_raw(
+            port,
+            "POST",
+            "/api/bots/hill-climb-runs",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+                "benchmarkPath": "skill-eval-loop/inputs/sym-bench.json"
+            })),
+        )
+        .await;
+        assert_eq!(st_sym_seal, StatusCode::FORBIDDEN);
+        assert_eq!(sym_seal_body["error"]["code"], "symlink_rejected");
+    }
+
     let (st_cands, _, cands_body) = send_request_raw(
         port,
         "POST",
@@ -1077,6 +1187,29 @@ async fn hill_climb_real_cli_journey_and_pin_swap_owner_gate() {
     .await;
     assert_eq!(st_exec_err, StatusCode::BAD_REQUEST);
     assert_eq!(exec_err_body["error"]["code"], "hill_climb_exec_failed");
+
+    let dirty_seal = inputs_dir.join("dirty.sha256");
+    let dirty_canary = "sk-ant-api03-YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY";
+    fs::write(&dirty_seal, format!("{dirty_canary}  bench.json\n")).expect("write dirty seal");
+    let (st_dirty_seal, raw_dirty_seal, dirty_seal_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json",
+            "sealPath": "skill-eval-loop/inputs/dirty.sha256"
+        })),
+    )
+    .await;
+    assert_eq!(st_dirty_seal, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(dirty_seal_body["error"]["code"], "secret_redaction_failed");
+    assert!(!raw_dirty_seal.contains(dirty_canary));
+    for entry in fs::read_dir(&eval_runs_dir).expect("read runs dir") {
+        let content = fs::read_to_string(entry.expect("entry").path()).expect("read run");
+        assert!(!content.contains(dirty_canary));
+    }
 
     let arch_skill = inputs_dir.join("arch/SKILL.md");
     fs::create_dir_all(arch_skill.parent().expect("arch dir")).expect("mkdir arch");
@@ -1139,6 +1272,38 @@ async fn hill_climb_real_cli_journey_and_pin_swap_owner_gate() {
         .to_string();
 
     let mobile_std = pair_session_token(port, "mobile:standard", &[], "phone-std").await;
+    let (st_mob_hc, _, mob_hc_body) = send_request_raw(
+        port,
+        "POST",
+        "/api/bots/hill-climb-runs",
+        Some(&mobile_std),
+        Some(&json!({
+            "skillPath": "skill-eval-loop/inputs/base/SKILL.md",
+            "benchmarkPath": "skill-eval-loop/inputs/bench.json"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_mob_hc,
+        StatusCode::FORBIDDEN,
+        "mobile:standard must be rejected on hill-climb trigger: {mob_hc_body}"
+    );
+    assert_eq!(mob_hc_body["error"]["code"], "owner_approval_required");
+
+    let (st_mob_promote, _, mob_promote_body) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/skills/promote"),
+        Some(&mobile_std),
+        Some(&json!({ "stagingId": "stg-unauth" })),
+    )
+    .await;
+    assert_eq!(
+        st_mob_promote,
+        StatusCode::FORBIDDEN,
+        "mobile:standard must be rejected on skills/promote: {mob_promote_body}"
+    );
+    assert_eq!(mob_promote_body["error"]["code"], "owner_approval_required");
     let pin_payload = json!({
         "skillId": "ops-audit",
         "gitCommit": "1111111111111111111111111111111111111111",

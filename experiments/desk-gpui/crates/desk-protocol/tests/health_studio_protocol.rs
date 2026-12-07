@@ -525,12 +525,22 @@ fn hill_climb_verdicts_and_trigger_dtos_normalize_and_roundtrip() {
         skill_id: Some("ops-audit".to_string()),
         skill_path: Some("skill-eval-loop/inputs/base/SKILL.md".to_string()),
         benchmark_path: Some("skill-eval-loop/inputs/bench.json".to_string()),
+        seal_path: Some("skill-eval-loop/inputs/bench.json.sha256".to_string()),
+        traces_path: Some("skill-eval-loop/inputs/traces.json".to_string()),
         candidate_paths: vec!["skill-eval-loop/inputs/cand1/SKILL.md".to_string()],
         max_rounds: Some(3),
     };
     let req_val = serde_json::to_value(&req).expect("serialize request");
     assert_eq!(req_val["skillId"], "ops-audit");
+    assert_eq!(
+        req_val["sealPath"],
+        "skill-eval-loop/inputs/bench.json.sha256"
+    );
+    assert_eq!(req_val["tracesPath"], "skill-eval-loop/inputs/traces.json");
     assert_eq!(req_val["maxRounds"], 3);
+    let roundtrip_req: StartHillClimbRequest =
+        serde_json::from_value(req_val).expect("roundtrip StartHillClimbRequest");
+    assert_eq!(roundtrip_req, req);
 
     let resp: StartHillClimbResponse = serde_json::from_value(json!({
         "exitCode": 0,
