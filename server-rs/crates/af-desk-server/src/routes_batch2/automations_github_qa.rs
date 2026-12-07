@@ -1209,16 +1209,264 @@ async fn handle_automations(
     None
 }
 
+fn github_port_error_response(
+    err: crate::factory::ports::PortError,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    use crate::factory::ports::PortError;
+    match err {
+        PortError::GhNotFound => json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gh_not_found",
+            "GitHub CLI (gh) is not installed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        PortError::GhUnauthenticated(msg) => json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "gh_unauthenticated",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        PortError::NotFound(msg) => json_error_opts(
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        other => json_error_opts(
+            StatusCode::BAD_GATEWAY,
+            "github_cli_failed",
+            &other.to_string(),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
+}
+
 async fn handle_github(
     method: &Method,
     path: &str,
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    if path == "/github/connection" && (*method == Method::GET || *method == Method::HEAD) {
+        let status = crate::factory::github_gh::GhCli::new()
+            .connection_status()
+            .await;
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &status,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if let Some(rest) = path.strip_prefix("/sessions/")
+        && let Some(sid) = rest.strip_suffix("/github")
+        && !sid.is_empty()
+        && !sid.contains('/')
+        && (*method == Method::GET || *method == Method::HEAD)
+    {
+        let session_id = sid.to_string();
+        let res = run_db(ctx.db, move |db| db.list_session_github(&session_id)).await;
+        return Some(match res {
+            Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(pr_rest) = path.strip_prefix("/prs/") {
+        if let Some(pr_id) = pr_rest.strip_suffix("/merge")
+            && *method == Method::POST
+        {
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let merge_method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("squash")
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(merge_method.as_str(), "squash" | "merge" | "rebase") {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "merge method must be squash, merge, or rebase",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let project_id_opt = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let pr_ref = pr_id.trim().trim_matches('/').to_string();
+            if pr_ref.is_empty() {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Pull request identifier is required",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let lookup_ref = pr_ref.clone();
+            let lookup_pid = project_id_opt.clone();
+            let pr_res = run_db(ctx.db, move |db| {
+                let pr = db.find_github_pr(&lookup_ref, lookup_pid.as_deref())?;
+                let pid = pr
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let project = db.get_project(&pid)?;
+                Ok((pr, project))
+            })
+            .await;
+            let (pr, project) = match pr_res {
+                Ok(pair) => pair,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project) else {
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "github_repo_not_configured",
+                    "Project has no GitHub repository configured",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+            if number == 0 {
+                return Some(json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Pull request number not found",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if let Err(err) = crate::factory::github_gh::GhCli::new()
+                .merge_pr(&repo, number, &merge_method)
+                .await
+            {
+                return Some(github_port_error_response(err, ctx));
+            }
+            let pid_mark = project.id.clone();
+            let number_i64 = i64::try_from(number).unwrap_or(i64::MAX);
+            let updated = run_db(ctx.db, move |db| {
+                db.mark_github_pr_merged(&pid_mark, number_i64)
+            })
+            .await;
+            return Some(match updated {
+                Ok(pr_val) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "merged": true, "pr": pr_val }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if *method == Method::GET || *method == Method::HEAD {
+            let pr_ref = pr_rest.trim().trim_matches('/').to_string();
+            if pr_ref.is_empty() {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Pull request identifier is required",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let q = parse_query_map(ctx.raw_query);
+            let project_id = q
+                .get("projectId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let res = run_db(ctx.db, move |db| {
+                db.find_github_pr(&pr_ref, project_id.as_deref())
+            })
+            .await;
+            return Some(match res {
+                Ok(pr) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "pr": pr }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+    }
+
     if let Some(rest) = path.strip_prefix("/projects/")
         && let Some((pid, sub)) = rest.split_once("/github")
     {
+        if pid.is_empty() || pid.contains('/') {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Project id is invalid",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let project_id = pid.to_string();
+        if sub == "/sync" && *method == Method::POST {
+            let pid_lookup = project_id.clone();
+            let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
+                Ok(proj) => proj,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project) else {
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "github_repo_not_configured",
+                    "Project has no GitHub repository configured",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let gh = crate::factory::github_gh::GhCli::new();
+            let issues = match gh.sync_project_issues(&repo).await {
+                Ok(list) => list,
+                Err(err) => return Some(github_port_error_response(err, ctx)),
+            };
+            let prs = match gh.sync_project_prs(&repo).await {
+                Ok(list) => list,
+                Err(err) => return Some(github_port_error_response(err, ctx)),
+            };
+            let pid_save = project_id.clone();
+            let res = run_db(ctx.db, move |db| {
+                db.sync_github_cache(&pid_save, &issues, &prs)
+            })
+            .await;
+            return Some(match res {
+                Ok((saved_issues, saved_prs)) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "projectId": project_id,
+                        "repo": repo.slug(),
+                        "syncedIssues": saved_issues.len(),
+                        "syncedPrs": saved_prs.len(),
+                        "issues": saved_issues,
+                        "prs": saved_prs,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
         if sub == "/issues" {
             return match *method {
                 Method::GET => {
@@ -1238,8 +1486,64 @@ async fn handle_github(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
-                    let res =
-                        run_db(ctx.db, move |db| db.upsert_github_issue(&project_id, &body)).await;
+                    let Some(title) = body
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                    else {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Issue title is required",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    };
+                    let issue_body = body
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let labels: Vec<String> = body
+                        .get("labels")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let pid_lookup = project_id.clone();
+                    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await
+                    {
+                        Ok(proj) => proj,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project)
+                    else {
+                        return Some(json_error_opts(
+                            StatusCode::CONFLICT,
+                            "github_repo_not_configured",
+                            "Project has no GitHub repository configured",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    };
+                    let created = match crate::factory::github_gh::GhCli::new()
+                        .create_issue(&repo, &title, issue_body.as_deref(), &labels)
+                        .await
+                    {
+                        Ok(val) => val,
+                        Err(err) => return Some(github_port_error_response(err, ctx)),
+                    };
+                    let res = run_db(ctx.db, move |db| {
+                        db.upsert_github_issue(&project_id, &created)
+                    })
+                    .await;
                     Some(match res {
                         Ok(issue) => json_response_opts(
                             StatusCode::CREATED,
@@ -1252,6 +1556,30 @@ async fn handle_github(
                 }
                 _ => None,
             };
+        }
+        if let Some(num_raw) = sub.strip_prefix("/issues/")
+            && !num_raw.contains('/')
+            && (*method == Method::GET || *method == Method::HEAD)
+        {
+            let Ok(number) = num_raw.parse::<i64>() else {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Issue number must be a positive integer",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let res = run_db(ctx.db, move |db| db.get_github_issue(&project_id, number)).await;
+            return Some(match res {
+                Ok(issue) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "issue": issue }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         if sub == "/prs" && *method == Method::GET {
             let res = run_db(ctx.db, move |db| db.list_github_prs(&project_id)).await;

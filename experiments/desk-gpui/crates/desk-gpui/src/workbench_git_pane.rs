@@ -20,7 +20,7 @@ use crate::composer::ComposerBuffer;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, status_pill, type_scale,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
 
@@ -146,7 +146,9 @@ impl TerminalScreenBuffer {
         let finished = std::mem::take(&mut self.current_line);
         self.total_bytes = self.total_bytes.saturating_add(finished.len());
         self.lines.push_back(finished);
-        while self.lines.len() > MAX_TERMINAL_LINES || self.total_bytes > MAX_TERMINAL_SCROLLBACK_BYTES {
+        while self.lines.len() > MAX_TERMINAL_LINES
+            || self.total_bytes > MAX_TERMINAL_SCROLLBACK_BYTES
+        {
             if let Some(removed) = self.lines.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.len());
             } else {
@@ -326,7 +328,8 @@ impl WorkbenchGitPane {
     pub fn set_tab(&mut self, tab: WorkbenchSectionTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
             self.active_tab = tab;
-            if tab == WorkbenchSectionTab::GitAndGithub && self.github_dirty && !self.github_loading {
+            if tab == WorkbenchSectionTab::GitAndGithub && self.github_dirty && !self.github_loading
+            {
                 self.reload_github(cx);
             } else {
                 cx.notify();
@@ -578,6 +581,7 @@ impl WorkbenchGitPane {
             return;
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -592,6 +596,7 @@ impl WorkbenchGitPane {
                     pane.busy = false;
                     match res {
                         Ok(_) => {
+                            pane.error_message = None;
                             pane.status_message = Some("GitHub 이슈/PR 동기화 완료".to_string());
                             pane.reload_github(cx);
                         }
@@ -626,6 +631,7 @@ impl WorkbenchGitPane {
             number: None,
         };
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -640,6 +646,7 @@ impl WorkbenchGitPane {
                     pane.busy = false;
                     match res {
                         Ok(issue) => {
+                            pane.error_message = None;
                             set_composer(&mut pane.issue_title_composer, "");
                             pane.status_message = Some(format!("이슈 생성됨 (#{})", issue.number));
                             pane.reload_github(cx);
@@ -658,10 +665,15 @@ impl WorkbenchGitPane {
             return;
         };
         let pr_id = number.to_string();
+        let pid = self.project_id.clone();
         self.busy = true;
+        self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client.merge_github_pr(&pr_id).await.map_err(|e| e.to_string());
+            let res = client
+                .merge_github_pr_for_project(&pr_id, pid.as_deref(), None)
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -670,7 +682,8 @@ impl WorkbenchGitPane {
                     pane.busy = false;
                     match res {
                         Ok(_) => {
-                            pane.status_message = Some(format!("PR #{number} 병합 요청됨"));
+                            pane.error_message = None;
+                            pane.status_message = Some(format!("PR #{number} 병합 완료"));
                             pane.reload_github(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -692,11 +705,7 @@ impl WorkbenchGitPane {
         self.pty_connected = false;
         self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
         let expected_gen = self.pty_gen;
-        let attach_id = if force_new {
-            None
-        } else {
-            self.pty_id.clone()
-        };
+        let attach_id = if force_new { None } else { self.pty_id.clone() };
         let session_id = self.session_id.clone();
 
         let (conn_tx, conn_rx) = async_channel::bounded(1);
@@ -978,11 +987,7 @@ impl WorkbenchGitPane {
             .unwrap_or("detached");
         let ahead = self.git_status.as_ref().map(|g| g.ahead).unwrap_or(0);
         let behind = self.git_status.as_ref().map(|g| g.behind).unwrap_or(0);
-        let changed = self
-            .git_status
-            .as_ref()
-            .map(|g| g.files.len())
-            .unwrap_or(0);
+        let changed = self.git_status.as_ref().map(|g| g.files.len()).unwrap_or(0);
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let gh_connected = self.github_conn.as_ref().is_some_and(|c| c.connected);
 
@@ -997,78 +1002,80 @@ impl WorkbenchGitPane {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(self.probe_children(
-                    "wb-git-hdr",
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .min_w(px(140.0))
-                                .max_w_full()
-                                .flex_1()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .min_w(px(60.0))
-                                        .max_w_full()
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .truncate()
-                                        .child(branch.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.fg3))
-                                        .whitespace_nowrap()
-                                        .child(format!("↑{ahead} ↓{behind} · 변경 {changed}")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("wb-force-lease-toggle")
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(2.5))
-                                .rounded(px(radius::PILL))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(if self.force_with_lease {
-                                    palette.active_border()
-                                } else {
-                                    rgba(palette.line)
-                                })
-                                .text_size(px(type_scale::XS3))
-                                .text_color(rgb(if self.force_with_lease {
-                                    palette.needs
-                                } else {
-                                    palette.fg3
-                                }))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.force_with_lease = !this.force_with_lease;
-                                    cx.notify();
-                                }))
-                                .child(if self.force_with_lease {
-                                    "force-with-lease: 켜짐"
-                                } else {
-                                    "force-with-lease"
-                                }),
-                        ),
-                ))
+                .child(
+                    self.probe_children(
+                        "wb-git-hdr",
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .min_w(px(space::S9U + space::S9U))
+                                    .max_w_full()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        div()
+                                            .min_w(px(space::S9U))
+                                            .max_w_full()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .truncate()
+                                            .child(branch.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.fg3))
+                                            .whitespace_nowrap()
+                                            .child(format!("↑{ahead} ↓{behind} · 변경 {changed}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("wb-force-lease-toggle")
+                                    .flex_shrink_0()
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX2_5))
+                                    .rounded(px(radius::PILL))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(if self.force_with_lease {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line)
+                                    })
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(if self.force_with_lease {
+                                        palette.needs
+                                    } else {
+                                        palette.fg3
+                                    }))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.force_with_lease = !this.force_with_lease;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.force_with_lease {
+                                        "force-with-lease: 켜짐"
+                                    } else {
+                                        "force-with-lease"
+                                    }),
+                            ),
+                    ),
+                )
                 .child(self.render_input_box(
                     "wb-commit-msg",
                     WbField::CommitMsg,
@@ -1151,7 +1158,11 @@ impl WorkbenchGitPane {
                             status_pill(
                                 palette,
                                 "•",
-                                if gh_connected { "연결됨" } else { "오프라인·로컬" },
+                                if gh_connected {
+                                    "연결됨"
+                                } else {
+                                    "오프라인·로컬"
+                                },
                                 if gh_connected {
                                     StatusTone::Done
                                 } else {
@@ -1381,10 +1392,10 @@ impl WorkbenchGitPane {
 
         let mut term_lines_col = div()
             .w_full()
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .flex()
             .flex_col()
-            .gap(px(2.0));
+            .gap(px(space::S0_5U));
         for line in visible_lines {
             term_lines_col = term_lines_col.child(
                 div()
@@ -1455,113 +1466,115 @@ impl WorkbenchGitPane {
                                 )
                             }),
                     )
-                    .child(self.probe_children(
-                        "wb-pty-actions",
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id("wb-pty-new-btn")
-                                    .flex_shrink_0()
-                                    .px(px(9.0))
-                                    .py(px(4.5))
-                                    .rounded(px(radius::SM))
-                                    .bg(cta_bg)
-                                    .text_color(cta_fg)
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_or_attach_pty(true, cx);
-                                    }))
-                                    .child("+ 새 터미널"),
-                            )
-                            .child(
-                                div()
-                                    .id("wb-pty-clear-btn")
-                                    .flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(4.5))
-                                    .rounded(px(radius::SM))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_color(rgb(palette.fg2))
-                                    .text_size(px(type_scale::XS2))
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.terminal_buf.clear();
-                                        cx.notify();
-                                    }))
-                                    .child("지우기"),
-                            )
-                            .when(self.pty_id.is_some() && !self.pty_connected, |d| {
-                                d.child(
+                    .child(
+                        self.probe_children(
+                            "wb-pty-actions",
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(space::legacy::PX5))
+                                .child(
                                     div()
-                                        .id("wb-pty-attach-btn")
+                                        .id("wb-pty-new-btn")
                                         .flex_shrink_0()
                                         .px(px(9.0))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
+                                        .bg(cta_bg)
+                                        .text_color(cta_fg)
                                         .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.fg))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_or_attach_pty(false, cx);
+                                            this.open_or_attach_pty(true, cx);
                                         }))
-                                        .child("다시 연결"),
-                                )
-                            })
-                            .when(self.pty_connected, |d| {
-                                d.child(
-                                    div()
-                                        .id("wb-pty-detach-btn")
-                                        .flex_shrink_0()
-                                        .px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.fg2))
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.detach_pty(cx);
-                                        }))
-                                        .child("분리"),
+                                        .child("+ 새 터미널"),
                                 )
                                 .child(
                                     div()
-                                        .id("wb-pty-kill-btn")
+                                        .id("wb-pty-clear-btn")
                                         .flex_shrink_0()
                                         .px(px(8.0))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
-                                        .bg(danger_bg)
+                                        .bg(rgb(palette.s2))
                                         .border_1()
-                                        .border_color(danger_border)
+                                        .border_color(rgba(palette.line))
+                                        .text_color(rgb(palette.fg2))
                                         .text_size(px(type_scale::XS2))
-                                        .text_color(danger_fg)
                                         .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.kill_pty(cx);
+                                            this.terminal_buf.clear();
+                                            cx.notify();
                                         }))
-                                        .child("종료"),
+                                        .child("지우기"),
                                 )
-                            }),
-                    )),
+                                .when(self.pty_id.is_some() && !self.pty_connected, |d| {
+                                    d.child(
+                                        div()
+                                            .id("wb-pty-attach-btn")
+                                            .flex_shrink_0()
+                                            .px(px(space::S2_5U))
+                                            .py(px(space::legacy::PX4_5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_or_attach_pty(false, cx);
+                                            }))
+                                            .child("다시 연결"),
+                                    )
+                                })
+                                .when(self.pty_connected, |d| {
+                                    d.child(
+                                        div()
+                                            .id("wb-pty-detach-btn")
+                                            .flex_shrink_0()
+                                            .px(px(space::S2U))
+                                            .py(px(space::legacy::PX4_5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.detach_pty(cx);
+                                            }))
+                                            .child("분리"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("wb-pty-kill-btn")
+                                            .flex_shrink_0()
+                                            .px(px(space::S2U))
+                                            .py(px(space::legacy::PX4_5))
+                                            .rounded(px(radius::SM))
+                                            .bg(danger_bg)
+                                            .border_1()
+                                            .border_color(danger_border)
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(danger_fg)
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.kill_pty(cx);
+                                            }))
+                                            .child("종료"),
+                                    )
+                                }),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -1849,19 +1862,9 @@ impl Render for WorkbenchGitPane {
                     .flex_col()
                     .gap(px(10.0))
                     .child(self.render_git_and_github_tab(window, palette, cx));
-                root.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .child(render_block_scroll_viewport(
-                            "workbench-git-scroll",
-                            &self.main_scroll,
-                            body,
-                        )),
-                )
+                root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
+                    render_block_scroll_viewport("workbench-git-scroll", &self.main_scroll, body),
+                ))
             }
             WorkbenchSectionTab::Terminal => {
                 let body = div()
@@ -2067,10 +2070,22 @@ mod tests {
 
     #[test]
     fn keystroke_maps_ctrl_and_navigation_keys_to_pty_sequences() {
-        assert_eq!(keystroke_to_pty_input("c", None, true).as_deref(), Some("\u{0003}"));
-        assert_eq!(keystroke_to_pty_input("enter", None, false).as_deref(), Some("\r"));
-        assert_eq!(keystroke_to_pty_input("up", None, false).as_deref(), Some("\u{001b}[A"));
-        assert_eq!(keystroke_to_pty_input("a", Some("a"), false).as_deref(), Some("a"));
+        assert_eq!(
+            keystroke_to_pty_input("c", None, true).as_deref(),
+            Some("\u{0003}")
+        );
+        assert_eq!(
+            keystroke_to_pty_input("enter", None, false).as_deref(),
+            Some("\r")
+        );
+        assert_eq!(
+            keystroke_to_pty_input("up", None, false).as_deref(),
+            Some("\u{001b}[A")
+        );
+        assert_eq!(
+            keystroke_to_pty_input("a", Some("a"), false).as_deref(),
+            Some("a")
+        );
     }
 
     #[test]

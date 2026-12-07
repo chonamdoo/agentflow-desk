@@ -1694,12 +1694,27 @@ impl DeskClient {
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
-    /// Merges a pull request via `POST /api/prs/:id/merge`.
     pub async fn merge_github_pr(&self, pr_id: &str) -> Result<Value, DeskError> {
+        self.merge_github_pr_for_project(pr_id, None, None).await
+    }
+
+    pub async fn merge_github_pr_for_project(
+        &self,
+        pr_id: &str,
+        project_id: Option<&str>,
+        method: Option<&str>,
+    ) -> Result<Value, DeskError> {
         let id = validate_segment(pr_id, "pr_id")?;
         let url = self.config().http_url(&format!("api/prs/{id}/merge"))?;
-        let body = json!({});
-        self.bots_send_json(Method::POST, url, Some(&body)).await
+        let mut body = serde_json::Map::new();
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("projectId".to_string(), Value::String(pid.to_string()));
+        }
+        if let Some(m) = method.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("method".to_string(), Value::String(m.to_string()));
+        }
+        self.bots_send_json(Method::POST, url, Some(&Value::Object(body)))
+            .await
     }
 }
 

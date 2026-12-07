@@ -1670,53 +1670,7 @@ impl DeskDb {
         })
     }
 
-    pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
-        let now = now_iso();
-        let pid = project_id.to_string();
-        let title = input
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_request",
-                message: "Issue title is required".to_string(),
-            })?
-            .to_string();
-        let body = input
-            .get("body")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let labels = serde_json::to_string(input.get("labels").unwrap_or(&json!([])))?;
-
-        let number: i64 = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let next_num: i64 = match input.get("number").and_then(Value::as_i64) {
-                    Some(n) => n,
-                    None => tx.query_row(
-                        "SELECT COALESCE(MAX(number), 0) + 1 FROM github_issues WHERE project_id = ?1",
-                        [&pid],
-                        |r| r.get(0),
-                    )?,
-                };
-                let url = input
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("https://github.com/local/{pid}/issues/{next_num}"));
-                tx.execute(
-                    "INSERT INTO github_issues (
-                        project_id, number, title, state, url, labels, body, comments, created_at, updated_at, synced_at
-                    ) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, 0, ?7, ?7, ?7)
-                    ON CONFLICT(project_id, number) DO UPDATE SET
-                        title = excluded.title,
-                        labels = excluded.labels,
-                        body = excluded.body,
-                        updated_at = excluded.updated_at",
-                    params![pid, next_num, title, url, labels, body, now],
-                )?;
-                Ok(next_num)
-            })
-        })?;
+    pub fn get_github_issue(&self, project_id: &str, number: i64) -> Result<Value, DbError> {
         self.list_github_issues(project_id)?
             .into_iter()
             .find(|v| v.get("number").and_then(Value::as_i64) == Some(number))
@@ -1724,6 +1678,396 @@ impl DeskDb {
                 code: "issue_not_found",
                 message: format!("No issue {number}"),
             })
+    }
+
+    pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
+        let now = now_iso();
+        let pid = project_id.to_string();
+        let title = input
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Issue title is required".to_string(),
+            })?
+            .to_string();
+        let number = input
+            .get("number")
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "GitHub issue number is required".to_string(),
+            })?;
+        let url = input
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                (s.starts_with("https://") || s.starts_with("http://"))
+                    && !s.contains("github.com/local/")
+            })
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Valid GitHub issue URL is required".to_string(),
+            })?
+            .to_string();
+        let state = input
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("open")
+            .to_ascii_lowercase();
+        let author = input
+            .get("author")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let body = input
+            .get("body")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let comments = input.get("comments").and_then(Value::as_i64).unwrap_or(0);
+        let created_at = input
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .unwrap_or(&now)
+            .to_string();
+        let updated_at = input
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .unwrap_or(&now)
+            .to_string();
+        let closed_at = input
+            .get("closedAt")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let state_reason = input
+            .get("stateReason")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let labels = serde_json::to_string(input.get("labels").unwrap_or(&json!([])))?;
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO github_issues (
+                        project_id, number, title, state, url, labels, author, body, comments,
+                        created_at, updated_at, closed_at, state_reason, synced_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    ON CONFLICT(project_id, number) DO UPDATE SET
+                        title = excluded.title,
+                        state = excluded.state,
+                        url = excluded.url,
+                        labels = excluded.labels,
+                        author = excluded.author,
+                        body = excluded.body,
+                        comments = excluded.comments,
+                        updated_at = excluded.updated_at,
+                        closed_at = excluded.closed_at,
+                        state_reason = excluded.state_reason,
+                        synced_at = excluded.synced_at",
+                    params![
+                        pid,
+                        number,
+                        title,
+                        state,
+                        url,
+                        labels,
+                        author,
+                        body,
+                        comments,
+                        created_at,
+                        updated_at,
+                        closed_at,
+                        state_reason,
+                        now
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_github_issue(project_id, number)
+    }
+
+    pub fn sync_github_cache(
+        &self,
+        project_id: &str,
+        issues: &[Value],
+        prs: &[Value],
+    ) -> Result<(Vec<Value>, Vec<Value>), DbError> {
+        let now = now_iso();
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for issue in issues {
+                    let Some(number) = issue.get("number").and_then(Value::as_i64).filter(|&n| n > 0) else {
+                        continue;
+                    };
+                    let Some(title) = issue.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let Some(url) = issue.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let state = issue
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("open")
+                        .to_ascii_lowercase();
+                    let labels = serde_json::to_string(issue.get("labels").unwrap_or(&json!([])))?;
+                    let author = issue.get("author").and_then(Value::as_str);
+                    let body = issue.get("body").and_then(Value::as_str);
+                    let comments = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
+                    let created_at = issue.get("createdAt").and_then(Value::as_str).unwrap_or(&now);
+                    let updated_at = issue.get("updatedAt").and_then(Value::as_str).unwrap_or(&now);
+                    let closed_at = issue.get("closedAt").and_then(Value::as_str);
+                    let state_reason = issue.get("stateReason").and_then(Value::as_str);
+                    tx.execute(
+                        "INSERT INTO github_issues (
+                            project_id, number, title, state, url, labels, author, body, comments,
+                            created_at, updated_at, closed_at, state_reason, synced_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                        ON CONFLICT(project_id, number) DO UPDATE SET
+                            title = excluded.title,
+                            state = excluded.state,
+                            url = excluded.url,
+                            labels = excluded.labels,
+                            author = excluded.author,
+                            body = excluded.body,
+                            comments = excluded.comments,
+                            updated_at = excluded.updated_at,
+                            closed_at = excluded.closed_at,
+                            state_reason = excluded.state_reason,
+                            synced_at = excluded.synced_at",
+                        params![
+                            pid,
+                            number,
+                            title,
+                            state,
+                            url,
+                            labels,
+                            author,
+                            body,
+                            comments,
+                            created_at,
+                            updated_at,
+                            closed_at,
+                            state_reason,
+                            now
+                        ],
+                    )?;
+                }
+                for pr in prs {
+                    let Some(number) = pr.get("number").and_then(Value::as_i64).filter(|&n| n > 0) else {
+                        continue;
+                    };
+                    let Some(title) = pr.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let Some(url) = pr.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let state = pr
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("open")
+                        .to_ascii_lowercase();
+                    let head_branch = pr.get("headBranch").and_then(Value::as_str).unwrap_or("");
+                    let base_branch = pr.get("baseBranch").and_then(Value::as_str).unwrap_or("");
+                    let checks = pr
+                        .get("checks")
+                        .filter(|v| !v.is_null())
+                        .map(serde_json::to_string)
+                        .transpose()?;
+                    let session_id = pr.get("sessionId").and_then(Value::as_str);
+                    let author = pr.get("author").and_then(Value::as_str);
+                    let review_decision = pr.get("reviewDecision").and_then(Value::as_str).unwrap_or("");
+                    let mergeable = pr.get("mergeable").and_then(Value::as_str).unwrap_or("");
+                    let updated_at = pr.get("updatedAt").and_then(Value::as_str).unwrap_or(&now);
+                    tx.execute(
+                        "INSERT INTO github_prs (
+                            project_id, number, title, state, url, head_branch, base_branch,
+                            checks, session_id, author, review_decision, mergeable, updated_at, synced_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                        ON CONFLICT(project_id, number) DO UPDATE SET
+                            title = excluded.title,
+                            state = excluded.state,
+                            url = excluded.url,
+                            head_branch = excluded.head_branch,
+                            base_branch = excluded.base_branch,
+                            checks = excluded.checks,
+                            session_id = COALESCE(excluded.session_id, github_prs.session_id),
+                            author = excluded.author,
+                            review_decision = excluded.review_decision,
+                            mergeable = excluded.mergeable,
+                            updated_at = excluded.updated_at,
+                            synced_at = excluded.synced_at",
+                        params![
+                            pid,
+                            number,
+                            title,
+                            state,
+                            url,
+                            head_branch,
+                            base_branch,
+                            checks,
+                            session_id,
+                            author,
+                            review_decision,
+                            mergeable,
+                            updated_at,
+                            now
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+        })?;
+        Ok((
+            self.list_github_issues(project_id)?,
+            self.list_github_prs(project_id)?,
+        ))
+    }
+
+    pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
+        let trimmed = pr_ref.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Pull request identifier is required".to_string(),
+            });
+        }
+        let number_str = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        let number = number_str
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| DbError::NotFound {
+                code: "pr_not_found",
+                message: format!("No pull request '{trimmed}'"),
+            })?;
+        let repo_prefix = trimmed
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix.trim().to_ascii_lowercase())
+            .filter(|s| s.contains('/'));
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, number, title, state, url, head_branch, base_branch,
+                        checks, session_id, author, review_decision, mergeable, updated_at, synced_at
+                 FROM github_prs WHERE number = ?1 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([number], |r| {
+                    Ok(json!({
+                        "projectId": r.get::<_, String>(0)?,
+                        "number": r.get::<_, i64>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "state": r.get::<_, String>(3)?,
+                        "url": r.get::<_, String>(4)?,
+                        "headBranch": r.get::<_, String>(5)?,
+                        "baseBranch": r.get::<_, String>(6)?,
+                        "checks": r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                        "sessionId": r.get::<_, Option<String>>(8)?,
+                        "author": r.get::<_, Option<String>>(9)?,
+                        "reviewDecision": r.get::<_, String>(10)?,
+                        "mergeable": r.get::<_, String>(11)?,
+                        "updatedAt": r.get::<_, String>(12)?,
+                        "syncedAt": r.get::<_, String>(13)?,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut matches: Vec<Value> = rows
+                .into_iter()
+                .filter(|pr| {
+                    if let Some(pid) = project_id
+                        && pr.get("projectId").and_then(Value::as_str) != Some(pid)
+                    {
+                        return false;
+                    }
+                    if let Some(ref slug) = repo_prefix {
+                        let url_lc = pr
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !url_lc.contains(&format!("/{slug}/pull/{number}")) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            if matches.is_empty() {
+                return Err(DbError::NotFound {
+                    code: "pr_not_found",
+                    message: format!("No pull request #{number}"),
+                });
+            }
+            if matches.len() > 1 {
+                return Err(DbError::Conflict {
+                    code: "ambiguous_pr_number",
+                    message: format!(
+                        "Pull request #{number} matches multiple projects; specify projectId"
+                    ),
+                });
+            }
+            Ok(matches.remove(0))
+        })
+    }
+
+    pub fn mark_github_pr_merged(&self, project_id: &str, number: i64) -> Result<Value, DbError> {
+        let now = now_iso();
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE github_prs SET state = 'merged', updated_at = ?3, synced_at = ?3
+                     WHERE project_id = ?1 AND number = ?2",
+                    params![pid, number, now],
+                )?;
+                if changed == 0 {
+                    return Err(DbError::NotFound {
+                        code: "pr_not_found",
+                        message: format!("No pull request #{number}"),
+                    });
+                }
+                Ok(())
+            })
+        })?;
+        self.find_github_pr(&number.to_string(), Some(project_id))
+    }
+
+    pub fn list_session_github(&self, session_id: &str) -> Result<Value, DbError> {
+        let session = self.get_session(session_id)?;
+        let Some(project_id) = session.project_id.clone() else {
+            return Ok(json!({
+                "sessionId": session_id,
+                "projectId": Value::Null,
+                "prs": [],
+                "issues": [],
+            }));
+        };
+        let all_prs = self.list_github_prs(&project_id)?;
+        let branch = session.branch.as_deref();
+        let matching_prs: Vec<Value> = all_prs
+            .iter()
+            .filter(|pr| {
+                pr.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                    || branch
+                        .is_some_and(|b| pr.get("headBranch").and_then(Value::as_str) == Some(b))
+            })
+            .cloned()
+            .collect();
+        let issues = self.list_github_issues(&project_id)?;
+        Ok(json!({
+            "sessionId": session_id,
+            "projectId": project_id,
+            "prs": if matching_prs.is_empty() { all_prs } else { matching_prs },
+            "issues": issues,
+        }))
     }
 
     pub fn list_github_prs(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
