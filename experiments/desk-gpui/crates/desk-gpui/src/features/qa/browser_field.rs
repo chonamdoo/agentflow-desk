@@ -6,7 +6,10 @@ use gpui::{
     Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::{ComposerBuffer, build_composer_text_runs};
+use crate::composer::{
+    ComposerBuffer, MAX_SINGLE_LINE_CANVAS_BYTES, build_composer_text_runs,
+    clamp_single_line_canvas_text,
+};
 use crate::theme::{ThemeMode, ThemePalette, radius, type_scale};
 
 pub struct FieldSubmitted;
@@ -139,16 +142,22 @@ impl Render for BrowserField {
         let palette = ThemePalette::for_mode(self.theme);
         let focused = self.focus.is_focused(window);
         let is_placeholder = self.text().is_empty();
+        let clamped = clamp_single_line_canvas_text(
+            self.text(),
+            self.buffer.selected_range(),
+            self.buffer.marked_range(),
+            MAX_SINGLE_LINE_CANVAS_BYTES,
+        );
         let display: SharedString = if is_placeholder && !focused {
             self.placeholder.into()
         } else {
-            self.text().to_string().into()
+            clamped.text.as_ref().to_string().into()
         };
-        let selected = self.buffer.selected_range();
+        let selected = clamped.selected;
         let runs = build_composer_text_runs(
             display.len(),
             is_placeholder,
-            self.buffer.marked_range().as_ref(),
+            clamped.marked.as_ref(),
             palette,
             false,
         );
@@ -214,7 +223,16 @@ impl Render for BrowserField {
                             ElementInputHandler::new(bounds, field.clone()),
                             cx,
                         );
-                        let selection = field.read(cx).buffer.selected_range();
+                        let selection = {
+                            let f = field.read(cx);
+                            clamp_single_line_canvas_text(
+                                f.text(),
+                                f.buffer.selected_range(),
+                                None,
+                                MAX_SINGLE_LINE_CANVAS_BYTES,
+                            )
+                            .selected
+                        };
                         layout.paint(selection, focus.is_focused(window), palette, window, cx);
                     },
                 )
