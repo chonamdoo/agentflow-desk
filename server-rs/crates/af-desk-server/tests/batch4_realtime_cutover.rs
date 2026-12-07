@@ -243,10 +243,23 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     .await
     .err();
     assert_eq!(host_rejected, Some(StatusCode::NOT_IMPLEMENTED));
-    let ctrl_rejected = connect_ws(&format!("ws://127.0.0.1:{port}/ws/browser"), Some(token))
-        .await
-        .err();
-    assert_eq!(ctrl_rejected, Some(StatusCode::NOT_IMPLEMENTED));
+    match connect_ws(&format!("ws://127.0.0.1:{port}/ws/browser"), Some(token)).await {
+        Ok(mut browser_ws) => {
+            let err_frame = tokio::time::timeout(Duration::from_secs(2), browser_ws.next())
+                .await
+                .expect("browser ws err timeout")
+                .expect("browser ws err frame")
+                .expect("ws ok");
+            let err_json: Value =
+                serde_json::from_str(err_frame.to_text().expect("text")).expect("json");
+            assert_eq!(err_json["type"], "error");
+            assert_eq!(err_json["code"], "invalid_session_id");
+            let _ = browser_ws.close(None).await;
+        }
+        Err(status) => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 
     let (st, bot_resp, _) = http_req(
         port,

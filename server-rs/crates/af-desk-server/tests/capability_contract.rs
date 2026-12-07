@@ -70,6 +70,8 @@ const EXPECTED_IDS: &[&str] = &[
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
+    "workbench.browser",
+    "bots.browser",
     "qa.headless_browser",
     "qa.mobile_tooling",
     "qa.ios_simulator_input",
@@ -209,18 +211,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/sessions/s-1/side-chat",
         "sessions.side_chat",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/sessions/s-1/browser/open",
-        "workbench.browser",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/b-1/browser/wall/resolve",
-        "bots.browser",
         "not_built",
     ),
     (
@@ -722,27 +712,39 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         assert!(body["error"].get("capability").is_none(), "{body}");
     }
 
-    let browser_reason = items["workbench.browser"]["reason"]
-        .as_str()
-        .expect("reason");
+    let (host_status, host_body) =
+        websocket_upgrade(h.port(), "/ws/browser-host", Some(TOKEN)).await;
+    assert_eq!(host_status, 501, "/ws/browser-host: {host_body}");
+    assert_rejected(
+        StatusCode::NOT_IMPLEMENTED,
+        &host_body,
+        "workbench.browser",
+        "not_built",
+        "WS /ws/browser-host",
+    );
     for path in ["/ws/browser", "/ws/browser-host"] {
-        let (status, body) = websocket_upgrade(h.port(), path, Some(TOKEN)).await;
+        let (status, body) = websocket_upgrade(h.port(), path, None).await;
+        assert_eq!(status, 401, "unauthenticated WS {path}: {body}");
+        assert!(body["error"].get("capability").is_none(), "{body}");
+        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+    }
+    if items["workbench.browser"]["state"] == "unavailable" {
+        let browser_reason = items["workbench.browser"]["reason"]
+            .as_str()
+            .expect("reason");
+        let (status, body) = websocket_upgrade(h.port(), "/ws/browser", Some(TOKEN)).await;
         assert_eq!(
             u16::from(expected_status(browser_reason)),
             status,
-            "{path}: {body}"
+            "/ws/browser: {body}"
         );
         assert_rejected(
             expected_status(browser_reason),
             &body,
             "workbench.browser",
             browser_reason,
-            &format!("WS {path}"),
+            "WS /ws/browser",
         );
-        let (status, body) = websocket_upgrade(h.port(), path, None).await;
-        assert_eq!(status, 401, "unauthenticated WS {path}: {body}");
-        assert!(body["error"].get("capability").is_none(), "{body}");
-        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
     }
 
     assert_eq!(db_row_total(&h.data_dir), rows_before);

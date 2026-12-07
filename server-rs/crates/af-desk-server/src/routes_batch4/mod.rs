@@ -18,9 +18,11 @@ use hyper::upgrade::OnUpgrade;
 use serde_json::json;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
+use crate::capability::{Capability, Reason, unavailable_response};
 use crate::computer_use::ComputerUseManager;
 use crate::config::HostMode;
 use crate::event_hub::Batch4State;
+use crate::features::browser_live::LiveBrowserManager;
 use crate::http1::{BoxBody, empty_status_response};
 use crate::routes_batch1::run_db;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts, json_response_opts};
@@ -186,6 +188,7 @@ pub struct Batch4WsParams<'a> {
     pub skip_csp: bool,
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
+    pub live_browser: Option<&'a Arc<LiveBrowserManager>>,
     pub data_dir: Option<&'a Path>,
     pub server_version: &'a str,
     pub on_upgrade: Option<OnUpgrade>,
@@ -194,9 +197,18 @@ pub struct Batch4WsParams<'a> {
 pub fn try_handle_batch4_ws(
     params: Batch4WsParams<'_>,
 ) -> Option<(Response<BoxBody>, Option<NativeWsFuture>)> {
+    if params.decoded_path == "/ws/browser-host" {
+        let resp = unavailable_response(
+            Capability::WorkbenchBrowser,
+            Reason::NotBuilt,
+            params.csp_host,
+            params.skip_csp,
+        );
+        return Some((crate::http1::boxed_response(resp), None));
+    }
     if !matches!(
         params.decoded_path,
-        "/ws" | "/ws/pty" | "/ws/browser" | "/ws/browser-host" | "/runner"
+        "/ws" | "/ws/pty" | "/ws/browser" | "/runner"
     ) {
         return None;
     }
@@ -249,6 +261,7 @@ pub fn try_handle_batch4_ws(
     let path = params.decoded_path.to_string();
     let db = Arc::clone(params.db);
     let realtime = Arc::clone(params.realtime);
+    let live_browser = params.live_browser.map(Arc::clone);
     let raw_query = params.parts.uri.query().map(ToString::to_string);
     let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
@@ -258,6 +271,14 @@ pub fn try_handle_batch4_ws(
         };
         if path == "/runner" {
             runner_hub::serve_runner_ws(upgraded, db, realtime).await;
+        } else if path == "/ws/browser" {
+            crate::features::browser_live::workbench_ws::serve_workbench_browser_ws(
+                upgraded,
+                db,
+                live_browser,
+                raw_query,
+            )
+            .await;
         } else {
             ws_hub::serve_socket(
                 path,

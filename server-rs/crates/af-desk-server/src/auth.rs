@@ -994,6 +994,7 @@ fn has_install_token_credentials(parts: &Parts) -> bool {
 pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
     if matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")
+        || matches_path_prefix(path, "/ws/browser-host")
         || matches_path_prefix(path, "/api/qa-node")
         || matches_path_prefix(path, "/api/shutdown")
         || matches_path_prefix(path, "/api/secrets")
@@ -1016,6 +1017,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !allowed;
     }
     if matches_path_prefix(path, "/api/qa-node")
+        || matches_path_prefix(path, "/ws/browser-host")
         || matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/shutdown")
@@ -1034,6 +1036,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read && matches_path_prefix(path, "/api/mcp-marketplace") {
+        return true;
+    }
+    if scope == "mobile:readonly" && matches_path_prefix(path, "/ws/browser") {
         return true;
     }
     if scope == "mobile:readonly"
