@@ -134,6 +134,16 @@ struct SharedCdpState {
     next_tab_num: u64,
     dialogs: BTreeMap<String, BrowserDialogDto>,
     viewport: AppliedViewport,
+    screencast: Option<ActiveScreencast>,
+    screencast_session: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveScreencast {
+    quality: u32,
+    max_width: u32,
+    max_height: u32,
+    every_nth_frame: u32,
 }
 
 struct CdpCommand {
@@ -177,6 +187,8 @@ impl LiveCdpClient {
             next_tab_num: 1,
             dialogs: BTreeMap::new(),
             viewport: AppliedViewport::default(),
+            screencast: None,
+            screencast_session: None,
         }));
         let task = tokio::spawn(
             CdpConnection {
@@ -368,11 +380,13 @@ impl LiveCdpClient {
             .await?;
         if let Some(target_url) = url {
             let _ = self.navigate(Some(&dto.tab_id), target_url).await?;
+            self.restart_active_screencast_if_watching().await;
             let tabs = self.list_tabs().await;
             if let Some(updated) = tabs.into_iter().find(|t| t.tab_id == dto.tab_id) {
                 return Ok(updated);
             }
         }
+        self.restart_active_screencast_if_watching().await;
         Ok(dto)
     }
 
@@ -397,6 +411,9 @@ impl LiveCdpClient {
             .send("Target.closeTarget", json!({ "targetId": target_id }), None)
             .await;
         self.broadcast_tabs().await;
+        if remaining_after > 0 {
+            self.restart_active_screencast_if_watching().await;
+        }
         Ok(remaining_after == 0)
     }
 
@@ -423,6 +440,7 @@ impl LiveCdpClient {
             )
             .await;
         self.broadcast_tabs().await;
+        self.restart_active_screencast_if_watching().await;
         Ok(())
     }
 
@@ -558,15 +576,48 @@ impl LiveCdpClient {
                 1.0
             },
         };
-        let sessions: Vec<String> = {
+        let (sessions, watching, sc_session) = {
             let mut state = self.shared.lock().await;
             state.viewport = vp;
-            state.tabs.iter().map(|t| t.session_id.clone()).collect()
+            (
+                state
+                    .tabs
+                    .iter()
+                    .map(|t| t.session_id.clone())
+                    .collect::<Vec<_>>(),
+                state.screencast.is_some(),
+                state.screencast_session.take(),
+            )
         };
+        if let Some(prev_session) = sc_session {
+            let _ = self
+                .send("Page.stopScreencast", json!({}), Some(prev_session))
+                .await;
+        }
         for session_id in sessions {
             let _ = self.apply_viewport_to_session(&session_id, vp).await;
         }
+        if watching {
+            if let Ok(frame) = self.capture_frame_png().await {
+                let _ = self.events.send(CdpEvent::Frame(frame));
+            }
+            self.restart_active_screencast_if_watching().await;
+        }
         Ok(vp)
+    }
+
+    async fn restart_active_screencast_if_watching(&self) {
+        let cfg = self.shared.lock().await.screencast;
+        if let Some(cfg) = cfg {
+            let _ = self
+                .start_screencast(
+                    cfg.quality,
+                    cfg.max_width,
+                    cfg.max_height,
+                    cfg.every_nth_frame,
+                )
+                .await;
+        }
     }
 
     pub(super) async fn start_screencast(
@@ -577,14 +628,32 @@ impl LiveCdpClient {
         every_nth_frame: u32,
     ) -> LiveBrowserResult<()> {
         let (_, session_id) = self.resolve_tab_session(None).await?;
+        let (vp, prev_session) = {
+            let mut state = self.shared.lock().await;
+            let prev = state.screencast_session.replace(session_id.clone());
+            state.screencast = Some(ActiveScreencast {
+                quality,
+                max_width,
+                max_height,
+                every_nth_frame,
+            });
+            (state.viewport, prev)
+        };
+        if let Some(prev_sess) = prev_session {
+            let _ = self
+                .send("Page.stopScreencast", json!({}), Some(prev_sess))
+                .await;
+        }
+        let eff_max_width = max_width.max(vp.width);
+        let eff_max_height = max_height.max(vp.height);
         let _ = self
             .send(
                 "Page.startScreencast",
                 json!({
                     "format": "jpeg",
                     "quality": quality.clamp(10, 100),
-                    "maxWidth": max_width.clamp(100, 7680),
-                    "maxHeight": max_height.clamp(100, 4320),
+                    "maxWidth": eff_max_width.clamp(100, 7680),
+                    "maxHeight": eff_max_height.clamp(100, 4320),
                     "everyNthFrame": every_nth_frame.max(1),
                 }),
                 Some(session_id),
@@ -594,7 +663,16 @@ impl LiveCdpClient {
     }
 
     pub(super) async fn stop_screencast(&self) {
-        if let Ok((_, session_id)) = self.resolve_tab_session(None).await {
+        let prev_session = {
+            let mut state = self.shared.lock().await;
+            state.screencast = None;
+            state.screencast_session.take()
+        };
+        if let Some(session_id) = prev_session {
+            let _ = self
+                .send("Page.stopScreencast", json!({}), Some(session_id))
+                .await;
+        } else if let Ok((_, session_id)) = self.resolve_tab_session(None).await {
             let _ = self
                 .send("Page.stopScreencast", json!({}), Some(session_id))
                 .await;
