@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
-use super::sanitizer::has_unsafe_origin_chars;
+use super::sanitizer::{SanitizeError, parse_strict_http_url};
 
 pub const BOT_BROWSER_READ_CAPABILITY: &str = "browser.read";
 pub const BOT_BROWSER_INTERACT_CAPABILITY: &str = "browser.interact";
@@ -207,11 +207,11 @@ pub fn normalize_allowed_origins(origins: &[String]) -> Result<Vec<String>, Poli
             return Err(invalid());
         }
         let validated = validate_ssrf_url(trimmed).map_err(|_| invalid())?;
-        let parsed = Url::parse(&validated.url).map_err(|_| invalid())?;
-        if (parsed.path() != "/" && !parsed.path().is_empty())
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
+        if !Url::parse(&validated.url).ok().is_some_and(|p| {
+            (p.path() == "/" || p.path().is_empty())
+                && p.query().is_none()
+                && p.fragment().is_none()
+        }) {
             return Err(invalid());
         }
         if !normalized.contains(&validated.origin) {
@@ -222,34 +222,25 @@ pub fn normalize_allowed_origins(origins: &[String]) -> Result<Vec<String>, Poli
 }
 
 pub fn validate_ssrf_url(raw: &str) -> Result<ValidatedBrowserUrl, PolicyError> {
-    let invalid = |reason| PolicyError::InvalidUrl { reason };
-    if raw.is_empty() || has_unsafe_origin_chars(raw) {
-        return Err(invalid("empty_or_unsafe_characters"));
-    }
-    let (scheme, rest) = raw
-        .split_once("://")
-        .ok_or_else(|| invalid("expected_http_or_https_scheme"))?;
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return Err(invalid("unsupported_scheme"));
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return Err(invalid("invalid_authority_or_userinfo"));
-    }
-    let parsed = Url::parse(raw).map_err(|_| invalid("url_parse_failed"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(invalid("userinfo_forbidden"));
-    }
-    let host_str = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| invalid("missing_host"))?
-        .to_string();
+    let (parsed, host_str) = parse_strict_http_url(raw).map_err(|e| PolicyError::InvalidUrl {
+        reason: match e {
+            SanitizeError::EmptyOrigin | SanitizeError::UnsafeOriginCharacters => {
+                "empty_or_unsafe_characters"
+            }
+            SanitizeError::OriginUserinfoForbidden => "userinfo_forbidden",
+            SanitizeError::UnsupportedOriginScheme => "unsupported_scheme",
+            _ => "invalid_url",
+        },
+    })?;
     match parsed.host() {
-        Some(Host::Domain(domain)) => check_allowed_hostname(domain)?,
+        Some(Host::Domain(d)) => check_allowed_hostname(d)?,
         Some(Host::Ipv4(ip)) => check_ssrf_ip(IpAddr::V4(ip))?,
         Some(Host::Ipv6(ip)) => check_ssrf_ip(IpAddr::V6(ip))?,
-        None => return Err(invalid("missing_host")),
+        None => {
+            return Err(PolicyError::InvalidUrl {
+                reason: "missing_host",
+            });
+        }
     }
     let origin = match parsed.port() {
         Some(port) => format!("{}://{host_str}:{port}", parsed.scheme()),
@@ -282,22 +273,22 @@ pub fn check_allowed_hostname(host: &str) -> Result<(), PolicyError> {
             reason: "empty_host",
         });
     }
-    const BLOCKED_HOSTS: [&str; 11] = [
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "instance-data",
-        "metadata.google.internal",
-        "metadata.goog",
-        "metadata.azure.com",
-        "metadata.tencentyun.com",
-        "metadata.aliyuncs.com",
-    ];
-    const BLOCKED_SUFFIXES: [&str; 5] = [".localhost", ".local", ".internal", ".ts.net", ".arpa"];
-    if BLOCKED_HOSTS.contains(&normalized.as_str())
-        || BLOCKED_SUFFIXES.iter().any(|s| normalized.ends_with(s))
+    if matches!(
+        normalized.as_str(),
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "metadata"
+            | "instance-data"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.azure.com"
+            | "metadata.tencentyun.com"
+            | "metadata.aliyuncs.com"
+    ) || [".localhost", ".local", ".internal", ".ts.net", ".arpa"]
+        .iter()
+        .any(|s| normalized.ends_with(s))
     {
         return Err(PolicyError::BlockedSsrf {
             reason: "blocked_local_or_metadata_hostname",

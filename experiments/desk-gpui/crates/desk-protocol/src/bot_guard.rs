@@ -1257,63 +1257,14 @@ pub fn extract_untrusted_web_snippets(raw: &str) -> (String, Vec<UntrustedWebSni
     let mut rest = raw;
 
     while let Some(start_idx) = rest.find(START_PREFIX) {
-        let before = &rest[..start_idx];
-        prose.push_str(before);
-
+        prose.push_str(&rest[..start_idx]);
         let after_prefix = &rest[start_idx + START_PREFIX.len()..];
-        let Some(header_end) = after_prefix.find(">>>") else {
-            prose.push_str(START_PREFIX);
-            rest = after_prefix;
-            continue;
-        };
-        let header = &after_prefix[..header_end];
-        if header.contains(['\n', '\r', '<', '>']) {
-            prose.push_str(START_PREFIX);
-            rest = after_prefix;
-            continue;
-        }
-
-        let mut nonces = header
-            .split_whitespace()
-            .filter_map(|tok| tok.strip_prefix("nonce="))
-            .map(str::trim);
-        let nonce = nonces.next().unwrap_or("");
-        if nonces.next().is_some() || !is_valid_untrusted_web_nonce(nonce) {
-            prose.push_str(START_PREFIX);
-            rest = after_prefix;
-            continue;
-        }
-
-        let mut origins = header
-            .split_whitespace()
-            .filter_map(|tok| tok.strip_prefix("origin="))
-            .map(str::trim);
-        let origin = match (origins.next(), origins.next()) {
-            (_, Some(_)) => {
-                prose.push_str(START_PREFIX);
-                rest = after_prefix;
-                continue;
-            }
-            (Some(val), None) => {
-                if val.is_empty() || has_unsafe_origin_value_chars(val) {
-                    prose.push_str(START_PREFIX);
-                    rest = after_prefix;
-                    continue;
-                }
-                val.to_string()
-            }
-            (None, None) => "unknown".to_string(),
-        };
-
-        let body_and_tail = &after_prefix[header_end + 3..];
-        let end_tag = format!("<<<END_AF_UNTRUSTED_WEB nonce={nonce}>>>");
-
-        if let Some(end_idx) = body_and_tail.find(&end_tag) {
-            let content = neutralize_inner_web_markers(body_and_tail[..end_idx].trim());
+        if let Some((origin, body, next_rest)) = parse_untrusted_web_block(after_prefix) {
+            let content = neutralize_inner_web_markers(body.trim());
             if !content.is_empty() {
                 snippets.push(UntrustedWebSnippet { origin, content });
             }
-            rest = &body_and_tail[end_idx + end_tag.len()..];
+            rest = next_rest;
         } else {
             prose.push_str(START_PREFIX);
             rest = after_prefix;
@@ -1324,6 +1275,39 @@ pub fn extract_untrusted_web_snippets(raw: &str) -> (String, Vec<UntrustedWebSni
         prose.push_str(rest);
     }
     (prose.trim().to_string(), snippets)
+}
+
+fn parse_untrusted_web_block(after_prefix: &str) -> Option<(String, &str, &str)> {
+    let header_end = after_prefix.find(">>>")?;
+    let header = &after_prefix[..header_end];
+    if header.contains(['\n', '\r', '<', '>']) {
+        return None;
+    }
+    let mut nonces = header
+        .split_whitespace()
+        .filter_map(|t| t.strip_prefix("nonce="))
+        .map(str::trim);
+    let nonce = nonces
+        .next()
+        .filter(|n| nonces.next().is_none() && is_valid_untrusted_web_nonce(n))?;
+    let mut origins = header
+        .split_whitespace()
+        .filter_map(|t| t.strip_prefix("origin="))
+        .map(str::trim);
+    let origin = match (origins.next(), origins.next()) {
+        (_, Some(_)) => return None,
+        (Some(v), None) if v.is_empty() || has_unsafe_origin_value_chars(v) => return None,
+        (Some(v), None) => v.to_string(),
+        (None, None) => "unknown".to_string(),
+    };
+    let body_and_tail = &after_prefix[header_end + 3..];
+    let end_tag = format!("<<<END_AF_UNTRUSTED_WEB nonce={nonce}>>>");
+    let end_idx = body_and_tail.find(&end_tag)?;
+    Some((
+        origin,
+        &body_and_tail[..end_idx],
+        &body_and_tail[end_idx + end_tag.len()..],
+    ))
 }
 
 fn is_valid_untrusted_web_nonce(nonce: &str) -> bool {
@@ -1354,13 +1338,11 @@ fn match_ws_collapsed_ci_at(input: &str, start: usize, keyword: &str) -> Option<
     let mut pos = start;
     for (kw_idx, kw_ch) in keyword.chars().enumerate() {
         if kw_idx > 0 {
-            while let Some(next_ch) = input[pos..].chars().next() {
-                if next_ch.is_whitespace() {
-                    pos += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
+            pos += input[pos..]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
         }
         let ch = input[pos..].chars().next()?;
         if !ch.is_ascii() || !ch.eq_ignore_ascii_case(&kw_ch) {

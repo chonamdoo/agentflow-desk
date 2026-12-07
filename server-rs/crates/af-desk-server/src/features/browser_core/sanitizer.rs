@@ -52,19 +52,16 @@ pub fn generate_nonce_hex_128() -> Result<String, SanitizeError> {
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn canonicalize_http_origin(raw: &str) -> Result<String, SanitizeError> {
+pub(crate) fn parse_strict_http_url(raw: &str) -> Result<(Url, String), SanitizeError> {
     if raw.is_empty() {
         return Err(SanitizeError::EmptyOrigin);
     }
     if has_unsafe_origin_chars(raw) {
         return Err(SanitizeError::UnsafeOriginCharacters);
     }
-    let (scheme_raw, rest) = raw
+    let (_, rest) = raw
         .split_once("://")
         .ok_or(SanitizeError::InvalidOriginUrl)?;
-    if !(scheme_raw.eq_ignore_ascii_case("http") || scheme_raw.eq_ignore_ascii_case("https")) {
-        return Err(SanitizeError::UnsupportedOriginScheme);
-    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
         return Err(SanitizeError::OriginUserinfoForbidden);
@@ -73,17 +70,22 @@ pub fn canonicalize_http_origin(raw: &str) -> Result<String, SanitizeError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(SanitizeError::OriginUserinfoForbidden);
     }
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(SanitizeError::UnsupportedOriginScheme);
     }
-    let host = parsed.host_str().ok_or(SanitizeError::InvalidOriginUrl)?;
-    if host.is_empty() || has_unsafe_origin_chars(host) {
-        return Err(SanitizeError::UnsafeOriginCharacters);
-    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or(SanitizeError::InvalidOriginUrl)?
+        .to_string();
+    Ok((parsed, host))
+}
+
+pub fn canonicalize_http_origin(raw: &str) -> Result<String, SanitizeError> {
+    let (parsed, host) = parse_strict_http_url(raw)?;
     let origin = match parsed.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
     };
     if has_unsafe_origin_chars(&origin) {
         return Err(SanitizeError::UnsafeOriginCharacters);
@@ -205,35 +207,14 @@ pub fn wrap_untrusted_web_content_with_limit(
 }
 
 fn run_sanitize_pass(input: &str) -> (String, bool) {
-    let (mut changed, mut out, mut idx) = (false, String::with_capacity(input.len()), 0usize);
-    while idx < input.len() {
-        if input[idx..].starts_with("<<<") {
-            out.push_str("‹‹‹");
-            idx += 3;
-            changed = true;
-        } else if input[idx..].starts_with(">>>") {
-            out.push_str("›››");
-            idx += 3;
-            changed = true;
-        } else {
-            let ch = input[idx..].chars().next().unwrap_or_default();
-            match ch {
-                '<' => {
-                    out.push_str("&lt;");
-                    changed = true;
-                }
-                '>' => {
-                    out.push_str("&gt;");
-                    changed = true;
-                }
-                _ => out.push(ch),
-            }
-            idx += ch.len_utf8();
-        }
-    }
+    let mut out = input
+        .replace("<<<", "‹‹‹")
+        .replace(">>>", "›››")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut changed = out != input;
     for (keyword, replacement) in MARKER_REPLACEMENTS {
-        let mut next = String::with_capacity(out.len());
-        let mut pos = 0usize;
+        let (mut next, mut pos) = (String::with_capacity(out.len()), 0usize);
         while pos < out.len() {
             if let Some(end_idx) = match_whitespace_collapsed_ci_at(&out, pos, keyword) {
                 next.push_str(replacement);
@@ -254,13 +235,11 @@ fn match_whitespace_collapsed_ci_at(input: &str, start: usize, keyword: &str) ->
     let mut pos = start;
     for (kw_idx, kw_ch) in keyword.chars().enumerate() {
         if kw_idx > 0 {
-            while let Some(next_ch) = input[pos..].chars().next() {
-                if next_ch.is_whitespace() {
-                    pos += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
+            pos += input[pos..]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
         }
         let ch = input[pos..].chars().next()?;
         if !ch.is_ascii() || !ch.eq_ignore_ascii_case(&kw_ch) {
@@ -296,32 +275,17 @@ fn verify_wrapped_roundtrip(
     expected_origin: &str,
     expected_body: &str,
 ) -> Result<(), SanitizeError> {
+    let open =
+        format!("<<<AF_UNTRUSTED_WEB nonce={expected_nonce} origin={expected_origin} taint=1>>>\n");
     let rest = wrapped
-        .strip_prefix("<<<AF_UNTRUSTED_WEB ")
+        .strip_prefix(&open)
         .ok_or(SanitizeError::InvariantFailed("missing_open_fence"))?;
-    let header_end = rest
-        .find(">>>")
-        .ok_or(SanitizeError::InvariantFailed("missing_header_close"))?;
-    let header = &rest[..header_end];
-    let has_tok = |prefix: &str, val: &str| {
-        header
-            .split_whitespace()
-            .find_map(|t| t.strip_prefix(prefix))
-            == Some(val)
-    };
-    if !has_tok("nonce=", expected_nonce) || !has_tok("origin=", expected_origin) {
-        return Err(SanitizeError::InvariantFailed("header_mismatch"));
-    }
-    let after_header = &rest[header_end + 3..];
-    let end_tag = format!("<<<END_AF_UNTRUSTED_WEB nonce={expected_nonce}>>>");
-    let end_idx = after_header
+    let end_tag = format!("\n<<<END_AF_UNTRUSTED_WEB nonce={expected_nonce}>>>");
+    let end_idx = rest
         .find(&end_tag)
         .ok_or(SanitizeError::InvariantFailed("missing_close_fence"))?;
-    if !after_header[end_idx + end_tag.len()..].trim().is_empty() {
-        return Err(SanitizeError::InvariantFailed("unexpected_trailing_data"));
-    }
-    if after_header[..end_idx] != format!("\n{expected_body}\n") {
-        return Err(SanitizeError::InvariantFailed("body_mismatch"));
+    if &rest[..end_idx] != expected_body || !rest[end_idx + end_tag.len()..].trim().is_empty() {
+        return Err(SanitizeError::InvariantFailed("body_or_trailing_mismatch"));
     }
     Ok(())
 }

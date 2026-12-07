@@ -461,6 +461,33 @@ fn wall_detector_and_waiting_human_wall_guard_block_interactions_until_terminal_
     })
     .expect("multi-token otp");
     assert_eq!(multi_otp.kind, WallKind::TwoFactor);
+
+    for pw_html in [
+        "<input type=\"pass&#119;ord\">",
+        "<input type=\"pass&#x77;ord\">",
+        "<input type=\"pass&#X57;ord\">",
+    ] {
+        let wall = WallDetector::detect(&WallDetectionInput {
+            url: "https://app.example.com/gate",
+            html: pw_html,
+            ..Default::default()
+        })
+        .expect("entity-encoded password detected by WallDetector");
+        assert_eq!(wall.kind, WallKind::SignIn);
+    }
+
+    for otp_html in [
+        "<input autocomplete=\"one&hyphen;time-code\">",
+        "<input autocomplete=\"one&#x2d;time&#45;code\">",
+    ] {
+        let wall = WallDetector::detect(&WallDetectionInput {
+            url: "https://app.example.com/gate",
+            html: otp_html,
+            ..Default::default()
+        })
+        .expect("entity-encoded otp detected by WallDetector");
+        assert_eq!(wall.kind, WallKind::TwoFactor);
+    }
 }
 
 #[test]
@@ -501,6 +528,40 @@ fn redaction_requires_valid_live_boxes_and_dpr_for_sensitive_inputs() {
     assert!(!has_sensitive_inputs_in_html(
         "<input data-autocomplete=\"password\" type=\"text\" name=\"q\">"
     ));
+
+    for sensitive_entity_html in [
+        "<input type=\"pass&#119;ord\">",
+        "<input type=\"pass&#0000119;ord\">",
+        "<input type=\"pass&#x77;ord\">",
+        "<input type=\"pass&#X57;ord\">",
+        "<input autocomplete=\"one&#45;time-code\">",
+        "<input autocomplete=\"one&hyphen;time&dash;code\">",
+        "<input autocomplete=\"cc&#45;number\">",
+        "<input autocomplete=\"cc&hyphen;exp\">",
+        "<input autocomplete=\"current&#45;password\">",
+        "<input autocomplete=\"new&#x2d;password\">",
+        "<input autocomplete=\"one&#x2d;time&#45;code&Tab;cc-csc\">",
+    ] {
+        assert!(
+            has_sensitive_inputs_in_html(sensitive_entity_html),
+            "must detect entity-encoded sensitive input: {sensitive_entity_html}"
+        );
+    }
+
+    for safe_or_invalid_entity_html in [
+        "<input type=\"text\" value=\"&amp;&lt;&gt;&quot;&apos;\">",
+        "<input type=\"pass&#999999999;ord\">",
+        "<input type=\"pass&#xD800;ord\">",
+        "<input type=\"pass&#0;ord\">",
+        "<input type=\"pass&#x110000;ord\">",
+        "<input type=\"pass&#;ord\">",
+        "<input type=\"pass&#xZZ;ord\">",
+    ] {
+        assert!(
+            !has_sensitive_inputs_in_html(safe_or_invalid_entity_html),
+            "must fail safely without matching: {safe_or_invalid_entity_html}"
+        );
+    }
 
     assert!(
         validate_screenshot_redaction(

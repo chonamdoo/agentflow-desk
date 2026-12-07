@@ -23,6 +23,19 @@ impl WallKind {
             Self::TwoFactor => "two_factor",
         }
     }
+
+    const fn pause_message(self) -> &'static str {
+        match self {
+            Self::Captcha => {
+                "Human verification challenge detected; run paused in WAITING_HUMAN_WALL"
+            }
+            Self::TwoFactor => "Two-factor verification required; run paused in WAITING_HUMAN_WALL",
+            Self::SignIn => "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+            Self::Interstitial => {
+                "Browser security interstitial detected; run paused in WAITING_HUMAN_WALL"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +53,6 @@ impl WallResolveAction {
             other => Err(WallGuardError::InvalidResolveAction {
                 action: other.to_string(),
             }),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Finish => "finish",
-            Self::Abort => "abort",
         }
     }
 }
@@ -110,76 +116,13 @@ pub enum WallGuardError {
     InvalidResolveAction { action: String },
 }
 
-impl WallGuardError {
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::BlockedByHumanWall { .. } => "blocked_by_human_wall",
-            Self::NotWaitingHumanWall { .. } => "not_waiting_human_wall",
-            Self::RunAlreadyTerminal { .. } => "run_already_terminal",
-            Self::InvalidResolveAction { .. } => "invalid_wall_resolve_action",
-        }
-    }
-}
-
 pub struct WallDetector;
 
-const CAPTCHA_URL_HTML: [(&str, &str); 9] = [
-    ("g-recaptcha", "dom:g-recaptcha"),
-    ("recaptcha/api.js", "script:recaptcha"),
-    ("h-captcha", "dom:h-captcha"),
-    ("hcaptcha.com/1/api.js", "script:hcaptcha"),
-    ("cf-turnstile", "dom:cf-turnstile"),
-    ("challenges.cloudflare.com", "url:cloudflare-challenge"),
-    ("/cdn-cgi/challenge-platform", "url:cdn-cgi-challenge"),
-    ("arkoselabs", "dom:arkose"),
-    ("funcaptcha", "dom:funcaptcha"),
-];
-const CAPTCHA_TEXT: [(&str, &str); 4] = [
-    ("verify you are human", "text:verify-human"),
-    ("i am not a robot", "text:not-a-robot"),
-    ("complete the security check", "text:security-check"),
-    ("solve the captcha", "text:captcha-prompt"),
-];
-const TWO_FA_URL: [(&str, &str); 4] = [
-    ("/two-factor", "url:two-factor"),
-    ("/two_factor", "url:two_factor"),
-    ("/mfa", "url:mfa"),
-    ("/2fa", "url:2fa"),
-];
-const TWO_FA_TEXT: [(&str, &str); 5] = [
-    ("two-factor authentication", "text:two-factor"),
-    ("2-step verification", "text:2-step"),
-    ("authenticator app", "text:authenticator-app"),
-    ("enter the 6-digit code", "text:6-digit-code"),
-    ("one-time verification code", "text:otp-prompt"),
-];
-const SIGN_IN_URL: [(&str, &str); 6] = [
-    ("/login", "url:login"),
-    ("/signin", "url:signin"),
-    ("/sign-in", "url:sign-in"),
-    ("/auth/login", "url:auth-login"),
-    ("accounts.google.com/v3/signin", "url:google-signin"),
-    ("login.microsoftonline.com", "url:microsoft-login"),
-];
-const SIGN_IN_TEXT: [(&str, &str); 3] = [
-    ("sign in to continue", "text:sign-in-to-continue"),
-    ("log in to continue", "text:log-in-to-continue"),
-    ("sign in to your account", "text:sign-in-account"),
-];
-const INTERSTITIAL_TEXT: [(&str, &str); 6] = [
-    ("checking your browser", "text:checking-browser"),
-    ("just a moment", "title:just-a-moment"),
-    ("attention required!", "title:attention-required"),
-    (
-        "enable javascript and cookies to continue",
-        "text:enable-js-cookies",
-    ),
-    ("ddos protection by", "text:ddos-protection"),
-    (
-        "please wait while we verify your browser",
-        "text:verify-browser",
-    ),
-];
+fn match_pair(haystacks: &[&str], pairs: &[(&str, &'static str)]) -> Option<&'static str> {
+    pairs
+        .iter()
+        .find_map(|&(n, s)| haystacks.iter().any(|h| h.contains(n)).then_some(s))
+}
 
 impl WallDetector {
     pub fn detect(input: &WallDetectionInput<'_>) -> Option<WallDetection> {
@@ -190,69 +133,128 @@ impl WallDetector {
             input.html.to_ascii_lowercase(),
         );
         let html_signals = scan_html_input_signals(input.html);
-        let hit = if let Some(sig) = find_match(&[&url, &html], &CAPTCHA_URL_HTML)
-            .or_else(|| find_match(&[&title, &text], &CAPTCHA_TEXT))
-        {
-            Some((
-                WallKind::Captcha,
-                sig,
-                "Human verification challenge detected; run paused in WAITING_HUMAN_WALL",
-            ))
-        } else if let Some(sig) = input
-            .has_otp_field
-            .then_some("dom:otp-field")
-            .or_else(|| {
-                html_signals
-                    .has_otp
-                    .then_some("dom:autocomplete-one-time-code")
-            })
-            .or_else(|| find_match(&[&url], &TWO_FA_URL))
-            .or_else(|| find_match(&[&title, &text], &TWO_FA_TEXT))
-        {
-            Some((
-                WallKind::TwoFactor,
-                sig,
-                "Two-factor verification required; run paused in WAITING_HUMAN_WALL",
-            ))
-        } else if let Some(sig) = input
-            .has_password_field
-            .then_some("dom:password-field")
-            .or_else(|| html_signals.has_password.then_some("dom:input-password"))
-            .or_else(|| find_match(&[&url], &SIGN_IN_URL))
-            .or_else(|| find_match(&[&title, &text], &SIGN_IN_TEXT))
-        {
-            Some((
-                WallKind::SignIn,
-                sig,
-                "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
-            ))
-        } else {
-            find_match(&[&title, &text, &html], &INTERSTITIAL_TEXT)
-                .or_else(|| find_match(&[&url], &[("/__cf_chl_", "url:cf-chl")]))
-                .map(|sig| {
-                    (
-                        WallKind::Interstitial,
-                        sig,
-                        "Browser security interstitial detected; run paused in WAITING_HUMAN_WALL",
-                    )
-                })
-        };
-        hit.map(|(kind, sig, msg)| WallDetection {
+        let (kind, sig) = detect_hit(&url, &title, &text, &html, input, html_signals)?;
+        Some(WallDetection {
             kind,
             signal: sig.to_string(),
             site_etld1: extract_site_etld1(input.url),
-            message: msg.to_string(),
+            message: kind.pause_message().to_string(),
         })
     }
 }
 
-fn find_match(haystacks: &[&str], needles: &[(&str, &'static str)]) -> Option<&'static str> {
-    needles.iter().find_map(|(needle, signal)| {
-        haystacks
-            .iter()
-            .any(|h| h.contains(needle))
-            .then_some(*signal)
-    })
+fn detect_hit(
+    url: &str,
+    title: &str,
+    text: &str,
+    html: &str,
+    input: &WallDetectionInput<'_>,
+    html_signals: super::redaction::HtmlInputSignals,
+) -> Option<(WallKind, &'static str)> {
+    if let Some(s) = match_pair(
+        &[url, html],
+        &[
+            ("g-recaptcha", "dom:g-recaptcha"),
+            ("recaptcha/api.js", "script:recaptcha"),
+            ("h-captcha", "dom:h-captcha"),
+            ("hcaptcha.com/1/api.js", "script:hcaptcha"),
+            ("cf-turnstile", "dom:cf-turnstile"),
+            ("challenges.cloudflare.com", "url:cloudflare-challenge"),
+            ("/cdn-cgi/challenge-platform", "url:cdn-cgi-challenge"),
+            ("arkoselabs", "dom:arkose"),
+            ("funcaptcha", "dom:funcaptcha"),
+        ],
+    )
+    .or_else(|| {
+        match_pair(
+            &[title, text],
+            &[
+                ("verify you are human", "text:verify-human"),
+                ("i am not a robot", "text:not-a-robot"),
+                ("complete the security check", "text:security-check"),
+                ("solve the captcha", "text:captcha-prompt"),
+            ],
+        )
+    }) {
+        return Some((WallKind::Captcha, s));
+    }
+    if input.has_otp_field {
+        return Some((WallKind::TwoFactor, "dom:otp-field"));
+    }
+    if html_signals.has_otp {
+        return Some((WallKind::TwoFactor, "dom:autocomplete-one-time-code"));
+    }
+    if let Some(s) = match_pair(
+        &[url],
+        &[
+            ("/two-factor", "url:two-factor"),
+            ("/two_factor", "url:two_factor"),
+            ("/mfa", "url:mfa"),
+            ("/2fa", "url:2fa"),
+        ],
+    )
+    .or_else(|| {
+        match_pair(
+            &[title, text],
+            &[
+                ("two-factor authentication", "text:two-factor"),
+                ("2-step verification", "text:2-step"),
+                ("authenticator app", "text:authenticator-app"),
+                ("enter the 6-digit code", "text:6-digit-code"),
+                ("one-time verification code", "text:otp-prompt"),
+            ],
+        )
+    }) {
+        return Some((WallKind::TwoFactor, s));
+    }
+    if input.has_password_field {
+        return Some((WallKind::SignIn, "dom:password-field"));
+    }
+    if html_signals.has_password {
+        return Some((WallKind::SignIn, "dom:input-password"));
+    }
+    if let Some(s) = match_pair(
+        &[url],
+        &[
+            ("/login", "url:login"),
+            ("/signin", "url:signin"),
+            ("/sign-in", "url:sign-in"),
+            ("/auth/login", "url:auth-login"),
+            ("accounts.google.com/v3/signin", "url:google-signin"),
+            ("login.microsoftonline.com", "url:microsoft-login"),
+        ],
+    )
+    .or_else(|| {
+        match_pair(
+            &[title, text],
+            &[
+                ("sign in to continue", "text:sign-in-to-continue"),
+                ("log in to continue", "text:log-in-to-continue"),
+                ("sign in to your account", "text:sign-in-account"),
+            ],
+        )
+    }) {
+        return Some((WallKind::SignIn, s));
+    }
+    match_pair(
+        &[title, text, html],
+        &[
+            ("checking your browser", "text:checking-browser"),
+            ("just a moment", "title:just-a-moment"),
+            ("attention required!", "title:attention-required"),
+            (
+                "enable javascript and cookies to continue",
+                "text:enable-js-cookies",
+            ),
+            ("ddos protection by", "text:ddos-protection"),
+            (
+                "please wait while we verify your browser",
+                "text:verify-browser",
+            ),
+        ],
+    )
+    .or_else(|| match_pair(&[url], &[("/__cf_chl_", "url:cf-chl")]))
+    .map(|s| (WallKind::Interstitial, s))
 }
 
 pub fn extract_site_etld1(raw_url: &str) -> String {
@@ -291,18 +293,12 @@ pub fn guard_browser_interaction(
         return Ok(());
     }
     let state = run_state.trim();
-    if state == "WAITING_HUMAN_WALL" {
+    if state == "WAITING_HUMAN_WALL" || active_wall.is_some() {
         let (kind, signal) = active_wall.map_or_else(
             || ("human_wall".into(), "run_state:WAITING_HUMAN_WALL".into()),
             |w| (w.kind.as_str().into(), w.signal.clone()),
         );
         return Err(WallGuardError::BlockedByHumanWall { kind, signal });
-    }
-    if let Some(wall) = active_wall {
-        return Err(WallGuardError::BlockedByHumanWall {
-            kind: wall.kind.as_str().to_string(),
-            signal: wall.signal.clone(),
-        });
     }
     if is_terminal_run_state(state) {
         return Err(WallGuardError::RunAlreadyTerminal {

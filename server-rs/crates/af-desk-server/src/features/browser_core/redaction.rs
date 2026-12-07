@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -58,18 +60,6 @@ pub enum RedactionError {
     NoPixelsRedacted,
 }
 
-impl RedactionError {
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::MissingLiveBoxes => "missing_redaction_live_boxes",
-            Self::InvalidDpr => "invalid_redaction_dpr",
-            Self::InvalidBoxDimensions => "invalid_redaction_box_dimensions",
-            Self::InvalidRgbaBuffer => "invalid_rgba_buffer_length",
-            Self::NoPixelsRedacted => "no_pixels_redacted",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HtmlInputSignals {
     pub has_password: bool,
@@ -103,6 +93,79 @@ pub fn has_active_sensitive_fields(fields: &[SensitiveInputField]) -> bool {
 pub fn has_sensitive_inputs_in_html(html: &str) -> bool {
     let s = scan_html_input_signals(html);
     s.has_password || s.has_otp || s.has_credit_card
+}
+
+pub(crate) fn decode_html_attr_entities(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
+    let (mut out, mut i) = (String::with_capacity(raw.len()), 0usize);
+    while i < raw.len() {
+        if raw.as_bytes()[i] == b'&'
+            && let Some((ch, consumed)) = decode_entity_at(&raw[i + 1..])
+        {
+            out.push(ch);
+            i += 1 + consumed;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
+const NAMED_HTML_ENTITIES: [(&str, char); 14] = [
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("dash", '-'),
+    ("hyphen", '-'),
+    ("lowbar", '_'),
+    ("nbsp", ' '),
+    ("tab", '\t'),
+    ("newline", '\n'),
+    ("colon", ':'),
+    ("semi", ';'),
+    ("sol", '/'),
+];
+
+fn decode_entity_at(after_amp: &str) -> Option<(char, usize)> {
+    if let Some(num) = after_amp.strip_prefix('#') {
+        let (hex, rest) = num
+            .strip_prefix(['x', 'X'])
+            .map_or((false, num), |r| (true, r));
+        let len = rest
+            .bytes()
+            .take_while(|b| {
+                if hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+            .count();
+        let code = (len > 0)
+            .then(|| u32::from_str_radix(&rest[..len], if hex { 16 } else { 10 }).ok())
+            .flatten()?;
+        let ch = (code != 0).then(|| char::from_u32(code)).flatten()?;
+        let semi = usize::from(rest.as_bytes().get(len) == Some(&b';'));
+        return Some((ch, 1 + usize::from(hex) + len + semi));
+    }
+    let (name, _) = after_amp.split_once(';')?;
+    if name.is_empty() || name.len() > 16 {
+        return None;
+    }
+    let ch = if name.eq_ignore_ascii_case("bsol") {
+        '\\'
+    } else {
+        NAMED_HTML_ENTITIES
+            .iter()
+            .find_map(|&(k, v)| name.eq_ignore_ascii_case(k).then_some(v))?
+    };
+    Some((ch, name.len() + 1))
 }
 
 pub(crate) fn scan_html_input_signals(html: &str) -> HtmlInputSignals {
@@ -148,11 +211,6 @@ pub(crate) fn scan_html_input_signals(html: &str) -> HtmlInputSignals {
 
 fn parse_tag_attrs(attrs: &str, is_input: bool, signals: &mut HtmlInputSignals) {
     let (b, mut pos) = (attrs.as_bytes(), 0usize);
-    let skip_ws = |p: &mut usize| {
-        while *p < b.len() && b[*p].is_ascii_whitespace() {
-            *p += 1;
-        }
-    };
     while pos < b.len() {
         while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b'/') {
             pos += 1;
@@ -169,11 +227,15 @@ fn parse_tag_attrs(attrs: &str, is_input: bool, signals: &mut HtmlInputSignals) 
             continue;
         }
         let attr_name = &attrs[ns..pos];
-        skip_ws(&mut pos);
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
         let mut attr_val = "";
         if pos < b.len() && b[pos] == b'=' {
             pos += 1;
-            skip_ws(&mut pos);
+            while pos < b.len() && b[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
             if pos < b.len() && (b[pos] == b'"' || b[pos] == b'\'') {
                 let q = b[pos];
                 pos += 1;
@@ -191,14 +253,15 @@ fn parse_tag_attrs(attrs: &str, is_input: bool, signals: &mut HtmlInputSignals) 
                 attr_val = attrs[vs..pos].trim_end_matches('/');
             }
         }
+        let decoded = decode_html_attr_entities(attr_val);
         if is_input
             && attr_name.eq_ignore_ascii_case("type")
-            && attr_val.trim().eq_ignore_ascii_case("password")
+            && decoded.trim().eq_ignore_ascii_case("password")
         {
             signals.has_password = true;
         } else if attr_name.eq_ignore_ascii_case("autocomplete") {
-            for tok in attr_val.split_whitespace() {
-                let lower = tok.trim().to_ascii_lowercase();
+            for tok in decoded.split_whitespace() {
+                let lower = tok.to_ascii_lowercase();
                 signals.has_otp |= lower == "one-time-code";
                 signals.has_password |= lower == "current-password" || lower == "new-password";
                 signals.has_credit_card |= lower.starts_with("cc-");
@@ -212,18 +275,16 @@ pub fn validate_redaction_box(b: &RedactionBox) -> Result<(), RedactionError> {
 }
 
 fn validate_scaled_redaction_box(b: &RedactionBox, dpr: f64) -> Result<(), RedactionError> {
-    let max_c = u32::MAX as f64;
-    let (x1, y1) = (b.x + b.width, b.y + b.height);
-    let (sx0, sy0, sx1, sy1) = (b.x * dpr, b.y * dpr, x1 * dpr, y1 * dpr);
+    let (max_c, x1, y1) = (u32::MAX as f64, b.x + b.width, b.y + b.height);
     let ok = b.x >= 0.0
         && b.y >= 0.0
         && b.width > 0.0
         && b.height > 0.0
-        && [b.x, b.y, b.width, b.height, x1, y1, sx0, sy0, sx1, sy1]
+        && [b.x, b.y, b.width, b.height, x1, y1, x1 * dpr, y1 * dpr]
             .into_iter()
             .all(f64::is_finite)
-        && sx1 <= max_c
-        && sy1 <= max_c;
+        && x1 * dpr <= max_c
+        && y1 * dpr <= max_c;
     ok.then_some(()).ok_or(RedactionError::InvalidBoxDimensions)
 }
 
@@ -310,10 +371,11 @@ pub fn apply_redaction_masks_rgba(
     }
     for rect in rects {
         for py in rect.y..(rect.y + rect.height) {
-            for px in rect.x..(rect.x + rect.width) {
-                let idx = ((py as usize) * (img_width as usize) + (px as usize)) * 4;
-                rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
-            }
+            let start = ((py as usize) * (img_width as usize) + (rect.x as usize)) * 4;
+            let end = start + (rect.width as usize) * 4;
+            rgba[start..end]
+                .chunks_exact_mut(4)
+                .for_each(|p| p.copy_from_slice(&[0, 0, 0, 255]));
         }
     }
     Ok(true)
