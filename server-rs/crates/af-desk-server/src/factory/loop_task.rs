@@ -1369,6 +1369,12 @@ impl FactorySupervisor {
 
             let intake_loop_state = if persisted_day.as_ref().is_some_and(|prev| prev != &today) {
                 loop_state.roll_new_day(today.clone())
+            } else if matches!(loop_state.paused_reason, Some(PauseReason::DailyBudget))
+                && !limits.is_daily_budget_exceeded(loop_state.spend_today_usd)
+            {
+                let mut cleared = loop_state.clone();
+                cleared.paused_reason = None;
+                cleared
             } else {
                 loop_state.clone()
             };
@@ -1795,35 +1801,8 @@ impl FactorySupervisor {
                 StageData::Building { run: Some(_), .. } | StageData::Verifying { .. }
             )
         });
-        let has_unattached_build = items
-            .iter()
-            .any(|row| matches!(row.state.data, StageData::Building { run: None, .. }));
-        let has_queued_ready_to_start = items.iter().any(|row| {
-            matches!(
-                row.state.data,
-                StageData::Queued {
-                    resume_required: false,
-                    ..
-                }
-            )
-        });
-        let has_open_intake_candidate = repo.as_ref().is_some_and(|repo_ref| {
-            listed_issues.as_ref().is_some_and(|issues| {
-                issues.iter().any(|issue| {
-                    issue.state == IssueState::Open
-                        && is_issue_eligible_for_intake(&issue.to_issue_ref(repo_ref), enabled_at)
-                        && !items
-                            .iter()
-                            .any(|row| row.state.issue.number == issue.number)
-                })
-            })
-        });
         let should_check_cost = (limits.item_budget_usd.is_some() && has_budget_checkable_item)
-            || (loop_state.effective_pause_reason(&limits).is_none()
-                && (has_budget_checkable_item
-                    || has_unattached_build
-                    || has_queued_ready_to_start
-                    || has_open_intake_candidate));
+            || limits.has_valid_daily_budget();
         let mut cost_unverified_throttle = false;
         if should_check_cost {
             if let Some(report) = self
@@ -1850,11 +1829,7 @@ impl FactorySupervisor {
                     match &snap.total {
                         CostAmount::Known { usd } => {
                             loop_state.spend_today_usd = *usd;
-                            if limits.is_daily_budget_exceeded(*usd)
-                                && loop_state.paused_reason.is_none()
-                            {
-                                loop_state.paused_reason = Some(PauseReason::DailyBudget);
-                            }
+                            reconcile_daily_budget_pause(&mut loop_state, &limits, true);
                         }
                         CostAmount::Unknown { reason } => {
                             record_error(&mut last_gh_error, format!("cost_unknown: {reason}"));
@@ -2142,9 +2117,20 @@ impl FactorySupervisor {
         self.sync_resume_from_db(project_id, &entry, &mut loop_state, &mut resume)
             .await?;
         let pid_reload = project_id.to_string();
-        items = run_db(&self.db, move |db| db.list_factory_item_states(&pid_reload))
-            .await
-            .map_err(|err| err.to_string())?;
+        let (latest_project, reloaded_items) = run_db(&self.db, move |db| {
+            let proj = db.get_project(&pid_reload)?;
+            let list = db.list_factory_item_states(&pid_reload)?;
+            Ok((proj, list))
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        items = reloaded_items;
+        let limits = parse_factory_limits(latest_project.factory_limits.as_ref());
+        reconcile_daily_budget_pause(
+            &mut loop_state,
+            &limits,
+            should_check_cost && !cost_unverified_throttle,
+        );
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
         loop_state.active_builds = count_active_builds(&core_items);
         loop_state.open_prs = count_open_prs(&core_items);
@@ -4260,6 +4246,23 @@ fn max_finite_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
+fn reconcile_daily_budget_pause(
+    loop_state: &mut LoopState,
+    limits: &FactoryLimits,
+    cost_verified: bool,
+) {
+    if !limits.has_valid_daily_budget() {
+        return;
+    }
+    if limits.is_daily_budget_exceeded(loop_state.spend_today_usd) {
+        if loop_state.paused_reason.is_none() {
+            loop_state.paused_reason = Some(PauseReason::DailyBudget);
+        }
+    } else if cost_verified && matches!(loop_state.paused_reason, Some(PauseReason::DailyBudget)) {
+        loop_state.paused_reason = None;
+    }
+}
+
 fn normalize_sticky_pause(loop_state: &mut LoopState, limits: &FactoryLimits) {
     if loop_state.paused_reason.is_none()
         && let Some(derived_pause) = sticky_pause_reason(loop_state.effective_pause_reason(limits))
@@ -4822,12 +4825,16 @@ mod tests {
             .await
             .expect("cleanup pass");
         assert_eq!(report.cleanup_events, 3);
-        assert_eq!(
-            h.af.calls(),
-            vec![AfCallRecord::Board {
-                project_id: h.project_id.clone()
-            }]
-        );
+        assert!(matches!(
+            h.af.calls().as_slice(),
+            [
+                AfCallRecord::Board { project_id },
+                AfCallRecord::CostSince {
+                    project_id: cost_pid,
+                    ..
+                }
+            ] if project_id == &h.project_id && cost_pid == &h.project_id
+        ));
 
         let i11 =
             h.db.get_factory_item_state(&h.project_id, "item-closed-issue")
