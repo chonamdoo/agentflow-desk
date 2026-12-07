@@ -2860,10 +2860,8 @@ impl BotCliTurn {
                     effective_context,
                     tool_profile,
                 );
-                spawn.env.extend(account_env.env.clone());
-                spawn
-                    .env_remove
-                    .extend(account_env.env_remove.iter().cloned());
+                spawn.env.extend(account_env.env);
+                spawn.env_remove.extend(account_env.env_remove);
                 spawn.env.insert(
                     "AFDESK_INVOCATION_ID".to_string(),
                     self.trace.invocation_id.clone(),
@@ -3000,64 +2998,18 @@ impl BotCliTurn {
                 activity_sink: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
-            let mut on_progress = on_progress;
             let evidence_for_turn = Arc::clone(&evidence_sink);
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
-                        let first = run_turn_with_evidence(
+                        run_turn_with_evidence(
                             &self.cli,
                             transport,
                             handles,
-                            Some(Arc::clone(&evidence_for_turn)),
-                            &mut on_progress,
+                            Some(evidence_for_turn),
+                            on_progress,
                         )
-                        .await;
-                        let zero_effects = evidence_for_turn
-                            .lock()
-                            .ok()
-                            .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-                        if let Err(ref err) = first
-                            && self.provider == SupportedProvider::Codex.id()
-                            && zero_effects
-                            && let Some(resume_tok) =
-                                pass.resume_token.map(str::trim).filter(|s| !s.is_empty())
-                            && crate::providers::codex::is_codex_archived_thread_error(&err.message)
-                            && crate::providers::codex::unarchive_codex_thread(
-                                &self.cli,
-                                &account_env,
-                                resume_tok,
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            let (_retry_tx, retry_rx) = oneshot::channel();
-                            let retry_handles = TurnHandles {
-                                provider_label: &self.provider,
-                                heartbeat_interval: pass.heartbeat_interval,
-                                usage_sink: Some(Arc::clone(&usage_sink)),
-                                file_sink: self.file_sink.clone(),
-                                activity_sink: None,
-                                cancel_rx: Some(retry_rx),
-                            };
-                            let retried = run_turn_with_evidence(
-                                &self.cli,
-                                transport,
-                                retry_handles,
-                                Some(Arc::clone(&evidence_for_turn)),
-                                &mut on_progress,
-                            )
-                            .await;
-                            let _ = crate::providers::codex::archive_codex_thread(
-                                &self.cli,
-                                &account_env,
-                                resume_tok,
-                            )
-                            .await;
-                            retried
-                        } else {
-                            first
-                        }
+                        .await
                     }
                     BotPassTransport::LegacyOneShot { spawn, harness } => {
                         run_legacy_readonly_subagent_one_shot(
