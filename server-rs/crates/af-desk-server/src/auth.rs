@@ -1049,6 +1049,12 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if !is_read && matches_path_prefix(path, "/api/mcp-marketplace") {
         return true;
     }
+    if !is_read
+        && (matches_path_prefix(path, "/api/bots/import/local")
+            || matches_path_prefix(path, "/api/bots/packs"))
+    {
+        return true;
+    }
     if scope == "mobile:readonly" && matches_path_prefix(path, "/ws/browser") {
         return true;
     }
@@ -1667,6 +1673,17 @@ mod cds_denied_path_tests {
                 "/api/skills/sync/trust-key",
                 scope
             ));
+            for path in [
+                "/api/bots/import/local/preview",
+                "/api/bots/packs/install-approvals",
+                "/api/bots/packs/install-approvals/apr-1/approve",
+                "/api/bots/packs/commit",
+            ] {
+                assert!(
+                    is_cds_denied_path(&Method::POST, path, scope),
+                    "expected POST {path} denied for {scope}"
+                );
+            }
         }
     }
 
