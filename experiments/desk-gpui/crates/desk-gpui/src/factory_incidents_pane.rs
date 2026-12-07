@@ -158,7 +158,9 @@ pub fn format_daily_spend_summary_ko(
     spend_today_usd: Option<f64>,
     daily_budget_usd: Option<f64>,
 ) -> Option<String> {
-    let spend = spend_today_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let spend = spend_today_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| if v == 0.0 { 0.0 } else { v })?;
     let budget = daily_budget_usd.filter(|&v| is_valid_daily_budget_usd(v));
     Some(match budget {
         Some(limit) => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2} / ${limit:.2}"),
@@ -2731,6 +2733,46 @@ impl FactoryIncidentsPane {
         self.probe_children("fi-autonomy-chips", autonomy_chips)
     }
 
+    pub(crate) fn render_daily_budget_header(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let spend_summary = self.spend_today_summary_ko();
+        let over_budget = self.is_daily_budget_exceeded();
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(DAILY_BUDGET_LABEL_KO),
+            )
+            .when_some(spend_summary, |d, summary| {
+                d.child(
+                    div()
+                        .id("fi-spend-today-readout")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if over_budget {
+                            palette.needs
+                        } else {
+                            palette.fg2
+                        }))
+                        .child(summary),
+                )
+            })
+    }
+
     pub(crate) fn render_daily_budget_section(
         &self,
         window: &mut Window,
@@ -2787,51 +2829,12 @@ impl FactoryIncidentsPane {
                 ))
                 .child(save_button);
 
-        let spend_summary = self.spend_today_summary_ko();
-        let over_budget = self.is_daily_budget_exceeded();
-
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child(DAILY_BUDGET_LABEL_KO),
-                    )
-                    .when_some(spend_summary, |d, summary| {
-                        d.child(
-                            div()
-                                .id("fi-spend-today-readout")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if over_budget {
-                                    palette.needs
-                                } else {
-                                    palette.fg2
-                                }))
-                                .child(summary),
-                        )
-                    }),
-            )
+            .child(self.render_daily_budget_header(palette))
             .child(self.probe_children("fi-daily-budget-row", input_row))
             .child(
                 div()
@@ -5867,6 +5870,14 @@ mod tests {
         );
         assert_eq!(
             super::format_daily_spend_summary_ko(Some(0.0), None).as_deref(),
+            Some("오늘 사용 $0.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.0), Some(25.0)).as_deref(),
+            Some("오늘 사용 $0.00 / $25.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.0), None).as_deref(),
             Some("오늘 사용 $0.00")
         );
         assert_eq!(

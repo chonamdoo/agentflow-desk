@@ -248,6 +248,7 @@ impl FactoryLoopRecord {
             .get("spendToday")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| if v == 0.0 { 0.0 } else { v })
     }
 
     pub fn paused_reason(&self) -> Option<&str> {
@@ -1804,6 +1805,18 @@ mod tests {
         .expect("deserialize zero spendToday");
         assert_eq!(zero_int.spend_today_usd(), Some(0.0));
         assert_eq!(zero_int.paused_reason(), None);
+
+        let neg_zero = FactoryLoopRecord {
+            project_id: "p1".to_string(),
+            state: "idle".to_string(),
+            loop_data: json!({ "spendToday": -0.0 }),
+            updated_at: String::new(),
+        };
+        assert!(
+            neg_zero
+                .spend_today_usd()
+                .is_some_and(|v| v == 0.0 && v.is_sign_positive())
+        );
 
         for invalid in [
             json!({ "projectId": "p1", "state": "idle", "loop": {} }),

@@ -1333,7 +1333,44 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     }
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         let palette = ThemePalette::for_mode(theme);
-        for w in [420.0_f32, 900.0, 1280.0] {
+        for w in [220.0_f32, 420.0, 900.0, 1280.0] {
+            let header = pane.update(cx, |p, _| p.render_daily_budget_header(palette));
+            let (hdr_outer, hdr_children) = measure_direct_children(header, w, window, cx);
+            if hdr_children.len() != 2 {
+                failures.push(format!(
+                    "spendToday daily_budget_header expected 2 children, got {} ({theme:?}@{w:.0})",
+                    hdr_children.len()
+                ));
+            } else {
+                for (ix, child) in hdr_children.iter().enumerate() {
+                    let tag = format!("spend_today_header_child[{ix}]/{theme:?}@{w:.0}");
+                    check_horizontal_bounds(&tag, *child, w, &mut failures);
+                    check_vertical_crush(&tag, *child, &mut failures);
+                }
+                if rects_intersect(hdr_children[0], hdr_children[1]) {
+                    failures.push(format!(
+                        "spendToday daily_budget_header children intersect ({theme:?}@{w:.0})"
+                    ));
+                }
+                if w >= 420.0
+                    && (px_f(hdr_children[0].top()) - px_f(hdr_children[1].top())).abs() > 1.5
+                {
+                    failures.push(format!(
+                        "spendToday daily_budget_header wrapped unexpectedly at {w:.0} ({theme:?}): y0={:.1} y1={:.1}",
+                        px_f(hdr_children[0].top()),
+                        px_f(hdr_children[1].top())
+                    ));
+                }
+            }
+            check_horizontal_bounds(
+                &format!("spend_today_budget_header/{theme:?}@{w:.0}"),
+                hdr_outer,
+                w,
+                &mut failures,
+            );
+            if w < 420.0 {
+                continue;
+            }
             let bsec = pane.update(cx, |p, cx| {
                 p.render_daily_budget_section(window, palette, cx)
             });
@@ -1356,6 +1393,26 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 check_vertical_crush(&tag, *child, &mut failures);
             }
         }
+    }
+
+    let guard_dir =
+        std::env::temp_dir().join(format!("af-factory-guard-check-{}", std::process::id()));
+    std::fs::create_dir_all(&guard_dir).expect("create guard_dir");
+    let sleep_child = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn dummy sleep child");
+    let guard_srv = Mutex::new(Some(ChildGuard(Some(sleep_child))));
+    let guard_tmp = Mutex::new(Some(TempDirGuard(guard_dir.clone())));
+    cleanup_isolated_guards(&guard_srv, &guard_tmp);
+    if guard_dir.exists() {
+        failures.push(format!(
+            "cleanup_isolated_guards did not remove {}",
+            guard_dir.display()
+        ));
+    }
+    if guard_srv.lock().expect("lock").is_some() {
+        failures.push("cleanup_isolated_guards did not clear ChildGuard".to_string());
     }
 
     failures
@@ -1386,6 +1443,18 @@ impl Drop for ChildGuard {
     }
 }
 
+fn cleanup_isolated_guards(
+    server_guard: &Mutex<Option<ChildGuard>>,
+    tmp_guard: &Mutex<Option<TempDirGuard>>,
+) {
+    if let Ok(mut guard) = server_guard.lock() {
+        drop(guard.take());
+    }
+    if let Ok(mut guard) = tmp_guard.lock() {
+        drop(guard.take());
+    }
+}
+
 fn resolve_desk_server_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(bin);
@@ -1403,19 +1472,18 @@ fn resolve_desk_server_bin() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
-    let candidate = target_dir.join("debug/af-desk-server");
-    if candidate.is_file() {
-        return candidate;
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "--locked", "--manifest-path"])
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let status = Command::new(cargo)
+        .args(["build", "--locked", "--quiet", "--manifest-path"])
         .arg(&server_manifest)
+        .args(["--target-dir"])
+        .arg(&target_dir)
         .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
-        .env("CARGO_TARGET_DIR", &target_dir)
         .status()
         .expect("invoke cargo build for af-desk-server");
     assert!(status.success(), "cargo build af-desk-server failed");
+    let exe = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
+    let candidate = target_dir.join("debug").join(exe);
     assert!(
         candidate.is_file(),
         "af-desk-server binary missing after build: {}",
@@ -1549,7 +1617,7 @@ fn start_isolated_factory_server(
         "migrations_dir missing: {}",
         migrations_dir.display()
     );
-    let mut child = Command::new(bin)
+    let child = Command::new(bin)
         .args([
             "--host",
             "127.0.0.1",
@@ -1573,7 +1641,14 @@ fn start_isolated_factory_server(
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn af-desk-server");
-    let stdout = child.stdout.take().expect("capture af-desk-server stdout");
+    let mut server_guard = ChildGuard(Some(child));
+    let stdout = server_guard
+        .0
+        .as_mut()
+        .expect("spawned child")
+        .stdout
+        .take()
+        .expect("capture af-desk-server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let n = reader
@@ -1586,7 +1661,7 @@ fn start_isolated_factory_server(
         .as_str()
         .expect("ready url missing")
         .to_string();
-    (url, ChildGuard(Some(child)))
+    (url, server_guard)
 }
 
 struct ProbeRoot {
@@ -1594,6 +1669,8 @@ struct ProbeRoot {
     done: Rc<Cell<bool>>,
     measure_pane: Rc<RefCell<Option<Entity<FactoryIncidentsPane>>>>,
     measure_done: Arc<AtomicBool>,
+    server_guard: Arc<Mutex<Option<ChildGuard>>>,
+    tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
 }
 
 impl Render for ProbeRoot {
@@ -1602,6 +1679,8 @@ impl Render for ProbeRoot {
         let done = Rc::clone(&self.done);
         let measure_pane = Rc::clone(&self.measure_pane);
         let measure_done = Arc::clone(&self.measure_done);
+        let server_guard = Arc::clone(&self.server_guard);
+        let tmp_guard = Arc::clone(&self.tmp_guard);
         canvas(
             move |_bounds, window, cx| {
                 if !started.get() {
@@ -1618,10 +1697,12 @@ impl Render for ProbeRoot {
                             for f in &failures {
                                 eprintln!("FAIL: {f}");
                             }
+                            cleanup_isolated_guards(&server_guard, &tmp_guard);
                             std::process::exit(1);
                         }
                         Err(_) => {
                             eprintln!("FAIL: unexpected panic in factory_incidents_layout");
+                            cleanup_isolated_guards(&server_guard, &tmp_guard);
                             std::process::exit(1);
                         }
                     }
@@ -1633,6 +1714,17 @@ impl Render for ProbeRoot {
                     let mut failures = Vec::new();
                     for theme in [ThemeMode::Dark, ThemeMode::Light] {
                         let palette = ThemePalette::for_mode(theme);
+                        let hdr = pane.update(cx, |p, _| p.render_daily_budget_header(palette));
+                        let (hdr_outer, hdr_children) =
+                            measure_direct_children(hdr, 420.0, window, cx);
+                        assert_eq!(hdr_children.len(), 2);
+                        assert!(!rects_intersect(hdr_children[0], hdr_children[1]));
+                        check_horizontal_bounds(
+                            &format!("real_server_spend_header/{theme:?}"),
+                            hdr_outer,
+                            420.0,
+                            &mut failures,
+                        );
                         let bsec = pane.update(cx, |p, cx| {
                             p.render_daily_budget_section(window, palette, cx)
                         });
@@ -1646,7 +1738,10 @@ impl Render for ProbeRoot {
                             &mut failures,
                         );
                     }
-                    assert!(failures.is_empty(), "layout failures: {failures:?}");
+                    if !failures.is_empty() {
+                        cleanup_isolated_guards(&server_guard, &tmp_guard);
+                        panic!("layout failures: {failures:?}");
+                    }
                     measure_done.store(true, Ordering::Release);
                 }
             },
@@ -1685,12 +1780,7 @@ fn main() {
     let panic_tmp_guard = Arc::clone(&tmp_guard);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Ok(mut guard) = panic_server_guard.lock() {
-            drop(guard.take());
-        }
-        if let Ok(mut guard) = panic_tmp_guard.lock() {
-            drop(guard.take());
-        }
+        cleanup_isolated_guards(&panic_server_guard, &panic_tmp_guard);
         default_hook(info);
         std::process::exit(1);
     }));
@@ -1773,6 +1863,8 @@ fn main() {
         let win_done = Rc::clone(&checks_done);
         let win_measure_pane = Rc::clone(&measure_pane);
         let win_measure_done = Arc::clone(&measure_done);
+        let win_server_guard = Arc::clone(&server_guard);
+        let win_tmp_guard = Arc::clone(&tmp_guard);
         let win = cx
             .open_window(
                 WindowOptions {
@@ -1787,6 +1879,8 @@ fn main() {
                         done: win_done,
                         measure_pane: win_measure_pane,
                         measure_done: win_measure_done,
+                        server_guard: win_server_guard,
+                        tmp_guard: win_tmp_guard,
                     })
                 },
             )
@@ -1971,13 +2065,10 @@ fn main() {
             })
             .expect("assert cleared spendToday=24.0 / 40.0");
 
-            if let Ok(mut guard) = server_guard_exit.lock() {
-                drop(guard.take());
-            }
-            if let Ok(mut guard) = tmp_guard_exit.lock() {
-                drop(guard.take());
-            }
-            println!("factory_incidents_layout: real isolated af-desk-server spendToday round-trip PASSED");
+            cleanup_isolated_guards(&server_guard_exit, &tmp_guard_exit);
+            println!(
+                "factory_incidents_layout: real isolated af-desk-server spendToday round-trip PASSED"
+            );
             std::process::exit(0);
         })
         .detach();
