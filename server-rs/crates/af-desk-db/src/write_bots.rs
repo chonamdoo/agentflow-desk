@@ -20,7 +20,8 @@ use crate::read_bots::{
     SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL,
     SUBAGENT_MODE_OFF, bot_provider_preference_on_conn, bot_references_account_on_conn,
     bot_requires_owner_only_chat_on_conn, bot_requires_owner_only_chat_with_disabled_on_conn,
-    bot_uses_auto_or_failover_pool_on_conn, get_bot_on_conn,
+    bot_uses_auto_or_failover_pool_on_conn, ensure_bot_exec_host_local_ready_on_conn,
+    get_bot_on_conn, validate_bot_exec_host_assignment_on_conn,
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
@@ -1460,19 +1461,40 @@ impl<'a> BotChatSettingsPatch<'a> {
         }
         if let Some(account_id) = self.account_id {
             if let Some(aid) = account_id {
-                let exists: Option<i64> = conn
+                let provider_kind: Option<String> = conn
                     .query_row(
-                        "SELECT 1 FROM provider_accounts \
+                        "SELECT provider_kind FROM provider_accounts \
                          WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
                         [aid],
                         |r| r.get(0),
                     )
                     .optional()?;
-                if exists.is_none() {
+                let Some(provider_kind) = provider_kind else {
                     return Err(DbError::NotFound {
                         code: "provider_account_not_found",
                         message: format!("Provider account {aid} not found"),
                     });
+                };
+                let kind_norm =
+                    normalize_provider_id(&provider_kind.trim().to_ascii_lowercase()).to_string();
+                if let Some(existing_harness) = pref
+                    .harness
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let existing_lower = existing_harness.to_ascii_lowercase();
+                    let harness_norm = normalize_provider_id(&existing_lower);
+                    if harness_norm != kind_norm {
+                        return Err(DbError::InvalidInput {
+                            code: "account_provider_mismatch",
+                            message: format!(
+                                "Provider account {aid} ({kind_norm}) does not match harness {existing_harness}"
+                            ),
+                        });
+                    }
+                } else {
+                    pref.harness = Some(kind_norm);
                 }
             }
             pref.account_id = account_id.map(str::to_owned);
@@ -1484,6 +1506,61 @@ impl<'a> BotChatSettingsPatch<'a> {
             write_flag("bot_provider_pref", &serde_json::to_string(&pref)?)?;
         }
         Ok(())
+    }
+}
+
+fn parse_bot_approval_mode(input: &Value) -> Result<Option<i64>, DbError> {
+    let Some(raw) = input
+        .get("approvalMode")
+        .or_else(|| input.get("approval_mode"))
+    else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_approval_mode",
+            message: "approvalMode must be a string".to_string(),
+        });
+    };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "ask_every_time" | "ask" | "manual" | "always_ask" => Ok(Some(0)),
+        "auto_review" | "draft_only" | "review" | "policy" => Ok(Some(1)),
+        "do_not_ask" | "allow_listed" | "auto" | "preapproved" | "autonomous" => Ok(Some(2)),
+        "ask_dangerous_only" | "ask_dangerous" | "delegated" => Ok(Some(3)),
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_approval_mode",
+            message: "Unsupported approvalMode".to_string(),
+        }),
+    }
+}
+
+fn parse_optional_clean_patch_text(
+    input: &Value,
+    keys: &[&str],
+    code: &'static str,
+    label: &str,
+) -> Result<Option<Option<String>>, DbError> {
+    let Some(raw) = keys.iter().find_map(|key| input.get(*key)) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(DbError::InvalidInput {
+            code,
+            message: format!("{label} must be a string or null"),
+        });
+    };
+    inspect_text_clean(text)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(Some(None))
+    } else {
+        Ok(Some(Some(trimmed.to_string())))
     }
 }
 
@@ -1858,11 +1935,27 @@ impl DeskDb {
             .unwrap_or("assistant")
             .to_string();
         let requested_soul_sha = input.get("soulSha256").and_then(Value::as_str);
+        let parsed_approval_level = parse_bot_approval_mode(input)?;
         let autonomy_level = input
             .get("autonomyLevel")
             .and_then(Value::as_i64)
+            .or(parsed_approval_level)
             .unwrap_or(0)
             .clamp(0, 3);
+        let avatar_seed = parse_optional_clean_patch_text(
+            input,
+            &["avatarSeed", "avatar_seed"],
+            "invalid_avatar_seed",
+            "avatarSeed",
+        )?
+        .flatten();
+        let exec_host_id = parse_optional_clean_patch_text(
+            input,
+            &["execHostId", "exec_host_id"],
+            "invalid_exec_host_id",
+            "execHostId",
+        )?
+        .flatten();
         let exec_tier = input
             .get("execTier")
             .and_then(Value::as_i64)
@@ -1887,6 +1980,9 @@ impl DeskDb {
         let bid = bot_id.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if let Some(ref host_id) = exec_host_id {
+                    validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
+                }
                 let display_name =
                     unique_bot_display_name(tx, &requested_display_name)?;
                 let slug = unique_bot_slug(tx, &requested_slug)?;
@@ -1897,8 +1993,8 @@ impl DeskDb {
                 tx.execute(
                     "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, \
                      autonomy_level, exec_tier, binding_id, policy_epoch, state, parent_bot_id, \
-                     expires_at, created_at, updated_at, origin_template_id, avatar_seed) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'active', ?10, ?11, ?12, ?12, ?13, ?14)",
+                     expires_at, created_at, updated_at, exec_host_id, origin_template_id, avatar_seed) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'active', ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
                     params![
                         bid,
                         slug,
@@ -1912,8 +2008,9 @@ impl DeskDb {
                         parent_bot_id,
                         expires_at,
                         now,
+                        exec_host_id,
                         input.get("originTemplateId").and_then(Value::as_str),
-                        input.get("avatarSeed").and_then(Value::as_str)
+                        avatar_seed
                     ],
                 )?;
                 settings.persist(tx, &bid, now)?;
@@ -1938,6 +2035,19 @@ impl DeskDb {
 
     pub fn update_bot(&self, bot_id: &str, patch: &Value) -> Result<Value, DbError> {
         let settings = BotChatSettingsPatch::parse(patch)?;
+        let parsed_approval_level = parse_bot_approval_mode(patch)?;
+        let avatar_seed_patch = parse_optional_clean_patch_text(
+            patch,
+            &["avatarSeed", "avatar_seed"],
+            "invalid_avatar_seed",
+            "avatarSeed",
+        )?;
+        let exec_host_patch = parse_optional_clean_patch_text(
+            patch,
+            &["execHostId", "exec_host_id"],
+            "invalid_exec_host_id",
+            "execHostId",
+        )?;
         let current = self.get_bot(bot_id)?;
         let bid = current
             .get("botId")
@@ -2009,6 +2119,7 @@ impl DeskDb {
         let autonomy_level = patch
             .get("autonomyLevel")
             .and_then(Value::as_i64)
+            .or(parsed_approval_level)
             .unwrap_or_else(|| {
                 refreshed
                     .get("autonomyLevel")
@@ -2016,10 +2127,29 @@ impl DeskDb {
                     .unwrap_or(0)
             })
             .clamp(0, 3);
+        let avatar_seed = match avatar_seed_patch {
+            Some(next) => next,
+            None => refreshed
+                .get("avatarSeed")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        };
+        let exec_host_id = match exec_host_patch.as_ref() {
+            Some(next) => next.clone(),
+            None => refreshed
+                .get("execHostId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        };
         let now = now_millis();
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if exec_host_patch.is_some()
+                    && let Some(ref host_id) = exec_host_id
+                {
+                    validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
+                }
                 if wants_workspace_write {
                     let flag_locked: bool = tx
                         .query_row(
@@ -2039,9 +2169,19 @@ impl DeskDb {
                 }
                 tx.execute(
                     "UPDATE bots SET display_name = ?2, role = ?3, state = ?4, \
-                     autonomy_level = ?5, policy_epoch = policy_epoch + 1, updated_at = ?6 \
+                     autonomy_level = ?5, avatar_seed = ?6, exec_host_id = ?7, \
+                     policy_epoch = policy_epoch + 1, updated_at = ?8 \
                      WHERE bot_id = ?1",
-                    params![bid, display_name, role, state, autonomy_level, now],
+                    params![
+                        bid,
+                        display_name,
+                        role,
+                        state,
+                        autonomy_level,
+                        avatar_seed,
+                        exec_host_id,
+                        now
+                    ],
                 )?;
                 tx.execute(
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
@@ -2177,6 +2317,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                ensure_bot_exec_host_local_ready_on_conn(tx, &bid)?;
                 let mut effective_state = initial_state.clone();
                 let mut resolved_routine_id = routine_id.clone();
                 let mut resolved_workflow_id = explicit_workflow_id.clone();
@@ -9786,6 +9927,190 @@ mod bot_name_dedup_tests {
             .find(|r| r["routineId"].as_str() == Some(&format!("{bot_id}:rt-queue")))
             .expect("patched queue routine");
         assert!(q_patched.get("workflowId").is_none());
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn g13_g40_g42_g68_create_and_update_bot_persists_all_fields_and_enforces_exec_host() {
+        let (dir, db) = open_temp_db();
+
+        db.create_provider_account(&json!({
+            "id": "acc-claude-g42",
+            "providerKind": "claude",
+            "label": "Claude G42",
+            "authMode": "subscription_cli"
+        }))
+        .expect("create claude account");
+
+        let missing_acct_err = db
+            .create_bot(&json!({
+                "slug": "bad-acct-bot",
+                "displayName": "Bad Acct",
+                "accountId": "missing-acct"
+            }))
+            .expect_err("missing account must fail");
+        assert!(matches!(
+            missing_acct_err,
+            crate::DbError::NotFound {
+                code: "provider_account_not_found",
+                ..
+            }
+        ));
+
+        let mismatch_err = db
+            .create_bot(&json!({
+                "slug": "mismatch-acct-bot",
+                "displayName": "Mismatch",
+                "agentHarness": "codex",
+                "accountId": "acc-claude-g42"
+            }))
+            .expect_err("mismatched harness and account must fail");
+        assert!(matches!(
+            mismatch_err,
+            crate::DbError::InvalidInput {
+                code: "account_provider_mismatch",
+                ..
+            }
+        ));
+
+        let missing_host_err = db
+            .create_bot(&json!({
+                "slug": "missing-host-bot",
+                "displayName": "Missing Host",
+                "execHostId": "unregistered-host"
+            }))
+            .expect_err("unregistered execHostId must fail");
+        assert!(matches!(
+            missing_host_err,
+            crate::DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            }
+        ));
+
+        let created = db
+            .create_bot(&json!({
+                "slug": "g-all-bot",
+                "displayName": "All Fields Bot",
+                "approvalMode": "auto_review",
+                "avatarSeed": "preset:2",
+                "execHostId": "local",
+                "accountId": "acc-claude-g42"
+            }))
+            .expect("create bot with all fields");
+        let bot_id = created["botId"].as_str().expect("botId").to_string();
+        assert_eq!(created["autonomyLevel"], 1);
+        assert_eq!(created["approvalMode"], "auto_review");
+        assert_eq!(created["avatarSeed"], "preset:2");
+        assert_eq!(created["execHostId"], "local");
+        assert_eq!(created["providerPreference"]["harness"], "claude");
+        assert_eq!(created["providerPreference"]["accountId"], "acc-claude-g42");
+        assert_eq!(
+            db.ensure_bot_exec_host_local_ready(&bot_id)
+                .expect("local exec host ready"),
+            "local"
+        );
+
+        let listed = db.list_bots().expect("list bots");
+        let from_list = listed
+            .iter()
+            .find(|b| b["botId"].as_str() == Some(&bot_id))
+            .expect("listed bot");
+        assert_eq!(from_list["approvalMode"], "auto_review");
+        assert_eq!(from_list["avatarSeed"], "preset:2");
+        assert_eq!(from_list["execHostId"], "local");
+        assert_eq!(
+            from_list["providerPreference"]["accountId"],
+            "acc-claude-g42"
+        );
+
+        let updated_avatar = db
+            .update_bot(&bot_id, &json!({ "avatarSeed": "img:custom123.png" }))
+            .expect("update avatarSeed");
+        assert_eq!(updated_avatar["avatarSeed"], "img:custom123.png");
+        assert_eq!(updated_avatar["approvalMode"], "auto_review");
+
+        let updated_approval = db
+            .update_bot(
+                &bot_id,
+                &json!({ "approvalMode": "ask_dangerous_only", "autonomyLevel": 3 }),
+            )
+            .expect("update approvalMode");
+        assert_eq!(updated_approval["autonomyLevel"], 3);
+        assert_eq!(updated_approval["approvalMode"], "ask_dangerous_only");
+        assert_eq!(updated_approval["avatarSeed"], "img:custom123.png");
+
+        let synced_autonomy = db
+            .update_bot(&bot_id, &json!({ "autonomyLevel": 0 }))
+            .expect("update autonomyLevel");
+        assert_eq!(synced_autonomy["autonomyLevel"], 0);
+        assert_eq!(synced_autonomy["approvalMode"], "ask_every_time");
+        assert_eq!(synced_autonomy["avatarSeed"], "img:custom123.png");
+
+        let invalid_approval = db
+            .update_bot(&bot_id, &json!({ "approvalMode": "bogus_mode" }))
+            .expect_err("invalid approvalMode must fail");
+        assert!(matches!(
+            invalid_approval,
+            crate::DbError::InvalidInput {
+                code: "invalid_approval_mode",
+                ..
+            }
+        ));
+
+        db.upsert_exec_host(&json!({
+            "hostId": "ssh-box-1",
+            "kind": "ssh",
+            "label": "Remote SSH Box",
+            "address": "10.0.0.5"
+        }))
+        .expect("register ssh host");
+        let on_ssh = db
+            .update_bot(&bot_id, &json!({ "execHostId": "ssh-box-1" }))
+            .expect("assign ssh host");
+        assert_eq!(on_ssh["execHostId"], "ssh-box-1");
+        let ssh_rt_err = db
+            .ensure_bot_exec_host_local_ready(&bot_id)
+            .expect_err("remote ssh host must fail closed at runtime");
+        assert!(matches!(
+            ssh_rt_err,
+            crate::DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            }
+        ));
+        let run_err = db
+            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "hi" }))
+            .expect_err("create_bot_run on remote ssh host must fail closed");
+        assert!(matches!(
+            run_err,
+            crate::DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            }
+        ));
+
+        db.upsert_exec_host(&json!({
+            "hostId": "local-box-2",
+            "kind": "local",
+            "label": "Local Alias"
+        }))
+        .expect("register local alias host");
+        db.update_bot(
+            &bot_id,
+            &json!({ "execHostId": "local-box-2", "avatarSeed": null }),
+        )
+        .expect("switch to local alias and clear avatar");
+        let reloaded = db.get_bot(&bot_id).expect("reload bot");
+        assert_eq!(reloaded["execHostId"], "local-box-2");
+        assert!(reloaded["avatarSeed"].is_null());
+        assert_eq!(
+            db.ensure_bot_exec_host_local_ready(&bot_id)
+                .expect("local alias ready"),
+            "local-box-2"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
