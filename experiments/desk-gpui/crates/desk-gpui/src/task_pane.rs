@@ -451,6 +451,7 @@ pub struct TaskRunItem {
     pub desired: String,
     pub worktree: String,
     pub qa_verdict: Option<OverallQaVerdict>,
+    pub review: Option<desk_protocol::AfBoardRunReview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3588,12 +3589,13 @@ fn render_task_row(
     probe: Option<crate::bots_pane::LayoutProbe>,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (title, subtitle, spec, qa_verdict, is_active, is_run) = match entry {
+    let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
             clean_run_subtitle(run),
             badge_for_card_state(&run.card_state),
             run.qa_verdict,
+            run.review.as_ref(),
             false,
             true,
         ),
@@ -3601,6 +3603,7 @@ fn render_task_row(
             display_session_title(&session.title),
             None,
             session_status_spec(&session.status),
+            None,
             None,
             active_sid == Some(session.id.as_str()),
             false,
@@ -3713,6 +3716,12 @@ fn render_task_row(
         );
     }
 
+    if let Some(rev_el) =
+        crate::features::workflows::review_slots_panel::render_run_reviewers(review_info, palette)
+    {
+        content = content.child(rev_el);
+    }
+
     let probe_for_row = probe.clone();
     let probe_for_inner = probe;
 
@@ -3814,6 +3823,7 @@ mod tests {
             desired: "approve".to_string(),
             worktree: "wt/auth".to_string(),
             qa_verdict: None,
+            review: None,
         }];
         let sessions = vec![
             TaskSessionItem {
@@ -3875,6 +3885,7 @@ mod tests {
             desired: "-".to_string(),
             worktree: "-".to_string(),
             qa_verdict: None,
+            review: None,
         };
         assert_eq!(clean_run_subtitle(&blank_run), None);
 
@@ -3884,6 +3895,7 @@ mod tests {
             desired: "merge".to_string(),
             worktree: "wt/payments".to_string(),
             qa_verdict: Some(OverallQaVerdict::Pass),
+            review: None,
         };
         assert_eq!(clean_run_subtitle(&wt_run).as_deref(), Some("wt/payments"));
     }

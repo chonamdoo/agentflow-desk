@@ -1,5 +1,7 @@
 pub mod bot_approvals;
+pub mod bot_skills_tone;
 pub mod bot_templates;
+pub mod bot_workflows;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
@@ -918,6 +920,11 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/bots/tickets/issue"
         || trimmed == "/bots/tickets/dispatch")
         && let Some(resp) = mobile_parity::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed.starts_with("/bots/")
+        && let Some(resp) = bot_skills_tone::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }

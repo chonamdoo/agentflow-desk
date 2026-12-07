@@ -23,7 +23,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/bots/*/workflows/*"),
             route(Verb::Any, "/api/bots/*/workflows/*/**"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsTemplates,
