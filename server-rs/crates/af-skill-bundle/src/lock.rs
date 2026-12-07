@@ -10,7 +10,7 @@ use crate::skill_md::{is_valid_skill_name, parse_desk_skill_md};
 use crate::store::gate::{GateFile, enforce_publish_gate};
 use crate::store::paths::validate_rel_path;
 use crate::store::{MAX_FILES, MAX_TEXT_FILE_BYTES, MAX_TEXT_TOTAL_BYTES, SKILL_MD};
-use crate::tree::{compute_desk_tree_v1, sha256_lower_hex};
+use crate::tree::{compute_desk_tree_v1_borrowed, sha256_lower_hex};
 
 /// Root lockfile structure matching `skills/skills.lock.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,8 +202,15 @@ pub(crate) fn validate_release_metadata(
             format!("Invalid release version '{}'", release.version),
         ));
     }
-    let expected_path = format!("skills/desk/{skill_id}/{}", release.version);
-    if release.source.path != expected_path {
+    let path_matches = release
+        .source
+        .path
+        .strip_prefix("skills/desk/")
+        .and_then(|rest| rest.strip_prefix(skill_id))
+        .and_then(|rest| rest.strip_prefix('/'))
+        == Some(release.version.as_str());
+    if !path_matches {
+        let expected_path = format!("skills/desk/{skill_id}/{}", release.version);
         return Err(SkillBundleError::rejected(
             "invalid_source_path",
             format!(
@@ -248,11 +255,17 @@ pub(crate) fn validate_release_metadata(
             ),
         ));
     }
-    let mut seen_paths = BTreeSet::new();
+    let mut seen_paths = (release.files.len() > 16).then(BTreeSet::new);
     let mut has_skill_md = false;
-    for file in &release.files {
+    for (idx, file) in release.files.iter().enumerate() {
         validate_rel_path(&file.rel_path)?;
-        if !seen_paths.insert(file.rel_path.as_str()) {
+        let is_dup = match seen_paths.as_mut() {
+            Some(set) => !set.insert(file.rel_path.as_str()),
+            None => release.files[..idx]
+                .iter()
+                .any(|prev| prev.rel_path == file.rel_path),
+        };
+        if is_dup {
             return Err(SkillBundleError::rejected(
                 "invalid_release_files",
                 format!(
@@ -301,7 +314,18 @@ pub fn verify_release_files(
     release: &SkillRelease,
     files: &[(&str, &[u8])],
 ) -> Result<crate::skill_md::ParsedDeskSkillMd, SkillBundleError> {
-    validate_release_metadata(skill_id, release)?;
+    verify_release_files_inner(skill_id, release, files, true)
+}
+
+fn verify_release_files_inner(
+    skill_id: &str,
+    release: &SkillRelease,
+    files: &[(&str, &[u8])],
+    validate_meta: bool,
+) -> Result<crate::skill_md::ParsedDeskSkillMd, SkillBundleError> {
+    if validate_meta {
+        validate_release_metadata(skill_id, release)?;
+    }
 
     let mut provided: BTreeMap<&str, &[u8]> = BTreeMap::new();
     for &(rel_path, bytes) in files {
@@ -316,20 +340,34 @@ pub fn verify_release_files(
         }
     }
 
-    let declared: BTreeSet<&str> = release.files.iter().map(|f| f.rel_path.as_str()).collect();
-    for &rel_path in provided.keys() {
-        if !declared.contains(rel_path) {
-            return Err(SkillBundleError::rejected(
-                "unexpected_skill_files",
-                format!(
-                    "Unexpected file '{rel_path}' in desk skill release {skill_id}@{}",
-                    release.version
-                ),
-            ));
+    if release.files.len() <= 16 {
+        for &rel_path in provided.keys() {
+            if !release.files.iter().any(|f| f.rel_path == rel_path) {
+                return Err(SkillBundleError::rejected(
+                    "unexpected_skill_files",
+                    format!(
+                        "Unexpected file '{rel_path}' in desk skill release {skill_id}@{}",
+                        release.version
+                    ),
+                ));
+            }
+        }
+    } else {
+        let declared: BTreeSet<&str> = release.files.iter().map(|f| f.rel_path.as_str()).collect();
+        for &rel_path in provided.keys() {
+            if !declared.contains(rel_path) {
+                return Err(SkillBundleError::rejected(
+                    "unexpected_skill_files",
+                    format!(
+                        "Unexpected file '{rel_path}' in desk skill release {skill_id}@{}",
+                        release.version
+                    ),
+                ));
+            }
         }
     }
 
-    let mut tree_entries = Vec::with_capacity(release.files.len());
+    let mut tree_entries: Vec<(&str, u64, String)> = Vec::with_capacity(release.files.len());
     let mut gate_files = Vec::with_capacity(release.files.len());
     let mut text_total = 0u64;
 
@@ -369,7 +407,7 @@ pub fn verify_release_files(
                 ),
             ));
         }
-        tree_entries.push((locked_file.rel_path.clone(), actual_bytes, actual_sha));
+        tree_entries.push((locked_file.rel_path.as_str(), actual_bytes, actual_sha));
         gate_files.push(GateFile {
             path: locked_file.rel_path.as_str(),
             bytes: raw_bytes,
@@ -386,7 +424,11 @@ pub fn verify_release_files(
         ));
     }
 
-    let tree_sha = compute_desk_tree_v1(&tree_entries);
+    let borrowed_tree: Vec<(&str, u64, &str)> = tree_entries
+        .iter()
+        .map(|(path, bytes, sha)| (*path, *bytes, sha.as_str()))
+        .collect();
+    let tree_sha = compute_desk_tree_v1_borrowed(&borrowed_tree);
     if tree_sha != release.tree.sha256 {
         return Err(SkillBundleError::rejected(
             "tree_digest_mismatch",
@@ -568,7 +610,7 @@ pub fn verify_lock_against_repo(
                 .iter()
                 .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
                 .collect();
-            let _ = verify_release_files(&entry.id, release, &borrowed)?;
+            let _ = verify_release_files_inner(&entry.id, release, &borrowed, false)?;
         }
     }
     Ok(())
