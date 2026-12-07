@@ -1623,6 +1623,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
     state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;

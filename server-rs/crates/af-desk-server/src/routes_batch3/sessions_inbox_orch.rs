@@ -949,6 +949,7 @@ pub async fn handle(
                 let _guard = lock.lock().await;
                 if archive {
                     cancel_active_turn(ctx.state, &sid);
+                    ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                 }
                 let sid_c = sid.clone();
                 let res = run_db(ctx.db, move |db| {
