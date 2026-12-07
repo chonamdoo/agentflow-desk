@@ -1357,7 +1357,9 @@ async fn check_room_run_allowed(
             return Ok(Some(StopTrigger::Estop));
         }
         let bot = db.get_bot(&bot_id)?;
-        if bot["state"].as_str() != Some("active") {
+        if bot["state"].as_str() != Some("active")
+            || db.ensure_bot_exec_host_local_ready(&bot_id).is_err()
+        {
             return Ok(Some(StopTrigger::RoomInactive));
         }
         let snap = db.load_p4_room_execution_snapshot(&room_id)?;
@@ -2545,6 +2547,7 @@ async fn load_active_member_bots(
         for id in member_ids {
             if let Ok(bot) = db.get_bot(&id)
                 && bot["state"].as_str() == Some("active")
+                && db.ensure_bot_exec_host_local_ready(&id).is_ok()
             {
                 active_ids.push(id.clone());
                 by_id.insert(id, bot.clone());

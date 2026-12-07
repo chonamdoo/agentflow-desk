@@ -649,9 +649,9 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
     fs::create_dir_all(home_dir.join(".claude")).expect("mkdir .claude");
-    fs::create_dir_all(proj_dir.join(".agent-flow/skills/lint-guard")).expect("mkdir proj skill");
-    fs::create_dir_all(data_dir.join("skills-cache/releases/audit-skill/1.0.0"))
-        .expect("mkdir cached skill");
+    fs::create_dir_all(proj_dir.join(".agent-flow")).expect("mkdir .agent-flow");
+    fs::create_dir_all(home_dir.join(".claude/skills/audit-skill")).expect("mkdir user skill");
+    fs::create_dir_all(proj_dir.join(".claude/skills/lint-guard")).expect("mkdir proj skill");
 
     fs::write(
         data_dir.join("INSTRUCTIONS.md"),
@@ -673,16 +673,35 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
                         "hooks": [{ "type": "command", "command": "echo pre-tool" }]
                     }
                 ]
+            },
+            "skillOverrides": {
+                "audit-skill": "name-only"
             }
         })
         .to_string(),
     )
     .expect("write settings.json");
     fs::write(
-        proj_dir.join(".agent-flow/skills/lint-guard/SKILL.md"),
-        "# lint-guard\n",
+        proj_dir.join(".claude/settings.local.json"),
+        json!({
+            "disableAllHooks": true,
+            "skillOverrides": {
+                "lint-guard": "off"
+            }
+        })
+        .to_string(),
     )
-    .expect("write SKILL.md");
+    .expect("write settings.local.json");
+    fs::write(
+        proj_dir.join(".claude/skills/lint-guard/SKILL.md"),
+        "---\nname: lint-guard\ndescription: Guard lint checks\n---\n# lint-guard\n",
+    )
+    .expect("write proj SKILL.md");
+    fs::write(
+        home_dir.join(".claude/skills/audit-skill/SKILL.md"),
+        "---\nname: audit-skill\ndescription: Audit repo checks\n---\n# audit-skill\n",
+    )
+    .expect("write user SKILL.md");
     fs::write(
         proj_dir.join(".mcp.json"),
         json!({
@@ -724,15 +743,7 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
             "projectId": pid,
             "role": "agent",
             "title": "Config Inspection",
-            "provider": "claude",
-            "mcpServers": [
-                {
-                    "name": "local-tools",
-                    "type": "stdio",
-                    "command": "node",
-                    "args": ["server.js"]
-                }
-            ]
+            "provider": "claude"
         })),
     )
     .await;
@@ -752,11 +763,79 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     assert_eq!(st, StatusCode::OK, "loaded: {loaded}");
     assert_eq!(loaded["sessionId"], sid);
     assert_eq!(loaded["provider"], "claude");
-    assert!(loaded["files"].as_array().expect("files").len() >= 2);
-    assert_eq!(loaded["hooks"].as_array().expect("hooks").len(), 1);
+    assert!(
+        loaded["cwd"].as_str().is_some_and(|s| !s.is_empty()),
+        "loaded.cwd missing: {loaded}"
+    );
+    assert!(loaded["memory"].as_array().expect("memory").len() >= 2);
+    assert!(loaded["subagents"].as_array().is_some());
+    assert_eq!(
+        loaded["hooks"]["sources"]
+            .as_array()
+            .expect("hooks.sources")
+            .len(),
+        3
+    );
+    assert_eq!(
+        loaded["hooks"]["hooks"]
+            .as_array()
+            .expect("hooks.hooks")
+            .len(),
+        1
+    );
+    assert_eq!(
+        loaded["hooks"]["disabledBy"],
+        proj_dir
+            .join(".claude/settings.local.json")
+            .display()
+            .to_string()
+    );
     assert_eq!(loaded["skills"].as_array().expect("skills").len(), 2);
     assert_eq!(
         loaded["mcpServers"].as_array().expect("mcpServers").len(),
+        1
+    );
+    assert_eq!(loaded["mcpServers"][0]["name"], "local-tools");
+    assert_eq!(loaded["mcpServers"][0]["spec"]["type"], "stdio");
+
+    let (st, codex_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "role": "agent",
+            "title": "Codex Inspection",
+            "provider": "codex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let codex_sid = codex_sess["sessionId"].as_str().expect("codex sid");
+    let (st, codex_loaded) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{codex_sid}/agent-config/loaded"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(codex_loaded["hooks"], Value::Null);
+
+    let (st, hooks_global) = http_req(port, Method::GET, "/api/agent-config/hooks", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hooks_global["sources"]
+            .as_array()
+            .expect("global sources")
+            .len(),
+        1
+    );
+    assert_eq!(
+        hooks_global["hooks"]
+            .as_array()
+            .expect("global hooks")
+            .len(),
         1
     );
 
@@ -768,10 +847,18 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let hooks = hooks_resp["items"].as_array().expect("hooks items");
+    let sources = hooks_resp["sources"].as_array().expect("hooks sources");
+    assert_eq!(sources.len(), 3);
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["scope"] == "local" && s["disableAllHooks"] == true)
+    );
+    let hooks = hooks_resp["hooks"].as_array().expect("hooks entries");
     assert_eq!(hooks.len(), 1);
     assert_eq!(hooks[0]["event"], "PreToolUse");
-    assert_eq!(hooks[0]["command"], "echo pre-tool");
+    assert_eq!(hooks[0]["handler"]["type"], "command");
+    assert_eq!(hooks[0]["handler"]["command"], "echo pre-tool");
 
     let (st, skills_resp) = http_req(
         port,
@@ -781,10 +868,92 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let skills = skills_resp["items"].as_array().expect("skills items");
+    let skills = skills_resp["skills"].as_array().expect("skills array");
     assert_eq!(skills.len(), 2);
-    assert!(skills.iter().any(|s| s["name"] == "lint-guard"));
-    assert!(skills.iter().any(|s| s["name"] == "audit-skill"));
+    let lint_skill = skills
+        .iter()
+        .find(|s| s["name"] == "lint-guard")
+        .expect("lint-guard");
+    assert_eq!(lint_skill["enabled"], false);
+    assert_eq!(lint_skill["file"]["root"], "project");
+    assert_eq!(
+        lint_skill["file"]["path"],
+        ".claude/skills/lint-guard/SKILL.md"
+    );
+    let audit_skill = skills
+        .iter()
+        .find(|s| s["name"] == "audit-skill")
+        .expect("audit-skill");
+    assert_eq!(audit_skill["enabled"], true);
+    assert_eq!(audit_skill["visibility"], "name-only");
+
+    let (st, created_skill) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "project",
+            "projectId": pid,
+            "path": ".claude/skills/release-notes/SKILL.md",
+            "content": "---\nname: release-notes\ndescription: Summarize PRs\n---\n# release-notes\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create project skill: {created_skill}");
+
+    let (st, created_user_skill) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "home",
+            "path": ".claude/skills/personal-check/SKILL.md",
+            "content": "---\nname: personal-check\ndescription: User check\n---\n# personal-check\n"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "create home skill: {created_user_skill}"
+    );
+
+    let (st, files_with_skills) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/files?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let file_rows = files_with_skills["files"].as_array().expect("files");
+    assert!(file_rows.iter().any(|f| {
+        f["kind"] == "skill"
+            && f["root"] == "project"
+            && f["path"] == ".claude/skills/release-notes/SKILL.md"
+            && f["exists"] == true
+    }));
+    assert!(file_rows.iter().any(|f| {
+        f["kind"] == "skill"
+            && f["root"] == "home"
+            && f["path"] == ".claude/skills/personal-check/SKILL.md"
+            && f["exists"] == true
+    }));
+
+    let (st, read_skill) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/file?root=project&projectId={pid}&path=.claude%2Fskills%2Frelease-notes%2FSKILL.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "read created skill: {read_skill}");
+    assert_eq!(read_skill["exists"], true);
+    assert!(
+        read_skill["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("release-notes"))
+    );
 
     let initial_mcp = json!({
         "servers": {
