@@ -48,7 +48,7 @@
     "experiments/desk-gpui/crates/desk-gpui/src/studios_think_pane.rs": { "P1": 95, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/task_pane.rs": { "P1": 47, "P2": 0, "P3": 0, "P4": 33 },
     "experiments/desk-gpui/crates/desk-gpui/src/thread_pane.rs": { "P1": 98, "P2": 19, "P3": 0, "P4": 87 },
-    "experiments/desk-gpui/crates/desk-gpui/src/workbench_git_pane.rs": { "P1": 66, "P2": 0, "P3": 0, "P4": 0 },
+    "experiments/desk-gpui/crates/desk-gpui/src/workbench_git_pane.rs": { "P1": 81, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/working_card.rs": { "P1": 68, "P2": 1, "P3": 0, "P4": 1 }
   }
 }

@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use af_desk_db::write::{
+    normalize_github_checks_summary, normalize_github_issue_state_reason,
+    normalize_github_mergeable, normalize_github_pr_state, normalize_github_review_decision,
+};
 use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, Timestamp};
 use af_redact::redact_text_secrets_untruncated_json;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -39,6 +43,165 @@ impl Default for GhCli {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn str_field<'a>(obj: &'a Value, k1: &str, k2: Option<&str>) -> Option<&'a str> {
+    obj.get(k1)
+        .or_else(|| k2.and_then(|k| obj.get(k)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn author_login(obj: &Value) -> Option<String> {
+    obj.get("author")
+        .or_else(|| obj.get("user"))
+        .and_then(|a| {
+            a.as_str()
+                .or_else(|| a.get("login").and_then(Value::as_str))
+        })
+        .map(ToString::to_string)
+}
+
+fn normalize_issue_json(item: &Value) -> Option<Value> {
+    let number = item
+        .get("number")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)?;
+    let (title, url) = (
+        str_field(item, "title", None)?,
+        str_field(item, "url", None)?,
+    );
+    let state = if str_field(item, "state", None).is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+    {
+        "closed"
+    } else {
+        "open"
+    };
+    let labels: Vec<String> = item
+        .get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            l.as_str()
+                .or_else(|| l.get("name").and_then(Value::as_str))
+                .map(ToString::to_string)
+        })
+        .collect();
+    let comments = item
+        .get("comments")
+        .and_then(|c| c.as_i64().or_else(|| c.as_array().map(|a| a.len() as i64)))
+        .unwrap_or(0)
+        .max(0);
+    Some(serde_json::json!({
+        "number": number, "title": title, "state": state, "url": url, "labels": labels,
+        "author": author_login(item), "body": item["body"].as_str(), "comments": comments,
+        "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
+        "closedAt": item["closedAt"].as_str(),
+        "stateReason": normalize_github_issue_state_reason(item["stateReason"].as_str()),
+    }))
+}
+
+fn normalize_pr_reviews(raw: Option<&Value>) -> Vec<Value> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr[arr.len().saturating_sub(20)..].iter().enumerate().filter_map(|(ix, r)| {
+        let state = match str_field(r, "state", None)?.to_ascii_lowercase().as_str() {
+            s @ ("approved" | "changes_requested" | "commented" | "dismissed" | "pending") => s.to_string(),
+            _ => return None,
+        };
+        let id = r.get("id").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .unwrap_or_else(|| format!("review-{}", ix + 1));
+        let mut obj = serde_json::json!({
+            "id": id, "author": author_login(r), "state": state,
+            "body": r["body"].as_str().unwrap_or(""), "submittedAt": r["submittedAt"].as_str(), "url": r["url"].as_str(),
+        });
+        if let Some(assoc) = str_field(r, "authorAssociation", None).map(str::to_ascii_lowercase)
+            && ["owner", "member", "collaborator", "contributor", "first_time_contributor", "first_timer", "mannequin", "none"].contains(&assoc.as_str())
+        {
+            obj["authorAssociation"] = Value::String(assoc);
+        }
+        Some(obj)
+    }).collect()
+}
+
+fn normalize_pr_json(item: &Value) -> Option<Value> {
+    let number = item
+        .get("number")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)?;
+    let (title, url) = (
+        str_field(item, "title", None)?,
+        str_field(item, "url", None)?,
+    );
+    let is_draft = item["isDraft"].as_bool().unwrap_or(false);
+    let state = normalize_github_pr_state(str_field(item, "state", None), is_draft);
+    let head_sha = str_field(item, "headRefOid", Some("headSha"))
+        .or_else(|| str_field(item, "head_sha", None));
+    Some(serde_json::json!({
+        "number": number, "title": title, "state": state, "isDraft": is_draft, "url": url,
+        "headBranch": item["headRefName"].as_str().unwrap_or(""), "baseBranch": item["baseRefName"].as_str().unwrap_or(""),
+        "headSha": head_sha,
+        "checks": normalize_github_checks_summary(item.get("statusCheckRollup").or_else(|| item.get("checks"))),
+        "author": author_login(item),
+        "reviewDecision": normalize_github_review_decision(item["reviewDecision"].as_str()),
+        "mergeable": normalize_github_mergeable(item["mergeable"].as_str()),
+        "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
+        "mergedAt": item["mergedAt"].as_str(), "closedAt": item["closedAt"].as_str(),
+    }))
+}
+
+fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr[arr.len().saturating_sub(20)..].iter().enumerate().filter_map(|(ix, c)| {
+        let (body, created_at) = (c.get("body").and_then(Value::as_str)?, str_field(c, "createdAt", Some("created_at"))?);
+        let url = str_field(c, "url", Some("html_url")).filter(|s| s.starts_with("https://") || s.starts_with("http://")).unwrap_or(fallback_url);
+        let id = c.get("databaseId").or_else(|| c.get("id")).and_then(Value::as_i64)
+            .or_else(|| url.rsplit("issuecomment-").next().and_then(|s| s.parse::<i64>().ok()))
+            .unwrap_or((ix + 1) as i64);
+        Some(serde_json::json!({ "id": id, "author": author_login(c), "body": body, "createdAt": created_at, "url": url }))
+    }).collect()
+}
+
+fn extract_merge_commit_sha(stdout: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(stdout.trim()).ok()?;
+    str_field(&parsed, "sha", Some("merge_commit_sha"))
+        .or_else(|| {
+            parsed
+                .get("mergeCommit")
+                .and_then(|m| str_field(m, "oid", None))
+        })
+        .map(ToString::to_string)
+}
+
+fn is_gh_merge_conflict(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    [
+        "head branch was modified",
+        "head commit",
+        "head sha",
+        "head_sha",
+        "headrefoid",
+        "match-head-commit",
+        "expectedheadoid",
+        "expected head",
+        "stale",
+        "does not match",
+        "mismatch",
+        "merge conflict",
+        "not mergeable",
+        "cannot be merged",
+        "http 409",
+        "http 422",
+        "409 conflict",
+        "422 unprocessable",
+    ]
+    .iter()
+    .any(|n| lc.contains(n))
 }
 
 impl GhCli {
@@ -166,234 +329,161 @@ impl GhCli {
         Ok(stdout)
     }
 
+    async fn run_gh_json(&self, args: &[&str], label: &str) -> Result<Value, PortError> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let stdout = self.run_gh(&owned).await?;
+        serde_json::from_str(stdout.trim())
+            .map_err(|err| PortError::ParseError(format!("invalid {label} JSON: {err}")))
+    }
+
     pub async fn connection_status(&self) -> Value {
+        let disconnected = |msg: String| {
+            serde_json::json!({
+                "connected": false, "login": Value::Null, "source": "gh", "account": Value::Null, "message": msg
+            })
+        };
         if let Err(err) = self.resolve_binary() {
             let msg = match err {
                 PortError::GhNotFound => "GitHub CLI(gh)가 설치되지 않았습니다.".to_string(),
                 other => other.to_string(),
             };
-            return serde_json::json!({
-                "connected": false,
-                "login": Value::Null,
-                "source": "gh",
-                "account": Value::Null,
-                "message": msg
-            });
+            return disconnected(msg);
         }
-        let args = vec!["api".to_string(), "user".to_string()];
-        match self.run_gh(&args).await {
-            Ok(stdout) => {
-                let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
-                let login = parsed
-                    .get("login")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if let Some(login) = login {
-                    let account = serde_json::json!({
+        match self.run_gh_json(&["api", "user"], "gh api user").await {
+            Ok(parsed) => {
+                let Some(login) = str_field(&parsed, "login", None).map(ToString::to_string) else {
+                    return disconnected("GitHub 사용자 정보를 확인할 수 없습니다.".to_string());
+                };
+                serde_json::json!({
+                    "connected": true,
+                    "login": login,
+                    "source": "gh",
+                    "account": {
                         "login": login,
                         "name": parsed.get("name").cloned().unwrap_or(Value::Null),
                         "avatarUrl": parsed.get("avatar_url").cloned().unwrap_or(Value::Null),
                         "htmlUrl": parsed.get("html_url").cloned().unwrap_or(Value::Null),
-                    });
-                    serde_json::json!({
-                        "connected": true,
-                        "login": login,
-                        "source": "gh",
-                        "account": account,
-                        "message": Value::Null
-                    })
-                } else {
-                    serde_json::json!({
-                        "connected": false,
-                        "login": Value::Null,
-                        "source": "gh",
-                        "account": Value::Null,
-                        "message": "GitHub 사용자 정보를 확인할 수 없습니다."
-                    })
-                }
+                    },
+                    "message": Value::Null
+                })
             }
-            Err(PortError::GhUnauthenticated(_)) => serde_json::json!({
-                "connected": false,
-                "login": Value::Null,
-                "source": "gh",
-                "account": Value::Null,
-                "message": "GitHub CLI(gh) 로그인이 필요합니다 (`gh auth login`)."
-            }),
-            Err(PortError::GhNotFound) => serde_json::json!({
-                "connected": false,
-                "login": Value::Null,
-                "source": "gh",
-                "account": Value::Null,
-                "message": "GitHub CLI(gh)가 설치되지 않았습니다."
-            }),
-            Err(other) => serde_json::json!({
-                "connected": false,
-                "login": Value::Null,
-                "source": "gh",
-                "account": Value::Null,
-                "message": other.to_string()
-            }),
+            Err(PortError::GhUnauthenticated(_)) => {
+                disconnected("GitHub CLI(gh) 로그인이 필요합니다 (`gh auth login`).".to_string())
+            }
+            Err(PortError::GhNotFound) => {
+                disconnected("GitHub CLI(gh)가 설치되지 않았습니다.".to_string())
+            }
+            Err(other) => disconnected(other.to_string()),
         }
+    }
+
+    async fn run_gh_list(
+        &self,
+        args: &[&str],
+        label: &str,
+        map: fn(&Value) -> Option<Value>,
+    ) -> Result<Vec<Value>, PortError> {
+        let raw = self.run_gh_json(args, label).await?;
+        let arr = raw
+            .as_array()
+            .ok_or_else(|| PortError::ParseError(format!("{label} output was not a JSON array")))?;
+        Ok(arr.iter().filter_map(map).collect())
     }
 
     pub async fn sync_project_issues(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
-        let args = vec![
-            "issue".to_string(),
-            "list".to_string(),
-            "--repo".to_string(),
-            repo.slug(),
-            "--state".to_string(),
-            "all".to_string(),
-            "--limit".to_string(),
-            "100".to_string(),
-            "--json".to_string(),
-            "number,title,state,url,labels,author,body,comments,createdAt,updatedAt,closedAt,stateReason".to_string(),
-        ];
-        let stdout = self.run_gh(&args).await?;
-        let raw: Value = serde_json::from_str(stdout.trim())
-            .map_err(|err| PortError::ParseError(format!("invalid gh issue list JSON: {err}")))?;
-        let arr = raw.as_array().ok_or_else(|| {
-            PortError::ParseError("gh issue list output was not a JSON array".to_string())
-        })?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(number) = item
-                .get("number")
-                .and_then(Value::as_i64)
-                .filter(|&n| n > 0)
-            else {
-                continue;
-            };
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let url = item
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if title.is_empty() || url.is_empty() {
-                continue;
-            }
-            let state = item
-                .get("state")
-                .and_then(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "open".to_string());
-            let labels: Vec<String> = item
-                .get("labels")
-                .and_then(Value::as_array)
-                .map(|vals| {
-                    vals.iter()
-                        .filter_map(|l| {
-                            l.as_str()
-                                .or_else(|| l.get("name").and_then(Value::as_str))
-                                .map(ToString::to_string)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let author = item
-                .get("author")
-                .and_then(|a| {
-                    a.as_str()
-                        .or_else(|| a.get("login").and_then(Value::as_str))
-                })
-                .map(ToString::to_string);
-            let comments = item
-                .get("comments")
-                .and_then(|c| c.as_i64().or_else(|| c.as_array().map(|a| a.len() as i64)))
-                .unwrap_or(0);
-            out.push(serde_json::json!({
-                "number": number,
-                "title": title,
-                "state": state,
-                "url": url,
-                "labels": labels,
-                "author": author,
-                "body": item.get("body").and_then(Value::as_str),
-                "comments": comments,
-                "createdAt": item.get("createdAt").and_then(Value::as_str),
-                "updatedAt": item.get("updatedAt").and_then(Value::as_str),
-                "closedAt": item.get("closedAt").and_then(Value::as_str),
-                "stateReason": item.get("stateReason").and_then(Value::as_str),
-            }));
-        }
-        Ok(out)
+        let slug = repo.slug();
+        let f = "number,title,state,url,labels,author,body,comments,createdAt,updatedAt,closedAt,stateReason";
+        self.run_gh_list(
+            &[
+                "issue", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
+            ],
+            "gh issue list",
+            normalize_issue_json,
+        )
+        .await
+    }
+
+    pub async fn view_issue_details(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+    ) -> Result<(Value, Vec<Value>), PortError> {
+        let (num_s, slug) = (number.to_string(), repo.slug());
+        let f = "number,title,state,url,labels,author,body,comments,createdAt,updatedAt,closedAt,stateReason";
+        let raw = self
+            .run_gh_json(
+                &["issue", "view", &num_s, "--repo", &slug, "--json", f],
+                "gh issue view",
+            )
+            .await?;
+        let issue = normalize_issue_json(&raw)
+            .ok_or_else(|| PortError::ParseError("gh issue view missing fields".into()))?;
+        let comments =
+            parse_issue_comments(raw.get("comments"), issue["url"].as_str().unwrap_or(""));
+        Ok((issue, comments))
     }
 
     pub async fn sync_project_prs(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
-        let args = vec![
-            "pr".to_string(),
-            "list".to_string(),
-            "--repo".to_string(),
-            repo.slug(),
-            "--state".to_string(),
-            "all".to_string(),
-            "--limit".to_string(),
-            "100".to_string(),
-            "--json".to_string(),
-            "number,title,state,url,headRefName,baseRefName,statusCheckRollup,author,reviewDecision,mergeable,updatedAt".to_string(),
-        ];
-        let stdout = self.run_gh(&args).await?;
-        let raw: Value = serde_json::from_str(stdout.trim())
-            .map_err(|err| PortError::ParseError(format!("invalid gh pr list JSON: {err}")))?;
-        let arr = raw.as_array().ok_or_else(|| {
-            PortError::ParseError("gh pr list output was not a JSON array".to_string())
-        })?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(number) = item
-                .get("number")
-                .and_then(Value::as_i64)
-                .filter(|&n| n > 0)
-            else {
-                continue;
-            };
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let url = item
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if title.is_empty() || url.is_empty() {
-                continue;
+        let slug = repo.slug();
+        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,statusCheckRollup,author,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
+        self.run_gh_list(
+            &[
+                "pr", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
+            ],
+            "gh pr list",
+            normalize_pr_json,
+        )
+        .await
+    }
+
+    pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
+        let (num_s, slug) = (number.to_string(), repo.slug());
+        let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,statusCheckRollup,reviewDecision,reviews,mergeable,mergeStateStatus,commits,body,additions,deletions,changedFiles,files,createdAt,updatedAt,mergedAt,closedAt";
+        let raw = self
+            .run_gh_json(
+                &["pr", "view", &num_s, "--repo", &slug, "--json", f],
+                "gh pr view",
+            )
+            .await?;
+        let mut pr = normalize_pr_json(&raw)
+            .ok_or_else(|| PortError::ParseError("gh pr view missing fields".into()))?;
+        let nn = |v: &Value, k: &str, d: i64| v[k].as_i64().unwrap_or(d).max(0);
+        let files: Vec<Value> = raw["files"].as_array().into_iter().flatten().filter_map(|f| {
+            let status = str_field(f, "status", Some("changeType")).map(str::to_ascii_lowercase).unwrap_or_else(|| "modified".into());
+            let mut obj = serde_json::json!({ "path": f["path"].as_str()?, "status": status, "additions": nn(f, "additions", 0), "deletions": nn(f, "deletions", 0) });
+            if let Some(prev) = f["previousPath"].as_str() { obj["previousPath"] = Value::String(prev.into()); }
+            Some(obj)
+        }).collect();
+        let commits: Vec<Value> = raw["commits"].as_array().into_iter().flatten().filter_map(|c| {
+            Some(serde_json::json!({ "sha": str_field(c, "oid", Some("sha"))?, "message": c["messageHeadline"].as_str().or_else(|| c["message"].as_str()).unwrap_or("") }))
+        }).collect();
+        if let Some(obj) = pr.as_object_mut() {
+            for (k, v) in [
+                (
+                    "body",
+                    serde_json::json!(raw["body"].as_str().unwrap_or("")),
+                ),
+                ("additions", serde_json::json!(nn(&raw, "additions", 0))),
+                ("deletions", serde_json::json!(nn(&raw, "deletions", 0))),
+                (
+                    "changedFiles",
+                    serde_json::json!(nn(&raw, "changedFiles", files.len() as i64)),
+                ),
+                ("files", Value::Array(files)),
+                ("commits", Value::Array(commits)),
+                (
+                    "reviews",
+                    Value::Array(normalize_pr_reviews(raw.get("reviews"))),
+                ),
+            ] {
+                obj.insert(k.into(), v);
             }
-            let state = item
-                .get("state")
-                .and_then(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "open".to_string());
-            let author = item
-                .get("author")
-                .and_then(|a| {
-                    a.as_str()
-                        .or_else(|| a.get("login").and_then(Value::as_str))
-                })
-                .map(ToString::to_string);
-            out.push(serde_json::json!({
-                "number": number,
-                "title": title,
-                "state": state,
-                "url": url,
-                "headBranch": item.get("headRefName").and_then(Value::as_str).unwrap_or(""),
-                "baseBranch": item.get("baseRefName").and_then(Value::as_str).unwrap_or(""),
-                "checks": item.get("statusCheckRollup").cloned(),
-                "author": author,
-                "reviewDecision": item.get("reviewDecision").and_then(Value::as_str).unwrap_or(""),
-                "mergeable": item.get("mergeable").and_then(Value::as_str).unwrap_or(""),
-                "updatedAt": item.get("updatedAt").and_then(Value::as_str),
-            }));
+            if let Some(ms) = str_field(&raw, "mergeStateStatus", None).map(str::to_ascii_lowercase)
+            {
+                obj.insert("mergeState".into(), Value::String(ms));
+            }
         }
-        Ok(out)
+        Ok(pr)
     }
 
     pub async fn create_issue(
@@ -404,28 +494,24 @@ impl GhCli {
         labels: &[String],
     ) -> Result<Value, PortError> {
         let mut args = vec![
-            "issue".to_string(),
-            "create".to_string(),
-            "--repo".to_string(),
+            "issue".into(),
+            "create".into(),
+            "--repo".into(),
             repo.slug(),
-            "--title".to_string(),
-            title.to_string(),
-            "--body".to_string(),
-            body.unwrap_or("").to_string(),
+            "--title".into(),
+            title.into(),
+            "--body".into(),
+            body.unwrap_or("").into(),
         ];
-        for label in labels {
-            let trimmed = label.trim();
-            if !trimmed.is_empty() {
-                args.push("--label".to_string());
-                args.push(trimmed.to_string());
-            }
+        for label in labels.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            args.extend(["--label".into(), label.into()]);
         }
         let stdout = self.run_gh(&args).await?;
         let url = stdout
             .lines()
             .rev()
             .map(str::trim)
-            .find(|line| line.starts_with("https://") || line.starts_with("http://"))
+            .find(|l| l.starts_with("https://") || l.starts_with("http://"))
             .ok_or_else(|| {
                 PortError::ParseError(format!(
                     "gh issue create did not return an issue URL: {}",
@@ -437,20 +523,14 @@ impl GhCli {
             .trim_end_matches('/')
             .rsplit('/')
             .next()
-            .and_then(|seg| seg.parse::<i64>().ok())
+            .and_then(|s| s.parse::<i64>().ok())
             .filter(|&n| n > 0)
             .ok_or_else(|| {
                 PortError::ParseError(format!("failed to parse issue number from URL '{url}'"))
             })?;
-        Ok(serde_json::json!({
-            "number": number,
-            "title": title,
-            "state": "open",
-            "url": url,
-            "labels": labels,
-            "body": body,
-            "comments": 0,
-        }))
+        Ok(
+            serde_json::json!({ "number": number, "title": title, "state": "open", "url": url, "labels": labels, "body": body, "comments": 0 }),
+        )
     }
 
     pub async fn merge_pr(
@@ -458,21 +538,34 @@ impl GhCli {
         repo: &RepoRef,
         number: u64,
         method: &str,
-    ) -> Result<String, PortError> {
+        match_head_commit: Option<&str>,
+    ) -> Result<Option<String>, PortError> {
         let flag = match method {
             "merge" => "--merge",
             "rebase" => "--rebase",
             _ => "--squash",
         };
-        let args = vec![
-            "pr".to_string(),
-            "merge".to_string(),
+        let mut args = vec![
+            "pr".into(),
+            "merge".into(),
             number.to_string(),
-            "--repo".to_string(),
+            "--repo".into(),
             repo.slug(),
-            flag.to_string(),
+            flag.into(),
         ];
-        self.run_gh(&args).await
+        if let Some(sha) = match_head_commit {
+            args.extend([
+                "--match-head-commit".into(),
+                validate_safe_cli_value(sha, "sha")?,
+            ]);
+        }
+        match self.run_gh(&args).await {
+            Ok(stdout) => Ok(extract_merge_commit_sha(&stdout)),
+            Err(PortError::CommandFailed { message, .. }) if is_gh_merge_conflict(&message) => {
+                Err(PortError::Conflict(message))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
