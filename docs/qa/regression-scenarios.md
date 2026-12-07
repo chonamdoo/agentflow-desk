@@ -2,60 +2,27 @@
 
 이 문서는 기능 개발 완료 후와 릴리스 직전에 반복 확인하는 **실사용 회귀 점검 체크리스트**다. 전 플랫폼 E2E 기준은 [`cross-platform-e2e-regression-playbook.md`](cross-platform-e2e-regression-playbook.md)를 함께 참고한다.
 
-- **적용 대상**: `server-rs` (`af-desk-server`, `af-desk-db`, `af-skill-bundle`, `af-skills-mcp`), Mac GPUI (`desk-protocol`, `desk-gpui`), Web UI (`app/apps/web`, `app/packages/contracts`), macOS 배포 번들
-- **필수 안전 수칙 (`AGENTS.md` §3)**
-  - 로컬 E2E·HTTP 검증은 반드시 격리된 임시 데이터 디렉터리(`/tmp/af-*`)와 임시 포트(`--port 0`)에서만 실행한다. 사용자 프로덕션 `~/.agentflow-desk/`와 상주 서버(`4317`)는 건드리지 않는다.
-  - 자동화 테스트 코드에는 유료 모델 호출을 넣지 않는다. 실제 프로바이더(Claude, Codex, Antigravity) 응답 비교와 워크플로우 실 실행은 온디맨드 수동 점검으로 분리한다.
-  - 토큰, 로그인 파일, 서명 인증서, 공증 자격 증명은 읽거나 옮기거나 커밋하지 않는다.
+- **적용 대상**: `server-rs`, Mac GPUI (`desk-protocol`, `desk-gpui`), Web UI (`app/apps/web`, `app/packages/contracts`), macOS 배포 번들
+- **공통 불변식 · 기계 게이트 포인터**: 격리 실행(`/tmp/af-*`, `--port 0`), 유료 LLM 호출 금지, 비밀 보호는 [`AGENTS.md`](../../AGENTS.md) §3을 따르며, 기본 정적·스킬·아키텍처·계약 검사는 아래 게이트로 일괄 강제한다.
 
----
+| 게이트 / 지침 포인터 | 대체된 수동 명령 범위 |
+|---|---|
+| `sh tools/lint-diff.sh --staged` · `bash tools/check-adr-ci.sh` | diff 린트·주석·경쟁 제품명·rustfmt·workspace clippy·TS 계약·`af-arch-lint` 10단계 |
+| `bash tools/check-skills-ci.sh` | `af-skill-bundle`/`af-skills-mcp` 시험·스킬 락·MCP 중복·`af-feature-map-check` |
+| `server-rs/AGENTS.md` · `experiments/desk-gpui/AGENTS.md` · `app/AGENTS.md` | 영역별 빌드·타입체크·단위 시험 기본 명령 |
 
-## 빠른 자동 검증 명령 (개발 직후 필수)
+## 추가 회귀 스위트 (게이트 외 개별 E2E)
 
 ```bash
-# 1) 변경분 린트·주석·외부 경쟁 제품명 차단 검사 (위반 0건 필수)
-sh tools/lint-diff.sh --staged
-
-# 2) ADR·스킬 정합성 CI 검사
-bash tools/check-adr-ci.sh
-bash tools/check-skills-ci.sh
-
-# 3) 서버 핵심 회귀 스위트 (응답 말투, 빈 INSTRUCTIONS.md, 스킬 자동 주입, 세션/봇/실시간 동기화)
-cargo test --manifest-path server-rs/Cargo.toml -p af-skill-bundle -p af-skills-mcp
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
-  --test agent_config_unified_api \
-  --test skills_auto_loader_e2e \
-  --test session_chat_runner \
-  --test model_switch_and_realtime_fixes \
-  --test stream_drain_resilience \
-  --test user_regression_cases \
-  --test batch4_realtime_cutover \
-  --test desk_ux_reliability_wave_b \
-  --test bot_resume_reseed_e2e \
-  --test room_runner_e2e \
-  --test mobile_auth_surface \
-  --test bots_fail_closed \
-  --test af_abort_target \
-  --test dark_factory_integration
-
-# 3-1) macOS 서명 신원 선택 (가짜 security 사용. 키체인을 읽지 않는다)
+  --test agent_config_unified_api --test skills_auto_loader_e2e --test session_chat_runner \
+  --test model_switch_and_realtime_fixes --test stream_drain_resilience --test user_regression_cases \
+  --test batch4_realtime_cutover --test desk_ux_reliability_wave_b --test bot_resume_reseed_e2e \
+  --test room_runner_e2e --test mobile_auth_surface --test bots_fail_closed --test af_abort_target --test dark_factory_integration
 bash experiments/desk-gpui/scripts/test-codesign-identity.sh
 swift test --package-path native/computer-use-macos --filter CodeSigningTests
-
-# 4) Mac GPUI 프로토콜 + 실측 레이아웃 감사 (5개 창 크기 × 다크/라이트)
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui \
-  --test agent_config_scroll_layout \
-  --test pane_layout_audit \
-  --test project_header_layout \
-  --test settings_pane_layout \
-  --test ux_reliability_layout
-
-# 5) Web 계약·단위 테스트 및 프로덕션 번들 빌드
-pnpm --dir app --filter ./apps/web typecheck
-pnpm --dir app --filter ./apps/web test
-pnpm --dir app --filter ./apps/web build
+  --test agent_config_scroll_layout --test pane_layout_audit --test project_header_layout --test settings_pane_layout --test ux_reliability_layout
 ```
 
 ---

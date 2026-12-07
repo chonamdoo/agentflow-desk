@@ -361,3 +361,48 @@ origin = "ADR-0028"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/agy-forbidden-flags/positive"
 negative = ".agent-flow/checks/fixtures/agy-forbidden-flags/negative"
+
+[[rules]]
+id = "macos-test-gate"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "macOS 전용 경로·도구 테스트와 테스트 모듈 전용 import는 target_os = \"macos\" 게이트를 함께 둔다 (56e44dba4)"
+scope_globs = ["server-rs/crates/**/*.rs", "crates/**/*.rs", "experiments/desk-gpui/crates/**/*.rs"]
+command = [".agent-flow/checks/macos-test-gate.sh"]
+timeout_sec = 30
+origin = "issue-447"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/macos-test-gate/positive"
+negative = ".agent-flow/checks/fixtures/macos-test-gate/negative"
+
+[[rules]]
+id = "control-desk-sync"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "control-desk 번들 락 다이제스트·publish.config·Feature Map 셀렉터/API 동기화를 검증한다 (680ca6c0e)"
+scope_globs = ["skills/skills.lock.json", "skills/desk/control-desk/**", "docs/qa/desk-feature-map.md", "server-rs/crates/af-skills-mcp/publish.config.json"]
+command = [".agent-flow/checks/control-desk-sync.sh"]
+timeout_sec = 30
+origin = "issue-447"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/control-desk-sync/positive"
+negative = ".agent-flow/checks/fixtures/control-desk-sync/negative"
+
+[[rules]]
+id = "gardener-wiring-parity"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "codebase-gardener 번들(skills.lock.json)·af-skill-bundle·af-skills-mcp·bots_platform·BOT_QUICK_PRESETS·Web 배선 누락이 없는지 교차 검증한다"
+scope_globs = ["skills/skills.lock.json", "skills/desk/codebase-gardener/**", "server-rs/crates/af-skills-mcp/publish.config.json", "server-rs/crates/af-skill-bundle/src/auto_resolve.rs", "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs", "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs", "app/apps/web/src/**"]
+command = [".agent-flow/checks/gardener-wiring-parity.sh"]
+timeout_sec = 30
+origin = "issue-447"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/gardener-wiring-parity/positive"
+negative = ".agent-flow/checks/fixtures/gardener-wiring-parity/negative"
