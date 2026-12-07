@@ -159,14 +159,16 @@ pub struct AccountFailoverSettings {
     pub agy: ProviderAccountFailoverPolicy,
 }
 
-fn normalize_failover_provider(registry: &ProviderRegistry, raw: &str) -> String {
-    let norm = registry.normalize_or_raw(raw);
-    let lower = norm.trim().to_ascii_lowercase();
-    match lower.as_str() {
+fn normalize_failover_provider_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "claude-code" => "claude".to_string(),
         "antigravity" => "agy".to_string(),
-        _ => lower,
+        other => other.to_string(),
     }
+}
+
+fn normalize_failover_provider(registry: &ProviderRegistry, raw: &str) -> String {
+    normalize_failover_provider_id(&registry.normalize_or_raw(raw))
 }
 
 fn dedup_trimmed_backup_ids(values: &[Value]) -> Vec<String> {
@@ -221,11 +223,10 @@ impl AccountFailoverSettings {
     }
 
     pub fn policy_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
-        let lower = provider.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "claude" | "claude-code" => Some(&self.claude),
+        match normalize_failover_provider_id(provider).as_str() {
+            "claude" => Some(&self.claude),
             "codex" => Some(&self.codex),
-            "agy" | "antigravity" => Some(&self.agy),
+            "agy" => Some(&self.agy),
             _ => None,
         }
     }
@@ -240,6 +241,7 @@ impl AccountFailoverSettings {
         auto_switch_on_limit: Option<bool>,
         backup_account_ids: Option<&[String]>,
     ) -> Value {
+        let canonical = normalize_failover_provider_id(provider);
         let mut entry = serde_json::Map::new();
         if let Some(enabled) = auto_switch_on_limit {
             entry.insert("autoSwitchOnLimit".to_string(), Value::Bool(enabled));
@@ -250,7 +252,7 @@ impl AccountFailoverSettings {
         json!({
             "providers": {
                 "accountFailover": {
-                    provider: Value::Object(entry)
+                    canonical: Value::Object(entry)
                 }
             }
         })
@@ -538,6 +540,7 @@ impl ProviderAccountsViewState {
                 matched.extend(list.iter().copied());
             }
         }
+        let has_matched_windows = !matched.is_empty();
         let mut min_rem: Option<u8> = None;
         let mut is_limited = false;
         for w in matched {
@@ -557,19 +560,19 @@ impl ProviderAccountsViewState {
                 min_rem = Some(min_rem.map_or(r, |cur| cur.min(r)));
             }
         }
-        if min_rem.is_none()
-            && let Some(worst) = item.status.quota_snapshot.worst_remaining_percent
-            && worst.is_finite()
-        {
-            min_rem = Some(worst.round().clamp(0.0, 100.0) as u8);
-        }
-        if item
-            .status
-            .quota_snapshot
-            .status
-            .eq_ignore_ascii_case("limited")
-        {
-            is_limited = true;
+        let snap_status = item.status.quota_snapshot.status.trim();
+        let snap_stale_or_expired = snap_status.eq_ignore_ascii_case("stale")
+            || snap_status.eq_ignore_ascii_case("expired")
+            || quota_reset_passed(item.status.quota_snapshot.resets_at.as_deref(), now);
+        if !has_matched_windows && !snap_stale_or_expired {
+            if let Some(worst) = item.status.quota_snapshot.worst_remaining_percent
+                && worst.is_finite()
+            {
+                min_rem = Some(worst.round().clamp(0.0, 100.0) as u8);
+            }
+            if snap_status.eq_ignore_ascii_case("limited") {
+                is_limited = true;
+            }
         }
         (min_rem, is_limited)
     }
@@ -2897,7 +2900,7 @@ mod tests {
         let swapped = state.move_backup_account("claude", 0, 1).unwrap();
         assert_eq!(swapped, vec!["c3", "c2"]);
         let patch =
-            AccountFailoverSettings::patch_for_provider("claude", Some(false), Some(&swapped));
+            AccountFailoverSettings::patch_for_provider("claude-code", Some(false), Some(&swapped));
         assert_eq!(
             patch,
             json!({
@@ -2906,6 +2909,18 @@ mod tests {
                         "claude": {
                             "autoSwitchOnLimit": false,
                             "backupAccountIds": ["c3", "c2"]
+                        }
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            AccountFailoverSettings::patch_for_provider("antigravity", Some(true), None),
+            json!({
+                "providers": {
+                    "accountFailover": {
+                        "agy": {
+                            "autoSwitchOnLimit": true
                         }
                     }
                 }
@@ -2936,6 +2951,44 @@ mod tests {
                     .account_quota_badge(Some(&state.accounts[0]), &windows, now)
                     .map(|(t, _)| t),
                 Some("한도 도달".to_string())
+            );
+        }
+
+        state.accounts[1].status.quota_snapshot.status = "limited".to_string();
+        state.accounts[1].status.quota_snapshot.worst_remaining_percent = Some(0.0);
+        state.windows.retain(|w| w.account_id.as_deref() != Some("c2"));
+        state.windows.push(RateLimitWindow {
+            provider: "claude".to_string(),
+            account_id: Some("c2".to_string()),
+            account_label: Some("Claude #2".to_string()),
+            window_id: "5h".to_string(),
+            status: "ok".to_string(),
+            used_percent: Some(50.0),
+            resets_at: Some("2026-12-07T00:00:30Z".to_string()),
+            observed_at: "2026-12-07T00:00:00Z".to_string(),
+            label: "5h".to_string(),
+            stale: false,
+        });
+        {
+            let windows = state.account_windows(now);
+            assert_eq!(
+                state
+                    .account_quota_badge(Some(&state.accounts[1]), &windows, now)
+                    .map(|(t, _)| t),
+                Some("잔여량 미확인".to_string())
+            );
+        }
+
+        state.accounts[3].status.quota_snapshot.status = "limited".to_string();
+        state.accounts[3].status.quota_snapshot.worst_remaining_percent = Some(5.0);
+        state.accounts[3].status.quota_snapshot.resets_at = Some("2026-12-07T00:00:30Z".to_string());
+        {
+            let windows = state.account_windows(now);
+            assert_eq!(
+                state
+                    .account_quota_badge(Some(&state.accounts[3]), &windows, now)
+                    .map(|(t, _)| t),
+                Some("잔여량 미확인".to_string())
             );
         }
 

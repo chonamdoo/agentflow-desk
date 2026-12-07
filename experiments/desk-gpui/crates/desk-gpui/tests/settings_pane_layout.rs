@@ -100,9 +100,6 @@ fn resolve_desk_server_bin() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
     let candidate = target_dir.join("debug/af-desk-server");
-    if candidate.is_file() {
-        return candidate;
-    }
 
     let status = Command::new("cargo")
         .args(["build", "--locked", "--manifest-path"])
@@ -136,7 +133,7 @@ fn start_isolated_desk_server(
         "migrations_dir missing: {}",
         migrations_dir.display()
     );
-    let mut child = Command::new(bin)
+    let child = Command::new(bin)
         .args([
             "--host",
             "127.0.0.1",
@@ -158,7 +155,12 @@ fn start_isolated_desk_server(
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn af-desk-server");
-    let stdout = child.stdout.take().expect("capture af-desk-server stdout");
+    let mut guard = ChildGuard(Some(child));
+    let stdout = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .expect("capture af-desk-server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let n = reader
@@ -174,7 +176,7 @@ fn start_isolated_desk_server(
         .as_str()
         .expect("ready url missing")
         .to_string();
-    (url, ChildGuard(Some(child)))
+    (url, guard)
 }
 
 fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), String> {
@@ -626,13 +628,60 @@ fn verify_account_failover_real_server_e2e(
         },
     )?;
 
-    let conn_gen = backend.connection_generation();
-    let add_patch = AccountFailoverSettings::patch_for_provider(
-        "claude",
-        Some(true),
-        Some(&[c2_id.clone(), c1_id.clone()]),
+    pane.update(cx, |p, cx| p.toggle_account_failover("agy", cx));
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |p, a| {
+            p.account_failover.is_enabled("agy") && a.account_failover.is_auto_switch_enabled("agy")
+        },
+    )?;
+
+    pane.update(cx, |p, cx| p.toggle_account_failover("agy", cx));
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |p, a| {
+            !p.account_failover.is_enabled("agy")
+                && !a.account_failover.is_auto_switch_enabled("agy")
+        },
+    )?;
+
+    assert!(
+        accounts_state
+            .append_backup_account("claude", &x1_id)
+            .is_none()
     );
-    let action = ProviderSettingsAction::PatchFailoverSettings(add_patch);
+    runtime.block_on(async {
+        let check_client =
+            DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+                .expect("DeskClient");
+        let cross_provider_err = check_client
+            .patch_settings(&AccountFailoverSettings::patch_for_provider(
+                "claude",
+                Some(true),
+                Some(std::slice::from_ref(&x1_id)),
+            ))
+            .await;
+        assert!(
+            cross_provider_err.is_err(),
+            "expected server to reject cross-provider backup account id"
+        );
+    });
+
+    let conn_gen = backend.connection_generation();
+    let added_1 = accounts_state
+        .append_backup_account("claude", &c2_id)
+        .ok_or_else(|| "append_backup_account c2 returned None".to_string())?;
+    let add_patch_1 =
+        AccountFailoverSettings::patch_for_provider("claude", Some(true), Some(&added_1));
+    let action = ProviderSettingsAction::PatchFailoverSettings(add_patch_1);
     if let ProviderSettingsAction::PatchFailoverSettings(patch) = action {
         backend.patch_provider_settings(conn_gen, patch);
     }
@@ -645,9 +694,25 @@ fn verify_account_failover_real_server_e2e(
         |p, a| {
             p.account_failover.is_enabled("claude")
                 && a.account_failover.is_auto_switch_enabled("claude")
-                && a.account_failover.claude.backup_account_ids
-                    == vec![c2_id.clone(), c1_id.clone()]
+                && a.account_failover.claude.backup_account_ids == vec![c2_id.clone()]
         },
+    )?;
+
+    let added_2 = accounts_state
+        .append_backup_account("claude", &c1_id)
+        .ok_or_else(|| "append_backup_account c1 returned None".to_string())?;
+    assert_eq!(added_2, vec![c2_id.clone(), c1_id.clone()]);
+    backend.patch_provider_settings(
+        conn_gen,
+        AccountFailoverSettings::patch_for_provider("claude", None, Some(&added_2)),
+    );
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |_, a| a.account_failover.claude.backup_account_ids == vec![c2_id.clone(), c1_id.clone()],
     )?;
 
     let reordered = accounts_state
@@ -667,17 +732,78 @@ fn verify_account_failover_real_server_e2e(
         |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
     )?;
 
-    measure_rendered_accounts_and_toast(&accounts_state, window, cx)?;
-
-    pane.update(cx, |p, cx| p.toggle_account_failover("gemini", cx));
+    let removed_1 = accounts_state
+        .remove_backup_account("claude", 1)
+        .ok_or_else(|| "remove_backup_account returned None".to_string())?;
+    assert_eq!(removed_1, vec![c1_id.clone()]);
+    backend.patch_provider_settings(
+        conn_gen,
+        AccountFailoverSettings::patch_for_provider("claude", None, Some(&removed_1)),
+    );
     pump_backend_until(
         &ui_rx,
         &pane,
         &mut accounts_state,
         cx,
         Duration::from_secs(10),
-        |p, _| p.notice.as_ref().is_some_and(|(_, is_err)| *is_err),
+        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone()],
     )?;
+
+    let re_added = accounts_state
+        .append_backup_account("claude", &c2_id)
+        .ok_or_else(|| "re-append c2 returned None".to_string())?;
+    assert_eq!(re_added, vec![c1_id.clone(), c2_id.clone()]);
+    backend.patch_provider_settings(
+        conn_gen,
+        AccountFailoverSettings::patch_for_provider("claude", None, Some(&re_added)),
+    );
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
+    )?;
+
+    measure_rendered_accounts_and_toast(&accounts_state, window, cx)?;
+
+    server_1.shutdown();
+    pane.update(cx, |p, cx| {
+        p.toggle_account_failover("agy", cx);
+        assert!(p.account_failover.is_enabled("agy"));
+    });
+    let rollback_deadline = Instant::now();
+    let mut saw_patch_err = false;
+    while rollback_deadline.elapsed() < Duration::from_secs(10) {
+        match ui_rx.try_recv() {
+            Ok(BackendMsg::SettingsDocumentLoaded {
+                from_patch: true,
+                result: Err(err),
+                ..
+            }) => {
+                pane.update(cx, |p, cx| {
+                    p.apply_settings_error(err, true, cx);
+                    assert!(
+                        !p.account_failover.is_enabled("agy"),
+                        "apply_settings_error must immediately roll back optimistic agy toggle"
+                    );
+                });
+                saw_patch_err = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(async_channel::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(async_channel::TryRecvError::Closed) => {
+                return Err("backend ui_rx closed while awaiting patch rollback".to_string());
+            }
+        }
+    }
+    if !saw_patch_err {
+        return Err("timed out waiting for patch error rollback".to_string());
+    }
     pane.read_with(cx, |p, _| {
         assert!(p.account_failover.is_enabled("claude"));
         assert!(p.account_failover.is_enabled("codex"));
@@ -685,7 +811,6 @@ fn verify_account_failover_real_server_e2e(
     });
 
     drop(backend);
-    server_1.shutdown();
 
     let (base_url_2, mut server_2) =
         start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
