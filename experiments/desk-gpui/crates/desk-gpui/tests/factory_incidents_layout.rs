@@ -31,9 +31,9 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    DeskClient, DeskConfig, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
-    FactoryProjectState, FactoryScorecard, IncidentRecordEntry, IncidentsStoreResponse,
-    KillSwitchResponse, ScorecardParticipantRow,
+    DeskClient, DeskConfig, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
+    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, IncidentRecordEntry,
+    IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context,
@@ -44,8 +44,8 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use crate::factory_incidents_pane::{
-    FactoryErrorKind, FactoryIncidentsPane, FactoryIncidentsTab, VISION_STARTER_TEMPLATE,
-    analyze_vision_markdown, format_factory_error,
+    FactoryConflictKind, FactoryErrorKind, FactoryIncidentsPane, FactoryIncidentsTab,
+    VISION_STARTER_TEMPLATE, analyze_vision_markdown, format_factory_error,
 };
 use crate::theme::{StatusTone, ThemeMode, ThemePalette};
 use crate::ui_components::factory_stop::{
@@ -1525,7 +1525,7 @@ fn http_post_json(
     (status, parsed)
 }
 
-fn setup_fake_git_repo(repo_dir: &Path) {
+fn setup_fake_git_repo(repo_dir: &Path) -> String {
     std::fs::create_dir_all(repo_dir).expect("create repo_dir");
     std::fs::write(
         repo_dir.join("VISION.md"),
@@ -1533,7 +1533,7 @@ fn setup_fake_git_repo(repo_dir: &Path) {
     )
     .expect("write VISION.md");
     for args in [
-        vec!["init"],
+        vec!["init", "-b", "main"],
         vec!["config", "user.email", "test@example.com"],
         vec!["config", "user.name", "Test User"],
         vec!["add", "VISION.md"],
@@ -1551,21 +1551,42 @@ fn setup_fake_git_repo(repo_dir: &Path) {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let sha_out = Command::new("git")
+        .current_dir(repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git rev-parse HEAD");
+    assert!(sha_out.status.success(), "git rev-parse HEAD failed");
+    String::from_utf8_lossy(&sha_out.stdout).trim().to_string()
 }
 
-fn write_fake_af_script(bin_dir: &Path, cost_file: &Path) -> PathBuf {
+fn write_fake_af_script(
+    bin_dir: &Path,
+    cost_file: &Path,
+    board_mode_file: &Path,
+    head_sha: &str,
+) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin_dir).expect("create bin_dir");
     let af_bin = bin_dir.join("af");
     let cost_path = cost_file.display();
+    let mode_path = board_mode_file.display();
     let script = format!(
         "#!/bin/sh\n\
          sub=\"\"\n\
+         has_board=0\n\
+         has_summary=0\n\
+         for arg in \"$@\"; do\n\
+           case \"$arg\" in\n\
+             --board) has_board=1 ;;\n\
+             --summary) has_summary=1 ;;\n\
+           esac\n\
+         done\n\
          while [ \"$#\" -gt 0 ]; do\n\
            case \"$1\" in\n\
-             --host|--host-id|--state-dir|--since|--by|--format)\n\
+             --host|--host-id|--state-dir|--since|--by|--format|--run|--origin|--request-id|--title|--task)\n\
                shift 2 ;;\n\
-             --json)\n\
+             --json|--board|--summary)\n\
                shift ;;\n\
              -*)\n\
                shift ;;\n\
@@ -1573,9 +1594,36 @@ fn write_fake_af_script(bin_dir: &Path, cost_file: &Path) -> PathBuf {
                sub=\"$1\"; break ;;\n\
            esac\n\
          done\n\
+         if [ \"$sub\" = \"host\" ]; then\n\
+           printf '0194f3a8-0000-7000-8000-0000000000aa\\n'\n\
+           exit 0\n\
+         fi\n\
          if [ \"$sub\" = \"cost\" ]; then\n\
            usd=$(cat \"{cost_path}\")\n\
            printf '{{\"format\":\"af-cost/1\",\"currency\":\"USD\",\"by\":\"run\",\"summary\":{{\"calls\":1,\"usd\":%s,\"known_usd\":%s,\"usd_missing\":0}},\"calls\":[],\"groups\":[]}}\\n' \"$usd\" \"$usd\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$sub\" = \"status\" ] && [ \"$has_board\" -eq 1 ]; then\n\
+           bm=$(cat \"{mode_path}\")\n\
+           if [ \"$bm\" = \"live\" ]; then\n\
+             printf '{{\"schema\":\"af-board/1\",\"runs\":[{{\"run\":\"run-777\",\"origin\":\"issue:777\",\"desired\":\"live\",\"waiting\":{{\"kind\":\"none\"}},\"card_state\":\"IDLE\"}}],\"requests\":[],\"prs\":[]}}\\n'\n\
+           elif [ \"$bm\" = \"done\" ]; then\n\
+             printf '{{\"schema\":\"af-board/1\",\"runs\":[{{\"run\":\"run-777\",\"origin\":\"issue:777\",\"desired\":\"done\",\"waiting\":{{\"kind\":\"none\"}},\"card_state\":\"DONE\"}}],\"requests\":[],\"prs\":[]}}\\n'\n\
+           else\n\
+             printf '{{\"schema\":\"af-board/1\",\"runs\":[],\"requests\":[],\"prs\":[]}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$sub\" = \"status\" ] && [ \"$has_summary\" -eq 1 ]; then\n\
+           printf '{{\"summary\":{{\"schema\":1,\"run\":\"run-777\",\"outcome\":\"done\",\"sha\":\"{head_sha}\"}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$sub\" = \"start\" ]; then\n\
+           printf '{{\"run\":\"run-777\"}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$sub\" = \"publish\" ]; then\n\
+           printf '{{\"url\":\"https://github.com/acme/demo/pull/777\",\"number\":777,\"sha\":\"{head_sha}\"}}\\n'\n\
            exit 0\n\
          fi\n\
          printf '{{\"ok\":true}}\\n'\n"
@@ -1671,6 +1719,8 @@ struct ProbeRoot {
     measure_done: Arc<AtomicBool>,
     incidents_measure_ready: Arc<AtomicBool>,
     incidents_measure_done: Arc<AtomicBool>,
+    error_banner_measure_ready: Arc<AtomicBool>,
+    error_banner_measure_done: Arc<AtomicBool>,
     server_guard: Arc<Mutex<Option<ChildGuard>>>,
     tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
 }
@@ -1683,6 +1733,8 @@ impl Render for ProbeRoot {
         let measure_done = Arc::clone(&self.measure_done);
         let incidents_measure_ready = Arc::clone(&self.incidents_measure_ready);
         let incidents_measure_done = Arc::clone(&self.incidents_measure_done);
+        let error_banner_measure_ready = Arc::clone(&self.error_banner_measure_ready);
+        let error_banner_measure_done = Arc::clone(&self.error_banner_measure_done);
         let server_guard = Arc::clone(&self.server_guard);
         let tmp_guard = Arc::clone(&self.tmp_guard);
         canvas(
@@ -1777,6 +1829,36 @@ impl Render for ProbeRoot {
                     }
                     incidents_measure_done.store(true, Ordering::Release);
                 }
+                if let Some(pane) = measure_pane.borrow().as_ref().cloned()
+                    && error_banner_measure_ready.load(Ordering::Acquire)
+                    && !error_banner_measure_done.load(Ordering::Acquire)
+                {
+                    let mut failures = Vec::new();
+                    let err_opt = pane.read(cx).error_banner().cloned();
+                    let err = err_opt.expect("error_banner must be set before layout probe");
+                    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                        let palette = ThemePalette::for_mode(theme);
+                        let banner = pane.update(cx, |p, cx| p.render_error_banner(&err, palette, cx));
+                        let (banner_outer, banner_children) =
+                            measure_direct_children(banner, 960.0, window, cx);
+                        check_horizontal_bounds(
+                            &format!("real_server_error_banner/{theme:?}"),
+                            banner_outer,
+                            960.0,
+                            &mut failures,
+                        );
+                        for (ix, child) in banner_children.iter().enumerate() {
+                            let tag = format!("real_server_error_banner_child[{ix}]/{theme:?}");
+                            check_horizontal_bounds(&tag, *child, 960.0, &mut failures);
+                            check_vertical_crush(&tag, *child, &mut failures);
+                        }
+                    }
+                    if !failures.is_empty() {
+                        cleanup_isolated_guards(&server_guard, &tmp_guard);
+                        panic!("real-server 409 error banner layout failures: {failures:?}");
+                    }
+                    error_banner_measure_done.store(true, Ordering::Release);
+                }
             },
             |_, _, _, _| {},
         )
@@ -1798,11 +1880,13 @@ fn main() {
     let repo_dir = root.join("repo");
     let bin_dir = root.join("bin");
     let cost_file = root.join("cost_usd.txt");
+    let board_mode_file = root.join("board_mode.txt");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
     std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
     std::fs::write(&cost_file, "22.5").expect("write initial cost_usd");
-    setup_fake_git_repo(&repo_dir);
-    let af_bin = write_fake_af_script(&bin_dir, &cost_file);
+    std::fs::write(&board_mode_file, "empty").expect("write initial board_mode");
+    let repo_head_sha = setup_fake_git_repo(&repo_dir);
+    let af_bin = write_fake_af_script(&bin_dir, &cost_file, &board_mode_file, &repo_head_sha);
 
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let token = "factory-spend-today-real-server-token-0123456789";
@@ -1981,6 +2065,8 @@ fn main() {
         let measure_done = Arc::new(AtomicBool::new(false));
         let incidents_measure_ready = Arc::new(AtomicBool::new(false));
         let incidents_measure_done = Arc::new(AtomicBool::new(false));
+        let error_banner_measure_ready = Arc::new(AtomicBool::new(false));
+        let error_banner_measure_done = Arc::new(AtomicBool::new(false));
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         let win_started = Rc::clone(&checks_started);
         let win_done = Rc::clone(&checks_done);
@@ -1988,6 +2074,8 @@ fn main() {
         let win_measure_done = Arc::clone(&measure_done);
         let win_inc_ready = Arc::clone(&incidents_measure_ready);
         let win_inc_done = Arc::clone(&incidents_measure_done);
+        let win_err_ready = Arc::clone(&error_banner_measure_ready);
+        let win_err_done = Arc::clone(&error_banner_measure_done);
         let win_server_guard = Arc::clone(&server_guard);
         let win_tmp_guard = Arc::clone(&tmp_guard);
         let win = cx
@@ -2006,6 +2094,8 @@ fn main() {
                         measure_done: win_measure_done,
                         incidents_measure_ready: win_inc_ready,
                         incidents_measure_done: win_inc_done,
+                        error_banner_measure_ready: win_err_ready,
+                        error_banner_measure_done: win_err_done,
                         server_guard: win_server_guard,
                         tmp_guard: win_tmp_guard,
                     })
@@ -2017,6 +2107,7 @@ fn main() {
         let client_clone = client.clone();
         let pid_clone = project_id.clone();
         let cost_file_clone = cost_file.clone();
+        let board_mode_file_clone = board_mode_file.clone();
         let server_guard_exit = Arc::clone(&server_guard);
         let tmp_guard_exit = Arc::clone(&tmp_guard);
 
@@ -2246,6 +2337,288 @@ fn main() {
                 incidents_measure_done.load(Ordering::Acquire),
                 "real-server incidents tab layout check did not run during window.draw"
             );
+
+            let admitted_item = rt_clone.block_on(async {
+                client_clone
+                    .set_project_autonomy(
+                        &pid_clone,
+                        &json!({
+                            "mode": "assisted",
+                            "limits": { "dailyBudgetUsd": 40.0 }
+                        }),
+                    )
+                    .await
+                    .expect("pause loop in assisted before queuing retry item");
+                client_clone
+                    .admit_factory_item(
+                        &pid_clone,
+                        &FactoryAdmitRequest {
+                            work_key: "issue:777".to_string(),
+                            stage: Some("queued".to_string()),
+                            title: Some("Retry mode E2E verification".to_string()),
+                            description: None,
+                        },
+                    )
+                    .await
+                    .expect("admit issue:777")
+            });
+            let retry_item_id = admitted_item.id.clone();
+
+            pane.update(cx, |p, cx| {
+                p.set_tab(FactoryIncidentsTab::Factory, cx);
+                p.reload(cx);
+            })
+            .expect("switch to factory tab and reload");
+
+            let deadline5 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let loaded_item = pane
+                    .read_with(cx, |p, _| {
+                        p.factory_state().is_some_and(|st| {
+                            st.items
+                                .iter()
+                                .any(|it| it.id == retry_item_id && it.stage == "queued")
+                        })
+                    })
+                    .expect("poll admitted item in FactoryIncidentsPane");
+                if loaded_item {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline5,
+                    "FactoryIncidentsPane did not load admitted queued item"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.update(cx, |p, cx| {
+                p.item_retry(retry_item_id.clone(), "rereview", cx);
+            })
+            .expect("trigger rereview on queued item without PR");
+
+            let deadline6 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let got_no_pr = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner()
+                            .is_some_and(|e| e.conflict == Some(FactoryConflictKind::NoOpenPr))
+                    })
+                    .expect("poll no_open_pr error banner");
+                if got_no_pr {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline6,
+                    "FactoryIncidentsPane did not surface NoOpenPr 409 conflict"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.update(cx, |p, cx| {
+                p.item_retry(retry_item_id.clone(), "rebuild", cx);
+            })
+            .expect("trigger rebuild on already-queued item");
+
+            let deadline7 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let got_invalid = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_some_and(|e| {
+                            e.conflict == Some(FactoryConflictKind::InvalidTransition)
+                        })
+                    })
+                    .expect("poll invalid_factory_transition error banner");
+                if got_invalid {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline7,
+                    "FactoryIncidentsPane did not surface InvalidTransition 409 conflict"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            error_banner_measure_ready.store(true, Ordering::Release);
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("measure real-server 409 error banner layout");
+            assert!(
+                error_banner_measure_done.load(Ordering::Acquire),
+                "real-server 409 error banner layout check did not run during window.draw"
+            );
+
+            std::fs::write(&board_mode_file_clone, "live").expect("set board_mode=live");
+            rt_clone.block_on(async {
+                client_clone
+                    .set_project_autonomy(
+                        &pid_clone,
+                        &json!({
+                            "mode": "software_factory",
+                            "limits": { "dailyBudgetUsd": 40.0 }
+                        }),
+                    )
+                    .await
+                    .expect("re-enable software_factory to start run-777");
+                let _ = client_clone
+                    .trigger_factory_control(&pid_clone, "factory/tick", None)
+                    .await
+                    .expect("tick to start run-777");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let st = client_clone
+                        .get_factory_state(&pid_clone)
+                        .await
+                        .expect("poll building state");
+                    if st.items.iter().any(|it| {
+                        it.id == retry_item_id
+                            && it.stage == "building"
+                            && it.item.get("data").and_then(|d| d.get("run")).and_then(Value::as_str)
+                                == Some("run-777")
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+
+            pane.update(cx, |p, cx| {
+                p.item_retry(retry_item_id.clone(), "rebuild", cx);
+            })
+            .expect("trigger rebuild while run-777 is live");
+
+            let deadline8 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let got_live_run = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner()
+                            .is_some_and(|e| e.conflict == Some(FactoryConflictKind::LiveRunActive))
+                    })
+                    .expect("poll live_run_active error banner");
+                if got_live_run {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline8,
+                    "FactoryIncidentsPane did not surface LiveRunActive 409 conflict"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            std::fs::write(&board_mode_file_clone, "done").expect("set board_mode=done");
+            rt_clone.block_on(async {
+                let _ = client_clone
+                    .trigger_factory_control(&pid_clone, "factory/tick", None)
+                    .await
+                    .expect("tick to complete and publish PR #777");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let st = client_clone
+                        .get_factory_state(&pid_clone)
+                        .await
+                        .expect("poll verifying/held with PR state");
+                    if st.items.iter().any(|it| {
+                        it.id == retry_item_id
+                            && (it.stage == "verifying" || it.stage == "held")
+                            && it.item
+                                .get("data")
+                                .and_then(|d| d.get("pr"))
+                                .and_then(|pr| pr.get("number"))
+                                .and_then(Value::as_u64)
+                                == Some(777)
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                client_clone
+                    .set_project_autonomy(
+                        &pid_clone,
+                        &json!({
+                            "mode": "assisted",
+                            "limits": { "dailyBudgetUsd": 40.0 }
+                        }),
+                    )
+                    .await
+                    .expect("pause loop in assisted before rereview/rebuild round-trip");
+            });
+
+            pane.update(cx, |p, cx| {
+                p.item_retry(retry_item_id.clone(), "rereview", cx);
+            })
+            .expect("trigger rereview on item with PR #777");
+
+            let deadline9 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let rereviewed = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_none()
+                            && p.status_message() == Some("다시 검토를 요청했습니다.")
+                            && p.factory_state().is_some_and(|st| {
+                                st.items.iter().any(|it| {
+                                    it.id == retry_item_id
+                                        && it.stage == "verifying"
+                                        && matches!(
+                                            it.item
+                                                .get("data")
+                                                .and_then(|d| d.get("substage"))
+                                                .and_then(Value::as_str),
+                                            Some("gates" | "ci")
+                                        )
+                                        && it
+                                            .item
+                                            .get("retry_count")
+                                            .and_then(Value::as_u64)
+                                            == Some(1)
+                                })
+                            })
+                    })
+                    .expect("poll rereview round-trip");
+                if rereviewed {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline9,
+                    "FactoryIncidentsPane rereview round-trip did not reach verifying(gates)"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.update(cx, |p, cx| {
+                p.item_retry(retry_item_id.clone(), "rebuild", cx);
+            })
+            .expect("trigger rebuild on verifying item");
+
+            let deadline10 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let rebuilt = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_none()
+                            && p.status_message() == Some("다시 구현 대기열에 올렸습니다.")
+                            && p.factory_state().is_some_and(|st| {
+                                st.items.iter().any(|it| {
+                                    it.id == retry_item_id
+                                        && matches!(it.stage.as_str(), "queued" | "building")
+                                        && it.item.get("data").and_then(|d| d.get("pr")).is_none()
+                                        && it
+                                            .item
+                                            .get("retry_count")
+                                            .and_then(Value::as_u64)
+                                            == Some(2)
+                                })
+                            })
+                    })
+                    .expect("poll rebuild round-trip");
+                if rebuilt {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline10,
+                    "FactoryIncidentsPane rebuild round-trip did not reach queued"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
 
             cleanup_isolated_guards(&server_guard_exit, &tmp_guard_exit);
             println!(
