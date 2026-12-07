@@ -6,6 +6,7 @@ export * from "./a2ui";
 export * from "./af-compositions";
 export * from "./af-diagnostics";
 export * from "./af-incidents";
+export * from "./af-review";
 export * from "./agent-config";
 export * from "./agent-config-hooks";
 export * from "./agent-config-loaded";

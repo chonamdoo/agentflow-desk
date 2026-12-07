@@ -28,7 +28,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::ImagesConnectionTest,
         routes: &[route(Verb::Post, "/api/images/test")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AppSelfUpdate,
@@ -52,7 +52,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/automations/import/link"),
             route(Verb::Post, "/api/automations/reload"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AutomationsStarter,
@@ -98,7 +98,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/setup/claude-sdk"),
             route(Verb::Post, "/api/setup/claude-sdk/install"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::ProvidersHistory,

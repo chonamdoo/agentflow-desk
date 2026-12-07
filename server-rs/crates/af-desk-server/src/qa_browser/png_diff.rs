@@ -310,8 +310,12 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> QaResult<Vec<u8>> {
     if start + 4 > data.len() {
         return Err(QaError::browser("Truncated zlib payload"));
     }
+    inflate_raw_deflate(&data[start..data.len() - 4], max_out)
+}
+
+pub(crate) fn inflate_raw_deflate(data: &[u8], max_out: usize) -> QaResult<Vec<u8>> {
     let limit = max_out.min(MAX_INFLATE_BYTES);
-    let mut reader = BitReader::new(&data[start..data.len() - 4]);
+    let mut reader = BitReader::new(data);
     let mut out = Vec::with_capacity(limit.min(65536));
 
     loop {
@@ -587,7 +591,7 @@ fn inflate_huffman(
     }
 }
 
-fn png_crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
         crc ^= u32::from(b);
@@ -616,7 +620,7 @@ fn png_push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let mut crc_buf = Vec::with_capacity(4 + data.len());
     crc_buf.extend_from_slice(kind);
     crc_buf.extend_from_slice(data);
-    out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
+    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
 }
 
 pub(crate) fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> QaResult<Vec<u8>> {

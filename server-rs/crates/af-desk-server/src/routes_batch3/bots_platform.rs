@@ -49,12 +49,12 @@ use crate::room_runner::{
     has_active_room_run, spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
+use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_summary_turn::{
     QaSummaryTurnParams, UnwiredModelExecutor, execute_qa_summary_turn,
     gate_unbound_proposed_action, is_non_chat_mode, parse_proposed_action,
     parse_turn_skill_selection,
 };
-use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -1783,7 +1783,7 @@ fn browser_ops_missing_dependency_response(ctx: &Batch3Context<'_>) -> Response<
     )
 }
 
-fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
+pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
         state: Arc::clone(ctx.state),
@@ -2384,6 +2384,10 @@ async fn handle_rooms_route(
         };
     }
 
+    if let Some(resp) = crate::routes_batch3::room_summary::handle(method, sub, ctx).await {
+        return Some(resp);
+    }
+
     let rest = sub.strip_prefix("/rooms/")?;
     if !rest.contains('/') {
         let rid = rest.to_string();
@@ -2618,10 +2622,11 @@ async fn handle_rooms_route(
                 Ok(v) => {
                     pin_saved_attachments(ctx.db, &room_id, &saved_attachments).await;
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    let queued_only = v["queued"].as_bool() == Some(true);
                     let steered_in_flight = v["steered"].as_bool() == Some(true)
                         && has_active_room_run(ctx.state, &room_id);
                     let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
-                    if should_spawn && !steered_in_flight && has_members {
+                    if should_spawn && !queued_only && !steered_in_flight && has_members {
                         let trigger_content = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
@@ -3602,6 +3607,18 @@ fn playbook_library_entry(playbook: &Value) -> Value {
 
 const MAX_RENDERED_LIBRARY_ROWS: usize = 50;
 
+fn collect_library_entries_for_bot(
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+) -> Result<Vec<Value>, af_desk_db::DbError> {
+    let pages = db.list_bot_pages(bot_id)?;
+    let playbooks = db.list_bot_playbooks(bot_id)?;
+    let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
+    entries.extend(pages.iter().map(page_library_entry));
+    entries.extend(playbooks.iter().map(playbook_library_entry));
+    Ok(entries)
+}
+
 fn sort_and_cap_library_entries(entries: &mut Vec<Value>) {
     entries.sort_by(|a, b| {
         let a_at = a["updatedAt"].as_i64().unwrap_or(i64::MIN);
@@ -3773,35 +3790,10 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        (&Method::GET, "/templates") | (&Method::GET, "/role-packs") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "templates": [], "rolePacks": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         (&Method::GET, "/create-options") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "kinds": ["primary", "specialist", "ephemeral"], "autonomyLevels": [0, 1, 2, 3] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        (&Method::POST, "/templates/link/preview")
-        | (&Method::POST, "/import/bundle/preview")
-        | (&Method::POST, "/import/local/preview") => {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            if let Err(msg) = check_opt_ssrf_url(&body, &["url", "link", "sourceUrl"]) {
-                return Some(ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg));
-            }
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "preview": body }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -3852,12 +3844,35 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/library") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "items": [], "entries": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let res = run_db(ctx.db, |db| {
+                let bots = db.list_bots()?;
+                let mut entries = Vec::new();
+                for bot in bots {
+                    let Some(bid) = bot
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .or_else(|| bot.get("id").and_then(Value::as_str))
+                    else {
+                        continue;
+                    };
+                    entries.extend(collect_library_entries_for_bot(db, bid)?);
+                }
+                sort_and_cap_library_entries(&mut entries);
+                Ok(entries)
+            })
+            .await;
+            return Some(match res {
+                Ok(entries) => {
+                    let total = entries.len();
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "entries": entries, "items": entries, "total": total }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         (&Method::GET, "/approvals") => {
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
@@ -4066,11 +4081,7 @@ pub async fn handle(
                 .await,
             );
         }
-        (&Method::POST, "/backups/restore")
-        | (&Method::POST, "/draft")
-        | (&Method::POST, "/packs/preview")
-        | (&Method::POST, "/packs/install-approvals")
-        | (&Method::POST, "/packs/commit") => {
+        (&Method::POST, "/backups/restore") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": true }),
@@ -4079,6 +4090,12 @@ pub async fn handle(
             ));
         }
         _ => {}
+    }
+
+    if let Some(resp) =
+        crate::routes_batch3::bot_templates::try_handle_bot_templates(method, sub, ctx, &b1).await
+    {
+        return Some(resp);
     }
 
     if let Some(binding_id) = sub.strip_prefix("/provider-bindings/")
@@ -4132,21 +4149,12 @@ pub async fn handle(
             && segs[3] == "complete"
             && *method == Method::POST
         {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let output = body.get("output").cloned().unwrap_or(body);
-            let rid = segs[0].to_string();
-            let hid = segs[2].to_string();
-            let res = run_db(ctx.db, move |db| {
-                db.complete_workflow_handoff(&rid, &hid, &output)
-            })
-            .await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(
+                crate::routes_batch3::bot_workflows::handle_workflow_handoff_complete(
+                    segs[0], segs[2], ctx,
+                )
+                .await,
+            );
         }
     }
 
@@ -6042,47 +6050,23 @@ async fn handle_bot_subroute(
         }
     }
 
-    if tail == "workflows" {
-        if *method == Method::GET {
-            let bid = bot_id.clone();
-            let res = run_db(ctx.db, move |db| db.list_workflow_runs(Some(&bid))).await;
-            return Some(match res {
-                Ok(workflows) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "botId": bot_id, "workflows": workflows, "items": workflows }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        if *method == Method::POST {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let res = run_db(ctx.db, move |db| db.create_workflow_run(&bot_id, &body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
+    if tail == "workflows" || tail.starts_with("workflows/") {
+        return crate::routes_batch3::bot_workflows::handle_bot_workflows_subroute(
+            method, &bot_id, tail, ctx,
+        )
+        .await;
     }
 
     if tail == "library" && *method == Method::GET {
         let bid = bot_id.clone();
         let res = run_db(ctx.db, move |db| {
-            let pages = db.list_bot_pages(&bid)?;
-            let playbooks = db.list_bot_playbooks(&bid)?;
-            Ok((pages, playbooks))
+            let mut entries = collect_library_entries_for_bot(db, &bid)?;
+            sort_and_cap_library_entries(&mut entries);
+            Ok(entries)
         })
         .await;
         return Some(match res {
-            Ok((pages, playbooks)) => {
-                let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
-                entries.extend(pages.iter().map(page_library_entry));
-                entries.extend(playbooks.iter().map(playbook_library_entry));
-                sort_and_cap_library_entries(&mut entries);
+            Ok(entries) => {
                 let total = entries.len();
                 json_response_opts(
                     StatusCode::OK,
@@ -7044,6 +7028,7 @@ mod tests {
                     port: 0,
                     csp_host: None,
                     skip_csp: true,
+                    bearer_token: None,
                     raw_query: None,
                     body: &body,
                 };
@@ -7206,6 +7191,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: b"{}",
         };
@@ -7331,6 +7317,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: &[],
         };
@@ -7418,6 +7405,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: &[],
         };

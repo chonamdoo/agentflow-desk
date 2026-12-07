@@ -4354,6 +4354,120 @@ async fn contract_s4_backoff_inbox_item_is_computed() {
 }
 
 #[tokio::test]
+async fn g49_af_attach_fast_exit_threshold_and_max_exits_mutations_change_backoff() {
+    let clock = Arc::new(AtomicU64::new(2_000_000));
+    let mut fx = AttachFixture::start_with(
+        "g49thresh",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "exit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 5_000, "maxFastExits": 1 }))
+        .await;
+    let card_backed = "card:g49-thresh-hit";
+    let run_backed = fx.start_fake_run(
+        card_backed,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    clock.store(2_000_000, Ordering::SeqCst);
+    let rep = attach.tick_once().await;
+    assert_eq!(rep.attached_runs, vec![run_backed.clone()]);
+    wait_until_async("attempt finishes cleanly", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_hit) = fx.get("/api/af/state").await;
+    assert!(
+        state_hit["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_backed && b["code"] == "backed_off")),
+        "{state_hit}"
+    );
+
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 0, "maxFastExits": 1 }))
+        .await;
+    let card_slow = "card:g49-thresh-zero";
+    let run_slow = fx.start_fake_run(
+        card_slow,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    clock.store(2_010_000, Ordering::SeqCst);
+    let rep2 = attach.tick_once().await;
+    assert!(rep2.attached_runs.contains(&run_slow), "{rep2:?}");
+    wait_until_async("attempt finishes with threshold=0", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_miss) = fx.get("/api/af/state").await;
+    assert!(
+        !state_miss["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_slow && b["code"] == "backed_off")),
+        "{state_miss}"
+    );
+
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 10_000, "maxFastExits": 2 }))
+        .await;
+    let card_max = "card:g49-max-exits";
+    let run_max = fx.start_fake_run(
+        card_max,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    clock.store(2_020_000, Ordering::SeqCst);
+    let rep_one = attach.tick_once().await;
+    assert!(rep_one.attached_runs.contains(&run_max), "{rep_one:?}");
+    wait_until_async("first fast exit finishes", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_one) = fx.get("/api/af/state").await;
+    assert!(
+        !state_one["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_max && b["code"] == "backed_off")),
+        "{state_one}"
+    );
+    clock.store(2_021_000, Ordering::SeqCst);
+    let rep_two = attach.tick_once().await;
+    assert!(rep_two.attached_runs.contains(&run_max), "{rep_two:?}");
+    wait_until_async("second fast exit finishes", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, state_two) = fx.get("/api/af/state").await;
+    assert!(
+        state_two["attach"]["blocked"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|b| b["card"] == card_max && b["code"] == "backed_off")),
+        "{state_two}"
+    );
+
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
 async fn contract_s5_stalled_inbox_item_is_computed() {
     let (mut fx, run, card) = start_stall_fixture("s5", Some(false)).await;
     let attach = fx.server().af_attach().expect("attach supervisor");
@@ -5223,4 +5337,186 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
     assert_eq!(fx.af.board_run(&run_card)["exec_args"], json!([]));
 
     fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_suppressed_by_estop_and_kill_switch() {
+    let mut cfg = manual_attach_config();
+    cfg.poll_interval = Duration::from_secs(60);
+    let root_marker = temp_root("t15-live-worker");
+    fs::create_dir_all(&root_marker).expect("create marker");
+    let worker_go = root_marker.join("go");
+    let live_script = format!(
+        "while [ ! -f '{}' ]; do sleep 0.05; done",
+        worker_go.display()
+    );
+
+    let mut fx =
+        AttachFixture::start_with("t15", HostMode::Normal, Some(cfg), &live_script, "exit 0").await;
+    let repo = fx.create_git_repo("repo-t15");
+    let supervisor = fx.server().af_attach().expect("supervisor");
+
+    let run_live = fx.start_fake_run(
+        "bot:already_live",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let attach_live = supervisor.tick_once().await;
+    assert_eq!(attach_live.attached_runs, vec![run_live.clone()]);
+
+    let board_raw = fx.af.run(&["status", "--all", "--board", "--json"]);
+    assert_eq!(board_raw.status.code(), Some(0));
+    let board_json: Value = serde_json::from_slice(&board_raw.stdout).expect("board json");
+    let board_proj = &board_json["projects"][0];
+    let proj_id = board_proj["id"].as_str().unwrap_or("proj-t15").to_string();
+    let proj_path = board_proj["path"]
+        .as_str()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| repo.display().to_string());
+    let (st, created_proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": proj_id,
+                "name": "T15 Repo",
+                "path": proj_path,
+                "defaultBranch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_proj}");
+    let (st, factory_en) = fx
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "factory": { "enabled": true } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{factory_en}");
+
+    let (st, estop_on) = fx
+        .request(Method::POST, "/api/bots/estop", json!({ "active": true }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop_on}");
+
+    let run_bot = fx.start_fake_run(
+        "bot:b1",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let run_room = fx.start_fake_run(
+        "room:r1_card_c1",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let run_issue = fx.start_fake_run("issue:42", Some(FAKE_HOST_ID), "codex", &["-a", "never"]);
+    let run_human = fx.start_fake_run("human:u1", Some(FAKE_HOST_ID), "codex", &["-a", "never"]);
+
+    let tick1 = supervisor.tick_once().await;
+    assert!(tick1.attached_runs.contains(&run_issue), "{tick1:?}");
+    assert!(tick1.attached_runs.contains(&run_human), "{tick1:?}");
+    assert!(!tick1.attached_runs.contains(&run_bot), "{tick1:?}");
+    assert!(!tick1.attached_runs.contains(&run_room), "{tick1:?}");
+    assert_eq!(
+        tick1
+            .skipped
+            .iter()
+            .filter(|(_, reason)| reason == "suppressed_estop")
+            .count(),
+        2,
+        "{tick1:?}"
+    );
+    assert_eq!(
+        supervisor.term_signals_sent(),
+        0,
+        "must not terminate live worker"
+    );
+
+    let (st, estop_off) = fx
+        .request(Method::POST, "/api/bots/estop", json!({ "active": false }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop_off}");
+    let (st, proj_kill_on) = fx
+        .request(
+            Method::POST,
+            &format!("/api/projects/{proj_id}/kill-switch"),
+            json!({ "active": true }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_kill_on}");
+    let run_issue_proj =
+        fx.start_fake_run("issue:43", Some(FAKE_HOST_ID), "codex", &["-a", "never"]);
+
+    let tick2 = supervisor.tick_once().await;
+    assert!(tick2.attached_runs.contains(&run_bot), "{tick2:?}");
+    assert!(tick2.attached_runs.contains(&run_room), "{tick2:?}");
+    assert!(!tick2.attached_runs.contains(&run_issue_proj), "{tick2:?}");
+    assert!(
+        tick2
+            .skipped
+            .iter()
+            .any(|(_, reason)| reason == "suppressed_factory_kill_switch"),
+        "{tick2:?}"
+    );
+
+    let (st, proj_kill_off) = fx
+        .request(
+            Method::POST,
+            &format!("/api/projects/{proj_id}/factory/resume"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_kill_off}");
+    let (st, global_kill_on) = fx
+        .request(
+            Method::POST,
+            "/api/factory/kill-switch",
+            json!({ "active": true }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{global_kill_on}");
+    let run_issue_global =
+        fx.start_fake_run("issue:44", Some(FAKE_HOST_ID), "codex", &["-a", "never"]);
+
+    let tick3 = supervisor.tick_once().await;
+    assert!(!tick3.attached_runs.contains(&run_issue_proj), "{tick3:?}");
+    assert!(
+        !tick3.attached_runs.contains(&run_issue_global),
+        "{tick3:?}"
+    );
+    assert_eq!(
+        tick3
+            .skipped
+            .iter()
+            .filter(|(_, reason)| reason == "suppressed_factory_kill_switch")
+            .count(),
+        2,
+        "{tick3:?}"
+    );
+
+    let (st, global_state) = fx
+        .request(Method::GET, "/api/factory/kill-switch", json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{global_state}");
+    let expected_rev = global_state["revision"].as_u64().expect("global revision");
+    let (st, global_kill_off) = fx
+        .request(
+            Method::POST,
+            "/api/factory/kill-switch",
+            json!({ "active": false, "expectedRevision": expected_rev }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{global_kill_off}");
+
+    let tick4 = supervisor.tick_once().await;
+    assert!(tick4.attached_runs.contains(&run_issue_proj), "{tick4:?}");
+    assert!(tick4.attached_runs.contains(&run_issue_global), "{tick4:?}");
+
+    fs::write(&worker_go, "").expect("release live worker");
+    fx.shutdown_server().await;
+    let _ = fs::remove_dir_all(&root_marker);
 }

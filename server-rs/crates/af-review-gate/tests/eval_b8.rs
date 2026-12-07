@@ -1467,4 +1467,24 @@ fn eval_score_rejects_defect_case_finding_bombing_disable_to_fail() {
     assert!(!report.results[0].case_recalled);
     assert_eq!(report.score.recall.numerator, 0);
     assert_eq!(report.score.spot_recall.numerator, 0);
+
+    let sha = "a".repeat(64);
+    let mut forged_receipt = make_receipt(&sha, &sha, 0, 1, 0, 0);
+    forged_receipt.results[0].blocking_or_major_findings = MAX_DEFECT_CASE_FINDINGS + 1;
+    forged_receipt.results[0].noise_cap_exceeded = true;
+    forged_receipt.results[0].expected_spots_matched = 1;
+    forged_receipt.score = af_review_gate::eval::aggregate_score(&forged_receipt.results);
+    let forged_check = check_eval_receipt_with_cases(
+        &forged_receipt,
+        None,
+        &sha,
+        &sha,
+        None,
+        &EvalGuards::default(),
+    );
+    assert!(!forged_check.passed);
+    assert!(forged_check.reasons.iter().any(|r| matches!(
+        r,
+        EvalFailureReason::ReceiptScoreResultsMismatch { which } if which == "baseline"
+    )));
 }

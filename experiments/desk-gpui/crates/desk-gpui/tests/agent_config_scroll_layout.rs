@@ -164,6 +164,7 @@ fn sample_hooks() -> Vec<AgentHookItem> {
             command: Some(format!(
                 "sh tools/check-safe-cmd.sh --step={ix} --strict-mode --long-arg=0123456789abcdef"
             )),
+            handler: None,
             file: Some(".claude/settings.json".to_string()),
             enabled: Some(ix % 2 == 0),
         })
