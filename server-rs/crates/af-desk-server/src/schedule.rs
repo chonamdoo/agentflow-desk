@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write::now_millis;
+use af_desk_db::{read_automations_enabled, read_settings_json, read_worktrees_settings};
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use http::{Method, StatusCode};
@@ -34,6 +35,7 @@ const DEFAULT_MISSED_GRACE_MS: i64 = 90_000;
 const MAX_CATCH_UP_SLOTS: usize = 5;
 const RUN_DEDUP_WINDOW_MS: i64 = 60_000;
 const MAX_SCHEDULE_PARSE_TEXT_BYTES: usize = 4096;
+const WORKTREE_CLEANUP_INTERVAL_MS: i64 = 3_600_000;
 
 /// Parsed standard 5-field cron expression (`minute hour day-of-month month day-of-week`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1725,6 +1727,20 @@ pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
     }
 }
 
+/// Collects due routine slots while honoring `settings.automations.enabled`.
+pub fn collect_due_routine_slots_in_dir(
+    db: &DeskDb,
+    data_dir: &Path,
+    state: &mut RoutineSchedulerState,
+    now_ms: i64,
+) -> Result<Vec<DueRoutineSlot>, DbError> {
+    if !read_automations_enabled(&read_settings_json(data_dir)) {
+        state.last_tick_ms = now_ms;
+        return Ok(Vec::new());
+    }
+    collect_due_routine_slots(db, state, now_ms)
+}
+
 /// Collects due routine slots for a single scheduler tick while advancing cursors and enforcing estop, pause, and overlap guards.
 pub fn collect_due_routine_slots(
     db: &DeskDb,
@@ -2945,7 +2961,7 @@ async fn execute_dispatched_routine_run(spec: DispatchedRoutineRun) {
     finish_routine_run(&runtime, &run_id, terminal_state, error_summary).await;
 }
 
-pub(crate) async fn run_routine_scheduler_tick(
+pub async fn run_routine_scheduler_tick(
     runtime: &BotChatRuntime,
     power_gate: &Arc<PowerGate>,
     scheduler_state: &mut RoutineSchedulerState,
@@ -2961,9 +2977,10 @@ pub(crate) async fn run_routine_scheduler_tick(
     let initial_epoch = power.current_epoch();
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);
+    let tick_data_dir = runtime.data_dir.clone();
     let Ok((next_state, due_res)) = tokio::task::spawn_blocking(move || {
         let mut st = prev_state;
-        let due = collect_due_routine_slots(&tick_db, &mut st, tick_now);
+        let due = collect_due_routine_slots_in_dir(&tick_db, &tick_data_dir, &mut st, tick_now);
         (st, due)
     })
     .await
@@ -3022,6 +3039,71 @@ pub(crate) async fn run_routine_scheduler_tick(
     }
 }
 
+pub async fn run_worktree_cleanup_tick(db: &Arc<DeskDb>, data_dir: &Path, now_ms: i64) -> usize {
+    let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
+    if !wt_cfg.cleanup {
+        return 0;
+    }
+    let cutoff_ms = now_ms.saturating_sub((wt_cfg.after_days as i64).saturating_mul(86_400_000));
+    let cutoff_iso = DateTime::<Utc>::from_timestamp_millis(cutoff_ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let candidates = {
+        let cutoff = cutoff_iso.clone();
+        match run_db(db, move |d| {
+            d.list_stale_inactive_session_worktrees(&cutoff)
+        })
+        .await
+        {
+            Ok(list) => list,
+            Err(_) => return 0,
+        }
+    };
+    let mut removed = 0usize;
+    for (sid, project_id, wt_path) in candidates {
+        let sid_c = sid.clone();
+        let wt_c = wt_path.clone();
+        let pid_c = project_id.clone();
+        let Ok((shared, approved_repo, peers)) = run_db(db, move |d| {
+            let shared = d.has_other_live_session_in_worktree(&sid_c, &wt_c)?;
+            if shared {
+                return Ok((true, None, Vec::new()));
+            }
+            let repo = pid_c
+                .as_deref()
+                .and_then(|pid| d.get_project(pid).ok())
+                .map(|p| PathBuf::from(p.path));
+            let peers = d.find_sessions_referencing_worktree(&sid_c, &wt_c)?;
+            Ok((false, repo, peers))
+        })
+        .await
+        else {
+            continue;
+        };
+        if shared {
+            continue;
+        }
+        let outcome = crate::routes_batch3::sessions_inbox_orch::remove_session_worktree_safely(
+            approved_repo.as_deref(),
+            Path::new(&wt_path),
+        )
+        .await;
+        if outcome.status == "removed" {
+            let sid_m = sid.clone();
+            let wt_m = wt_path.clone();
+            if run_db(db, move |d| {
+                d.mark_worktree_removed_for_path(&sid_m, &wt_m, &peers)
+            })
+            .await
+            .is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
     state: Arc<Batch3State>,
@@ -3039,6 +3121,7 @@ pub fn spawn_routine_scheduler(
     };
     tokio::spawn(async move {
         let mut sched_state = RoutineSchedulerState::new(now_millis());
+        let mut last_worktree_cleanup_ms = now_millis();
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
@@ -3049,7 +3132,12 @@ pub fn spawn_routine_scheduler(
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis(), &shutdown_rx).await;
+                    let tick_now = now_millis();
+                    run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
+                    if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS {
+                        last_worktree_cleanup_ms = tick_now;
+                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now).await;
+                    }
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() {
