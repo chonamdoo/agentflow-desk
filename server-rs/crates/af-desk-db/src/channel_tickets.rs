@@ -640,6 +640,25 @@ impl DeskDb {
                          WHERE approval_id = ?1 AND status = 'pending'",
                         [&rec.approval_id],
                     );
+                    let _ = tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
+                         WHERE approval_id = ?1 AND status = 'waiting'",
+                        params![&rec.approval_id, now],
+                    );
+                    if let Some(run_id) = tx
+                        .query_row(
+                            "SELECT run_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                            [&rec.approval_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        let _ = tx.execute(
+                            "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
+                             WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
+                            params![run_id, now],
+                        );
+                    }
                 }
                 tx.execute(
                     "UPDATE action_tickets SET status = 'consumed', consumed_at = ?2 \
@@ -675,11 +694,32 @@ impl DeskDb {
         input: &AnswerNeedsYouRunInput,
     ) -> Result<Value, DbError> {
         let selected = input.selected_option.trim();
-        if !matches!(selected, "continue" | "cancel") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_answer_option",
-                message: "selectedOption must be 'continue' or 'cancel'".to_string(),
-            });
+        let is_standard_opt = matches!(selected, "continue" | "cancel");
+        if !is_standard_opt {
+            let allowed_custom = if selected.is_empty() {
+                false
+            } else if let Some(aid) = input
+                .approval_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.with_conn(|conn| {
+                    let opts =
+                        crate::bot_approvals::lookup_approval_question_options_on_conn(conn, aid)?;
+                    Ok(opts.iter().any(|opt| opt == selected))
+                })?
+            } else {
+                false
+            };
+            if !allowed_custom {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_answer_option",
+                    message:
+                        "selectedOption must be 'continue', 'cancel', or a listed question option"
+                            .to_string(),
+                });
+            }
         }
         let bot_id = input.bot_id.trim();
         let run_id = input.run_id.trim();
@@ -712,6 +752,11 @@ impl DeskDb {
                          WHERE bot_id = ?1 AND run_id = ?2 AND action_class = 'resume_run' \
                            AND status IN ('pending', 'approved')",
                         params![bot_id, run_id],
+                    );
+                    let _ = tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?3 \
+                         WHERE bot_id = ?1 AND run_id = ?2 AND status = 'waiting'",
+                        params![bot_id, run_id, now],
                     );
                     append_event_on_conn(
                         tx,
@@ -971,6 +1016,16 @@ impl DeskDb {
                     });
                 }
 
+                let _ = tx.execute(
+                    "UPDATE bot_pending_actions \
+                     SET status = 'executed', result_json = ?2, updated_at = ?3 \
+                     WHERE approval_id = ?1 AND status = 'waiting'",
+                    params![
+                        approval_id,
+                        serde_json::to_string(&json!({ "selectedOption": selected }))?,
+                        now,
+                    ],
+                );
                 append_event_on_conn(
                     tx,
                     None,
@@ -979,6 +1034,7 @@ impl DeskDb {
                         "botId": bot_id,
                         "runId": run_id,
                         "approvalId": approval_id,
+                        "selectedOption": selected,
                         "payloadSha256": bound_sha,
                         "policyEpoch": live_epoch,
                         "actor": actor,
@@ -989,7 +1045,7 @@ impl DeskDb {
                     "kind": "answer",
                     "runId": run_id,
                     "approvalId": approval_id,
-                    "selectedOption": "continue",
+                    "selectedOption": selected,
                     "status": "RUNNING",
                 }))
             })
