@@ -792,6 +792,19 @@ impl DeskClient {
         self.network_send_json(Method::POST, url, Some(&body)).await
     }
 
+    pub async fn issue_mobile_pair_with_loopback(
+        &self,
+        scope: Option<MobileScope>,
+        allow_loopback: bool,
+    ) -> Result<MobilePairResponse, DeskError> {
+        let url = self.config().http_url("api/network/mobile-pair")?;
+        let body = MobilePairRequest {
+            scope,
+            allow_loopback: Some(allow_loopback),
+        };
+        self.network_send_json(Method::POST, url, Some(&body)).await
+    }
+
     /// Fetches Tailscale mobile ingress status (`GET /api/network/tailscale`).
     pub async fn get_tailscale_status(&self) -> Result<TailscaleStatus, DeskError> {
         let url = self.config().http_url("api/network/tailscale")?;
@@ -995,7 +1008,10 @@ mod tests {
         assert_eq!(probe.running, Some(false));
         assert_eq!(probe.dns_name.as_deref(), Some("desk.tailnet.ts.net"));
         assert!(!probe.https_serve_enabled);
-        assert_eq!(probe.error_code.as_deref(), Some("tailscale_https_disabled"));
+        assert_eq!(
+            probe.error_code.as_deref(),
+            Some("tailscale_https_disabled")
+        );
         assert_eq!(
             probe.error_message.as_deref(),
             Some("HTTPS certificates disabled")
@@ -1068,7 +1084,9 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
         assert_eq!(
@@ -1094,12 +1112,7 @@ mod tests {
             " https://macbookpro.tail64535c.ts.net:443/ ",
         ] {
             assert_eq!(
-                pair_verification_code(
-                    "  afp_test_0123456789abcdef ",
-                    host,
-                    " env-test-1 ",
-                    None,
-                ),
+                pair_verification_code("  afp_test_0123456789abcdef ", host, " env-test-1 ", None,),
                 "9ED \u{2014} CA4",
                 "host variant {host} must normalize to the golden preimage"
             );
@@ -1122,11 +1135,26 @@ mod tests {
             ),
             "9ED \u{2014} CA4"
         );
-        assert_eq!(normalize_pair_host("http://127.0.0.1:80/"), "http://127.0.0.1");
-        assert_eq!(normalize_pair_host("http://127.0.0.1:4317"), "http://127.0.0.1:4317");
-        assert_eq!(normalize_pair_host("https://desk.ts.net:80"), "https://desk.ts.net:80");
-        assert_eq!(normalize_pair_scope(Some("mobile:readonly")), "mobile:readonly");
-        assert_eq!(normalize_pair_scope(Some("MOBILE:READONLY")), "mobile:standard");
+        assert_eq!(
+            normalize_pair_host("http://127.0.0.1:80/"),
+            "http://127.0.0.1"
+        );
+        assert_eq!(
+            normalize_pair_host("http://127.0.0.1:4317"),
+            "http://127.0.0.1:4317"
+        );
+        assert_eq!(
+            normalize_pair_host("https://desk.ts.net:80"),
+            "https://desk.ts.net:80"
+        );
+        assert_eq!(
+            normalize_pair_scope(Some("mobile:readonly")),
+            "mobile:readonly"
+        );
+        assert_eq!(
+            normalize_pair_scope(Some("MOBILE:READONLY")),
+            "mobile:standard"
+        );
         assert_eq!(normalize_pair_scope(None), "mobile:standard");
     }
 
@@ -1140,7 +1168,10 @@ mod tests {
         assert_eq!(fields.expires_at_ms, Some(1_764_460_800_000));
         assert_eq!(fields.mobile_scope(), MobileScope::MobileStandard);
         assert_eq!(fields.resolve_verification_code(None), "9ED \u{2014} CA4");
-        assert_eq!(fields.resolve_verification_code(Some("   ")), "9ED \u{2014} CA4");
+        assert_eq!(
+            fields.resolve_verification_code(Some("   ")),
+            "9ED \u{2014} CA4"
+        );
         assert_eq!(
             fields.resolve_verification_code(Some(" 0AB \u{2014} CDE ")),
             "0AB \u{2014} CDE"
@@ -1202,8 +1233,14 @@ mod tests {
             TailscaleServeState::ServeReady.label_ko(),
             "Mac에서 Tailscale Serve 실행 중"
         );
-        assert_eq!(TailscaleServeState::PairedActive.label_ko(), "휴대폰 연결 확인됨");
-        for state in [TailscaleServeState::ServeReady, TailscaleServeState::PairingOpen] {
+        assert_eq!(
+            TailscaleServeState::PairedActive.label_ko(),
+            "휴대폰 연결 확인됨"
+        );
+        for state in [
+            TailscaleServeState::ServeReady,
+            TailscaleServeState::PairingOpen,
+        ] {
             assert!(!state.label_ko().contains("휴대폰 연결"));
             assert!(!state.label_ko().contains("연결 준비됨"));
         }
@@ -1211,5 +1248,48 @@ mod tests {
             MobileScope::MobileStandard.description_ko(),
             "이 휴대폰에서 조회·승인할 수 있어요"
         );
+    }
+
+    #[test]
+    fn network_status_roundtrips_remote_listening_addresses_and_candidates() {
+        let raw = json!({
+            "enabled": false,
+            "port": 4317,
+            "hasPassword": false,
+            "listening": "loopback",
+            "addresses": [
+                {
+                    "kind": "local",
+                    "label": "이 컴퓨터",
+                    "interfaceName": null,
+                    "host": "127.0.0.1",
+                    "url": "http://127.0.0.1:4317"
+                }
+            ],
+            "candidates": [
+                {
+                    "kind": "local",
+                    "label": "이 컴퓨터",
+                    "interfaceName": null,
+                    "host": "127.0.0.1",
+                    "url": "http://127.0.0.1:4317"
+                },
+                {
+                    "kind": "vpn",
+                    "label": "Tailscale Serve",
+                    "interfaceName": "tailscale",
+                    "host": "desk.tailnet.ts.net",
+                    "url": "https://desk.tailnet.ts.net"
+                }
+            ],
+            "devices": [],
+            "remote": true
+        });
+        let status: NetworkStatus = serde_json::from_value(raw).expect("parse network status");
+        assert!(status.remote);
+        assert_eq!(status.listening, NetworkListeningMode::Loopback);
+        assert_eq!(status.addresses.len(), 1);
+        assert_eq!(status.candidates.len(), 2);
+        assert_eq!(status.candidates[1].kind, NetworkAddressKind::Vpn);
     }
 }

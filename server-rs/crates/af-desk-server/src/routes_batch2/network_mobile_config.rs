@@ -58,6 +58,7 @@ pub async fn handle(
                         arr.extend(attach_devices);
                     }
                 }
+                enrich_network_response(&mut net, ctx);
                 Some(json_response_opts(
                     StatusCode::OK,
                     &net,
@@ -66,6 +67,9 @@ pub async fn handle(
                 ))
             }
             Method::PUT => {
+                if is_remote_network_caller(ctx) {
+                    return Some(local_network_mutation_required_error(ctx));
+                }
                 let body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
@@ -90,6 +94,15 @@ pub async fn handle(
                         ));
                     }
                 }
+                if let Err(msg) = validate_network_put_fields(src) {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_network_payload",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let update_res = ctx
                     .state
                     .with_remote_access_lock(|| -> Result<Value, String> {
@@ -98,6 +111,7 @@ pub async fn handle(
                             for (k, v) in src {
                                 dst.insert(k.clone(), v.clone());
                             }
+                            sync_network_enabled_and_mode(dst, src);
                         }
                         persist_network_json(ctx.data_dir, &net)?;
                         Ok(net)
@@ -114,7 +128,8 @@ pub async fn handle(
                         ));
                     }
                 };
-                let safe_net = sanitize_network_response(net);
+                let mut safe_net = sanitize_network_response(net);
+                enrich_network_response(&mut safe_net, ctx);
                 Some(json_response_opts(
                     StatusCode::OK,
                     &safe_net,
@@ -127,6 +142,9 @@ pub async fn handle(
     }
 
     if path == "/network/password" && *method == Method::POST {
+        if is_remote_network_caller(ctx) {
+            return Some(local_network_mutation_required_error(ctx));
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -188,6 +206,9 @@ pub async fn handle(
     }
 
     if path == "/network/devices" && *method == Method::DELETE {
+        if is_remote_network_caller(ctx) {
+            return Some(local_network_mutation_required_error(ctx));
+        }
         let revoke_res = ctx.state.revoke_all_devices_with_persist(|| {
             let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
             if let Some(obj) = net.as_object_mut() {
@@ -219,6 +240,9 @@ pub async fn handle(
     if let Some(did) = path.strip_prefix("/network/devices/")
         && *method == Method::DELETE
     {
+        if is_remote_network_caller(ctx) {
+            return Some(local_network_mutation_required_error(ctx));
+        }
         return Some(revoke_single_device(did, ctx).await);
     }
 
@@ -2569,6 +2593,19 @@ fn parse_mobile_pair_request(
             parse_optional_string_list(body.get("projectIds"), ctx)?.unwrap_or_default();
         let platforms =
             parse_optional_qa_platforms(body.get("platforms"), ctx)?.unwrap_or_default();
+        let allow_loopback = match body.get("allowLoopback") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_mobile_pair_payload",
+                    "allowLoopback must be a boolean.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
+        };
         return Ok(MobilePairRequest {
             scope: body
                 .get("scope")
@@ -2582,10 +2619,23 @@ fn parse_mobile_pair_request(
                 .map(ToString::to_string),
             project_ids,
             platforms,
-            allow_loopback: body.get("allowLoopback").and_then(Value::as_bool) == Some(true),
+            allow_loopback,
         });
     }
     let query = parse_query_map(ctx.raw_query);
+    let allow_loopback = match query.get("allowLoopback").map(|s| s.trim()) {
+        None | Some("") | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_mobile_pair_payload",
+                "allowLoopback query parameter must be true or false.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+    };
     Ok(MobilePairRequest {
         scope: query
             .get("scope")
@@ -2594,9 +2644,7 @@ fn parse_mobile_pair_request(
         node_id: query.get("nodeId").cloned(),
         project_ids: Vec::new(),
         platforms: Vec::new(),
-        allow_loopback: query
-            .get("allowLoopback")
-            .is_some_and(|v| v.trim() == "true"),
+        allow_loopback,
     })
 }
 
@@ -2676,6 +2724,16 @@ async fn handle_mobile_pair(
 
     if !request.allow_loopback {
         return Some(mobile_pair_remote_unverified_error(ctx));
+    }
+
+    if is_remote_network_caller(ctx) {
+        return Some(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "local_ingress_required",
+            "Loopback-only pairing is restricted to the local ingress.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     let probe = match ctx.tailscale_serve {
@@ -3687,8 +3745,180 @@ fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     resp
 }
 
+fn is_remote_network_caller(ctx: &Batch2Context<'_>) -> bool {
+    ctx.attach_session.is_some()
+        || ctx.tailscale_ingress_host.is_some()
+        || matches!(
+            ctx.ingress_mode,
+            IngressMode::SshAttach { .. } | IngressMode::TailscaleServe { .. }
+        )
+        || ctx.peer_ip.is_some_and(|ip| !ip.is_loopback())
+}
+
+fn local_network_mutation_required_error(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    json_error_opts(
+        StatusCode::FORBIDDEN,
+        "local_ingress_required",
+        "Network settings can only be changed on the local host.",
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn validate_network_put_fields(src: &serde_json::Map<String, Value>) -> Result<(), String> {
+    if let Some(enabled) = src.get("enabled")
+        && !enabled.is_boolean()
+    {
+        return Err("`enabled` must be a boolean.".to_string());
+    }
+    if let Some(port) = src.get("port")
+        && port
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .is_none_or(|p| p == 0)
+    {
+        return Err("`port` must be an integer between 1 and 65535.".to_string());
+    }
+    if let Some(bind_host) = src.get("bindHost") {
+        let Some(raw) = bind_host.as_str() else {
+            return Err("`bindHost` must be a string.".to_string());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains("://") || trimmed.chars().any(char::is_whitespace)
+        {
+            return Err("`bindHost` must be a valid host name or IP address.".to_string());
+        }
+    }
+    if let Some(mode) = src.get("mode") {
+        let Some(raw) = mode.as_str().map(str::trim) else {
+            return Err("`mode` must be `loopback` or `network`.".to_string());
+        };
+        if !matches!(raw, "loopback" | "network") {
+            return Err("`mode` must be `loopback` or `network`.".to_string());
+        }
+        if let Some(Value::Bool(enabled)) = src.get("enabled")
+            && ((*enabled && raw != "network") || (!*enabled && raw != "loopback"))
+        {
+            return Err("`enabled` and `mode` conflict.".to_string());
+        }
+    }
+    if let Some(ts) = src.get("tailscale")
+        && !ts.is_object()
+        && !ts.is_null()
+    {
+        return Err("`tailscale` must be an object or null.".to_string());
+    }
+    Ok(())
+}
+
+fn sync_network_enabled_and_mode(
+    dst: &mut serde_json::Map<String, Value>,
+    src: &serde_json::Map<String, Value>,
+) {
+    if src.contains_key("enabled") && !src.contains_key("mode") {
+        let enabled = src.get("enabled").and_then(Value::as_bool) == Some(true);
+        dst.insert(
+            "mode".to_string(),
+            json!(if enabled { "network" } else { "loopback" }),
+        );
+    } else if src.contains_key("mode") && !src.contains_key("enabled") {
+        let is_network = src.get("mode").and_then(Value::as_str).map(str::trim) == Some("network");
+        dst.insert("enabled".to_string(), json!(is_network));
+    }
+}
+
 fn is_allowed_network_put_key(key: &str) -> bool {
     matches!(key, "enabled" | "port" | "bindHost" | "mode" | "tailscale")
+}
+
+fn enrich_network_response(net: &mut Value, ctx: &Batch2Context<'_>) {
+    let effective_port = net
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(ctx.port);
+    let enabled = net.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let mode_network = net.get("mode").and_then(Value::as_str).map(str::trim) == Some("network");
+    let bind_host = net
+        .get("bindHost")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let local_addr = json!({
+        "kind": "local",
+        "label": "이 컴퓨터",
+        "interfaceName": Value::Null,
+        "host": "127.0.0.1",
+        "url": format!("http://127.0.0.1:{effective_port}"),
+    });
+
+    let lan_addr = bind_host
+        .as_deref()
+        .filter(|bh| !is_loopback_bound_host(bh) && !matches!(*bh, "0.0.0.0" | "::" | "[::]"))
+        .map(|bh| {
+            let formatted_host = if bh.contains(':') && !bh.starts_with('[') {
+                format!("[{bh}]")
+            } else {
+                bh.to_string()
+            };
+            json!({
+                "kind": "lan",
+                "label": "로컬 네트워크",
+                "interfaceName": Value::Null,
+                "host": bh,
+                "url": format!("http://{formatted_host}:{effective_port}"),
+            })
+        });
+
+    let vpn_addr = ctx
+        .tailscale_serve
+        .filter(|ts| ts.is_enabled())
+        .and_then(|ts| {
+            let url = ts.active_base_url()?;
+            let host = ts.active_dns_name().or_else(|| ts.active_host())?;
+            Some(json!({
+                "kind": "vpn",
+                "label": "Tailscale Serve",
+                "interfaceName": "tailscale",
+                "host": host,
+                "url": url,
+            }))
+        });
+
+    let mut candidates = vec![local_addr.clone()];
+    if let Some(ref lan) = lan_addr {
+        candidates.push(lan.clone());
+    }
+    if let Some(ref vpn) = vpn_addr {
+        candidates.push(vpn.clone());
+    }
+
+    let mut addresses = vec![local_addr];
+    if (enabled || mode_network)
+        && let Some(lan) = lan_addr
+    {
+        addresses.push(lan);
+    }
+    if let Some(vpn) = vpn_addr.as_ref() {
+        addresses.push(vpn.clone());
+    }
+
+    let listening = if enabled || mode_network || vpn_addr.is_some() {
+        "network"
+    } else {
+        "loopback"
+    };
+
+    if let Some(obj) = net.as_object_mut() {
+        obj.insert("port".to_string(), json!(effective_port));
+        obj.insert("listening".to_string(), json!(listening));
+        obj.insert("addresses".to_string(), Value::Array(addresses));
+        obj.insert("candidates".to_string(), Value::Array(candidates));
+        obj.insert("remote".to_string(), json!(is_remote_network_caller(ctx)));
+    }
 }
 
 fn is_valid_device_id(did: &str) -> bool {
