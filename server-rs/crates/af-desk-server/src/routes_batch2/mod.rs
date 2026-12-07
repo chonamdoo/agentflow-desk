@@ -1088,8 +1088,11 @@ pub async fn try_handle_batch2(
         return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
     }
     if trimmed == "/af/start" && *method == Method::POST {
+        let preflight = crate::features::af_cli::review::collect_start_preflight_for_ctx(ctx).await;
         let mut resp = af_cli::handle(method, trimmed, ctx).await?;
-        crate::features::af_cli::review::attach_start_preflight_response(ctx, &mut resp).await;
+        if let Some(pf) = preflight {
+            crate::features::af_cli::review::attach_start_preflight_value(pf, &mut resp).await;
+        }
         return Some(resp);
     }
     if trimmed.starts_with("/af/") || trimmed == "/af" {
