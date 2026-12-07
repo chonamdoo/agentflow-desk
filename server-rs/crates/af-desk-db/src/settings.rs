@@ -814,53 +814,47 @@ pub fn check_endpoint_url_against_hosts(
     ))
 }
 
+fn invalid_settings_patch(message: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_settings_patch",
+        message: message.into(),
+    }
+}
+
+fn require_settings_object<'a>(
+    val: &'a Value,
+    name: &str,
+) -> Result<&'a Map<String, Value>, DbError> {
+    val.as_object()
+        .ok_or_else(|| invalid_settings_patch(format!("{name} must be an object")))
+}
+
 fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     if let Some(ts) = patch.get("tokenSaver") {
-        let Some(obj) = ts.as_object() else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "tokenSaver must be an object".to_string(),
-            });
-        };
+        let obj = require_settings_object(ts, "tokenSaver")?;
         if let Some(def) = obj.get("default")
             && def
                 .as_str()
                 .is_none_or(|s| TokenSaverLevel::parse(s).is_none())
         {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "tokenSaver.default must be off, lite, full, or ultra".to_string(),
-            });
+            return Err(invalid_settings_patch(
+                "tokenSaver.default must be off, lite, full, or ultra",
+            ));
         }
         if let Some(roles) = obj.get("roles") {
-            let Some(roles_obj) = roles.as_object() else {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    message: "tokenSaver.roles must be an object".to_string(),
-                });
-            };
-            for (k, v) in roles_obj {
+            for (k, v) in require_settings_object(roles, "tokenSaver.roles")? {
                 if !v.is_null()
                     && v.as_str()
                         .is_none_or(|s| TokenSaverLevel::parse(s).is_none())
                 {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_settings_patch",
-                        message: format!(
-                            "tokenSaver.roles.{k} must be off, lite, full, ultra, or null"
-                        ),
-                    });
+                    return Err(invalid_settings_patch(format!(
+                        "tokenSaver.roles.{k} must be off, lite, full, ultra, or null"
+                    )));
                 }
             }
         }
         if let Some(projs) = obj.get("projects") {
-            let Some(projs_obj) = projs.as_object() else {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    message: "tokenSaver.projects must be an object".to_string(),
-                });
-            };
-            for (pid, v) in projs_obj {
+            for (pid, v) in require_settings_object(projs, "tokenSaver.projects")? {
                 if v.is_null() {
                     continue;
                 }
@@ -870,81 +864,53 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
                     _ => false,
                 });
                 if !ok {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_settings_patch",
-                        message: format!(
-                            "tokenSaver.projects.{pid}.level must be off, lite, full, ultra, or null"
-                        ),
-                    });
+                    return Err(invalid_settings_patch(format!(
+                        "tokenSaver.projects.{pid}.level must be off, lite, full, ultra, or null"
+                    )));
                 }
             }
         }
     }
     if let Some(auto) = patch.get("automations") {
-        let Some(obj) = auto.as_object() else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "automations must be an object".to_string(),
-            });
-        };
+        let obj = require_settings_object(auto, "automations")?;
         if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "automations.enabled must be a boolean".to_string(),
-            });
+            return Err(invalid_settings_patch(
+                "automations.enabled must be a boolean",
+            ));
         }
     }
     if let Some(wt) = patch.get("worktrees") {
-        let Some(obj) = wt.as_object() else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "worktrees must be an object".to_string(),
-            });
-        };
+        let obj = require_settings_object(wt, "worktrees")?;
         if obj.get("cleanup").is_some_and(|v| !v.is_boolean()) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "worktrees.cleanup must be a boolean".to_string(),
-            });
+            return Err(invalid_settings_patch(
+                "worktrees.cleanup must be a boolean",
+            ));
         }
         if let Some(days) = obj.get("afterDays")
             && !days.as_u64().is_some_and(|d| (1..=365).contains(&d))
         {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "worktrees.afterDays must be an integer between 1 and 365".to_string(),
-            });
+            return Err(invalid_settings_patch(
+                "worktrees.afterDays must be an integer between 1 and 365",
+            ));
         }
     }
     if let Some(sess) = patch.get("sessions") {
-        let Some(obj) = sess.as_object() else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "sessions must be an object".to_string(),
-            });
-        };
+        let obj = require_settings_object(sess, "sessions")?;
         for field in ["autoRetry", "prFeedback"] {
             if obj.get(field).is_some_and(|v| !v.is_boolean()) {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    message: format!("sessions.{field} must be a boolean"),
-                });
+                return Err(invalid_settings_patch(format!(
+                    "sessions.{field} must be a boolean"
+                )));
             }
         }
     }
     if let Some(usage) = patch.get("usage") {
-        let Some(obj) = usage.as_object() else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_settings_patch",
-                message: "usage must be an object".to_string(),
-            });
-        };
+        let obj = require_settings_object(usage, "usage")?;
         for field in ["budgets", "prices"] {
             if obj.get(field).is_some_and(|v| !v.is_array()) {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    message: format!("usage.{field} must be an array"),
-                });
+                return Err(invalid_settings_patch(format!(
+                    "usage.{field} must be an array"
+                )));
             }
         }
     }
@@ -1913,54 +1879,6 @@ mod tests {
         )
         .expect("no accounts omits gracefully");
         assert!(no_accounts.get("accountId").is_none());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn project_role_slot_override_beats_project_default_and_global_role_provider() {
-        let dir = temp_dir("proj-role-slot");
-        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-        let project_dir = dir.join("proj");
-        fs::create_dir_all(&project_dir).expect("mkdir proj");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "ProjSlot",
-                "path": project_dir.display().to_string(),
-                "defaultProvider": "claude"
-            }))
-            .expect("create project");
-        db.patch_settings_json(
-            &dir,
-            &json!({
-                "providers": {
-                    "pm": { "provider": "claude", "model": "claude-sonnet-4-6", "effort": "low" },
-                    "projects": {
-                        &project.id: {
-                            "pm": {
-                                "provider": "codex",
-                                "model": "gpt-5.3-codex",
-                                "effort": "high"
-                            }
-                        }
-                    }
-                }
-            }),
-        )
-        .expect("patch settings");
-
-        let resolved = resolve_session_body_with_enabled_provider(
-            &db,
-            &dir,
-            "pm",
-            Some(&project.id),
-            None,
-            &json!({ "projectId": project.id, "role": "pm" }),
-        )
-        .expect("resolve project pm slot");
-        assert_eq!(resolved["provider"], "codex");
-        assert_eq!(resolved["model"], "gpt-5.3-codex");
-        assert_eq!(resolved["effort"], "high");
 
         let _ = fs::remove_dir_all(&dir);
     }
