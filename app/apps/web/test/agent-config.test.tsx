@@ -7,6 +7,7 @@ import { McpServers } from "@/components/agents/mcp-servers";
 import { MemoryEditor, SkillsView } from "@/components/agents/memory-editor";
 import { PatchView } from "@/components/agents/patch-dialog";
 import { LoadedConfig } from "@/components/workbench/loaded-config";
+import { httpAgentConfigApi } from "@/lib/api/http-features";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { AgentsPage } from "@/routes/agents";
@@ -368,5 +369,218 @@ describe("PatchView", () => {
     renderWithClient(<PatchView patch={"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"} />);
     expect(screen.getByText("-old")).toBeTruthy();
     expect(screen.getByText("+new")).toBeTruthy();
+  });
+});
+
+describe("httpAgentConfigApi server contract parity", () => {
+  it("parses server hooks, skills with overrides, newly created skills, and session loaded payloads", async () => {
+    const routes: Record<string, unknown> = {
+      "/agent-config/hooks?projectId=p1": {
+        sources: [
+          {
+            provider: "claude",
+            scope: "user",
+            projectId: null,
+            file: "/home/u/.claude/settings.json",
+            exists: true,
+            disableAllHooks: false,
+          },
+          {
+            provider: "claude",
+            scope: "project",
+            projectId: "p1",
+            file: "/repo/.claude/settings.json",
+            exists: false,
+            disableAllHooks: false,
+          },
+          {
+            provider: "claude",
+            scope: "local",
+            projectId: "p1",
+            file: "/repo/.claude/settings.local.json",
+            exists: true,
+            disableAllHooks: true,
+          },
+        ],
+        hooks: [
+          {
+            provider: "claude",
+            scope: "user",
+            projectId: null,
+            file: "/home/u/.claude/settings.json",
+            event: "PreToolUse",
+            matcher: "Bash",
+            handler: { type: "command", command: "echo guard" },
+            enabled: true,
+            groupIndex: 0,
+            handlerIndex: 0,
+          },
+        ],
+        disabledBy: "/repo/.claude/settings.local.json",
+      },
+      "/agent-config/skills?projectId=p1": {
+        skills: [
+          {
+            provider: "claude",
+            scope: "project",
+            name: "lint-guard",
+            description: "Run lint",
+            file: {
+              root: "project",
+              projectId: "p1",
+              path: ".claude/skills/lint-guard/SKILL.md",
+              provider: "claude",
+              kind: "skill",
+              scope: "project",
+              name: "lint-guard",
+              absolutePath: "/repo/.claude/skills/lint-guard/SKILL.md",
+              exists: true,
+              sizeBytes: 64,
+              modifiedAt: null,
+            },
+            enabled: false,
+            setIn: "/repo/.claude/settings.local.json",
+          },
+        ],
+      },
+      "/sessions/s1/agent-config/loaded": {
+        sessionId: "s1",
+        provider: "claude",
+        cwd: "/repo",
+        memory: [
+          {
+            root: "agentflow",
+            path: "INSTRUCTIONS.md",
+            provider: "all",
+            kind: "instructions",
+            scope: "project",
+            name: "INSTRUCTIONS.md",
+            absolutePath: "/repo/.agent-flow/INSTRUCTIONS.md",
+            exists: true,
+            sizeBytes: 32,
+            modifiedAt: null,
+          },
+        ],
+        skills: [
+          {
+            provider: "claude",
+            scope: "project",
+            name: "lint-guard",
+            file: {
+              root: "project",
+              projectId: "p1",
+              path: ".claude/skills/lint-guard/SKILL.md",
+              provider: "claude",
+              kind: "skill",
+              scope: "project",
+              name: "lint-guard",
+              absolutePath: "/repo/.claude/skills/lint-guard/SKILL.md",
+              exists: true,
+              sizeBytes: 64,
+              modifiedAt: null,
+            },
+            enabled: true,
+            visibility: "name-only",
+            setIn: "/repo/.claude/settings.json",
+          },
+        ],
+        subagents: [],
+        mcpServers: [
+          {
+            provider: "claude",
+            scope: "project",
+            name: "local-tools",
+            spec: { type: "stdio", command: "node", args: ["server.js"] },
+            file: "/repo/.mcp.json",
+            projectId: "p1",
+          },
+        ],
+        hooks: {
+          sources: [
+            {
+              provider: "claude",
+              scope: "local",
+              projectId: "p1",
+              file: "/repo/.claude/settings.local.json",
+              exists: true,
+              disableAllHooks: true,
+            },
+          ],
+          hooks: [
+            {
+              provider: "claude",
+              scope: "user",
+              projectId: null,
+              file: "/home/u/.claude/settings.json",
+              event: "PreToolUse",
+              matcher: "Bash",
+              handler: { type: "command", command: "echo guard" },
+              enabled: true,
+              groupIndex: 0,
+              handlerIndex: 0,
+            },
+          ],
+          disabledBy: "/repo/.claude/settings.local.json",
+        },
+      },
+    };
+    const fakeFetcher = {
+      get: async <T,>(path: string, parse?: (v: unknown) => T) => {
+        const val = routes[path];
+        return parse ? parse(val) : (val as T);
+      },
+      post: async <T,>(_p: string, _b?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse({}) : {}) as T,
+      call: async <T,>(_m: string, _p: string, _b?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse({}) : {}) as T,
+      raw: async () => new Response(),
+    };
+    const api = httpAgentConfigApi(fakeFetcher as never);
+    const hooksRes = await api.listHooks("p1");
+    expect(hooksRes.sources).toHaveLength(3);
+    expect(hooksRes.hooks).toHaveLength(1);
+    const skillsRes = await api.listSkills("p1");
+    expect(skillsRes.skills[0]?.enabled).toBe(false);
+    const loadedRes = await api.loaded("s1");
+    expect(loadedRes.cwd).toBe("/repo");
+    expect(loadedRes.hooks?.disabledBy).toBe("/repo/.claude/settings.local.json");
+    expect(loadedRes.skills[0]?.visibility).toBe("name-only");
+
+    const client = createMockClient();
+    vi.spyOn(client.agentConfig, "listHooks").mockResolvedValue(hooksRes);
+    vi.spyOn(client.agentConfig, "list").mockResolvedValue({
+      files: skillsRes.skills.map((s) => s.file),
+      autoMemoryDir: null,
+    });
+    vi.spyOn(client.agentConfig, "listSkills").mockResolvedValue(skillsRes);
+    vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(loadedRes);
+
+    renderWithClient(<HooksList projectId="p1" />, client);
+    expect(await screen.findByText(/This file sets disableAllHooks/)).toBeTruthy();
+    expect(screen.getByText("echo guard")).toBeTruthy();
+
+    renderWithClient(<SkillsView projectId="p1" />, client, { withRouter: true });
+    expect(await screen.findByText("off")).toBeTruthy();
+
+    renderWithClient(
+      <LoadedConfig
+        session={makeSession({
+          id: "s1",
+          projectId: "p1",
+          role: "agent",
+          status: "idle",
+          provider: "claude",
+          purpose: "Test",
+          workKey: "test:s1",
+        })}
+      />,
+      client,
+      { withRouter: true },
+    );
+    const loadedHooks = within(await screen.findByTestId("loaded-hooks"));
+    expect(loadedHooks.getByText("PreToolUse · Bash")).toBeTruthy();
+    expect(loadedHooks.getByRole("link", { name: "Edit hooks" }).getAttribute("href")).toContain(
+      "tab=hooks",
+    );
   });
 });

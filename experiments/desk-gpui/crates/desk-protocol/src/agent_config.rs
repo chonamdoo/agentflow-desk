@@ -689,6 +689,22 @@ fn mcp_item_from_spec(name: &str, spec: &Value) -> AgentMcpServerItem {
     }
 }
 
+fn deserialize_loaded_hooks_vec<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items),
+        Some(Value::Object(map)) => Ok(map
+            .get("hooks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()),
+        Some(_) => Ok(Vec::new()),
+    }
+}
+
 /// Response from `GET /api/sessions/{id}/agent-config/loaded`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -701,7 +717,7 @@ pub struct LoadedSessionAgentConfig {
     pub mcp_servers: Value,
     #[serde(default, deserialize_with = "null_as_default")]
     pub files: Vec<Value>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "deserialize_loaded_hooks_vec")]
     pub hooks: Vec<Value>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub skills: Vec<Value>,
@@ -721,6 +737,8 @@ pub struct AgentHookItem {
     pub matcher: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
+    #[serde(default)]
+    pub handler: Option<Value>,
     #[serde(default)]
     pub file: Option<String>,
     #[serde(default)]
