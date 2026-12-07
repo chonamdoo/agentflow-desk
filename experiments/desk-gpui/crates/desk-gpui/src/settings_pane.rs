@@ -632,6 +632,70 @@ const DICTATION_LANGUAGES: &[(&str, &str)] = &[
 
 const WHISPER_MODELS: &[&str] = &["tiny", "tiny.en", "base", "base.en", "small", "small.en"];
 
+const ACCOUNT_FAILOVER_PROVIDERS: [(&str, &str, &str); 3] = [
+    ("claude", "Claude: 켜짐", "Claude: 꺼짐"),
+    ("codex", "Codex: 켜짐", "Codex: 꺼짐"),
+    ("agy", "Antigravity: 켜짐", "Antigravity: 꺼짐"),
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountFailoverToggleState {
+    pub claude: bool,
+    pub codex: bool,
+    pub agy: bool,
+}
+
+impl AccountFailoverToggleState {
+    pub fn from_snapshot_value(settings: &Value) -> Self {
+        let section = settings
+            .get("providers")
+            .and_then(Value::as_object)
+            .and_then(|providers| providers.get("accountFailover"))
+            .and_then(Value::as_object);
+        let read = |provider: &str| {
+            section
+                .and_then(|map| map.get(provider))
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("autoSwitchOnLimit"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        Self {
+            claude: read("claude"),
+            codex: read("codex"),
+            agy: read("agy"),
+        }
+    }
+
+    pub fn is_enabled(&self, provider: &str) -> bool {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => self.claude,
+            "codex" => self.codex,
+            "agy" | "antigravity" => self.agy,
+            _ => false,
+        }
+    }
+
+    pub fn set_enabled(&mut self, provider: &str, enabled: bool) {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => self.claude = enabled,
+            "codex" => self.codex = enabled,
+            "agy" | "antigravity" => self.agy = enabled,
+            _ => {}
+        }
+    }
+
+    pub fn patch_auto_switch(provider: &str, enabled: bool) -> Value {
+        json!({
+            "providers": {
+                "accountFailover": {
+                    provider: { "autoSwitchOnLimit": enabled }
+                }
+            }
+        })
+    }
+}
+
 /// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
 pub struct SettingsPane {
     pub focus_handle: FocusHandle,
@@ -640,6 +704,8 @@ pub struct SettingsPane {
     pub active_tab: SettingsTab,
     pub settings: SettingsDocument,
     settings_sync: SettingsSyncState,
+    pub account_failover: AccountFailoverToggleState,
+    confirmed_account_failover: AccountFailoverToggleState,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
@@ -698,6 +764,8 @@ impl SettingsPane {
             active_tab: SettingsTab::General,
             settings: SettingsDocument::default(),
             settings_sync: SettingsSyncState::default(),
+            account_failover: AccountFailoverToggleState::default(),
+            confirmed_account_failover: AccountFailoverToggleState::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
@@ -758,6 +826,9 @@ impl SettingsPane {
             .settings_sync
             .apply_patch_dispatch(&mut self.settings, dispatched)
         {
+            if self.settings_sync.pending_patches == 0 {
+                self.account_failover = self.confirmed_account_failover.clone();
+            }
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
             self.busy = false;
@@ -779,8 +850,13 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) {
         let incoming_doc = SettingsDocument::from_snapshot_value(settings_val);
+        let incoming_failover = AccountFailoverToggleState::from_snapshot_value(settings_val);
         let incoming_style = incoming_doc.response_style.clone();
         let preserved_style = self.settings.response_style.clone();
+        self.confirmed_account_failover = incoming_failover.clone();
+        if self.settings_sync.pending_patches == 0 {
+            self.account_failover = incoming_failover;
+        }
         self.settings_sync
             .apply_snapshot(&mut self.settings, incoming_doc);
         if self.response_style_ui.pending_patch {
@@ -838,6 +914,9 @@ impl SettingsPane {
         let incoming_style = doc.response_style.clone();
         self.settings_sync
             .apply_settings_document(&mut self.settings, doc, from_patch);
+        if self.settings_sync.pending_patches == 0 {
+            self.account_failover = self.confirmed_account_failover.clone();
+        }
         let saved_style = if from_patch || self.settings_sync.pending_patches == 0 {
             self.response_style_ui.apply_settings_document(
                 &mut self.settings.response_style,
@@ -862,10 +941,23 @@ impl SettingsPane {
             self.busy = false;
             self.settings_sync
                 .apply_settings_error(&mut self.settings, true);
+            if self.settings_sync.pending_patches == 0 {
+                self.account_failover = self.confirmed_account_failover.clone();
+            }
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
         }
         self.notice = Some((err, true));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_account_failover(&mut self, provider_id: &str, cx: &mut Context<Self>) {
+        let next = !self.account_failover.is_enabled(provider_id);
+        self.account_failover.set_enabled(provider_id, next);
+        self.dispatch_settings_patch(AccountFailoverToggleState::patch_auto_switch(
+            provider_id,
+            next,
+        ));
         cx.notify();
     }
 
@@ -2725,30 +2817,31 @@ impl SettingsPane {
                     }),
             ));
         }
-        let auto_switch = self.settings.providers.auto_switch_on_limit;
+        let mut failover_toggles = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
+        for (provider_id, on_label, off_label) in ACCOUNT_FAILOVER_PROVIDERS {
+            let enabled = self.account_failover.is_enabled(provider_id);
+            failover_toggles = failover_toggles.child(Self::render_toggle_button(
+                format!("settings-account-failover-{provider_id}"),
+                enabled,
+                on_label,
+                off_label,
+                palette,
+                move |this, _, cx| this.toggle_account_failover(provider_id, cx),
+                cx,
+            ));
+        }
         roles_card = roles_card.child(Self::render_setting_row(
             palette,
-            "사용 한도 도달 시 자동 전환",
+            "구독 계정 한도 도달 시 자동 전환",
             Some(
-                "총괄·PM의 프로바이더가 한도에 도달하면 준비된 다른 프로바이더로 전환합니다."
+                "기본값 꺼짐 · 한도 오류 시 등록된 백업 계정 순서로 자동 전환합니다. 프로바이더별로 켜거나 끌 수 있습니다."
                     .to_string(),
             ),
-            Self::render_toggle_button(
-                "settings-auto-switch-limit",
-                auto_switch,
-                "켜짐",
-                "꺼짐",
-                palette,
-                |this, _, cx| {
-                    let next = !this.settings.providers.auto_switch_on_limit;
-                    this.settings.providers.auto_switch_on_limit = next;
-                    this.dispatch_settings_patch(json!({
-                        "providers": { "autoSwitchOnLimit": next }
-                    }));
-                    cx.notify();
-                },
-                cx,
-            ),
+            self.probe_children("account-failover-toggles", failover_toggles),
         ));
         col = col.child(roles_card);
 
@@ -5662,6 +5755,36 @@ pub fn measure_settings_pane_layout_in_window(
                             );
                         }
                     }
+                    if tab == SettingsTab::Models {
+                        let toggle_bounds: Vec<Bounds<Pixels>> = probed
+                            .iter()
+                            .filter(|(tag, _)| tag.starts_with("account-failover-toggles["))
+                            .map(|(_, b)| *b)
+                            .collect();
+                        if toggle_bounds.len() != ACCOUNT_FAILOVER_PROVIDERS.len() {
+                            return Err(format!(
+                                "expected {} account-failover-toggles, got {} on Models at {win_w}x{win_h} ({mode:?})",
+                                ACCOUNT_FAILOVER_PROVIDERS.len(),
+                                toggle_bounds.len()
+                            ));
+                        }
+                        for (i, tb) in toggle_bounds.iter().enumerate() {
+                            let tw = f32::from(tb.size.width);
+                            let th = f32::from(tb.size.height);
+                            if tw < 64.0 || !(16.0..=38.0).contains(&th) {
+                                return Err(format!(
+                                    "account-failover-toggle #{i} wrapped or crushed ({tw:.1}x{th:.1}) on Models at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                            for (j, other) in toggle_bounds.iter().enumerate().take(i) {
+                                if bounds_overlap(tb, other) {
+                                    return Err(format!(
+                                        "account-failover-toggles #{j} and #{i} overlap on Models at {win_w}x{win_h} ({mode:?})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if tab == SettingsTab::Environment {
                         for req in [
                             "autonomy-grid",
@@ -6027,5 +6150,47 @@ mod tests {
         sync.apply_settings_document(&mut current, saved, true);
         assert_eq!(sync.pending_patches, 0);
         assert_eq!(current.token_saver.default, TokenSaverLevel::Full);
+    }
+
+    #[test]
+    fn account_failover_toggle_state_defaults_off_isolates_legacy_and_patches_per_provider() {
+        let defaults = AccountFailoverToggleState::default();
+        assert!(!defaults.is_enabled("claude"));
+        assert!(!defaults.is_enabled("codex"));
+        assert!(!defaults.is_enabled("agy"));
+
+        let legacy = AccountFailoverToggleState::from_snapshot_value(&json!({
+            "providers": {
+                "autoSwitchOnLimit": true,
+                "returnOnReset": true
+            }
+        }));
+        assert_eq!(legacy, AccountFailoverToggleState::default());
+
+        let parsed = AccountFailoverToggleState::from_snapshot_value(&json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["c1"] },
+                    "codex": { "autoSwitchOnLimit": false },
+                    "agy": { "autoSwitchOnLimit": true }
+                }
+            }
+        }));
+        assert!(parsed.is_enabled("claude"));
+        assert!(parsed.is_enabled("claude-code"));
+        assert!(!parsed.is_enabled("codex"));
+        assert!(parsed.is_enabled("agy"));
+        assert!(parsed.is_enabled("antigravity"));
+
+        assert_eq!(
+            AccountFailoverToggleState::patch_auto_switch("codex", true),
+            json!({
+                "providers": {
+                    "accountFailover": {
+                        "codex": { "autoSwitchOnLimit": true }
+                    }
+                }
+            })
+        );
     }
 }

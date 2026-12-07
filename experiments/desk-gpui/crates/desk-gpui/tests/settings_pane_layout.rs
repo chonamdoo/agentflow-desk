@@ -1,51 +1,215 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports)]
 
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/model_picker.rs"]
-mod model_picker;
-#[path = "../src/settings_pane.rs"]
-mod settings_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
+#[path = "../src/main.rs"]
+mod desk_app_bin;
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
-use gpui::{
-    App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement, Pixels,
-    Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
+pub(crate) use desk_app_bin::{
+    CenterMode, ConfirmedSessionModelPatch, DeskApp, EmptyProjectSessionFallback,
+    PendingDeleteConfirm, ProjectOverview, ProjectSelectionTarget, ProjectTaskItem,
+    SessionModelMeta, add_account_modal, add_bot_modal, add_project_modal, agent_config_pane,
+    apply_session_model_patch_confirmed, apply_session_model_patch_failed, automations_pane,
+    backend, banners, bench, bot_avatars, bot_import_views, bots_pane, build_delete_confirm_copy,
+    build_sidebar_project_items, channels_ops_view, cli, composer, connect_wizard_modal,
+    connections_pane, diff_pane, evidence_decision_card, factory_incidents_pane, failover_toast,
+    features, genui_view, global_search_modal, health_studio, home_start_fresh_button_label, icons,
+    ime, inbox_pane, is_active_turn_status, limit_switch_modal, mcp_install_modal,
+    mcp_marketplace_pane, media_preview, mobile_pairing_view, model_picker, new_session_modal,
+    next_session_for_project, normalize_session_provider_id, provider_accounts_view, remote_attach,
+    reports_pane, resolve_active_session_selection, resolve_empty_project_session_fallback,
+    resolve_project_selection_target, resolve_session_model_patch, routine_modal, schedule_pane,
+    selectable_text, server_host, settings_pane, setup_view,
+    should_enter_workspace_empty_on_project_remove, studios_think_pane, surface_state, task_pane,
+    theme, thread_pane, ui_components, workbench_git_pane, working_card, workspace_empty_subtitle,
 };
 
-fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), String> {
-    use desk_protocol::KillSwitchResponse;
-    use theme::{ThemeMode, ThemePalette};
-    use ui_components::factory_stop::{FactoryCommand, FactoryRequest, FactoryStopControl, StopState};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use desk_app_bin::backend::{BackendController, BackendMsg};
+use desk_app_bin::failover_toast::{FailoverToastState, render_failover_toast};
+use desk_app_bin::provider_accounts_view::{
+    AccountFailoverSettings, ProviderAccountsViewState, ProviderSettingsAction,
+    render_provider_accounts_settings_observed,
+};
+use desk_app_bin::settings_pane::{
+    SettingsPane, SettingsPaneCallbacks, SettingsTab, measure_settings_pane_layout_in_window,
+};
+use desk_app_bin::theme::{ThemeMode, ThemePalette};
+use desk_app_bin::ui_components::factory_stop::{
+    FactoryCommand, FactoryRequest, FactoryStopControl, StopState,
+};
+use desk_protocol::{
+    CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
+    ProviderAccountAuthMode, RawEventEnvelope, parse_provider_failover_event,
+};
+use gpui::{
+    App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
+    Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
+};
+use serde_json::{Value, json};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn resolve_desk_server_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(bin);
+        assert!(
+            path.is_file(),
+            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+            path.display()
+        );
+        return path;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
+    let candidate = target_dir.join("debug/af-desk-server");
+    if candidate.is_file() {
+        return candidate;
+    }
+
+    let status = Command::new("cargo")
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(&server_manifest)
+        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .status()
+        .expect("invoke cargo build for af-desk-server");
+    assert!(status.success(), "cargo build af-desk-server failed");
+    assert!(
+        candidate.is_file(),
+        "af-desk-server binary missing after build: {}",
+        candidate.display()
+    );
+    candidate
+}
+
+fn start_isolated_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    let bin = resolve_desk_server_bin();
+    let lock_dir = root.join("lock");
+    std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let mut child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_dir.to_str().expect("lock_dir utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("HOME", fake_host_home)
+        .env_remove("AGY_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("capture af-desk-server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read af-desk-server ready line");
+    assert!(
+        n > 0,
+        "af-desk-server exited before emitting ready JSON line"
+    );
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON line");
+    assert_eq!(ready["ready"], true, "unexpected ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("ready url missing")
+        .to_string();
+    (url, ChildGuard(Some(child)))
+}
+
+fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), String> {
     let last = Rc::new(Cell::new(None::<FactoryRequest>));
     let sink = last.clone();
-    let control = cx.new(|_| FactoryStopControl::new(move |request| { sink.set(Some(request)); true }));
+    let control = cx.new(|_| {
+        FactoryStopControl::new(move |request| {
+            sink.set(Some(request));
+            true
+        })
+    });
     let intersects = |a: &Bounds<Pixels>, b: &Bounds<Pixels>| {
         a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
     };
-    for expected in [StopState::Reading, StopState::Unknown, StopState::Stopping, StopState::On(7), StopState::Resuming, StopState::Off] {
+    for expected in [
+        StopState::Reading,
+        StopState::Unknown,
+        StopState::Stopping,
+        StopState::On(7),
+        StopState::Resuming,
+        StopState::Off,
+    ] {
         control.update(cx, |c, cx| match expected {
             StopState::Reading => c.bind(Some(1), cx),
             StopState::Unknown => c.apply(last.get().unwrap(), None, cx),
             StopState::Stopping => c.issue(1, FactoryCommand::Stop, cx),
-            StopState::On(_) | StopState::Off => c.apply(last.get().unwrap(), Some(KillSwitchResponse {
-                ok: true, kill_switch: matches!(expected, StopState::On(_)), revision: 7,
-            }), cx),
+            StopState::On(_) | StopState::Off => c.apply(
+                last.get().unwrap(),
+                Some(KillSwitchResponse {
+                    ok: true,
+                    kill_switch: matches!(expected, StopState::On(_)),
+                    revision: 7,
+                }),
+                cx,
+            ),
             StopState::Resuming => c.issue(1, FactoryCommand::Resume(7), cx),
         });
         assert_eq!(control.read(cx).state(), expected);
@@ -56,36 +220,512 @@ fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), Str
                 let capture = items.clone();
                 let buttons = control.update(cx, |c, cx| {
                     c.theme_mode = mode;
-                    c.controls(cx).on_children_prepainted(move |children, _, _| *capture.borrow_mut() = children)
+                    c.controls(cx)
+                        .on_children_prepainted(move |children, _, _| {
+                            *capture.borrow_mut() = children
+                        })
                 });
                 let capture = cells.clone();
-                let row = settings_pane::SettingsPane::factory_stop_row(ThemePalette::for_mode(mode), buttons)
+                let row = SettingsPane::factory_stop_row(ThemePalette::for_mode(mode), buttons)
                     .on_children_prepainted(move |children, _, _| *capture.borrow_mut() = children);
-                let mut root = div().w(px(width)).max_w(px(760.)).px(px(40.)).child(row).into_any_element();
-                root.prepaint_as_root(point(px(0.), px(0.)), size(AvailableSpace::Definite(px(width)), AvailableSpace::MinContent), window, cx);
+                let mut root = div()
+                    .w(px(width))
+                    .max_w(px(760.))
+                    .px(px(40.))
+                    .child(row)
+                    .into_any_element();
+                root.prepaint_as_root(
+                    point(px(0.), px(0.)),
+                    size(
+                        AvailableSpace::Definite(px(width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
                 let cells = cells.borrow();
                 let items = items.borrow();
-                let expected_items = if matches!(expected, StopState::Unknown | StopState::On(_)) { 3 } else { 2 };
-                let [description, group] = cells.as_slice() else { return Err(format!("factory stop row missing: {cells:?}")) };
-                if items.len() != expected_items || intersects(description, group)
-                    || description.left() < px(39.5) || description.right() > px(width.min(760.) - 39.5)
-                    || description.size.width < px(180.) || description.size.height < px(12.)
-                    || group.left() < px(39.5) || group.right() > px(width.min(760.) - 39.5) {
-                    return Err(format!("factory stop {expected:?}/{mode:?}@{width}: invalid row {cells:?}, controls {items:?}"));
+                let expected_items = if matches!(expected, StopState::Unknown | StopState::On(_)) {
+                    3
+                } else {
+                    2
+                };
+                let [description, group] = cells.as_slice() else {
+                    return Err(format!("factory stop row missing: {cells:?}"));
+                };
+                if items.len() != expected_items
+                    || intersects(description, group)
+                    || description.left() < px(39.5)
+                    || description.right() > px(width.min(760.) - 39.5)
+                    || description.size.width < px(180.)
+                    || description.size.height < px(12.)
+                    || group.left() < px(39.5)
+                    || group.right() > px(width.min(760.) - 39.5)
+                {
+                    return Err(format!(
+                        "factory stop {expected:?}/{mode:?}@{width}: invalid row {cells:?}, controls {items:?}"
+                    ));
                 }
                 for (i, item) in items.iter().enumerate() {
-                    if item.left() < group.left() - px(0.5) || item.right() > group.right() + px(0.5)
-                        || item.top() < group.top() - px(0.5) || item.bottom() > group.bottom() + px(0.5)
+                    if item.left() < group.left() - px(0.5)
+                        || item.right() > group.right() + px(0.5)
+                        || item.top() < group.top() - px(0.5)
+                        || item.bottom() > group.bottom() + px(0.5)
                         || item.size.width < px(if i == 0 { 60. } else { 42. })
-                        || item.size.height < px(12.) || item.size.height > px(44.)
-                        || items[..i].iter().any(|other| intersects(other, item)) {
-                        return Err(format!("factory stop {expected:?}/{mode:?}@{width}: clipped or overlapping control #{i}: {item:?} in {group:?}"));
+                        || item.size.height < px(12.)
+                        || item.size.height > px(44.)
+                        || items[..i].iter().any(|other| intersects(other, item))
+                    {
+                        return Err(format!(
+                            "factory stop {expected:?}/{mode:?}@{width}: clipped or overlapping control #{i}: {item:?} in {group:?}"
+                        ));
                     }
                 }
-                println!("factory_stop_layout {expected:?}/{mode:?}@{width}: description={description:?} group={group:?} text/actions={items:?}");
+                println!(
+                    "factory_stop_layout {expected:?}/{mode:?}@{width}: description={description:?} group={group:?} text/actions={items:?}"
+                );
             }
         }
     }
+    Ok(())
+}
+
+fn pump_backend_until(
+    rx: &async_channel::Receiver<BackendMsg>,
+    settings_pane: &gpui::Entity<SettingsPane>,
+    accounts_state: &mut ProviderAccountsViewState,
+    cx: &mut App,
+    timeout: Duration,
+    mut done: impl FnMut(&SettingsPane, &ProviderAccountsViewState) -> bool,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while !settings_pane.read_with(cx, |p, _| done(p, accounts_state)) {
+        if started.elapsed() > timeout {
+            return Err("timed out waiting for backend message settlement".to_string());
+        }
+        match rx.try_recv() {
+            Ok(msg) => match msg {
+                BackendMsg::ConnectionSnapshotUpdated(_, state) => {
+                    if let Some(snap) = &state.snapshot {
+                        settings_pane.update(cx, |p, cx| {
+                            p.sync_from_snapshot(
+                                &snap.settings,
+                                &snap.runner.providers,
+                                &snap.projects,
+                                snap.af.as_ref(),
+                                &snap.server_version,
+                                cx,
+                            );
+                        });
+                        accounts_state.sync_from_snapshot(snap);
+                    }
+                }
+                BackendMsg::SettingsDocumentLoaded {
+                    from_patch, result, ..
+                } => {
+                    settings_pane.update(cx, |p, cx| match result {
+                        Ok(doc) => p.apply_settings_document(*doc, from_patch, cx),
+                        Err(err) => p.apply_settings_error(err, from_patch, cx),
+                    });
+                }
+                BackendMsg::ProviderAccountsLoaded(_, _, Ok(list)) => {
+                    accounts_state.host_kind = list.host_kind;
+                    accounts_state.is_b_off = list.is_b_off;
+                    accounts_state.accounts = list.accounts;
+                }
+                BackendMsg::ProviderAccountsLoaded(_, _, Err(err)) => {
+                    accounts_state.error_message = Some(err);
+                }
+                BackendMsg::UsageLimitsLoaded(_, _, Ok(limits)) => {
+                    accounts_state.windows = limits.windows;
+                }
+                BackendMsg::ProviderAccountActionResult(_, _, res) => {
+                    accounts_state.error_message = res.err();
+                }
+                _ => {}
+            },
+            Err(async_channel::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(async_channel::TryRecvError::Closed) => {
+                return Err("backend ui_rx closed unexpectedly".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn measure_rendered_accounts_and_toast(
+    accounts_state: &ProviderAccountsViewState,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let raw_event = RawEventEnvelope {
+        seq: 1,
+        event_type: "provider.failover".to_string(),
+        session_id: Some("sess-e2e".to_string()),
+        payload: json!({
+            "scope": "session",
+            "reason": "usage_limit",
+            "from": {
+                "provider": "claude",
+                "accountId": accounts_state.accounts.first().map(|a| a.account.id.clone()),
+                "accountLabel": "Claude Main",
+                "model": "claude-sonnet-4-5"
+            },
+            "to": {
+                "provider": "claude",
+                "accountId": accounts_state.accounts.get(1).map(|a| a.account.id.clone()),
+                "accountLabel": "Claude Backup",
+                "model": "claude-sonnet-4-5"
+            },
+            "resetsAt": "2026-12-07T02:00:00Z",
+            "targetId": "sess-e2e",
+            "projectId": null
+        }),
+        ts: "2026-12-07T01:00:00Z".to_string(),
+    };
+    let parsed_event = parse_provider_failover_event(&raw_event)
+        .ok_or_else(|| "failed to parse provider.failover event".to_string())?;
+    let toast = FailoverToastState::from_event(parsed_event, 1_000);
+    if !toast.detail.contains("Claude Main → Claude Backup") {
+        return Err(format!("unexpected FailoverToast detail: {}", toast.detail));
+    }
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [380.0_f32, 760.0] {
+            let probe = Arc::new(Mutex::new(BTreeMap::new()));
+            let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let outer_cap = Rc::clone(&outer_slot);
+            let card = render_provider_accounts_settings_observed(
+                accounts_state,
+                palette,
+                |_| {},
+                Some(Arc::clone(&probe)),
+            );
+            let mut root = div()
+                .w(px(width))
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(first) = children.first().copied() {
+                        *outer_cap.borrow_mut() = Some(first);
+                    }
+                })
+                .child(card)
+                .into_any_element();
+            root.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(width)),
+                    AvailableSpace::MinContent,
+                ),
+                window,
+                cx,
+            );
+            let outer = outer_slot
+                .borrow()
+                .ok_or_else(|| format!("missing provider accounts bounds {mode:?}@{width}"))?;
+            if f32::from(outer.size.width) <= 0.0
+                || f32::from(outer.size.height) <= 0.0
+                || f32::from(outer.right()) > width + 1.0
+            {
+                return Err(format!(
+                    "provider accounts bounds invalid at {mode:?}@{width}: {outer:?}"
+                ));
+            }
+        }
+
+        let toast_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let toast_cap = Rc::clone(&toast_slot);
+        let mut toast_root = div()
+            .w(px(420.0))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(first) = children.first().copied() {
+                    *toast_cap.borrow_mut() = Some(first);
+                }
+            })
+            .child(render_failover_toast(
+                &toast,
+                palette,
+                || {},
+                || {},
+                |_, _| {},
+            ))
+            .into_any_element();
+        toast_root.prepaint_as_root(
+            point(px(0.0), px(0.0)),
+            size(
+                AvailableSpace::Definite(px(420.0)),
+                AvailableSpace::MinContent,
+            ),
+            window,
+            cx,
+        );
+        let tb = toast_slot
+            .borrow()
+            .ok_or_else(|| format!("missing failover toast bounds {mode:?}"))?;
+        if f32::from(tb.size.width) <= 0.0 || f32::from(tb.size.height) <= 0.0 {
+            return Err(format!("collapsed failover toast bounds {mode:?}: {tb:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_account_failover_real_server_e2e(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("af-s26-7-gpui-e2e-{}-{nanos}", std::process::id()));
+    let data_dir = root.join("data");
+    let fake_host_home = root.join("fake-host-home");
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("mkdir data_dir: {e}"))?;
+    std::fs::create_dir_all(&fake_host_home).map_err(|e| format!("mkdir fake_host_home: {e}"))?;
+    let _tmp_guard = TempDirGuard(root.clone());
+
+    let token = "s26-7-gpui-e2e-synthetic-token-0123456789abcdef";
+    let (base_url_1, mut server_1) =
+        start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+    let runtime =
+        Arc::new(tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?);
+
+    let (c1_id, c2_id, x1_id) = runtime.block_on(async {
+        let client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+            .expect("DeskClient");
+        let health = DeskClient::probe_health(&base_url_1)
+            .await
+            .expect("probe_health");
+        assert!(health.ok, "af-desk-server health not ok: {health:?}");
+
+        let c1 = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "claude".to_string(),
+                label: "Claude Main".to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create c1");
+        let c2 = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "claude".to_string(),
+                label: "Claude Backup".to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create c2");
+        let x1 = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "codex".to_string(),
+                label: "Codex Main".to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create x1");
+
+        client
+            .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
+            .await
+            .expect("patch legacy autoSwitchOnLimit");
+
+        (c1.account.id, c2.account.id, x1.account.id)
+    });
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
+    let client_1 = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+        .expect("DeskClient");
+    backend.connect_client(client_1);
+    backend.refresh_provider_accounts();
+    backend.refresh_settings_document();
+    backend.refresh_usage_limits();
+
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let backend_for_pane = Arc::clone(&backend);
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    let conn = backend_for_pane.connection_generation();
+                    backend_for_pane.patch_settings_document(conn, patch);
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.active_tab = SettingsTab::Models;
+        p
+    });
+    let mut accounts_state = ProviderAccountsViewState::default();
+
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |p, a| {
+            a.accounts.iter().any(|item| item.account.id == c1_id)
+                && a.accounts.iter().any(|item| item.account.id == c2_id)
+                && a.accounts.iter().any(|item| item.account.id == x1_id)
+                && p.settings.providers.auto_switch_on_limit
+        },
+    )?;
+
+    pane.read_with(cx, |p, _| {
+        assert!(!p.account_failover.is_enabled("claude"));
+        assert!(!p.account_failover.is_enabled("codex"));
+        assert!(!p.account_failover.is_enabled("agy"));
+    });
+    assert!(
+        !accounts_state
+            .account_failover
+            .is_auto_switch_enabled("claude")
+    );
+    assert!(
+        !accounts_state
+            .account_failover
+            .is_auto_switch_enabled("codex")
+    );
+    assert!(
+        !accounts_state
+            .account_failover
+            .is_auto_switch_enabled("agy")
+    );
+
+    pane.update(cx, |p, cx| p.toggle_account_failover("codex", cx));
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |p, a| {
+            p.account_failover.is_enabled("codex")
+                && a.account_failover.is_auto_switch_enabled("codex")
+        },
+    )?;
+
+    let conn_gen = backend.connection_generation();
+    let add_patch = AccountFailoverSettings::patch_for_provider(
+        "claude",
+        Some(true),
+        Some(&[c2_id.clone(), c1_id.clone()]),
+    );
+    let action = ProviderSettingsAction::PatchFailoverSettings(add_patch);
+    if let ProviderSettingsAction::PatchFailoverSettings(patch) = action {
+        backend.patch_provider_settings(conn_gen, patch);
+    }
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |p, a| {
+            p.account_failover.is_enabled("claude")
+                && a.account_failover.is_auto_switch_enabled("claude")
+                && a.account_failover.claude.backup_account_ids
+                    == vec![c2_id.clone(), c1_id.clone()]
+        },
+    )?;
+
+    let reordered = accounts_state
+        .move_backup_account("claude", 0, 1)
+        .ok_or_else(|| "move_backup_account returned None".to_string())?;
+    assert_eq!(reordered, vec![c1_id.clone(), c2_id.clone()]);
+    backend.patch_provider_settings(
+        conn_gen,
+        AccountFailoverSettings::patch_for_provider("claude", None, Some(&reordered)),
+    );
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
+    )?;
+
+    measure_rendered_accounts_and_toast(&accounts_state, window, cx)?;
+
+    pane.update(cx, |p, cx| p.toggle_account_failover("gemini", cx));
+    pump_backend_until(
+        &ui_rx,
+        &pane,
+        &mut accounts_state,
+        cx,
+        Duration::from_secs(10),
+        |p, _| p.notice.as_ref().is_some_and(|(_, is_err)| *is_err),
+    )?;
+    pane.read_with(cx, |p, _| {
+        assert!(p.account_failover.is_enabled("claude"));
+        assert!(p.account_failover.is_enabled("codex"));
+        assert!(!p.account_failover.is_enabled("agy"));
+    });
+
+    drop(backend);
+    server_1.shutdown();
+
+    let (base_url_2, mut server_2) =
+        start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+    let (ui_tx_2, ui_rx_2) = async_channel::unbounded();
+    let backend_2 = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx_2));
+    let client_2 = DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
+        .expect("DeskClient");
+    backend_2.connect_client(client_2);
+    backend_2.refresh_provider_accounts();
+    backend_2.refresh_settings_document();
+
+    let factory_stop_2 = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane_2 =
+        cx.new(|cx| SettingsPane::new(cx, factory_stop_2, SettingsPaneCallbacks::default()));
+    let mut accounts_state_2 = ProviderAccountsViewState::default();
+
+    pump_backend_until(
+        &ui_rx_2,
+        &pane_2,
+        &mut accounts_state_2,
+        cx,
+        Duration::from_secs(10),
+        |p, a| {
+            p.account_failover.is_enabled("claude")
+                && p.account_failover.is_enabled("codex")
+                && !p.account_failover.is_enabled("agy")
+                && a.account_failover.is_auto_switch_enabled("claude")
+                && a.account_failover.is_auto_switch_enabled("codex")
+                && !a.account_failover.is_auto_switch_enabled("agy")
+                && a.account_failover.claude.backup_account_ids
+                    == vec![c1_id.clone(), c2_id.clone()]
+                && a.accounts.len() == 3
+        },
+    )?;
+
+    drop(backend_2);
+    server_2.shutdown();
+    println!(
+        "account_failover_real_server_e2e: PASSED persisted claude=[{c1_id},{c2_id}] codex=true agy=false"
+    );
     Ok(())
 }
 
@@ -97,7 +737,9 @@ impl Render for ProbeRoot {
             move |_, window, cx| {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     measure_factory_stop_row(window, cx)?;
-                    settings_pane::measure_settings_pane_layout_in_window(window, cx)
+                    let rows = measure_settings_pane_layout_in_window(window, cx)?;
+                    verify_account_failover_real_server_e2e(window, cx)?;
+                    Ok::<_, String>(rows)
                 }));
                 match outcome {
                     Ok(Ok(rows)) => {
