@@ -7,6 +7,7 @@ pub mod bot_policy;
 pub mod bot_skill_health;
 pub mod bot_turn_context;
 pub mod channel_pairings;
+pub mod connectors;
 pub mod doctor_probe;
 pub mod factory;
 pub mod history_paging;
@@ -57,6 +58,14 @@ pub use channel_pairings::{
     MAX_CONFIRM_ATTEMPTS, MAX_PAIRING_TOKEN_TTL_MS, MAX_PENDING_PAIRING_TTL_MS,
     MIN_PAIRING_TOKEN_TTL_MS, MIN_PENDING_PAIRING_TTL_MS, PairedChannelRecord,
     PendingChannelPairingRecord, ct_eq_hex_64,
+};
+pub use connectors::{
+    CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,
+    ConnectorRuntimeRecord, CreateOutboundSendApprovalInput, EXTERNAL_CONNECTOR_KINDS,
+    OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord, OutboundSendPreviewData,
+    compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_secret_key_name,
+    is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
+    normalize_connector_allowlist, scrub_secret_keys_from_value,
 };
 pub use doctor_probe::{DbProbeReport, DoctorStorageStats, DoctorTableCounts, probe_readonly};
 pub use factory::{

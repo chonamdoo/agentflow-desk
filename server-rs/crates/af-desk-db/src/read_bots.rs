@@ -1298,20 +1298,27 @@ impl DeskDb {
     pub fn list_bot_channel_bindings(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at \
-                 FROM bot_channel_bindings WHERE bot_id = ?1 ORDER BY created_at ASC",
+                "SELECT b.bot_id, b.connector_id, b.mode, b.owner_only_chat, b.allowlist_json, \
+                        b.created_at, b.updated_at, c.kind, c.label \
+                 FROM bot_channel_bindings b \
+                 LEFT JOIN external_connectors c ON c.id = b.connector_id \
+                 WHERE b.bot_id = ?1 ORDER BY b.created_at ASC",
             )?;
             let rows = stmt
                 .query_map([bot_id], |r| {
                     let allow_raw: String = r.get(4)?;
+                    let created_iso = crate::connectors::millis_to_iso_utc(r.get::<_, i64>(5)?);
+                    let updated_iso = crate::connectors::millis_to_iso_utc(r.get::<_, i64>(6)?);
                     Ok(json!({
                         "botId": r.get::<_, String>(0)?,
                         "connectorId": r.get::<_, String>(1)?,
+                        "kind": r.get::<_, Option<String>>(7)?,
+                        "label": r.get::<_, Option<String>>(8)?,
                         "mode": r.get::<_, String>(2)?,
                         "ownerOnlyChat": r.get::<_, i64>(3)? != 0,
                         "allowlist": parse_json_str(&allow_raw, json!({})),
-                        "createdAt": r.get::<_, i64>(5)?,
-                        "updatedAt": r.get::<_, i64>(6)?
+                        "createdAt": created_iso,
+                        "updatedAt": updated_iso
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
