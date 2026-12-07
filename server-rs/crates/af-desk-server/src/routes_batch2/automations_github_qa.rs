@@ -3406,8 +3406,6 @@ async fn run_remote_fetch_request(
         .arg("*")
         .arg("--proto")
         .arg(proto)
-        .arg("--proto-redir")
-        .arg("-all")
         .arg("--globoff")
         .arg("--max-redirs")
         .arg("0")
