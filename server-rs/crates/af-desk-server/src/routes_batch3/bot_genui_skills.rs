@@ -190,19 +190,17 @@ pub async fn handle_bot_genui_route(
 }
 
 fn format_genui_submission_prompt(title: &str, block_id: &str, values: &Value) -> String {
-    let mut ordered = BTreeMap::new();
-    if let Some(obj) = values.as_object() {
-        for (k, v) in obj {
-            let formatted = match v {
-                Value::String(s) => s.clone(),
-                Value::Bool(b) => b.to_string(),
-                Value::Number(n) => n.to_string(),
-                Value::Null => "null".to_string(),
-                other => other.to_string(),
-            };
-            ordered.insert(k.clone(), formatted);
-        }
-    }
+    let ordered: BTreeMap<&str, String> = values
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => (k.as_str(), s.clone()),
+                    other => (k.as_str(), other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let lines: Vec<String> = ordered
         .into_iter()
         .map(|(k, v)| format!("- {k}: {v}"))
@@ -226,72 +224,55 @@ pub async fn handle_genui_approval_outcome(
     ctx: &Batch3Context<'_>,
 ) -> Result<(), Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let bid = bot_id.to_string();
+    let aid = approval_id.to_string();
     if decision == "deny" {
-        let bid = bot_id.to_string();
-        let aid = approval_id.to_string();
-        if let Err(err) = run_db(ctx.db, move |db| {
+        run_db(ctx.db, move |db| {
             db.mark_genui_submission_cancelled_for_approval(&bid, &aid)
         })
         .await
-        {
-            return Err(db_error_response(err, &b1));
-        }
+        .map_err(|err| db_error_response(err, &b1))?;
         return Ok(());
     }
-
     if decision != "approve" {
         return Ok(());
     }
-
-    let bid = bot_id.to_string();
-    let aid = approval_id.to_string();
-    let delivery_opt = match run_db(ctx.db, move |db| {
+    let Some(delivery) = run_db(ctx.db, move |db| {
         db.consume_genui_submission_for_approval(&bid, &aid)
     })
     .await
-    {
-        Ok(v) => v,
-        Err(err) => return Err(db_error_response(err, &b1)),
-    };
-
-    let Some(delivery) = delivery_opt else {
+    .map_err(|err| db_error_response(err, &b1))?
+    else {
         return Ok(());
     };
 
-    let prompt =
-        format_genui_submission_prompt(&delivery.title, &delivery.block_id, &delivery.values);
     let conv_id = delivery
         .conversation_id
-        .clone()
         .unwrap_or_else(|| format!("conv-{}", delivery.bot_id));
+    let prompt =
+        format_genui_submission_prompt(&delivery.title, &delivery.block_id, &delivery.values);
     let body = json!({
         "conversationId": conv_id,
         "clientMessageId": format!("genui-submit:{}", delivery.approval_id),
         "content": prompt,
     });
-    let delivery_bot_id = delivery.bot_id.clone();
-    let turn_res = run_db(ctx.db, move |db| {
+    let delivery_bot_id = delivery.bot_id;
+    let (_payload, maybe_turn) = run_db(ctx.db, move |db| {
         prepare_bot_chat_turn(db, &delivery_bot_id, &body, BotChatOrigin::Direct)
     })
-    .await;
-
-    match turn_res {
-        Ok((_payload, Some(turn))) => {
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            spawn_bot_chat_turn(
-                BotChatRuntime {
-                    db: ctx.db.clone(),
-                    state: ctx.state.clone(),
-                    realtime: ctx.realtime.clone(),
-                    data_dir: ctx.data_dir.to_path_buf(),
-                },
-                turn,
-            );
-        }
-        Ok((_payload, None)) => {
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-        }
-        Err(err) => return Err(db_error_response(err, &b1)),
+    .await
+    .map_err(|err| db_error_response(err, &b1))?;
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    if let Some(turn) = maybe_turn {
+        spawn_bot_chat_turn(
+            BotChatRuntime {
+                db: ctx.db.clone(),
+                state: ctx.state.clone(),
+                realtime: ctx.realtime.clone(),
+                data_dir: ctx.data_dir.to_path_buf(),
+            },
+            turn,
+        );
     }
 
     if let Some(obj) = result_payload.as_object_mut() {

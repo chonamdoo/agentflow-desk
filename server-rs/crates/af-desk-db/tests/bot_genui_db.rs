@@ -192,8 +192,8 @@ fn bot_genui_rejects_tampered_values_hash_and_supports_cancel() {
         .submit_bot_genui_block("bot-genui-2", "blk-cancel", &json!({ "ok": true }), "owner")
         .expect("submit blk-cancel");
     let cancelled = db
-        .mark_genui_submission_cancelled_for_approval("bot-genui-2", &sub_cancel.approval_id)
-        .expect("cancel genui");
+        .mark_genui_submission_cancelled_for_approval("", &sub_cancel.approval_id)
+        .expect("cancel genui without explicit bot_id");
     assert!(cancelled);
     let cancelled_block = db
         .get_bot_genui_block("bot-genui-2", "blk-cancel")
