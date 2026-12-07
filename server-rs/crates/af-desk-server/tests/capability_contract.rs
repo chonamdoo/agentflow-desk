@@ -109,6 +109,7 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "mcp_marketplace.install_test",
     ),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
+    ("GET", "/api/bots/library", "bots.library_index"),
     ("POST", "/api/automations/import", "automations.import"),
     (
         "POST",
@@ -173,12 +174,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "disabled",
     ),
     (
-        "GET",
-        "/api/bots/library",
-        "bots.library_index",
-        "not_built",
-    ),
-    (
         "POST",
         "/api/utility/speech-summary",
         "voice.speech",
@@ -200,12 +195,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/sessions//review",
         "sessions.review",
-        "not_built",
-    ),
-    (
-        "GET",
-        "/api/bots/library/",
-        "bots.library_index",
         "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
@@ -537,7 +526,7 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
     }
 
     for (method, path) in [
-        ("HEAD", "/api/bots/library"),
+        ("HEAD", "/api/automations/upcoming"),
         ("PUT", "/api/bots/b-1/workflows/w-1"),
         ("DELETE", "/api/bots/b-1/workflows/w-1"),
         ("PATCH", "/api/bots/b-1/workflows/w-1"),
