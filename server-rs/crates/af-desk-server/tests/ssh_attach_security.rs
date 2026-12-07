@@ -434,6 +434,42 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
 
     let net = send_req(attach_port, "GET", "/api/network", &auth_headers, None).await;
     assert_eq!(net.status, StatusCode::OK);
+    assert_eq!(net.json["remote"], true, "ssh-attach network: {}", net.text);
+    assert_eq!(net.json["listening"], "loopback");
+    assert!(!net.json["addresses"].as_array().unwrap().is_empty());
+    assert!(!net.json["candidates"].as_array().unwrap().is_empty());
+
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let local_net = send_req(
+        srv.port(),
+        "GET",
+        "/api/network",
+        &[("authorization", &local_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(local_net.status, StatusCode::OK);
+    assert_eq!(local_net.json["remote"], false);
+
+    let attach_loopback_pair = send_req(
+        attach_port,
+        "POST",
+        "/api/network/mobile-pair",
+        &auth_headers,
+        Some(&json!({ "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(
+        attach_loopback_pair.status,
+        StatusCode::FORBIDDEN,
+        "remote ssh-attach must refuse allowLoopback: {}",
+        attach_loopback_pair.text
+    );
+    assert_eq!(
+        attach_loopback_pair.json["error"]["code"],
+        "local_ingress_required"
+    );
+
     let devices = net.json["devices"].as_array().expect("devices array");
     assert!(
         devices.iter().any(|d| {
@@ -1009,6 +1045,9 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
             Some(json!({ "value": "x" })),
         ),
         ("PUT", "/api/network", Some(json!({ "enabled": true }))),
+        ("POST", "/api/network", Some(json!({ "enabled": true }))),
+        ("PATCH", "/api/network", Some(json!({ "enabled": true }))),
+        ("DELETE", "/api/network", None),
         (
             "POST",
             "/api/network/password",
