@@ -882,6 +882,7 @@ pub async fn try_handle_batch3_with_headers(
         return Some(resp);
     }
     if (trimmed == "/mobile/devices"
+        || trimmed == "/mobile/push-token"
         || trimmed == "/bots/estop"
         || trimmed == "/bots/estop/release-challenge"
         || trimmed == "/bots/tickets/biometric-challenge"
