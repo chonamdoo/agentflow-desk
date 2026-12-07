@@ -672,6 +672,37 @@ pub struct AfRunWaiting {
     pub argv: Option<Vec<String>>,
 }
 
+/// Per-reviewer slot summary inside `af-board/1` run review status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfBoardRunReviewSlot {
+    pub reviewer: String,
+    #[serde(default)]
+    pub model_requested: Option<String>,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// Ledger-derived review stage state inside `af-board/1` runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfBoardRunReview {
+    #[serde(default)]
+    pub floor: Option<String>,
+    #[serde(default)]
+    pub required: Option<u64>,
+    #[serde(default)]
+    pub max_parallel: Option<u64>,
+    #[serde(default)]
+    pub independence: Option<String>,
+    #[serde(default)]
+    pub slots: Vec<AfBoardRunReviewSlot>,
+}
+
 /// AgentFlow run entry (`af.runs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfRun {
@@ -697,6 +728,8 @@ pub struct AfRun {
     pub waiting: Option<AfRunWaiting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<AfBoardRunReview>,
 }
 
 /// AgentFlow start request row projected from `af status --board`.
