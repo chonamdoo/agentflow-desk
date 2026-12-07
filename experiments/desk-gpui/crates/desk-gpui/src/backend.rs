@@ -18,13 +18,14 @@ use desk_protocol::{
     BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
     BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
     BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
-    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSummary,
-    BotTemplatePreviewRequest, BotTemplatesResponse, CommitRoomCardRequest, ComputerStatusDto,
-    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
-    CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
-    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
-    ExternalConnectorStatus, FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode,
-    HostResumeResponse, HostStatusResponse, ImageEnginesResponse, ImageTestResponse,
+    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSkillItem,
+    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
+    CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
+    CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
+    CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
+    FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse,
+    HostStatusResponse, ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest,
     ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
@@ -41,17 +42,18 @@ use desk_protocol::{
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
     ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome, StartSessionRequest,
-    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
-    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
-    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
+    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
+    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -205,6 +207,18 @@ pub enum BackendMsg {
         bot_id: Option<String>,
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
+    SlashCommandsLoaded {
+        scope_key: String,
+        commands: Vec<SlashCommand>,
+    },
+    SideChatStarted {
+        parent_session_id: String,
+        result: Result<String, String>,
+    },
+    SessionCompacted {
+        session_id: String,
+        result: Result<(), String>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -432,6 +446,8 @@ pub enum BackendMsg {
         subagent_config: Option<BotSubagentConfig>,
         integrations: Vec<BotIntegrationRecord>,
         automations: Vec<AutomationItemRecord>,
+        skills: Vec<BotSkillItem>,
+        tone_file: Option<BotToneFile>,
     },
     BotModelPatchFailed {
         bot_id: String,
@@ -496,6 +512,14 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotSkillsLoaded {
+        bot_id: String,
+        skills: Vec<BotSkillItem>,
+    },
+    BotToneLoaded {
+        bot_id: String,
+        tone_file: Option<BotToneFile>,
+    },
     AutomationsChanged,
     ConnectorsChanged,
     WorkflowChanged {
@@ -1701,6 +1725,120 @@ impl BackendController {
         self.runtime.spawn(async move {
             if let Err(err) = client.stop_session(&session_id).await {
                 let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+            }
+        });
+    }
+
+    pub fn compact_session(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.compact_session(&session_id).await {
+                Ok(()) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionCompacted { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn start_side_chat(&self, session_id: String, question: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SideChatStarted {
+                parent_session_id: session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let req = StartSideChatRequest {
+                question,
+                turn_id: None,
+            };
+            let result = match client.start_side_chat(&session_id, &req).await {
+                Ok(res) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(res.session_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SideChatStarted {
+                    parent_session_id: session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_slash_commands(&self, scope_key: String, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client.list_session_slash_commands(&session_id).await {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_project_slash_commands(
+        &self,
+        scope_key: String,
+        project_id: String,
+        provider: String,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client
+                .list_project_slash_commands(&project_id, &provider)
+                .await
+            {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_global_slash_commands(&self, scope_key: String, provider: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client.list_global_slash_commands(provider.as_deref()).await {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
             }
         });
     }
@@ -4401,6 +4539,120 @@ impl BackendController {
         });
     }
 
+    pub fn import_bot_skill_zip(&self, bot_id: String, zip_base64: String, filename: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let req = ImportBotSkillZipRequest {
+                zip_base64,
+                file_name: (!filename.trim().is_empty()).then_some(filename),
+                skill_id: None,
+            };
+            let result = match client.import_bot_skill_zip(&bot_id, &req).await {
+                Ok(_) => match client.list_bot_skills(&bot_id).await {
+                    Ok(skills) => {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn unpin_bot_skill(&self, bot_id: String, skill_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.unpin_bot_skill(&bot_id, &skill_id).await {
+                Ok(_) => match client.list_bot_skills(&bot_id).await {
+                    Ok(skills) => {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn upload_bot_tone_file(&self, bot_id: String, filename: String, content: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let req = UploadBotToneRequest {
+                file_name: filename,
+                content: Some(content),
+                content_base64: None,
+            };
+            let result = match client.upload_bot_tone(&bot_id, &req).await {
+                Ok(resp) => {
+                    let _ = tx
+                        .send(BackendMsg::BotToneLoaded {
+                            bot_id,
+                            tone_file: Some(resp.tone),
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn remove_bot_tone_file(&self, bot_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.remove_bot_tone(&bot_id).await {
+                Ok(_) => {
+                    let _ = tx
+                        .send(BackendMsg::BotToneLoaded {
+                            bot_id,
+                            tone_file: None,
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
     pub fn delete_bot(&self, bot_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotDeleted {
@@ -6780,6 +7032,57 @@ impl BackendController {
         });
     }
 
+    pub fn summarize_room_chain(&self, room_id: String, stop_active: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .summarize_room_chain(&room_id, stop_active, None, None)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::RoomActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn delete_room_queue_item(&self, room_id: String, queue_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.delete_room_queue_item(&room_id, &queue_id).await {
+                Ok(_) => {
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::RoomActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
     /// Fetches network status, paired devices, Tailscale status, and VPN probe.
     pub fn refresh_network_status(&self) {
         let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -7537,6 +7840,7 @@ async fn fetch_and_emit_bot_scope(
         integrations_res,
         automations_res,
         mcp_preview_res,
+        skills_res,
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
         fetch_and_emit_bot_messages(client, bot_id, requested_conversation_id, None, tx),
@@ -7549,11 +7853,12 @@ async fn fetch_and_emit_bot_scope(
         client.get_bot_integrations(bot_id),
         client.list_automations_filtered(None, Some(bot_id)),
         client.preview_mcp_servers(None, Some(bot_id)),
+        client.list_bot_skills(bot_id),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
-    let (routines, provider_preference, provider_binding, subagent_config, settings) =
+    let (routines, provider_preference, provider_binding, subagent_config, settings, tone_file) =
         if let Ok(detail) = detail_res {
             let _ = tx
                 .send(BackendMsg::BotBrowserCapabilities {
@@ -7574,9 +7879,10 @@ async fn fetch_and_emit_bot_scope(
                     execution_mode: detail.execution_mode.or(detail.bot.execution_mode),
                     instructions_md: detail.instructions_md,
                 }),
+                detail.tone_file,
             )
         } else {
-            (Vec::new(), None, None, None, None)
+            (Vec::new(), None, None, None, None, None)
         };
     let workflows = workflows_res.unwrap_or_default();
     let workflow_runs = wf_runs_res
@@ -7589,6 +7895,7 @@ async fn fetch_and_emit_bot_scope(
         .map(|resp| resp.merged_entries())
         .unwrap_or_default();
     let automations = automations_res.unwrap_or_default();
+    let skills = skills_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -7605,6 +7912,8 @@ async fn fetch_and_emit_bot_scope(
             subagent_config,
             integrations,
             automations,
+            skills,
+            tone_file,
         })
         .await;
     let _ = tx
@@ -10441,6 +10750,7 @@ mod tests {
             base_branch: None,
             runner_id: None,
             root_thread_id: None,
+            forked_from: None,
             archived_at: None,
             af_run: None,
             created_at: "2026-11-26T20:00:00Z".to_string(),

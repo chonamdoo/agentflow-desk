@@ -11,15 +11,15 @@ use desk_protocol::{
     ActiveComputerSessionDto, AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent,
     BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
     BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
-    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
-    ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
-    ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict, QuietRunAction,
-    QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, RoomDetail,
-    RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomProgressEvent, RoomReplyTarget,
-    RoomSendMode, RoomSummary, SendRoomMessageRequest, SessionLiveness, ToolOutputBlobResponse,
-    UntrustedWebSnippet, UpdateRoomRequest, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
-    extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
+    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotSkillItem, BotToneFile,
+    BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode,
+    McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState,
+    QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
+    RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode,
+    RoomProgressEvent, RoomReplyTarget, RoomSendMode, RoomSummary, SendRoomMessageRequest,
+    SessionLiveness, ToolOutputBlobResponse, UntrustedWebSnippet, UpdateRoomRequest,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
     project_bot_liveness, read_firing,
 };
 use gpui::{
@@ -2207,6 +2207,8 @@ pub struct BotsPane {
     bindings_by_bot: HashMap<String, Vec<BotChannelBinding>>,
     integrations_by_bot: HashMap<String, Vec<BotIntegrationRecord>>,
     automations_by_bot: HashMap<String, Vec<AutomationItemRecord>>,
+    skills_by_bot: HashMap<String, Vec<BotSkillItem>>,
+    tone_files_by_bot: HashMap<String, Option<BotToneFile>>,
     mcp_preview_by_bot: HashMap<String, Vec<McpPreviewServer>>,
     approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
     qa_requests: Vec<QaRequest>,
@@ -2303,6 +2305,9 @@ pub struct BotsPane {
     inline_a2ui_tx: async_channel::Sender<BotInlineA2UiAction>,
     _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
+    expanded_pass_messages: HashSet<String>,
+    pub on_summarize_room_chain: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
+    pub on_delete_room_queue_item: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
     pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
@@ -2326,6 +2331,10 @@ pub struct BotsPane {
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>>,
+    pub on_import_bot_skill_zip: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub on_upload_bot_tone: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub workspace_root: Option<PathBuf>,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
@@ -2381,6 +2390,8 @@ impl BotsPane {
             bindings_by_bot: HashMap::new(),
             integrations_by_bot: HashMap::new(),
             automations_by_bot: HashMap::new(),
+            skills_by_bot: HashMap::new(),
+            tone_files_by_bot: HashMap::new(),
             mcp_preview_by_bot: HashMap::new(),
             approval_cards_by_bot: HashMap::new(),
             qa_requests: Vec::new(),
@@ -2477,6 +2488,9 @@ impl BotsPane {
             inline_a2ui_tx,
             _inline_a2ui_task: inline_a2ui_task,
             callbacks,
+            expanded_pass_messages: HashSet::new(),
+            on_summarize_room_chain: None,
+            on_delete_room_queue_item: None,
             on_refresh_models: None,
             on_save_subagent_config: None,
             on_computer_takeover: None,
@@ -2497,6 +2511,10 @@ impl BotsPane {
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
+            on_import_bot_skill_zip: None,
+            on_unpin_bot_skill: None,
+            on_upload_bot_tone: None,
+            on_remove_bot_tone: None,
             on_open_room_workspace: None,
             workspace_root: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
@@ -2735,6 +2753,8 @@ impl BotsPane {
         self.bindings_by_bot.remove(bot_id);
         self.integrations_by_bot.remove(bot_id);
         self.automations_by_bot.remove(bot_id);
+        self.skills_by_bot.remove(bot_id);
+        self.tone_files_by_bot.remove(bot_id);
         self.mcp_preview_by_bot.remove(bot_id);
         self.approval_cards_by_bot.remove(bot_id);
         self.last_delta_seq_by_msg
@@ -5044,6 +5064,26 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn set_bot_skills(
+        &mut self,
+        bot_id: &str,
+        skills: Vec<BotSkillItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.skills_by_bot.insert(bot_id.to_string(), skills);
+        cx.notify();
+    }
+
+    pub fn set_bot_tone_file(
+        &mut self,
+        bot_id: &str,
+        tone_file: Option<BotToneFile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tone_files_by_bot.insert(bot_id.to_string(), tone_file);
+        cx.notify();
+    }
+
     pub fn set_mcp_preview_for_bot(
         &mut self,
         bot_id: &str,
@@ -5755,6 +5795,80 @@ impl BotsPane {
                     });
                     on_update(bot_id_for_cb, seed_for_cb);
                 }
+                Err(err) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_bot_tone_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(on_upload) = self.on_upload_bot_tone.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("말투 파일 선택 (.md, .txt)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { read_bot_tone_file(&path) })
+                .await;
+            match loaded {
+                Ok((filename, content)) => on_upload(bot_id, filename, content),
+                Err(err) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_bot_skill_zip_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(on_import) = self.on_import_bot_skill_zip.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("스킬 ZIP 패키지 선택 (.zip)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { read_bot_skill_zip_file(&path) })
+                .await;
+            match loaded {
+                Ok((filename, zip_base64)) => on_import(bot_id, zip_base64, filename),
                 Err(err) => {
                     let _ = this.update(cx, |pane, cx| {
                         pane.error_message = Some(err);
@@ -10338,6 +10452,55 @@ impl BotsPane {
             "봇".to_string()
         };
 
+        if msg.is_pass() && !self.expanded_pass_messages.contains(&msg.message_id) {
+            let trimmed_content = msg.content.trim();
+            let reason = trimmed_content
+                .strip_prefix("(pass)")
+                .map(|rest| {
+                    rest.trim_start_matches(|c: char| c == ':' || c == '-' || c.is_whitespace())
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!trimmed_content.is_empty()).then_some(trimmed_content))
+                .unwrap_or("추가 발언 없음");
+            let msg_id = msg.message_id.clone();
+            let pane_for_pass = pane_entity;
+            return div()
+                .id(("room-msg", ix))
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .on_click(move |_, _, cx| {
+                    let id = msg_id.clone();
+                    pane_for_pass.update(cx, |this, cx| {
+                        this.expanded_pass_messages.insert(id);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("발언 생략 · {sender_label} · {reason}")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child("보기"),
+                );
+        }
+
         let card_bg = if is_user { palette.s2 } else { palette.s1 };
         let mut meta_left = div()
             .flex_1()
@@ -10740,6 +10903,52 @@ impl BotsPane {
 
         let mut col = div().w_full().flex().flex_col().gap(px(12.0));
         if messages.is_empty() && room_qas.is_empty() && room.owner_cards.is_empty() {
+            let can_start = can_interact_cards && !room_is_terminal(room);
+            let starters = [
+                (
+                    "설계 리뷰",
+                    "현재 설계의 장단점과 리스크를 각 역할 관점에서 리뷰해 주세요.",
+                ),
+                (
+                    "역할 분담",
+                    "목표 달성을 위한 단계별 계획과 담당 역할을 정리해 주세요.",
+                ),
+                (
+                    "리스크 점검",
+                    "잠재 장애 포인트와 확인이 필요한 엣지 케이스를 짚어 주세요.",
+                ),
+            ];
+            let mut starter_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S1_5U))
+                .pt(px(space::S2_5U));
+            for (s_ix, (title, prompt_text)) in starters.iter().enumerate() {
+                let on_send = self.callbacks.on_send_room_message.clone();
+                let rid = room.room_id.clone();
+                let prompt_s = (*prompt_text).to_string();
+                starter_row = starter_row.child(
+                    div()
+                        .id(("room-empty-starter", s_ix))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            if can_start {
+                                on_send(rid.clone(), prompt_s.clone(), None);
+                            }
+                        })
+                        .child(*title),
+                );
+            }
             col = col.child(
                 div()
                     .w_full()
@@ -10752,6 +10961,80 @@ impl BotsPane {
                     .text_color(rgb(palette.fg3))
                     .child("그룹 대화가 시작되었습니다. 아래에 지시나 안건을 보내 첫 턴을 시작해 보세요."),
             );
+            col = col.child(starter_row);
+        }
+
+        if !room.queued_messages.is_empty() {
+            let mut queue_list = div()
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("대기 중인 지시 ({}건)", room.queued_messages.len())),
+                );
+            for (q_ix, item) in room.queued_messages.iter().enumerate() {
+                let on_del = self.on_delete_room_queue_item.clone();
+                let rid = room.room_id.clone();
+                let qid = item.id.clone();
+                let preview: String = item
+                    .content
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                queue_list = queue_list.child(
+                    div()
+                        .id(("room-queue-item", q_ix))
+                        .w_full()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg2))
+                                .child(preview),
+                        )
+                        .when_some(on_del, |el, cb| {
+                            el.child(
+                                div()
+                                    .id(("room-queue-cancel", q_ix))
+                                    .flex_shrink_0()
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s1))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if can_interact_cards {
+                                            cb(rid.clone(), qid.clone());
+                                        }
+                                    })
+                                    .child("취소"),
+                            )
+                        }),
+                );
+            }
+            col = col.child(queue_list);
         }
 
         if let Some(working_room) = self.build_active_room_working_card(room, palette) {
@@ -11161,6 +11444,18 @@ impl BotsPane {
             ));
         }
 
+        if room.queued_count > 0 || !room.queued_messages.is_empty() {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "⏳",
+                format!(
+                    "대기 {}건",
+                    room.queued_count.max(room.queued_messages.len())
+                ),
+                StatusTone::Needs,
+            ));
+        }
+
         let editor_open = self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str());
         let mut controls = div()
@@ -11195,6 +11490,37 @@ impl BotsPane {
                         }
                     })
                     .child("다음 턴 진행"),
+            );
+        }
+        if !messages.is_empty()
+            && state_upper != "ARCHIVED"
+            && let Some(on_sum) = self.on_summarize_room_chain.clone()
+        {
+            let room_id = room.room_id.clone();
+            let can_sum = self.connected && !gate_blocked;
+            let stop_running = is_running;
+            controls = controls.child(
+                div()
+                    .id("room-summarize-chain-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if can_sum {
+                            on_sum(room_id.clone(), stop_running);
+                        }
+                    })
+                    .child("요약 후 새 체인"),
             );
         }
         if state_upper != "ARCHIVED" {
@@ -11754,6 +12080,7 @@ impl BotsPane {
             && !self.composer.is_composing();
         let active_send_mode = self.room_send_mode_for(room);
         let steer_active = active_send_mode == RoomSendMode::Steer;
+        let queue_active = active_send_mode == RoomSendMode::Queue;
         let stop_send_active = active_send_mode == RoomSendMode::StopAndSend;
         let submit_style =
             room_submit_button_style(palette, can_submit, is_running, active_send_mode);
@@ -12174,6 +12501,7 @@ impl BotsPane {
                         );
                         if is_running {
                             let steer_room = room.clone();
+                            let queue_room = room.clone();
                             let stop_send_room = room.clone();
                             hint_col = hint_col
                                 .child(
@@ -12220,6 +12548,51 @@ impl BotsPane {
                                             cx.notify();
                                         }))
                                         .child("현재 턴 뒤 반영"),
+                                )
+                                .child(
+                                    div()
+                                        .id("room-send-mode-queue")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if queue_active {
+                                            palette.tint_bg(palette.running)
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if queue_active {
+                                            palette.tint_border(palette.running)
+                                        } else {
+                                            rgba(palette.line2)
+                                        })
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(if queue_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if queue_active {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(build_room_hint_tooltip(
+                                            room_send_mode_tooltip_text(RoomSendMode::Queue),
+                                            palette,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_room_send_mode(
+                                                &queue_room,
+                                                RoomSendMode::Queue,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("완료 후 대기"),
                                 )
                                 .child(
                                     div()
@@ -12967,6 +13340,222 @@ impl BotsPane {
                     },
                 );
             card = card.child(buttons);
+        }
+        card
+    }
+
+    fn render_bot_tone_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let tone_entry = self.tone_files_by_bot.get(&bot.bot_id);
+        let tone_file = tone_entry.and_then(|entry| entry.as_ref());
+        let status_line = match tone_file {
+            Some(tone) => {
+                let preview = truncate_utf8_chars(tone.content.trim(), 120);
+                let snippet = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("{} ({} B) · {}", tone.file_name, tone.bytes, snippet)
+            }
+            None if tone_entry.is_some() => "등록된 말투 파일 없음".to_string(),
+            None => "말투 파일 불러오는 중…".to_string(),
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("말투 파일 (Tone)"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .line_clamp(2)
+                    .child(status_line),
+            );
+
+        if tone_entry.is_some() {
+            let bot_id_upload = bot.bot_id.clone();
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let mut buttons = div().flex().flex_wrap().gap(px(space::S1U)).child(
+                div()
+                    .id("upload-bot-tone")
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|style| style.bg(rgb(palette.s3)))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_bot_tone_picker(bot_id_upload.clone(), cx);
+                    }))
+                    .child("파일 업로드 (.md/.txt)"),
+            );
+            if let (Some(_), Some(on_remove)) = (tone_file, self.on_remove_bot_tone.clone()) {
+                let bot_id_remove = bot.bot_id.clone();
+                buttons = buttons.child(
+                    div()
+                        .id("remove-bot-tone")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(danger_fg)
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_remove(bot_id_remove.clone()))
+                        .child("제거"),
+                );
+            }
+            card = card.child(buttons);
+        }
+        card
+    }
+
+    fn render_bot_skills_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let skills_entry = self.skills_by_bot.get(&bot.bot_id);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let bot_id_import = bot.bot_id.clone();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("스킬 패키지 (Skills)"),
+                    )
+                    .child(
+                        div()
+                            .id("import-bot-skill-zip")
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|style| style.bg(rgb(palette.s3)))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_bot_skill_zip_picker(bot_id_import.clone(), cx);
+                            }))
+                            .child("ZIP 가져오기"),
+                    ),
+            );
+
+        match skills_entry {
+            None => {
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("스킬 목록 불러오는 중…"),
+                );
+            }
+            Some(skills) if skills.is_empty() => {
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("등록된 스킬 없음"),
+                );
+            }
+            Some(skills) => {
+                for (idx, skill) in skills.iter().enumerate() {
+                    let bot_id_unpin = bot.bot_id.clone();
+                    let skill_id_unpin = skill.skill_id.clone();
+                    let on_unpin = self.on_unpin_bot_skill.clone();
+                    let badge = if skill.origin.trim().is_empty() {
+                        "pinned".to_string()
+                    } else {
+                        format!("{} · pinned", skill.origin)
+                    };
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .p(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{} ({})", skill.name, badge)),
+                                )
+                                .when(!skill.description.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .line_clamp(1)
+                                            .child(skill.description.clone()),
+                                    )
+                                }),
+                        );
+                    if let Some(unpin_cb) = on_unpin {
+                        row = row.child(
+                            div()
+                                .id(("unpin-bot-skill", idx))
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(type_scale::XS2))
+                                .text_color(danger_fg)
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    unpin_cb(bot_id_unpin.clone(), skill_id_unpin.clone())
+                                })
+                                .child("해제"),
+                        );
+                    }
+                    card = card.child(row);
+                }
+            }
         }
         card
     }
@@ -13820,6 +14409,8 @@ impl BotsPane {
         body_col = match self.inspector_tab {
             BotsInspectorTab::Overview => body_col
                 .child(self.render_bot_instructions_card(bot, palette, cx))
+                .child(self.render_bot_tone_card(bot, palette, cx))
+                .child(self.render_bot_skills_card(bot, palette, cx))
                 .child(self.render_inspector_subagent_card(bot, palette, cx))
                 .child(render_inspector_summary_card(
                     bot,
@@ -19665,6 +20256,9 @@ fn take_room_send_request_params(
         Some(arm) if arm.mode == RoomSendMode::StopAndSend && arm.matches_room(room) => {
             (Some(RoomSendMode::StopAndSend), Some(arm.turn_seq))
         }
+        Some(arm) if arm.mode == RoomSendMode::Queue && arm.matches_room(room) => {
+            (Some(RoomSendMode::Queue), Some(arm.turn_seq))
+        }
         _ => (Some(RoomSendMode::Steer), None),
     }
 }
@@ -19752,6 +20346,7 @@ fn room_send_mode_hint_text(mode: RoomSendMode) -> &'static str {
     match mode {
         RoomSendMode::Steer => "진행 중인 응답이 끝나면 반영합니다",
         RoomSendMode::StopAndSend => "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다",
+        RoomSendMode::Queue => "현재 체인이 끝나면 대기열에서 다음 지시를 자동으로 시작합니다",
     }
 }
 
@@ -19760,6 +20355,9 @@ fn room_send_mode_tooltip_text(mode: RoomSendMode) -> &'static str {
         RoomSendMode::Steer => "진행 중인 봇 응답이 끝난 뒤 새 메시지를 반영합니다.",
         RoomSendMode::StopAndSend => {
             "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다. 전송 후 기본 모드로 돌아갑니다."
+        }
+        RoomSendMode::Queue => {
+            "현재 체인이 끝날 때까지 대기열에 보관한 뒤 순서대로 새 체인을 시작합니다."
         }
     }
 }
@@ -24005,5 +24603,101 @@ mod tests {
         map.insert("room-1".to_string(), RoomReplyTarget::All);
         prune_room_reply_targets(&mut map, &[shrunk_room]);
         assert_eq!(map.get("room-1"), Some(&RoomReplyTarget::All));
+    }
+}
+
+const BOT_TONE_FILE_MAX_BYTES: usize = 64 * 1024;
+const BOT_SKILL_ZIP_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+fn read_bot_tone_file(path: &Path) -> Result<(String, String), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "말투 파일 이름을 확인할 수 없습니다.".to_string())?
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "md" && ext != "txt" {
+        return Err("말투 파일은 .md 또는 .txt 파일만 업로드할 수 있습니다.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("말투 파일을 읽지 못했습니다: {err}"))?;
+    if bytes.is_empty() || bytes.len() > BOT_TONE_FILE_MAX_BYTES {
+        return Err("말투 파일은 1B 이상 64 KiB 이하만 지원합니다.".to_string());
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "UTF-8 텍스트 파일만 말투 파일로 업로드할 수 있습니다.".to_string())?;
+    if content.trim().is_empty() {
+        return Err("말투 파일 내용이 비어 있습니다.".to_string());
+    }
+    Ok((filename, content))
+}
+
+fn read_bot_skill_zip_file(path: &Path) -> Result<(String, String), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "스킬 ZIP 파일 이름을 확인할 수 없습니다.".to_string())?
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "zip" {
+        return Err("스킬 패키지는 .zip 파일만 가져올 수 있습니다.".to_string());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("스킬 ZIP 파일을 읽지 못했습니다: {err}"))?;
+    if bytes.is_empty() || bytes.len() > BOT_SKILL_ZIP_MAX_BYTES {
+        return Err("스킬 ZIP 파일은 1B 이상 2 MiB 이하만 지원합니다.".to_string());
+    }
+    Ok((filename, crate::composer::encode_base64(&bytes)))
+}
+
+#[cfg(test)]
+mod bot_tone_picker_tests {
+    use super::*;
+
+    #[test]
+    fn validates_bot_tone_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("bots-pane-tone-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+
+        let bad_ext = root.join("tone.json");
+        std::fs::write(&bad_ext, "{}").expect("write bad ext");
+        assert!(read_bot_tone_file(&bad_ext).is_err());
+
+        let too_big_tone = root.join("huge.md");
+        std::fs::write(&too_big_tone, vec![b'a'; BOT_TONE_FILE_MAX_BYTES + 1]).expect("write big");
+        assert!(read_bot_tone_file(&too_big_tone).is_err());
+
+        let good_tone = root.join("polite-tone.md");
+        std::fs::write(&good_tone, "항상 정중한 문체를 유지하세요.\n").expect("write tone");
+        let (tone_name, tone_content) = read_bot_tone_file(&good_tone).expect("valid tone");
+        assert_eq!(tone_name, "polite-tone.md");
+        assert!(tone_content.contains("정중한 문체"));
+
+        let bad_zip = root.join("skill.tar");
+        std::fs::write(&bad_zip, b"PK\x05\x06").expect("write bad zip");
+        assert!(read_bot_skill_zip_file(&bad_zip).is_err());
+
+        let good_zip = root.join("my-skill.zip");
+        std::fs::write(&good_zip, b"PK\x05\x06\x00\x00").expect("write zip");
+        let (zip_name, zip_b64) = read_bot_skill_zip_file(&good_zip).expect("valid zip");
+        assert_eq!(zip_name, "my-skill.zip");
+        assert!(!zip_b64.is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

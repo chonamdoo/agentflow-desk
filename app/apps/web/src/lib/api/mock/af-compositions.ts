@@ -9,6 +9,8 @@ import {
   type AfCompositionListResponse,
   AfCustomCompositionId,
   type AfDeleteCompositionResponse,
+  type AfReviewMutationResponse,
+  type AfReviewStatusResponse,
   type AfSaveCompositionResponse,
   isBuiltinAfCompositionId,
   utf8ByteLength,
@@ -356,6 +358,79 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
         deleted: true,
         id,
         relPath: `.agent-flow/compositions/${id}.yaml`,
+      };
+    },
+
+    async getAfReviewStatus(projectId): Promise<AfReviewStatusResponse> {
+      return {
+        projectId,
+        supportsReviewConfig: true,
+        degradedReason: null,
+        kitCapabilities: ["afdesk/1", "afdesk/5", "afdesk/6"],
+        profile: "default",
+        backend: "sandbox",
+        floor: "cross_provider",
+        required: 2,
+        usableCount: 2,
+        maxParallelCap: 2,
+        recommendedMaxParallel: 2,
+        drift: "none",
+        declared: {
+          slots: [{ provider: "claude" }, { provider: "codex" }],
+          maxParallel: 2,
+        },
+        units: [
+          {
+            provider: "claude",
+            pinned: true,
+            credential: "host_session",
+            loggedIn: true,
+            disabled: false,
+            usable: true,
+            reason: null,
+            supportsEffort: true,
+            accountCount: 1,
+            accountLabels: ["Primary"],
+          },
+          {
+            provider: "codex",
+            pinned: true,
+            credential: "seeded_login",
+            loggedIn: true,
+            disabled: false,
+            usable: true,
+            reason: null,
+            supportsEffort: true,
+            accountCount: 1,
+            accountLabels: ["Primary"],
+          },
+        ],
+        availableModels: {},
+        supportsEffort: { claude: true, codex: true, agy: false },
+        checkedAt: new Date().toISOString(),
+      };
+    },
+
+    async updateAfReviewConfig(req): Promise<AfReviewMutationResponse> {
+      const current = await this.getAfReviewStatus(req.projectId);
+      return {
+        ok: true,
+        status: {
+          ...current,
+          declared: { slots: req.slots, maxParallel: req.maxParallel },
+        },
+      };
+    },
+
+    async setAfReviewFloor(req): Promise<AfReviewMutationResponse> {
+      const current = await this.getAfReviewStatus(req.projectId);
+      return {
+        ok: true,
+        status: {
+          ...current,
+          floor: req.floor,
+          required: req.floor === "single" ? 1 : 2,
+        },
       };
     },
   };

@@ -4,6 +4,7 @@ import {
   type AfCompositionFinding,
   type AfCompositionItem,
   AfCustomCompositionId,
+  type AfReviewStatusResponse,
   type AfWorkflowModelDefault,
   defaultSettings,
   normalizeWorkflowDefaultKey,
@@ -56,6 +57,7 @@ import { ApiRequestError, useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import { AfReviewPanel, formatAfReviewStageSummary } from "./af-review-panel";
 import {
   clampAfEffortForModel,
   EFFORT_LABELS,
@@ -163,6 +165,20 @@ export function AfWorkflowDialog({
     enabled: open && projectId.length > 0,
     retry: false,
   });
+  const supportsReviewConfig = Boolean(
+    compositionsQuery.data?.kit?.capabilities?.includes("afdesk/6"),
+  );
+  const reviewStatusQuery = useQuery({
+    queryKey: ["af-review-status", projectId],
+    queryFn: () => client.getAfReviewStatus(projectId),
+    enabled: open && projectId.length > 0 && supportsReviewConfig,
+    retry: false,
+  });
+  const [overrideReviewStatus, setOverrideReviewStatus] = useState<AfReviewStatusResponse | null>(
+    null,
+  );
+  const reviewStatus = overrideReviewStatus ?? reviewStatusQuery.data ?? null;
+  const reviewStageSummary = formatAfReviewStageSummary(reviewStatus);
 
   const builtins = compositionsQuery.data?.builtins ?? FALLBACK_BUILTINS;
   const customs = compositionsQuery.data?.customs ?? [];
@@ -1041,6 +1057,14 @@ export function AfWorkflowDialog({
                                         <Badge tone="running">시작</Badge>
                                       )}
                                       {stage.collector && <Badge tone="needs">반복 허용</Badge>}
+                                      {stage.kind === "review" && reviewStageSummary && (
+                                        <span
+                                          data-testid="af-review-stage-summary"
+                                          className="text-[11px] text-[var(--fg3)]"
+                                        >
+                                          {reviewStageSummary}
+                                        </span>
+                                      )}
                                     </div>
                                   </button>
                                   {!draft.readOnly && (
@@ -1269,17 +1293,24 @@ export function AfWorkflowDialog({
                           )}
 
                           {selectedStage.kind === "review" && (
-                            <div className="space-y-1">
-                              <div className="text-[11px] font-medium text-[var(--fg3)]">
-                                최소 승인 수
+                            <div className="space-y-2">
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-medium text-[var(--fg3)]">
+                                  최소 승인 수
+                                </div>
+                                <div
+                                  id="af-inspector-min-approvals"
+                                  data-testid="af-inspector-min-approvals"
+                                  className="flex h-7 items-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-2.5 text-xs text-[var(--fg2)]"
+                                >
+                                  {selectedStage.minApprovals ?? DEFAULT_REVIEW_MIN_APPROVALS}
+                                </div>
                               </div>
-                              <div
-                                id="af-inspector-min-approvals"
-                                data-testid="af-inspector-min-approvals"
-                                className="flex h-7 items-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-2.5 text-xs text-[var(--fg2)]"
-                              >
-                                {selectedStage.minApprovals ?? DEFAULT_REVIEW_MIN_APPROVALS}
-                              </div>
+                              <AfReviewPanel
+                                projectId={projectId}
+                                status={reviewStatus}
+                                onStatusChange={setOverrideReviewStatus}
+                              />
                             </div>
                           )}
 

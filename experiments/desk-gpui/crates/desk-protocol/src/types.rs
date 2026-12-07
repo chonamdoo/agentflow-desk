@@ -419,6 +419,59 @@ pub enum SessionStatus {
     Unknown,
 }
 
+/// Source metadata for a forked, handed-off, review, or side-chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkOrigin {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub checkpoint: Option<u64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+}
+
+/// Kind of a composer `/` menu entry (`command` or `skill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashCommandKind {
+    Command,
+    Skill,
+}
+
+/// One `/` command or skill returned by `/api/commands`, `/api/projects/:id/commands`, or `/api/sessions/:id/commands`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: SlashCommandKind,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub argument_hint: Option<String>,
+}
+
+/// Request body for `POST /api/sessions/:id/side-chat`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSideChatRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
+/// Response body from `POST /api/sessions/:id/side-chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSideChatResponse {
+    pub session_id: String,
+}
+
 /// Agent session entry in `Snapshot.sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -463,6 +516,8 @@ pub struct Session {
     pub runner_id: Option<String>,
     #[serde(default)]
     pub root_thread_id: Option<String>,
+    #[serde(default)]
+    pub forked_from: Option<ForkOrigin>,
     #[serde(default)]
     pub archived_at: Option<String>,
     #[serde(default, rename = "af_run")]
@@ -617,6 +672,37 @@ pub struct AfRunWaiting {
     pub argv: Option<Vec<String>>,
 }
 
+/// Per-reviewer slot summary inside `af-board/1` run review status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfBoardRunReviewSlot {
+    pub reviewer: String,
+    #[serde(default)]
+    pub model_requested: Option<String>,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// Ledger-derived review stage state inside `af-board/1` runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfBoardRunReview {
+    #[serde(default)]
+    pub floor: Option<String>,
+    #[serde(default)]
+    pub required: Option<u64>,
+    #[serde(default)]
+    pub max_parallel: Option<u64>,
+    #[serde(default)]
+    pub independence: Option<String>,
+    #[serde(default)]
+    pub slots: Vec<AfBoardRunReviewSlot>,
+}
+
 /// AgentFlow run entry (`af.runs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfRun {
@@ -642,6 +728,8 @@ pub struct AfRun {
     pub waiting: Option<AfRunWaiting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<AfBoardRunReview>,
 }
 
 /// AgentFlow start request row projected from `af status --board`.
