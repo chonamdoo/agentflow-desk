@@ -313,10 +313,32 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_complete["setupCompleted"], json!(true));
 
+    let custom_completed_at = "2026-12-01T12:00:00.000Z";
+    let (st, patched_at) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "setup": { "completed": true, "completedAt": custom_completed_at } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_at["setup"]["completedAt"], custom_completed_at);
+
+    let (st, settings_after_patch) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        settings_after_patch["setup"]["completedAt"],
+        custom_completed_at
+    );
+
     let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(snap["settings"]["setupCompleted"], json!(true));
     assert_eq!(snap["settings"]["setup"]["completed"], json!(true));
+    assert_eq!(
+        snap["settings"]["setup"]["completedAt"],
+        custom_completed_at
+    );
     if let Some(agy_snap) = snap["runner"]["providers"]
         .as_array()
         .and_then(|arr| arr.iter().find(|p| p["id"] == "agy"))
@@ -334,10 +356,14 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reset["setupCompleted"], json!(false));
     assert_eq!(reset["setup"]["completed"], json!(false));
+    assert_eq!(reset["setup"]["completedAt"], Value::Null);
 
     let (st, after_reset) = http_req(port, Method::GET, "/api/setup/status", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_reset["setupCompleted"], json!(false));
+    let (st, settings_after_reset) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(settings_after_reset["setup"]["completedAt"], Value::Null);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

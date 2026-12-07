@@ -145,12 +145,15 @@ impl Q2Harness {
 
         let state_root = root.join("state-root");
         fs::create_dir_all(&state_root).expect("state root");
+        let start_flips_codex = root.join("af-start-flips-codex");
         let af_script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af 2.6.0'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{state_root}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000aa'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"show\" ]; then\n  read -r rc < '{exit_file}'\n  if [ \"$rc\" != \"0\" ]; then\n    echo 'kit_too_old: upgrade project kit' >&2\n    exit \"$rc\"\n  fi\n  cat '{show_file}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"set\" ]; then\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"project\" ] && [ \"$2\" = \"set\" ]; then\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"start\" ]; then\n  echo '{{\"run\":\"run-q2-1\",\"status\":\"queued\"}}'\n  exit 0\nfi\necho '{{}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af 2.6.0'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{state_root}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000aa'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"show\" ]; then\n  read -r rc < '{exit_file}'\n  if [ \"$rc\" != \"0\" ]; then\n    echo 'kit_too_old: upgrade project kit' >&2\n    exit \"$rc\"\n  fi\n  cat '{show_file}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"set\" ]; then\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"project\" ] && [ \"$2\" = \"set\" ]; then\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"start\" ]; then\n  if [ -f '{flip_flag}' ]; then\n    printf 'in\\n' > '{codex_state}'\n  fi\n  echo '{{\"run\":\"run-q2-1\",\"status\":\"queued\"}}'\n  exit 0\nfi\necho '{{}}'\n",
             log = af_log_path.display(),
             state_root = state_root.display(),
             exit_file = af_show_exit_path.display(),
             show_file = af_show_json_path.display(),
+            flip_flag = start_flips_codex.display(),
+            codex_state = codex_login_state_path.display(),
         );
         let af_bin = write_executable(&bin_dir, "af", &af_script);
         fs::write(
@@ -245,6 +248,29 @@ impl Q2Harness {
             .lines()
             .map(ToString::to_string)
             .collect()
+    }
+
+    fn seed_projection_project(&self, pid: &str) {
+        let proj_db_path = self.data_dir.join("projection.db");
+        let seed_proj = std::process::Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import sqlite3, sys
+db_path, pid, repo_dir = sys.argv[1:4]
+conn = sqlite3.connect(db_path)
+conn.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT)")
+conn.execute("INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES (?, ?, NULL)", (pid, repo_dir))
+conn.commit()
+conn.close()
+"#,
+                &proj_db_path.display().to_string(),
+                pid,
+                &self.repo_dir.display().to_string(),
+            ])
+            .status()
+            .expect("seed projects table");
+        assert!(seed_proj.success(), "seed projects table failed");
     }
 }
 
@@ -695,26 +721,7 @@ async fn t_d3_start_preflight_reports_drift_without_mutating_review_set() {
         ]),
         2,
     ));
-    let proj_db_path = h.data_dir.join("projection.db");
-    let seed_proj = std::process::Command::new("python3")
-        .args([
-            "-c",
-            r#"
-import sqlite3, sys
-db_path, pid, repo_dir = sys.argv[1:4]
-conn = sqlite3.connect(db_path)
-conn.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT)")
-conn.execute("INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES (?, ?, NULL)", (pid, repo_dir))
-conn.commit()
-conn.close()
-"#,
-            &proj_db_path.display().to_string(),
-            &pid,
-            &h.repo_dir.display().to_string(),
-        ])
-        .status()
-        .expect("seed projects table");
-    assert!(seed_proj.success(), "seed projects table failed");
+    h.seed_projection_project(&pid);
     h.set_codex_logged_in(false);
     h.clear_af_log();
 
@@ -755,6 +762,79 @@ conn.close()
             .all(|line| !line.contains("review set")),
         "af start preflight must never auto-rewrite af review set"
     );
+}
+
+#[tokio::test]
+async fn t_d3_preflight_captured_before_start_and_isolated_from_mid_start_login_change() {
+    let h = Q2Harness::start("td3-order").await;
+    let port = h.server.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "path": h.repo_dir.display().to_string(), "name": "Q2Order" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    h.write_kit(&["afdesk/1", "afdesk/6"], &["claude", "codex"]);
+    h.write_af_review_show(&default_show_payload(
+        "cross_provider",
+        json!([
+            { "provider": "claude", "model": "claude-sonnet-4-6" },
+            { "provider": "codex", "model": "gpt-5.4" }
+        ]),
+        2,
+    ));
+    h.seed_projection_project(&pid);
+    h.set_codex_logged_in(false);
+    fs::write(h._root_guard.0.join("af-start-flips-codex"), "1").expect("write flip marker");
+    h.clear_af_log();
+
+    let (st, started) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": pid,
+            "title": "Preflight Before Start",
+            "task": "t1",
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "af start failed: {started}");
+    assert_eq!(started["reviewPreflight"]["usableCount"], json!(1));
+    assert_eq!(started["reviewPreflight"]["drift"], json!("fewer"));
+
+    let log = h.read_af_log();
+    let review_idx = log
+        .iter()
+        .position(|line| line.starts_with("review show "))
+        .expect("review show logged");
+    let start_idx = log
+        .iter()
+        .position(|line| line.starts_with("start "))
+        .expect("start logged");
+    assert!(
+        review_idx < start_idx,
+        "review show must run BEFORE af start: {log:?}"
+    );
+
+    let (st, post_status) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/af/review/status?projectId={pid}&refresh=true"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(post_status["usableCount"], json!(2));
 }
 
 #[tokio::test]

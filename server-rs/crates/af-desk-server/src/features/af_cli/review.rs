@@ -108,36 +108,30 @@ pub async fn handle(
     }
 }
 
-pub async fn attach_start_preflight_response(
-    ctx: &Batch2Context<'_>,
-    resp: &mut Response<Full<Bytes>>,
-) {
-    let Ok(body) = serde_json::from_slice::<Value>(ctx.body) else {
-        return;
-    };
+pub async fn collect_start_preflight_for_ctx(ctx: &Batch2Context<'_>) -> Option<Value> {
+    let body = serde_json::from_slice::<Value>(ctx.body).ok()?;
     let project_arg = body
         .get("project")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
     if project_arg.is_empty() {
-        return;
+        return None;
     }
     let project_root = match resolve_review_project_root(project_arg, ctx).await {
         Ok((_, root)) => root,
         Err(_) => {
-            let Ok(canon) = fs::canonicalize(PathBuf::from(project_arg)) else {
-                return;
-            };
-            if !canon.is_dir() {
-                return;
-            }
-            canon
+            let canon = fs::canonicalize(PathBuf::from(project_arg)).ok()?;
+            canon.is_dir().then_some(canon)?
         }
     };
-    let Some(preflight) = collect_start_preflight(&project_root, project_arg, ctx).await else {
+    collect_start_preflight(&project_root, project_arg, ctx).await
+}
+
+pub async fn attach_start_preflight_value(preflight: Value, resp: &mut Response<Full<Bytes>>) {
+    if !resp.status().is_success() {
         return;
-    };
+    }
     let old_resp = std::mem::replace(resp, Response::new(Full::new(Bytes::new())));
     let (mut parts, old_body) = old_resp.into_parts();
     use http_body_util::BodyExt;
