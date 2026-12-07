@@ -192,7 +192,8 @@ pub use health_studio::{
     HillClimbRunsResponseDto, IncidentSeverityDto, OncallReproPlanDto, OncallReproPlanEnvelope,
     OncallReproRunsResponseDto, ParsedIncidentSignalsDto, ReproApprovalStatusDto,
     ReproEvidenceReceiptDto, ReproStepSpecDto, ReproSurfaceDto, SkillHealthEntryDto,
-    is_class_b_off_value, is_oncall_repro_disabled,
+    StartHillClimbRequest, StartHillClimbResponse, is_class_b_off_value, is_oncall_repro_disabled,
+    normalize_hill_climb_verdict,
 };
 pub use inbox::{
     AF_INBOX_READ_ONLY_CODE, ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem,
