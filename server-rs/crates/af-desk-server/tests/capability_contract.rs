@@ -176,6 +176,12 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/bots/b-1/workflows/w-1/run",
         "bots.workflow_definitions",
     ),
+    ("GET", "/api/providers/codex/history", "providers.history"),
+    (
+        "POST",
+        "/api/providers/codex/history/hide",
+        "providers.history",
+    ),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[

@@ -21,14 +21,14 @@ use crate::providers::claude::{
     matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::codex::{
-    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_assistant_message_text,
-    codex_object_has_assistant_message, ingest_codex_value,
-    matches_codex_session_not_found_signature, parse_codex_output,
+    CODEX_SESSION_NOT_FOUND_SIGNATURES, archive_codex_thread, codex_assistant_message_text,
+    codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
+    matches_codex_session_not_found_signature, parse_codex_output, unarchive_codex_thread,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec, ProviderError, StartupTimeout,
-    StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-    TurnTransport,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
+    ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink, TurnTransport,
 };
 use crate::routes_batch3::Batch3State;
 use crate::session_runner::{
@@ -424,13 +424,24 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
 }
 
+fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
+    let exec_pos = args.iter().position(|a| a == "exec")?;
+    if args.get(exec_pos + 1).map(String::as_str) != Some("resume") {
+        return None;
+    }
+    args.get(exec_pos + 2)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+}
+
 pub(crate) async fn run_turn_with_evidence_and_approval<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
     F: FnMut(CliProgressSignal),
@@ -442,20 +453,73 @@ where
             startup_timeout,
             interactive_control,
         } => {
-            run_one_shot_with_evidence_and_approval(
+            let provider_label = handles.provider_label;
+            let heartbeat_interval = handles.heartbeat_interval;
+            let retry_usage = handles.usage_sink.clone();
+            let retry_file = handles.file_sink.clone();
+            let retry_activity = handles.activity_sink.clone();
+            let retry_evidence = evidence_sink.clone();
+            let retry_approval = tool_approval.clone();
+            let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
                 *dialect,
                 *startup_timeout,
                 handles,
                 OneShotControlOptions {
-                    evidence_sink,
+                    evidence_sink: evidence_sink.clone(),
                     interactive_control: interactive_control.as_ref(),
                     tool_approval,
                 },
-                on_progress,
+                &mut on_progress,
             )
-            .await
+            .await;
+            let zero_side_effects = evidence_sink.as_ref().is_none_or(|sink| {
+                sink.lock()
+                    .ok()
+                    .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0)
+            });
+            if let Err(ref err) = first
+                && *dialect == StreamDialect::CodexJsonl
+                && zero_side_effects
+                && let Some(resume_tok) = extract_codex_resume_token(&spawn.args)
+                && is_codex_archived_thread_error(&err.message)
+            {
+                let runtime_env = AccountRuntimeEnv {
+                    env: spawn.env.clone(),
+                    env_remove: spawn.env_remove.clone(),
+                };
+                if unarchive_codex_thread(cli, &runtime_env, resume_tok)
+                    .await
+                    .is_ok()
+                {
+                    let retry_handles = TurnHandles {
+                        provider_label,
+                        heartbeat_interval,
+                        usage_sink: retry_usage,
+                        file_sink: retry_file,
+                        activity_sink: retry_activity,
+                        cancel_rx: None,
+                    };
+                    let retried = run_one_shot_with_evidence_and_approval(
+                        cli,
+                        spawn,
+                        *dialect,
+                        *startup_timeout,
+                        retry_handles,
+                        OneShotControlOptions {
+                            evidence_sink: retry_evidence,
+                            interactive_control: interactive_control.as_ref(),
+                            tool_approval: retry_approval,
+                        },
+                        &mut on_progress,
+                    )
+                    .await;
+                    let _ = archive_codex_thread(cli, &runtime_env, resume_tok).await;
+                    return retried;
+                }
+            }
+            first
         }
         TurnTransport::AcpSession { spawn, plan } => {
             run_agy_acp_turn(
@@ -3648,5 +3712,22 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             ),
             Some(allowed)
         );
+    }
+
+    #[test]
+    fn extracts_codex_resume_token_from_spawn_args() {
+        let with_search = vec![
+            "--search".to_string(),
+            "exec".to_string(),
+            "resume".to_string(),
+            "th-hidden-1".to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(
+            super::extract_codex_resume_token(&with_search),
+            Some("th-hidden-1")
+        );
+        let fresh = vec!["exec".to_string(), "--json".to_string()];
+        assert_eq!(super::extract_codex_resume_token(&fresh), None);
     }
 }
