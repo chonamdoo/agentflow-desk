@@ -119,7 +119,7 @@ pub use bots::{
     BotChatWorkRef, BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard,
     BotImportPreviewMeta, BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
     BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagePhase,
-    BotMessagesPage, BotPatchRequest, BotProviderBinding, BotProviderPreference,
+    BotMessagesPage, BotPatchRequest, BotPinnedSkillItem, BotProviderBinding, BotProviderPreference,
     BotRoutineDryRunPreview, BotRoutineDryRunResponse, BotRoutineSummary, BotRunRequest,
     BotRunSummary, BotSummary, BotTemplateBundledSkill, BotTemplateCategory,
     BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,

@@ -1953,6 +1953,18 @@ impl DeskClient {
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
+    /// Lists pinned skills for a bot via `GET /api/bots/:id/skills`.
+    pub async fn list_bot_skills(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotPinnedSkillItem>, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("skills"))?;
+        let envelope: BotSkillsListEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.skills)
+    }
+
     /// Lists curated built-in bot templates from `GET /api/bots/templates`.
     pub async fn list_bot_templates(
         &self,
@@ -2730,6 +2742,40 @@ pub struct CommitPackInstallResponse {
     pub bot_id: Option<String>,
     #[serde(default)]
     pub pack_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPinnedSkillItem {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bot_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub skill_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub description: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub origin: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub git_commit: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tree_sha256: String,
+    #[serde(default)]
+    pub pinned_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotSkillsListEnvelope {
+    #[serde(default)]
+    skills: Vec<BotPinnedSkillItem>,
 }
 
 pub(crate) fn percent_encode_path_segment(segment: &str) -> String {

@@ -42,7 +42,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::QaSummaryModel,
         routes: &[],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AutomationsImport,

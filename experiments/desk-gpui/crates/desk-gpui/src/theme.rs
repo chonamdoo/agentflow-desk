@@ -290,6 +290,11 @@ pub mod thread_layout {
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
 }
 
+pub mod bot_slash_popup {
+    pub const POPUP_WIDTH_PX: f32 = 360.0;
+    pub const FALLBACK_BOTTOM_PX: f32 = 64.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;

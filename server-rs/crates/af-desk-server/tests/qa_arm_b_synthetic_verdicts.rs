@@ -795,7 +795,14 @@ async fn assert_live_routes_blocked(env: &Env, expected_model_calls: u64) {
         assert_eq!(st, StatusCode::CREATED, "{path}: {turn}");
         let text = turn["assistantMessage"]["content"].as_str().expect("text");
         assert_no_success(text);
-        assert!(text.contains("capability_unavailable"), "{path}: {text}");
+        if expected_model_calls == 0 {
+            assert!(text.contains("capability_unavailable"), "{path}: {text}");
+        } else {
+            assert!(
+                text.contains("capability_unavailable") || text.contains("model_unreachable"),
+                "{path}: {text}"
+            );
+        }
         assert_eq!(turn["modelCallsMade"], expected_model_calls, "{path}");
         assert_eq!(turn["assistantMessage"]["toolEvents"], json!([]), "{path}");
     }

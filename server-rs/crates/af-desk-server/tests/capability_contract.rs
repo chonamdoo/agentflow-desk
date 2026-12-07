@@ -113,6 +113,7 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/sessions/s-1/github", "github.sync"),
     ("GET", "/api/prs/pr-1", "github.sync"),
     ("POST", "/api/prs/pr-1/merge", "github.pr_merge"),
+    ("POST", "/api/bots/cap-probe/messages", "qa.summary_model"),
     ("GET", "/api/bots/templates", "bots.templates"),
     ("GET", "/api/bots/role-packs", "bots.templates"),
     ("POST", "/api/bots/packs/preview", "bots.templates"),
