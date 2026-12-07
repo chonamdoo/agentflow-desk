@@ -254,6 +254,15 @@ impl Default for BotSubagentConfig {
     }
 }
 
+pub fn canonical_approval_mode(autonomy_level: i64) -> &'static str {
+    match autonomy_level {
+        0 => "ask_every_time",
+        1 => "auto_review",
+        2 => "do_not_ask",
+        _ => "ask_dangerous_only",
+    }
+}
+
 const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level,
     exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at,
     exec_host_id, origin_template_id, avatar_seed, binding_generation, memory_generation, memory_token_cap,
@@ -262,7 +271,11 @@ const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sh
     (SELECT value FROM desk_flags WHERE key = 'bot_tool_profile:' || bot_id),
     (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || bot_id),
     (SELECT value FROM desk_flags WHERE key = 'bot_soul:' || bot_id),
-    (SELECT value FROM desk_flags WHERE key = 'bot_write_mode:' || bot_id) FROM bots";
+    (SELECT value FROM desk_flags WHERE key = 'bot_write_mode:' || bot_id),
+    COALESCE(
+        (SELECT value FROM desk_flags WHERE key = 'bot_provider_pref:' || bot_id),
+        (SELECT value FROM desk_flags WHERE key = 'bot_pref:' || bot_id)
+    ) FROM bots";
 
 fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
@@ -319,6 +332,10 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         .filter(|s| !s.is_empty());
     let instructions_md: Option<String> = r.get(25)?;
     let write_mode_raw: Option<String> = r.get(26)?;
+    let provider_preference = r
+        .get::<_, Option<String>>(27)?
+        .and_then(|raw| serde_json::from_str::<BotProviderPreference>(&raw).ok());
+    let autonomy_level: i64 = r.get(6)?;
     Ok(json!({
         "botId": bot_id,
         "slug": slug,
@@ -326,7 +343,8 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "kind": kind,
         "role": role,
         "soulSha256": r.get::<_, String>(5)?,
-        "autonomyLevel": r.get::<_, i64>(6)?,
+        "autonomyLevel": autonomy_level,
+        "approvalMode": canonical_approval_mode(autonomy_level),
         "execTier": r.get::<_, i64>(7)?,
         "bindingId": r.get::<_, Option<String>>(8)?,
         "policyEpoch": r.get::<_, i64>(9)?,
@@ -342,6 +360,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "memoryGeneration": r.get::<_, i64>(19)?,
         "memoryTokenCap": r.get::<_, Option<i64>>(20)?,
         "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref()),
+        "providerPreference": provider_preference,
         "subagentConfig": subagent_config,
         "toolProfile": bot_tool_profile(tool_profile_raw.as_deref()),
         "writeMode": bot_write_mode(write_mode_raw.as_deref()),
@@ -349,6 +368,84 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "instructionsMd": instructions_md,
         "roomEligible": room_eligible
     }))
+}
+
+pub(crate) fn validate_bot_exec_host_assignment_on_conn(
+    conn: &Connection,
+    host_id: &str,
+) -> Result<(), DbError> {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT state FROM bot_exec_hosts WHERE host_id = ?1 LIMIT 1",
+            [host_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match row {
+        Some(state) if state == "ready" => Ok(()),
+        Some(state) => Err(DbError::InvalidInput {
+            code: "host_unavailable",
+            message: format!("Execution host {host_id} is not available (state: {state})"),
+        }),
+        None if host_id == "local" => Ok(()),
+        None => Err(DbError::InvalidInput {
+            code: "host_unavailable",
+            message: format!("Execution host {host_id} is not registered or unavailable"),
+        }),
+    }
+}
+
+pub(crate) fn ensure_bot_exec_host_local_ready_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<String, DbError> {
+    let exec_host_id: Option<String> = conn
+        .query_row(
+            "SELECT exec_host_id FROM bots WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1",
+            [bot_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("Bot {bot_id} not found"),
+        })?;
+    let host_id = exec_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT kind, label, state FROM bot_exec_hosts WHERE host_id = ?1 LIMIT 1",
+            [host_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((kind, label, state)) => {
+            if state != "ready" {
+                return Err(DbError::InvalidInput {
+                    code: "host_unavailable",
+                    message: format!("Execution host {label} ({host_id}) is {state}"),
+                });
+            }
+            if kind != "local" {
+                return Err(DbError::InvalidInput {
+                    code: "host_unavailable",
+                    message: format!(
+                        "Execution host {label} ({kind}) requires a remote AgentFlow runner and cannot execute locally"
+                    ),
+                });
+            }
+            Ok(host_id.to_string())
+        }
+        None if host_id == "local" => Ok("local".to_string()),
+        None => Err(DbError::InvalidInput {
+            code: "host_unavailable",
+            message: format!("Execution host {host_id} is not registered or unavailable"),
+        }),
+    }
 }
 
 pub(crate) fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
@@ -1319,6 +1416,10 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
+    }
+
+    pub fn ensure_bot_exec_host_local_ready(&self, bot_id: &str) -> Result<String, DbError> {
+        self.with_conn(|conn| ensure_bot_exec_host_local_ready_on_conn(conn, bot_id))
     }
 
     pub fn list_bot_channel_bindings(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {

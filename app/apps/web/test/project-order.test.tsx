@@ -133,17 +133,17 @@ describe("sidebar project groups", () => {
     expect(await sidebarOrder()).toEqual(["Storefront", "Billing API", "notes-cli"]);
     expect(screen.queryByRole("region", { name: "Pinned projects" })).toBeNull();
 
-    await chooseFromMenu("notes-cli", /^Pin$/);
+    await chooseFromMenu("notes-cli", /^고정$/);
     const pinned = await screen.findByRole("region", { name: "Pinned projects" });
     expect(await sidebarOrder(pinned)).toEqual(["notes-cli"]);
     expect(await sidebarOrder()).toEqual(["notes-cli", "Storefront", "Billing API"]);
 
-    await chooseFromMenu("Billing API", /Move up/);
+    await chooseFromMenu("Billing API", /위로 이동/);
     await waitFor(async () =>
       expect(await sidebarOrder()).toEqual(["notes-cli", "Billing API", "Storefront"]),
     );
 
-    await chooseFromMenu("notes-cli", /^Unpin$/);
+    await chooseFromMenu("notes-cli", /^고정 해제$/);
     await waitFor(() =>
       expect(screen.queryByRole("region", { name: "Pinned projects" })).toBeNull(),
     );
@@ -158,7 +158,7 @@ describe("sidebar project groups", () => {
     });
     expect(await sidebarOrder()).toEqual(["Storefront", "Billing API", "notes-cli"]);
 
-    await chooseFromMenu("Storefront", /Move down/);
+    await chooseFromMenu("Storefront", /아래로 이동/);
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith("Couldn't save the project order", {
         description: "The server said no",
