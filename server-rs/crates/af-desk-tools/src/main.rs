@@ -9,7 +9,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         let _ = writeln!(stderr, "Usage: af-desk-tools <subcommand> [args...]");
         let _ = writeln!(
             stderr,
-            "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, settings-effect-gate, size-speed-gate"
+            "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, settings-effect-gate, size-speed-gate"
         );
         return 2;
     };
@@ -22,6 +22,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         }
         "gen-ts-contracts" => af_desk_tools::ts_contracts::run_cli(rest, stdout, stderr),
         "journey" => af_desk_tools::journey::run_cli(rest, stderr),
+        "release-audit-gate" => af_desk_tools::release_audit_gate::run_cli(rest, stdout, stderr),
         "settings-effect-gate" => {
             af_desk_tools::settings_effect_gate::run_cli(rest, stdout, stderr)
         }
@@ -30,7 +31,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let _ = writeln!(stdout, "Usage: af-desk-tools <subcommand> [args...]");
             let _ = writeln!(
                 stdout,
-                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, settings-effect-gate, size-speed-gate"
+                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, settings-effect-gate, size-speed-gate"
             );
             0
         }
@@ -38,7 +39,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let _ = writeln!(stderr, "ERROR: unknown subcommand: {other}");
             let _ = writeln!(
                 stderr,
-                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, settings-effect-gate, size-speed-gate"
+                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, settings-effect-gate, size-speed-gate"
             );
             2
         }
