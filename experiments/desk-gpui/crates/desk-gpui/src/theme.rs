@@ -288,6 +288,9 @@ pub mod channels_ops {
 pub mod thread_layout {
     pub const READING_MAX_WIDTH_PX: f32 = 780.0;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
+    pub const SLASH_POPUP_WIDTH_PX: f32 = 380.0;
+    pub const SLASH_FALLBACK_ANCHOR_X_PX: f32 = 280.0;
+    pub const SLASH_FALLBACK_ANCHOR_Y_PX: f32 = 420.0;
 }
 
 pub mod modal_layout {
