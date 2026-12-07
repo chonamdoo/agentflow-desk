@@ -853,6 +853,7 @@ fn run_sips_with_timeout(
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new("/usr/bin/sips");
+    crate::vault::scrub_std_command_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
