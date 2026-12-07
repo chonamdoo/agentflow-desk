@@ -16,7 +16,9 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+};
 
 actions!(desk_connect_wizard, [WizardPaste]);
 
@@ -738,10 +740,10 @@ impl ConnectWizardModal {
         div()
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child(title),
@@ -760,8 +762,8 @@ impl ConnectWizardModal {
                     } else {
                         rgba(palette.line2)
                     })
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -786,15 +788,15 @@ impl ConnectWizardModal {
     }
 
     fn render_kind_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(6.0));
+        let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(space::S1_5U));
         for (ix, kind) in WIZARD_KINDS.iter().copied().enumerate() {
             let active = self.state.kind == kind;
             let is_remote = self.is_remote;
             kind_row = kind_row.child(
                 div()
                     .id(("wizard-kind", ix))
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::MD))
                     .bg(if active {
                         rgb(palette.s3)
@@ -807,7 +809,7 @@ impl ConnectWizardModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .cursor_pointer()
@@ -842,7 +844,7 @@ impl ConnectWizardModal {
             "credentials.json을 불러오거나 고급 설정에서 Client ID를 입력한 뒤 브라우저에서 로그인하세요."
         };
 
-        let mut card = div().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        let mut card = div().flex_shrink_0().flex().flex_col().gap(px(space::S3U));
 
         let is_gmail = kind == ExternalConnectorKind::Gmail;
         let (one_click_bg, one_click_fg) = if is_gmail && can_submit {
@@ -854,30 +856,30 @@ impl ConnectWizardModal {
         let mut hero = div()
             .relative()
             .flex_shrink_0()
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(space::legacy::PX3))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(format!("{} 연결", connector_kind_label(kind))),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.0))
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .line_height(px(type_scale::legacy::LH_17))
                             .text_color(rgb(palette.fg2))
                             .child(subtitle),
                     ),
@@ -889,15 +891,15 @@ impl ConnectWizardModal {
                     div()
                         .id("wizard-oauth-one-click-btn")
                         .w_full()
-                        .py(px(10.0))
-                        .px(px(14.0))
+                        .py(px(space::S2_5U))
+                        .px(px(space::S3_5U))
                         .rounded(px(radius::MD))
                         .bg(one_click_bg)
                         .shadow(palette.lift_1())
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::BOLD)
                         .text_color(one_click_fg)
                         .when(can_submit, |d| {
@@ -913,25 +915,25 @@ impl ConnectWizardModal {
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .line_height(px(16.5))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::legacy::LH_16_5))
                         .text_color(rgb(palette.fg3))
                         .child("버튼을 누르면 앱 안의 가짜 로그인 창이 아니라 시스템 브라우저가 열립니다. 비밀번호를 우리 화면에 치게 하지 않습니다."),
                 );
         } else {
-            let mut action_row = div().w_full().flex().flex_wrap().items_center().gap(px(8.0));
+            let mut action_row = div().w_full().flex().flex_wrap().items_center().gap(px(space::S2U));
             action_row = action_row
                 .child(
                     div()
                         .id("wizard-load-credentials-json")
                         .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(9.0))
+                        .px(px(space::S3U))
+                        .py(px(space::legacy::PX9))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s3))
                         .border_1()
                         .border_color(rgba(palette.line2))
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .whitespace_nowrap()
@@ -952,14 +954,14 @@ impl ConnectWizardModal {
                         .id("wizard-oauth-start-btn")
                         .flex_1()
                         .min_w_0()
-                        .px(px(14.0))
-                        .py(px(9.0))
+                        .px(px(space::S3_5U))
+                        .py(px(space::legacy::PX9))
                         .rounded(px(radius::MD))
                         .bg(oauth_btn_bg)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(12.5))
+                        .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::BOLD)
                         .text_color(oauth_btn_fg)
                         .whitespace_nowrap()
@@ -981,13 +983,13 @@ impl ConnectWizardModal {
             if let Some(filename) = self.state.loaded_credentials_filename.as_deref() {
                 hero = hero.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.bg))
                         .border_1()
                         .border_color(palette.active_border())
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .child(format!("✓ {filename} 불러옴")),
                 );
@@ -1007,17 +1009,17 @@ impl ConnectWizardModal {
             };
             card = card.child(
                 div()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(palette.active_border())
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(banner_text),
@@ -1028,19 +1030,19 @@ impl ConnectWizardModal {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("wizard-oauth-open-browser")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s3))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .cursor_pointer()
@@ -1052,13 +1054,13 @@ impl ConnectWizardModal {
                                     .id("wizard-oauth-copy-url")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.bg))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1089,14 +1091,14 @@ impl ConnectWizardModal {
                     .child(
                         div()
                             .id("wizard-oauth-complete-btn")
-                            .px(px(14.0))
-                            .py(px(8.0))
+                            .px(px(space::S3_5U))
+                            .py(px(space::S2U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .when(can_submit, |d| {
@@ -1125,13 +1127,13 @@ impl ConnectWizardModal {
 
         card = card.child(
             div()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(11.0))
-                .line_height(px(17.0))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::legacy::LH_17))
                 .text_color(rgb(palette.fg2))
                 .child(
                     "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 기기 내 암호화 시크릿에만 안전하게 보관됩니다.",
@@ -1142,8 +1144,8 @@ impl ConnectWizardModal {
         card = card.child(
             div()
                 .id("wizard-oauth-advanced-toggle")
-                .py(px(4.0))
-                .text_size(px(11.5))
+                .py(px(space::S1U))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .cursor_pointer()
@@ -1164,28 +1166,28 @@ impl ConnectWizardModal {
             let on_submit = self.callbacks.on_submit_upsert.clone();
             let on_complete_oauth = self.callbacks.on_complete_oauth.clone();
             let mut adv = div()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .w_full()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .id("wizard-oauth-mode-auto")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(10.0))
-                                .py(px(5.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::MD))
                                 .bg(if !paste {
                                     rgb(palette.s3)
@@ -1198,7 +1200,7 @@ impl ConnectWizardModal {
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1212,8 +1214,8 @@ impl ConnectWizardModal {
                                 .id("wizard-oauth-mode-paste")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(10.0))
-                                .py(px(5.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::MD))
                                 .bg(if paste {
                                     rgb(palette.s3)
@@ -1226,7 +1228,7 @@ impl ConnectWizardModal {
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1281,12 +1283,12 @@ impl ConnectWizardModal {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .id("wizard-oauth-owner-only")
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
                                 .bg(if owner_only {
                                     rgb(palette.s3)
@@ -1299,7 +1301,7 @@ impl ConnectWizardModal {
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1315,13 +1317,13 @@ impl ConnectWizardModal {
                         .child(
                             div()
                                 .id("wizard-oauth-manual-token-save")
-                                .px(px(11.0))
-                                .py(px(6.0))
+                                .px(px(space::legacy::PX11))
+                                .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s3))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .when(can_submit, |d| {
@@ -1360,13 +1362,13 @@ impl ConnectWizardModal {
                     .child(
                         div()
                             .id("wizard-oauth-manual-complete-btn")
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s3))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .when(can_submit, |d| {
@@ -1645,7 +1647,7 @@ impl Render for ConnectWizardModal {
         let mut header_left = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .child(
                 div()
                     .text_size(px(16.0))
@@ -1659,7 +1661,7 @@ impl Render for ConnectWizardModal {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(step_chip(
                         "1. 채널 · 인증",
                         self.state.step == WizardStep::Credentials,
@@ -1694,17 +1696,17 @@ impl Render for ConnectWizardModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p(px(20.0))
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(header_left)
                     .child(
                         div()
@@ -1730,13 +1732,13 @@ impl Render for ConnectWizardModal {
             body = body.child(
                 div()
                     .flex_shrink_0()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(danger_fg)
                     .child("전체 봇 멈춤 또는 재개 대기 상태에서는 새 연결을 저장할 수 없습니다."),
             );
@@ -1744,10 +1746,10 @@ impl Render for ConnectWizardModal {
 
         let mut content = div()
             .w_full()
-            .py(px(8.0))
+            .py(px(space::S2U))
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(space::S3U));
 
         if is_oauth {
             content = content
@@ -1831,8 +1833,8 @@ impl Render for ConnectWizardModal {
                     content = content.child(
                         div()
                             .id("wizard-non-oauth-advanced-toggle")
-                            .py(px(2.0))
-                            .text_size(px(11.5))
+                            .py(px(space::S0_5U))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
@@ -1878,11 +1880,11 @@ impl Render for ConnectWizardModal {
                             .child(
                                 div()
                                     .id("wizard-step1-next")
-                                    .px(px(14.0))
-                                    .py(px(7.0))
+                                    .px(px(space::S3_5U))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
                                     .cursor_pointer()
@@ -1902,25 +1904,25 @@ impl Render for ConnectWizardModal {
                         .child(
                             div()
                                 .relative()
-                                .p(px(14.0))
+                                .p(px(space::S3_5U))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(palette.authority_border())
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
                                         .child("안전한 메시지 읽기 및 발송 승인 안내"),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .line_height(px(17.0))
+                                        .text_size(px(type_scale::legacy::T11_5))
+                                        .line_height(px(type_scale::legacy::LH_17))
                                         .text_color(rgb(palette.fg2))
                                         .child("• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일·메신저 발송과 게시글 작성은 항상 사용자 미리보기 승인 후에만 실행합니다."),
                                 ),
@@ -1939,14 +1941,14 @@ impl Render for ConnectWizardModal {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .id("wizard-owner-only-toggle")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::S1_5U))
                                         .rounded(px(radius::MD))
                                         .bg(if owner_only {
                                             rgb(palette.s3)
@@ -1959,7 +1961,7 @@ impl Render for ConnectWizardModal {
                                         } else {
                                             rgba(palette.line)
                                         })
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(rgb(palette.fg))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1978,8 +1980,8 @@ impl Render for ConnectWizardModal {
                                         .id("wizard-policy-ack")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::S1_5U))
                                         .rounded(px(radius::MD))
                                         .bg(if ack {
                                             rgb(palette.s3)
@@ -1992,7 +1994,7 @@ impl Render for ConnectWizardModal {
                                         } else {
                                             rgba(palette.line)
                                         })
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .cursor_pointer()
@@ -2016,13 +2018,13 @@ impl Render for ConnectWizardModal {
                                 .child(
                                     div()
                                         .id("wizard-step2-prev")
-                                        .px(px(12.0))
-                                        .py(px(7.0))
+                                        .px(px(space::S3U))
+                                        .py(px(space::legacy::PX7))
                                         .rounded(px(radius::MD))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg2))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2034,11 +2036,11 @@ impl Render for ConnectWizardModal {
                                 .child(
                                     div()
                                         .id("wizard-step2-next")
-                                        .px(px(14.0))
-                                        .py(px(7.0))
+                                        .px(px(space::S3_5U))
+                                        .py(px(space::legacy::PX7))
                                         .rounded(px(radius::MD))
                                         .bg(action_bg)
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(action_fg)
                                         .cursor_pointer()
@@ -2064,13 +2066,13 @@ impl Render for ConnectWizardModal {
                     content = content
                         .child(
                             div()
-                                .p(px(12.0))
+                                .p(px(space::S3U))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(11.5))
-                                .line_height(px(17.0))
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .line_height(px(type_scale::legacy::LH_17))
                                 .text_color(rgb(palette.fg2))
                                 .child(
                                     "입력한 인증 정보는 기기 내 암호화 시크릿에만 저장되며, 외부 메시지를 보내지 않는 읽기 전용 테스트로 연결을 확인합니다.",
@@ -2084,13 +2086,13 @@ impl Render for ConnectWizardModal {
                                 .child(
                                     div()
                                         .id("wizard-step3-prev")
-                                        .px(px(12.0))
-                                        .py(px(7.0))
+                                        .px(px(space::S3U))
+                                        .py(px(space::legacy::PX7))
                                         .rounded(px(radius::MD))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg2))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2102,11 +2104,11 @@ impl Render for ConnectWizardModal {
                                 .child(
                                     div()
                                         .id("wizard-save-and-test")
-                                        .px(px(14.0))
-                                        .py(px(7.0))
+                                        .px(px(space::S3_5U))
+                                        .py(px(space::legacy::PX7))
                                         .rounded(px(radius::MD))
                                         .bg(action_bg)
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(action_fg)
                                         .when(can_submit, |d| {
@@ -2138,13 +2140,13 @@ impl Render for ConnectWizardModal {
         if let Some(err) = self.state.error_message.as_deref() {
             content = content.child(
                 div()
-                    .px(px(11.0))
-                    .py(px(8.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(danger_fg)
                     .child(err.to_string()),
             );
@@ -2153,13 +2155,13 @@ impl Render for ConnectWizardModal {
         if let Some(info) = self.state.verify_message.as_deref() {
             content = content.child(
                 div()
-                    .px(px(11.0))
-                    .py(px(8.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(palette.active_border())
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg))
                     .child(info.to_string()),
             );
@@ -2182,8 +2184,8 @@ fn step_chip(
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(8.0))
-        .py(px(2.5))
+        .px(px(space::S2U))
+        .py(px(space::legacy::PX2_5))
         .rounded_full()
         .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
         .border_1()
@@ -2192,7 +2194,7 @@ fn step_chip(
         } else {
             rgba(palette.line)
         })
-        .text_size(px(10.5))
+        .text_size(px(type_scale::legacy::T10_5))
         .font_weight(if active {
             FontWeight::BOLD
         } else {

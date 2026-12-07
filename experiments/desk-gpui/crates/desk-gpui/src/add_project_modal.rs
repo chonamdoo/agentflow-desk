@@ -12,7 +12,9 @@ use gpui::{
 use crate::backend::AddProjectSource;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+};
 
 actions!(desk_add_project, [AddProjectPaste]);
 
@@ -825,7 +827,7 @@ fn render_source_card(
         .id(id)
         .flex_1()
         .min_w_0()
-        .p_3p5()
+        .p(px(space::S3_5U))
         .rounded(px(radius::LG))
         .bg(if selected {
             rgb(palette.s2)
@@ -842,7 +844,7 @@ fn render_source_card(
         .cursor_pointer()
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap(px(space::S1_5U))
         .child(icon_svg(
             icon,
             18.0,
@@ -850,7 +852,7 @@ fn render_source_card(
         ))
         .child(
             div()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if selected {
                     rgb(palette.fg)
@@ -861,7 +863,7 @@ fn render_source_card(
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child(desc),
         )
@@ -916,34 +918,34 @@ impl Render for AddProjectModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap(px(space::S3_5U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_start()
                     .justify_between()
-                    .gap_3()
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("프로젝트 추가"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg3))
                                     .child("로컬 폴더를 등록하거나 Git 저장소를 클론해 새 프로젝트를 추가합니다."),
                             ),
@@ -953,14 +955,14 @@ impl Render for AddProjectModal {
                             .id("add-project-close")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_header())
@@ -970,15 +972,15 @@ impl Render for AddProjectModal {
 
         let mut body = div()
             .w_full()
-            .py(px(8.0))
+            .py(px(space::S2U))
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap(px(space::S3_5U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
-                    .gap_3()
+                    .gap(px(space::S3U))
                     .child(
                         render_source_card(
                             "add-project-tab-local",
@@ -1014,16 +1016,16 @@ impl Render for AddProjectModal {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg2))
                                         .child("폴더 경로"),
@@ -1035,15 +1037,15 @@ impl Render for AddProjectModal {
                                         .whitespace_nowrap()
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
+                                        .gap(px(space::S1_5U))
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::legacy::R6))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg))
                                         .cursor_pointer()
@@ -1066,7 +1068,7 @@ impl Render for AddProjectModal {
                             div()
                                 .id("add-project-path-field")
                                 .overflow_hidden()
-                                .rounded_xl()
+                                .rounded(px(radius::LG))
                                 .bg(rgb(palette.sunk))
                                 .border_1()
                                 .border_color(if path_active && is_focused {
@@ -1101,10 +1103,10 @@ impl Render for AddProjectModal {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
                                 .child("Git 저장소 URL"),
@@ -1113,7 +1115,7 @@ impl Render for AddProjectModal {
                             div()
                                 .id("add-project-url-field")
                                 .overflow_hidden()
-                                .rounded_xl()
+                                .rounded(px(radius::LG))
                                 .bg(rgb(palette.sunk))
                                 .border_1()
                                 .border_color(if url_active && is_focused {
@@ -1142,7 +1144,7 @@ impl Render for AddProjectModal {
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg4))
                                 .child("https://, git@, ssh:// 또는 owner/repo 형식을 입력할 수 있습니다."),
                         ),
@@ -1153,18 +1155,18 @@ impl Render for AddProjectModal {
         if self.state.prefill_summary.is_some() || self.state.prefill_starter_prompt.is_some() {
             let mut prefill_box = div()
                 .id("add-project-room-prefill-box")
-                .px_3()
-                .py_2p5()
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(palette.active_border())
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.ember))
                         .child("그룹 대화에서 전달된 시작 초안"),
@@ -1172,7 +1174,7 @@ impl Render for AddProjectModal {
             if let Some(summary) = self.state.prefill_summary.as_deref() {
                 prefill_box = prefill_box.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .child(summary.to_string()),
@@ -1183,14 +1185,14 @@ impl Render for AddProjectModal {
             {
                 prefill_box = prefill_box.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
                         .child(starter.to_string()),
                 );
             }
             prefill_box = prefill_box.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child("프로젝트를 등록하면 첫 작업 입력창에 자동으로 채워집니다."),
             );
@@ -1199,13 +1201,13 @@ impl Render for AddProjectModal {
 
         body = body.child(
             div()
-                .px_3()
-                .py_2p5()
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
                 .child("프로젝트를 추가해도 실행이 바로 시작되지 않습니다. 저장소만 안전하게 초기화·등록되며, 첫 메시지를 보낼 때 작업이 시작됩니다."),
         );
@@ -1219,18 +1221,18 @@ impl Render for AddProjectModal {
 
             let mut err_box = div()
                 .id("add-project-error-box")
-                .px_3()
-                .py_2p5()
-                .rounded_lg()
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
+                .rounded(px(radius::legacy::R8))
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(danger_fg)
                         .child(err.summary_ko.clone()),
@@ -1239,23 +1241,23 @@ impl Render for AddProjectModal {
             if let Some(guidance) = &err.guidance_ko {
                 err_box = err_box.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.fg2))
                         .child(guidance.clone()),
                 );
             }
 
             if can_cleanup_v1 || has_raw_detail {
-                let mut actions_row = div().flex().items_center().flex_wrap().gap_2();
+                let mut actions_row = div().flex().items_center().flex_wrap().gap(px(space::S2U));
                 if can_cleanup_v1 {
                     actions_row = actions_row.child(
                         div()
                             .id("add-project-cleanup-v1")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(cleanup_bg)
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cleanup_fg)
                             .when(!submitting, |d| {
@@ -1274,14 +1276,14 @@ impl Render for AddProjectModal {
                     actions_row = actions_row.child(
                         div()
                             .id("add-project-toggle-diagnostics")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1310,14 +1312,14 @@ impl Render for AddProjectModal {
                         .max_h(px(120.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.error_scroll)
-                        .p_2()
-                        .pb(px(16.0))
-                        .rounded_md()
+                        .p(px(space::S2U))
+                        .pb(px(space::S4U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(raw.clone()),
                 );
@@ -1339,17 +1341,17 @@ impl Render for AddProjectModal {
                 .flex_wrap()
                 .items_center()
                 .justify_end()
-                .gap_2()
-                .pt_1()
-                .text_xs()
+                .gap(px(space::S2U))
+                .pt(px(space::S1U))
+                .text_size(px(type_scale::legacy::T12))
                 .child(
                     div()
                         .id("add-project-cancel")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
@@ -1364,9 +1366,9 @@ impl Render for AddProjectModal {
                         .id("add-project-submit")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_3p5()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(action_bg)
                         .text_color(action_fg)
                         .font_weight(FontWeight::SEMIBOLD)

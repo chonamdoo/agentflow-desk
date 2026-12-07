@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, radius, space};
+use crate::theme::{ThemePalette, radius, space, type_scale};
 
 const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바이더 모델만 변경 가능";
 const UNAVAILABLE_PROVIDER_NOTICE_KO: &str = "이 세션의 프로바이더를 현재 사용할 수 없습니다.";
@@ -428,11 +428,11 @@ pub fn render_model_picker_trigger(
             .id(id_shared)
             .relative()
             .h(px(30.0))
-            .px(px(10.0))
+            .px(px(space::S2_5U))
             .rounded(px(radius::MD))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .bg(if open {
                 rgb(palette.s3)
             } else {
@@ -445,7 +445,7 @@ pub fn render_model_picker_trigger(
             } else {
                 rgba(palette.line2)
             })
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if disabled {
                 rgb(palette.fg4)
@@ -569,10 +569,10 @@ pub fn render_model_picker_popover(
         .border_1()
         .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
-        .p(px(10.0))
+        .p(px(space::S2_5U))
         .flex()
         .flex_col()
-        .gap(px(8.0));
+        .gap(px(space::S2U));
 
     if should_render_popover_header(
         providers.len(),
@@ -584,8 +584,8 @@ pub fn render_model_picker_popover(
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
-            .pb(px(6.0))
+            .gap(px(space::S1_5U))
+            .pb(px(space::S1_5U))
             .border_b_1()
             .border_color(rgba(palette.line));
 
@@ -596,7 +596,7 @@ pub fn render_model_picker_popover(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(4.0));
+                .gap(px(space::S1U));
             for (ix, provider) in providers.iter().enumerate() {
                 let is_active = active_provider.is_some_and(|p| p.id == provider.id);
                 let is_locked_other = lock_provider_for_session && !is_active;
@@ -605,8 +605,8 @@ pub fn render_model_picker_popover(
                 tabs = tabs.child(
                     div()
                         .id((id_prefix, 100 + ix))
-                        .px(px(8.0))
-                        .py(px(4.0))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
                         .rounded(px(radius::SM))
                         .bg(if is_active {
                             rgb(palette.s2)
@@ -622,7 +622,7 @@ pub fn render_model_picker_popover(
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(if is_active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -650,7 +650,7 @@ pub fn render_model_picker_popover(
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child(provider.display_name.clone()),
@@ -692,7 +692,7 @@ pub fn render_model_picker_popover(
     if lock_provider_for_session && providers.len() > 1 {
         card = card.child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg3))
                 .child(LOCKED_PROVIDER_HINT_KO),
         );
@@ -716,7 +716,7 @@ pub fn render_model_picker_popover(
             card = card.child(
                 div()
                     .py(px(space::S2_5U))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(empty_notice),
             );
@@ -731,8 +731,8 @@ pub fn render_model_picker_popover(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .pb(px(2.0));
+                .gap(px(space::S0_5U))
+                .pb(px(space::S0_5U));
 
             for (ix, opt) in provider.models.iter().enumerate() {
                 let is_selected = active_model_in_tab == Some(opt.id.as_str());
@@ -755,13 +755,13 @@ pub fn render_model_picker_popover(
                     div()
                         .id((id_prefix, 200 + ix))
                         .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(px(space::S2U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .bg(if is_selected {
                             palette.tint_bg(palette.ember)
                         } else {
@@ -784,18 +784,18 @@ pub fn render_model_picker_popover(
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(1.5))
+                                .gap(px(space::legacy::PX1_5))
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(space::S1_5U))
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .text_size(px(12.0))
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .font_weight(if is_selected {
                                                     FontWeight::SEMIBOLD
                                                 } else {
@@ -814,11 +814,11 @@ pub fn render_model_picker_popover(
                                                 div()
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .px(px(space::legacy::PX5))
+                                                    .py(px(space::legacy::PX1))
                                                     .rounded(px(radius::XS))
                                                     .bg(rgb(palette.s2))
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(type_scale::XS3))
                                                     .text_color(rgb(palette.fg3))
                                                     .child("기본"),
                                             )
@@ -827,7 +827,7 @@ pub fn render_model_picker_popover(
                                 .when_some(subline, |d, desc| {
                                     d.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(type_scale::legacy::T10_5))
                                             .text_color(rgb(palette.fg3))
                                             .truncate()
                                             .child(desc),
@@ -877,20 +877,20 @@ pub fn render_model_picker_popover(
                 );
                 let mut effort_row = div()
                     .w_full()
-                    .pt(px(6.0))
+                    .pt(px(space::S1_5U))
                     .border_t_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg3))
                             .child("추론 강도"),
                     );
-                let mut pills = div().w_full().flex().flex_wrap().gap(px(4.0));
+                let mut pills = div().w_full().flex().flex_wrap().gap(px(space::S1U));
                 for (ix, effort) in model_for_effort.efforts.iter().enumerate() {
                     let is_active = current_effort.as_deref() == Some(effort.as_str());
                     let next_sel = ModelSelection {
@@ -902,8 +902,8 @@ pub fn render_model_picker_popover(
                     pills = pills.child(
                         div()
                             .id((id_prefix, 400 + ix))
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX3))
                             .rounded(px(radius::SM))
                             .bg(if is_active {
                                 palette.tint_bg(palette.ember)
@@ -917,7 +917,7 @@ pub fn render_model_picker_popover(
                             } else {
                                 rgba(palette.line)
                             })
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -942,9 +942,9 @@ pub fn render_model_picker_popover(
     } else if lock_provider_for_session {
         card = card.child(
             div()
-                .px(px(8.0))
-                .py(px(10.0))
-                .text_size(px(11.5))
+                .px(px(space::S2U))
+                .py(px(space::S2_5U))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
                 .child(UNAVAILABLE_PROVIDER_NOTICE_KO),
         );
@@ -972,7 +972,7 @@ pub fn render_model_picker_fallback_overlay(popover: AnyElement) -> AnyElement {
     deferred(
         div()
             .absolute()
-            .bottom(px(36.0))
+            .bottom(px(space::legacy::PX36))
             .right_0()
             .child(popover),
     )

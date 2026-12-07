@@ -19,7 +19,7 @@ use crate::model_picker::{
 use crate::provider_accounts_view::is_provider_in_disabled_list;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    radius, status_badge,
+    radius, space, status_badge, type_scale,
 };
 
 actions!(desk_new_session, [NewSessionPaste]);
@@ -901,17 +901,17 @@ impl Render for NewSessionModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap(px(space::S3_5U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
@@ -919,10 +919,10 @@ impl Render for NewSessionModal {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("새 작업 시작"),
@@ -941,13 +941,13 @@ impl Render for NewSessionModal {
                             .id("new-session-close")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close())
@@ -956,7 +956,7 @@ impl Render for NewSessionModal {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child(NEW_SESSION_SUBTITLE_KO),
             )
@@ -965,14 +965,14 @@ impl Render for NewSessionModal {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .text_xs()
+                    .gap(px(space::S2U))
+                    .text_size(px(type_scale::legacy::T12))
                     .child(
                         div()
                             .id("cycle-project-btn")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line2))
@@ -987,9 +987,9 @@ impl Render for NewSessionModal {
                     .child(
                         div()
                             .id("cycle-provider-btn")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line2))
@@ -1064,9 +1064,9 @@ impl Render for NewSessionModal {
                         row.child(
                             div()
                                 .id("cycle-account-btn")
-                                .px_2p5()
-                                .py_1()
-                                .rounded_md()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::legacy::R6))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
@@ -1085,7 +1085,7 @@ impl Render for NewSessionModal {
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .rounded_xl()
+                    .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(if is_focused {
@@ -1107,13 +1107,13 @@ impl Render for NewSessionModal {
             card = card.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1126,16 +1126,16 @@ impl Render for NewSessionModal {
                 .flex_wrap()
                 .items_center()
                 .justify_end()
-                .gap_2()
-                .text_xs()
+                .gap(px(space::S2U))
+                .text_size(px(type_scale::legacy::T12))
                 .child(
                     div()
                         .id("new-session-start-btn")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_3p5()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(action_bg)
                         .text_color(action_fg)
                         .font_weight(FontWeight::SEMIBOLD)
