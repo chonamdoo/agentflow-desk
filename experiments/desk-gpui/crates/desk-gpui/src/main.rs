@@ -1997,9 +1997,54 @@ pub struct DeskApp {
     is_standalone_server: bool,
 }
 
+#[cfg(test)]
+pub(crate) struct QaPaneObservation {
+    pub(crate) selected_request_id: Option<String>,
+    pub(crate) selected_commit_sha: Option<String>,
+    pub(crate) rendered_bounds: std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
+    pub(crate) artifact_preview_summary: Option<String>,
+    pub(crate) error_message: Option<String>,
+}
+
 impl DeskApp {
     pub fn has_project(&self, id: &str) -> bool {
         self.projects.iter().any(|p| p.id == id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qa_pane_observation(&self, cx: &App) -> QaPaneObservation {
+        let pane = self.qa_pane.read(cx);
+        let selected_req = pane
+            .selected_request_id
+            .as_deref()
+            .and_then(|id| pane.requests.iter().find(|req| req.request_id == id));
+        QaPaneObservation {
+            selected_request_id: pane.selected_request_id.clone(),
+            selected_commit_sha: selected_req.map(|req| req.commit_sha.clone()),
+            rendered_bounds: pane.rendered_bounds_snapshot(),
+            artifact_preview_summary: pane.artifact_preview_summary(),
+            error_message: pane.error_message.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_rendered_qa_click(
+        app: &Entity<Self>,
+        id: &str,
+        expected_bounds: gpui::Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(handler) = app
+            .read(cx)
+            .qa_pane
+            .read(cx)
+            .rendered_click_if_in_bounds(id, expected_bounds)
+        else {
+            return false;
+        };
+        handler(window, cx);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3011,8 +3056,10 @@ impl DeskApp {
         let qa_backend_rerun = backend.clone();
         let qa_backend_discard = backend.clone();
         let qa_browser_open = backend.ui_tx.clone();
-        let qa_pane = cx.new(|_| {
-            QaPane::new(QaPaneCallbacks {
+        let qa_client_slot = client_slot.clone();
+        let qa_runtime = backend.runtime.clone();
+        let qa_pane = cx.new(|cx| {
+            let mut pane = QaPane::new(QaPaneCallbacks {
                 on_open_browser: Arc::new(move || {
                     let _ = qa_browser_open.try_send(BackendMsg::OpenQaBrowser);
                 }),
@@ -3037,7 +3084,9 @@ impl DeskApp {
                 on_discard_request: Arc::new(move |req_id| {
                     qa_backend_discard.discard_qa_request(req_id);
                 }),
-            })
+            });
+            pane.set_backend_context(qa_client_slot, qa_runtime, cx);
+            pane
         });
 
         let mut surface_state = SurfaceState::default();
