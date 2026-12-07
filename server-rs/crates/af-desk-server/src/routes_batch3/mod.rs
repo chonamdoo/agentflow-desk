@@ -1,5 +1,6 @@
 pub mod bots_platform;
 pub mod channels_connectors;
+pub mod connectors_runtime;
 pub mod qa_summary_turn;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
@@ -63,6 +64,11 @@ pub struct Batch3State {
     pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
     pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
+    pub vault: Mutex<Option<Arc<crate::vault::ServerVault>>>,
+    pub oauth_sessions:
+        Mutex<HashMap<String, crate::routes_batch3::connectors_runtime::PendingOAuthSession>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub connector_egress_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
@@ -221,6 +227,44 @@ impl Batch3State {
 
     pub fn power_gate(&self) -> Option<Arc<crate::power_gate::PowerGate>> {
         self.power_gate.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn set_vault(&self, vault: Option<Arc<crate::vault::ServerVault>>) {
+        if let Ok(mut guard) = self.vault.lock() {
+            *guard = vault;
+        }
+    }
+
+    pub fn vault(&self) -> Option<Arc<crate::vault::ServerVault>> {
+        self.vault.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_connector_egress_override(
+        &self,
+        host_port: impl Into<String>,
+        addr: std::net::SocketAddr,
+    ) {
+        if let Ok(mut guard) = self.connector_egress_overrides.lock() {
+            guard.insert(host_port.into(), addr);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connector_egress_override(&self, host_port: &str) -> Option<std::net::SocketAddr> {
+        self.connector_egress_overrides
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(host_port).copied())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expire_oauth_sessions(&self) {
+        if let Ok(mut guard) = self.oauth_sessions.lock() {
+            for session in guard.values_mut() {
+                session.expires_at_ms = 0;
+            }
+        }
     }
 
     pub fn set_live_browser(

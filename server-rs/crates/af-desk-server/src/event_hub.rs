@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::computer_use::ComputerUseManager;
+use crate::features::realtime::pty_session::PtySessionRegistry;
 use crate::routes_batch1::run_db;
 
 pub const EVENT_DRAIN_PAGE_SIZE: usize = 500;
@@ -38,6 +39,7 @@ pub struct Batch4State {
     pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
     pub computer_use: Arc<ComputerUseManager>,
+    pub pty_sessions: Arc<PtySessionRegistry>,
     publish_lock: Mutex<()>,
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
 }
@@ -57,6 +59,7 @@ impl Default for Batch4State {
             browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
             computer_use: Arc::new(ComputerUseManager::new()),
+            pty_sessions: Arc::new(PtySessionRegistry::new()),
             publish_lock: Mutex::new(()),
             ws_reconcile_interval: std::sync::Mutex::new(None),
         }

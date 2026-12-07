@@ -82,6 +82,8 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/remote-image/cap-probe", "images.remote_fetch"),
     ("POST", "/api/remote-image", "images.remote_fetch"),
+    ("POST", "/api/connectors/c-1/sync", "connectors.runtime"),
+    ("POST", "/api/connectors/c-1/test", "connectors.runtime"),
     ("GET", "/api/agent-config/diff", "agent_config.diff"),
     (
         "POST",
@@ -171,18 +173,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
     (
         "POST",
-        "/api/connectors/c-1/sync",
-        "connectors.runtime",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/connectors/c-1/test",
-        "connectors.runtime",
-        "not_built",
-    ),
-    (
-        "POST",
         "/api/webhooks/slack",
         "channels.delivery",
         "not_built",
@@ -250,12 +240,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "PUT",
         "/api/channels/connectors/slack/send",
         "channels.delivery",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/connectors//test",
-        "connectors.runtime",
         "not_built",
     ),
     (

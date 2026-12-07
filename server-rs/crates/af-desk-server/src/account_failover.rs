@@ -13,8 +13,82 @@ use serde_json::{Map, Value, json};
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const ACCOUNT_LIMIT_FALLBACK_TTL_MS: i64 = 15 * 60 * 1_000;
 pub const FAILOVER_TOAST_TITLE: &str = "사용 한도로 백업 계정으로 자동 전환했습니다";
+pub const MODEL_DOWNGRADE_TOAST_TITLE: &str = "모델 사용 한도로 하위 모델로 자동 전환했습니다";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitScope {
+    AccountWide,
+    PerModel { window_id: String },
+}
+
+impl RateLimitScope {
+    pub fn as_telemetry_str(&self) -> &str {
+        match self {
+            Self::AccountWide => "account_wide",
+            Self::PerModel { window_id } => window_id.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelDowngradeOutcome {
+    Selected(String),
+    AllFallbackModelsLimited {
+        attempted_models: Vec<String>,
+        earliest_resets_at: Option<String>,
+    },
+    OptInDisabled,
+    ClassBDisabled,
+    UnsupportedScope,
+    SideEffectsPresent,
+    NoFallbackModelsConfigured,
+    NoEligibleFallbackModels,
+}
+
+pub struct ModelDowngradeRequest<'a> {
+    pub provider: &'a str,
+    pub settings: &'a AccountFailoverSettingsData,
+    pub windows: &'a [RateLimitWindowRecord],
+    pub account_id: Option<&'a str>,
+    pub model_requested: Option<&'a str>,
+    pub attempted_models: &'a [String],
+    pub scope: &'a RateLimitScope,
+    pub zero_side_effects: bool,
+    pub now_ms: i64,
+    pub class_b_disabled: bool,
+}
+
+pub struct ModelDowngradeEventInput<'a> {
+    pub provider: &'a str,
+    pub account_id: Option<&'a str>,
+    pub account_label: Option<&'a str>,
+    pub model_requested: Option<&'a str>,
+    pub model_executed: &'a str,
+    pub model_observed: Option<&'a str>,
+    pub attempted_models: &'a [String],
+    pub resets_at: Option<&'a str>,
+    pub target_id: &'a str,
+    pub project_id: Option<&'a str>,
+}
+
+pub struct TurnModelTelemetryInput<'a> {
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub thread_id: &'a str,
+    pub project_id: Option<&'a str>,
+    pub provider: &'a str,
+    pub account_id: Option<&'a str>,
+    pub status: &'a str,
+    pub error_code: Option<&'a str>,
+    pub model_requested: Option<&'a str>,
+    pub model_executed: Option<&'a str>,
+    pub model_observed: Option<&'a str>,
+    pub downgraded: bool,
+    pub limit_scope: Option<&'a RateLimitScope>,
+    pub attempted_models: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FailoverEndpointMeta {
     pub provider: String,
     pub account_id: Option<String>,
@@ -66,10 +140,12 @@ pub fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) 
     {
         return dt.timestamp_millis() > now_ms;
     }
-    window.window_id == "account"
-        && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
-            now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
-        })
+    matches!(
+        window.window_id.as_str(),
+        "account" | "weekly-opus" | "weekly-sonnet"
+    ) && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
+        now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
+    })
 }
 
 pub fn is_account_rate_limited(
@@ -144,19 +220,9 @@ pub fn set_account_rate_limit(
     limited: bool,
     session_id: Option<&str>,
 ) {
-    let norm = norm_provider(provider);
-    let _ = db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-        account_id: normalized_window_account_id(&norm, account_id),
-        provider: norm,
-        window_id: "account".to_string(),
-        status: if limited { "limited" } else { "ok" }.to_string(),
-        used_percent: limited.then_some(100.0),
-        resets_at: limited
-            .then(|| non_empty(resets_at).map(str::to_string))
-            .flatten(),
-        observed_at: None,
-        session_id: limited.then(|| session_id.map(str::to_string)).flatten(),
-    });
+    set_scoped_rate_limit(
+        db, provider, account_id, "account", resets_at, limited, session_id,
+    );
 }
 
 pub fn record_account_rate_limit(
@@ -171,6 +237,318 @@ pub fn record_account_rate_limit(
 
 pub fn clear_account_rate_limit(db: &DeskDb, provider: &str, account_id: Option<&str>) {
     set_account_rate_limit(db, provider, account_id, None, false, None);
+}
+
+pub fn model_window_id_for(provider: &str, model: &str) -> Option<&'static str> {
+    if crate::providers::SupportedProvider::from_id(provider)
+        != Ok(crate::providers::SupportedProvider::Claude)
+    {
+        return None;
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("opus") {
+        Some("weekly-opus")
+    } else if lower.contains("sonnet") {
+        Some("weekly-sonnet")
+    } else {
+        None
+    }
+}
+
+pub fn is_account_wide_window_id(window_id: &str) -> bool {
+    !matches!(window_id.trim(), "weekly-opus" | "weekly-sonnet")
+}
+
+fn is_limited_window_status(status: &str) -> bool {
+    let trimmed = status.trim();
+    trimmed.eq_ignore_ascii_case("limited")
+        || trimmed.eq_ignore_ascii_case("rejected")
+        || trimmed.eq_ignore_ascii_case("restricted")
+}
+
+pub fn classify_usage_limit_scope(
+    provider: &str,
+    model_requested: Option<&str>,
+    model_observed: Option<&str>,
+    rate_limits: &[(&str, &str)],
+) -> RateLimitScope {
+    if crate::providers::SupportedProvider::from_id(provider)
+        != Ok(crate::providers::SupportedProvider::Claude)
+    {
+        return RateLimitScope::AccountWide;
+    }
+    if rate_limits.iter().any(|(win_id, status)| {
+        is_account_wide_window_id(win_id) && is_limited_window_status(status)
+    }) {
+        return RateLimitScope::AccountWide;
+    }
+    let effective_model = non_empty(model_requested).or_else(|| non_empty(model_observed));
+    let Some(expected_win) = effective_model.and_then(|m| model_window_id_for(provider, m)) else {
+        return RateLimitScope::AccountWide;
+    };
+    if rate_limits
+        .iter()
+        .any(|(win_id, status)| win_id.trim() == expected_win && is_limited_window_status(status))
+    {
+        RateLimitScope::PerModel {
+            window_id: expected_win.to_string(),
+        }
+    } else {
+        RateLimitScope::AccountWide
+    }
+}
+
+pub fn set_scoped_rate_limit(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+    window_id: &str,
+    resets_at: Option<&str>,
+    limited: bool,
+    session_id: Option<&str>,
+) {
+    let norm = norm_provider(provider);
+    let trimmed_window = window_id.trim();
+    let effective_window = if trimmed_window.is_empty() {
+        "account"
+    } else {
+        trimmed_window
+    };
+    let _ = db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+        account_id: normalized_window_account_id(&norm, account_id),
+        provider: norm,
+        window_id: effective_window.to_string(),
+        status: if limited { "limited" } else { "ok" }.to_string(),
+        used_percent: limited.then_some(100.0),
+        resets_at: limited
+            .then(|| non_empty(resets_at).map(str::to_string))
+            .flatten(),
+        observed_at: None,
+        session_id: limited.then(|| session_id.map(str::to_string)).flatten(),
+    });
+}
+
+pub fn record_model_rate_limit(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+    window_id: &str,
+    resets_at: Option<&str>,
+    session_id: Option<&str>,
+) {
+    set_scoped_rate_limit(
+        db, provider, account_id, window_id, resets_at, true, session_id,
+    );
+}
+
+pub fn record_rate_limit_for_scope(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+    scope: &RateLimitScope,
+    resets_at: Option<&str>,
+    session_id: Option<&str>,
+) {
+    match scope {
+        RateLimitScope::PerModel { window_id } => {
+            record_model_rate_limit(db, provider, account_id, window_id, resets_at, session_id);
+        }
+        RateLimitScope::AccountWide => {
+            record_account_rate_limit(db, provider, account_id, resets_at, session_id);
+        }
+    }
+}
+
+fn has_matching_limited_window<F>(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    now_ms: i64,
+    pred: F,
+) -> bool
+where
+    F: Fn(&RateLimitWindowRecord) -> bool,
+{
+    let norm = norm_provider(provider);
+    let target = normalized_window_account_id(&norm, account_id);
+    windows.iter().any(|w| {
+        normalize_provider_id(&w.provider.to_ascii_lowercase()) == norm
+            && w.account_id == target
+            && pred(w)
+            && is_window_unexpired_limited(w, now_ms)
+    })
+}
+
+pub fn is_account_wide_rate_limited(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    now_ms: i64,
+) -> bool {
+    has_matching_limited_window(windows, provider, account_id, now_ms, |w| {
+        is_account_wide_window_id(&w.window_id)
+    })
+}
+
+pub fn is_model_rate_limited(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    model: &str,
+    now_ms: i64,
+) -> bool {
+    is_account_wide_rate_limited(windows, provider, account_id, now_ms)
+        || model_window_id_for(provider, model).is_some_and(|scoped_win| {
+            has_matching_limited_window(windows, provider, account_id, now_ms, |w| {
+                w.window_id == scoped_win
+            })
+        })
+}
+
+fn active_model_limit_resets_at(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    scoped_window: Option<&str>,
+    now_ms: i64,
+) -> Option<String> {
+    active_limit_resets_at_filtered(windows, provider, account_id, now_ms, |w| {
+        is_account_wide_window_id(&w.window_id) || scoped_window.is_some_and(|sw| w.window_id == sw)
+    })
+}
+
+pub fn select_next_fallback_model(req: &ModelDowngradeRequest<'_>) -> ModelDowngradeOutcome {
+    let norm = norm_provider(req.provider);
+    let Some(policy) = req
+        .settings
+        .policy_for(&norm)
+        .filter(|p| p.auto_downgrade_model_on_limit)
+    else {
+        return ModelDowngradeOutcome::OptInDisabled;
+    };
+    use ModelDowngradeOutcome::*;
+    if req.class_b_disabled {
+        return ClassBDisabled;
+    }
+    let RateLimitScope::PerModel {
+        window_id: failed_window_id,
+    } = req.scope
+    else {
+        return UnsupportedScope;
+    };
+    if !req.zero_side_effects {
+        return SideEffectsPresent;
+    }
+    if policy.fallback_models.is_empty() {
+        return NoFallbackModelsConfigured;
+    }
+    let mut attempted = req.attempted_models.to_vec();
+    if let Some(req_m) = non_empty(req.model_requested)
+        && !attempted.iter().any(|m| m.eq_ignore_ascii_case(req_m))
+    {
+        attempted.push(req_m.to_string());
+    }
+    let (mut saw_limited, mut earliest, mut fallback_text) = (false, None, None);
+    for cand in policy
+        .fallback_models
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if non_empty(req.model_requested).is_some_and(|m| m.eq_ignore_ascii_case(cand))
+            || attempted.iter().any(|m| m.eq_ignore_ascii_case(cand))
+        {
+            saw_limited = true;
+            continue;
+        }
+        let cand_w = model_window_id_for(&norm, cand);
+        if cand_w == Some(failed_window_id.as_str())
+            || is_model_rate_limited(req.windows, &norm, req.account_id, cand, req.now_ms)
+        {
+            saw_limited = true;
+            attempted.push(cand.to_string());
+            let w = cand_w.or(Some(failed_window_id.as_str()));
+            let r = active_model_limit_resets_at(req.windows, &norm, req.account_id, w, req.now_ms);
+            merge_earliest_reset(r, &mut earliest, &mut fallback_text);
+            continue;
+        }
+        return Selected(cand.to_string());
+    }
+    if !saw_limited {
+        return NoEligibleFallbackModels;
+    }
+    let r = active_model_limit_resets_at(
+        req.windows,
+        &norm,
+        req.account_id,
+        Some(failed_window_id.as_str()),
+        req.now_ms,
+    );
+    merge_earliest_reset(r, &mut earliest, &mut fallback_text);
+    AllFallbackModelsLimited {
+        attempted_models: attempted,
+        earliest_resets_at: earliest.map(|(_, s)| s).or(fallback_text),
+    }
+}
+
+pub fn build_model_downgrade_event_payload(input: &ModelDowngradeEventInput<'_>) -> Value {
+    let from_model = non_empty(input.model_requested);
+    let reset = non_empty(input.resets_at)
+        .map(|r| format!(" (기존 모델 초기화 예정: {r})"))
+        .unwrap_or_default();
+    let body = format!(
+        "{}의 {} 모델이 사용 한도에 도달해 {} 모델로 이어서 실행합니다.{reset} 설정에서 모델 자동 강등을 끌 수 있습니다.",
+        input.provider,
+        from_model.unwrap_or("default"),
+        input.model_executed
+    );
+    let from_ep = FailoverEndpointMeta {
+        provider: input.provider.to_string(),
+        account_id: input.account_id.map(str::to_string),
+        account_label: input.account_label.map(str::to_string),
+        model: from_model.map(str::to_string),
+    };
+    let to_ep = FailoverEndpointMeta {
+        model: Some(input.model_executed.to_string()),
+        ..from_ep.clone()
+    };
+    let ev = FailoverEventInput {
+        scope: "session",
+        reason: "model_usage_limit_reached",
+        from: &from_ep,
+        to: Some(&to_ep),
+        resets_at: input.resets_at,
+        target_id: input.target_id,
+        project_id: input.project_id,
+    };
+    let mut payload = build_failover_event_payload(&ev);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("title".to_string(), json!(MODEL_DOWNGRADE_TOAST_TITLE));
+        obj.insert("body".to_string(), json!(body));
+    }
+    attach_model_telemetry_to_failover_payload(
+        &mut payload,
+        from_model,
+        Some(input.model_executed),
+        input.model_observed,
+        true,
+        input.attempted_models,
+    );
+    payload
+}
+
+pub fn build_model_telemetry_payload(input: &TurnModelTelemetryInput<'_>) -> Value {
+    json!({
+        "scope": "session", "sessionId": input.session_id, "turnId": input.turn_id,
+        "threadId": input.thread_id, "projectId": input.project_id, "provider": input.provider,
+        "accountId": input.account_id, "status": input.status, "errorCode": input.error_code,
+        "modelRequested": non_empty(input.model_requested),
+        "modelExecuted": non_empty(input.model_executed),
+        "modelObserved": non_empty(input.model_observed),
+        "downgraded": input.downgraded,
+        "limitScope": input.limit_scope.map(RateLimitScope::as_telemetry_str),
+        "attemptedModels": input.attempted_models,
+    })
 }
 
 pub fn extract_reset_hint(resets_at: Option<&str>, message: &str) -> Option<String> {
@@ -433,6 +811,79 @@ pub fn recommend_manual_backup_account(
         .find(|c| ok(&c.id))
 }
 
+pub struct SessionFailoverPlanInput<'a> {
+    pub data_dir: &'a Path,
+    pub provider: &'a str,
+    pub failed_account_id: Option<&'a str>,
+    pub resets_at: Option<&'a str>,
+    pub session_id: &'a str,
+    pub attempted: &'a [String],
+    pub scope: &'a RateLimitScope,
+}
+
+pub struct ModelDowngradePlanInput<'a> {
+    pub data_dir: &'a Path,
+    pub provider: &'a str,
+    pub account_id: Option<&'a str>,
+    pub model_requested: Option<&'a str>,
+    pub attempted_models: &'a [String],
+    pub scope: &'a RateLimitScope,
+    pub zero_side_effects: bool,
+}
+
+pub struct ModelDowngradePlan {
+    pub outcome: ModelDowngradeOutcome,
+    pub account_label: Option<String>,
+}
+
+pub fn attach_model_telemetry_to_failover_payload(
+    payload: &mut Value,
+    model_requested: Option<&str>,
+    model_executed: Option<&str>,
+    model_observed: Option<&str>,
+    downgraded: bool,
+    attempted_models: &[String],
+) {
+    if let Some(obj) = payload.as_object_mut() {
+        for (k, v) in [
+            ("modelRequested", json!(non_empty(model_requested))),
+            ("modelExecuted", json!(non_empty(model_executed))),
+            ("modelObserved", json!(non_empty(model_observed))),
+            ("downgraded", json!(downgraded)),
+            ("attemptedModels", json!(attempted_models)),
+        ] {
+            obj.insert(k.to_string(), v);
+        }
+    }
+}
+
+pub fn plan_model_downgrade_on_db(
+    db: &DeskDb,
+    input: &ModelDowngradePlanInput<'_>,
+) -> ModelDowngradePlan {
+    let accounts = db.list_provider_accounts().unwrap_or_default();
+    let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+    let settings = read_account_failover_settings_from_dir(input.data_dir);
+    let class_b_disabled = is_class_b_account_failover_disabled();
+    let account_label = lookup_account_label(&accounts, input.account_id);
+    let outcome = select_next_fallback_model(&ModelDowngradeRequest {
+        provider: input.provider,
+        settings: &settings,
+        windows: &windows,
+        account_id: input.account_id,
+        model_requested: input.model_requested,
+        attempted_models: input.attempted_models,
+        scope: input.scope,
+        zero_side_effects: input.zero_side_effects,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        class_b_disabled,
+    });
+    ModelDowngradePlan {
+        outcome,
+        account_label,
+    }
+}
+
 pub fn plan_session_failover_on_db(
     db: &DeskDb,
     data_dir: &Path,
@@ -442,19 +893,44 @@ pub fn plan_session_failover_on_db(
     session_id: &str,
     attempted: &[String],
 ) -> SessionFailoverPlan {
-    record_account_rate_limit(db, provider, failed_account_id, resets_at, Some(session_id));
+    plan_session_failover_on_db_with_scope(
+        db,
+        &SessionFailoverPlanInput {
+            data_dir,
+            provider,
+            failed_account_id,
+            resets_at,
+            session_id,
+            attempted,
+            scope: &RateLimitScope::AccountWide,
+        },
+    )
+}
+
+pub fn plan_session_failover_on_db_with_scope(
+    db: &DeskDb,
+    input: &SessionFailoverPlanInput<'_>,
+) -> SessionFailoverPlan {
+    record_rate_limit_for_scope(
+        db,
+        input.provider,
+        input.failed_account_id,
+        input.scope,
+        input.resets_at,
+        Some(input.session_id),
+    );
     let accounts = db.list_provider_accounts().unwrap_or_default();
     let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
-    let settings = read_account_failover_settings_from_dir(data_dir);
+    let settings = read_account_failover_settings_from_dir(input.data_dir);
     let class_b_disabled = is_class_b_account_failover_disabled();
-    let current_label = lookup_account_label(&accounts, failed_account_id);
+    let current_label = lookup_account_label(&accounts, input.failed_account_id);
     let req = BackupSelectionRequest {
-        provider,
+        provider: input.provider,
         settings: &settings,
         accounts: &accounts,
         windows: &windows,
-        current_account_id: failed_account_id,
-        attempted_account_ids: attempted,
+        current_account_id: input.failed_account_id,
+        attempted_account_ids: input.attempted,
         now_ms: chrono::Utc::now().timestamp_millis(),
         class_b_disabled,
     };
@@ -579,6 +1055,10 @@ fn apply_manual_session_switch_on_db_with_class_b(
     let policy = ProviderAccountFailoverPolicy {
         auto_switch_on_limit: effective_opt_in,
         backup_account_ids: effective_backups.clone(),
+        auto_downgrade_model_on_limit: existing.is_some_and(|p| p.auto_downgrade_model_on_limit),
+        fallback_models: existing
+            .map(|p| p.fallback_models.clone())
+            .unwrap_or_default(),
     };
     match crate::providers::SupportedProvider::from_id(&norm) {
         Ok(crate::providers::SupportedProvider::Claude) => effective_settings.claude = policy,
@@ -663,19 +1143,23 @@ pub fn lookup_account_label(accounts: &[Value], account_id: Option<&str>) -> Opt
     })
 }
 
-fn active_limit_resets_at(
+fn active_limit_resets_at_filtered<F>(
     windows: &[RateLimitWindowRecord],
     provider: &str,
     account_id: Option<&str>,
     now_ms: i64,
-) -> Option<String> {
+    pred: F,
+) -> Option<String>
+where
+    F: Fn(&RateLimitWindowRecord) -> bool,
+{
     let norm = norm_provider(provider);
     let target = normalized_window_account_id(&norm, account_id);
-    let mut best: Option<(i64, String)> = None;
-    let mut fallback: Option<String> = None;
+    let (mut best, mut fallback) = (None, None);
     for w in windows {
         if norm_provider(&w.provider) == norm
             && w.account_id == target
+            && pred(w)
             && is_window_unexpired_limited(w, now_ms)
         {
             merge_earliest_reset(
@@ -686,6 +1170,15 @@ fn active_limit_resets_at(
         }
     }
     best.map(|(_, s)| s).or(fallback)
+}
+
+fn active_limit_resets_at(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    now_ms: i64,
+) -> Option<String> {
+    active_limit_resets_at_filtered(windows, provider, account_id, now_ms, |_| true)
 }
 
 fn trimmed_str(obj: &Value, key: &str) -> Option<String> {
@@ -821,6 +1314,7 @@ mod tests {
             claude: ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: true,
                 backup_account_ids: vec!["acc-c3".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
             },
             ..AccountFailoverSettingsData::default()
         };
@@ -962,6 +1456,44 @@ mod tests {
             ),
             now_ms
         ));
+        for scoped_win in ["weekly-opus", "weekly-sonnet"] {
+            assert!(is_window_unexpired_limited(
+                &mk_window(
+                    "claude",
+                    "acc-c1",
+                    scoped_win,
+                    "limited",
+                    None,
+                    "2026-12-06T11:50:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            assert!(is_window_unexpired_limited(
+                &mk_window(
+                    "claude",
+                    "acc-c1",
+                    scoped_win,
+                    "limited",
+                    Some("next Monday"),
+                    "2026-12-06T11:50:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            assert!(!is_window_unexpired_limited(
+                &mk_window(
+                    "claude",
+                    "acc-c1",
+                    scoped_win,
+                    "limited",
+                    None,
+                    "2026-12-06T11:44:59Z",
+                    false,
+                ),
+                now_ms
+            ));
+        }
 
         let windows = vec![
             mk_window(
@@ -1132,6 +1664,7 @@ mod tests {
             claude: ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: true,
                 backup_account_ids: vec!["acc-c2".to_string(), "acc-c3".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
             },
             ..AccountFailoverSettingsData::default()
         };
@@ -1233,6 +1766,7 @@ mod tests {
             claude: ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: false,
                 backup_account_ids: vec!["acc-c2".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
             },
             ..AccountFailoverSettingsData::default()
         };
@@ -1252,6 +1786,7 @@ mod tests {
             claude: ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: true,
                 backup_account_ids: vec!["acc-c2".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
             },
             ..AccountFailoverSettingsData::default()
         };
@@ -1436,6 +1971,311 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_usage_limit_scope_is_fail_closed_for_unverified_and_account_wide_signals() {
+        assert_eq!(
+            classify_usage_limit_scope(
+                "claude",
+                Some("claude-opus-4-6"),
+                None,
+                &[("weekly-opus", "limited")],
+            ),
+            RateLimitScope::PerModel {
+                window_id: "weekly-opus".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_usage_limit_scope(
+                "claude",
+                Some("claude-sonnet-4-5"),
+                None,
+                &[("weekly-sonnet", "rejected")],
+            ),
+            RateLimitScope::PerModel {
+                window_id: "weekly-sonnet".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_usage_limit_scope(
+                "claude",
+                Some("claude-opus-4-6"),
+                None,
+                &[("weekly-opus", "limited"), ("5h", "limited")],
+            ),
+            RateLimitScope::AccountWide
+        );
+        assert_eq!(
+            classify_usage_limit_scope(
+                "claude",
+                Some("claude-opus-4-6"),
+                None,
+                &[("weekly", "limited")],
+            ),
+            RateLimitScope::AccountWide
+        );
+        assert_eq!(
+            classify_usage_limit_scope(
+                "claude",
+                Some("claude-haiku-4-5"),
+                None,
+                &[("weekly-opus", "limited")],
+            ),
+            RateLimitScope::AccountWide
+        );
+        assert_eq!(
+            classify_usage_limit_scope(
+                "codex",
+                Some("gpt-5.4"),
+                None,
+                &[("weekly-opus", "limited")],
+            ),
+            RateLimitScope::AccountWide
+        );
+        assert_eq!(
+            classify_usage_limit_scope(
+                "agy",
+                Some("claude-opus-5-5-high"),
+                None,
+                &[("3p-weekly", "limited")],
+            ),
+            RateLimitScope::AccountWide
+        );
+    }
+
+    #[test]
+    fn select_next_fallback_model_enforces_opt_in_scope_allowlist_side_effects_and_cooldowns() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let per_model = RateLimitScope::PerModel {
+            window_id: "weekly-opus".to_string(),
+        };
+        let off_settings = AccountFailoverSettingsData::default();
+        assert_eq!(
+            select_next_fallback_model(&ModelDowngradeRequest {
+                provider: "claude",
+                settings: &off_settings,
+                windows: &[],
+                account_id: Some("acc-c1"),
+                model_requested: Some("claude-opus-4-6"),
+                attempted_models: &[],
+                scope: &per_model,
+                zero_side_effects: true,
+                now_ms,
+                class_b_disabled: false,
+            }),
+            ModelDowngradeOutcome::OptInDisabled
+        );
+
+        let on_settings = AccountFailoverSettingsData {
+            claude: ProviderAccountFailoverPolicy {
+                auto_switch_on_limit: false,
+                backup_account_ids: Vec::new(),
+                auto_downgrade_model_on_limit: true,
+                fallback_models: vec![
+                    "claude-opus-4-5".to_string(),
+                    "claude-sonnet-4-5".to_string(),
+                    "claude-haiku-4-5".to_string(),
+                ],
+            },
+            ..AccountFailoverSettingsData::default()
+        };
+        let base = ModelDowngradeRequest {
+            provider: "claude",
+            settings: &on_settings,
+            windows: &[],
+            account_id: Some("acc-c1"),
+            model_requested: Some("claude-opus-4-6"),
+            attempted_models: &[],
+            scope: &per_model,
+            zero_side_effects: true,
+            now_ms,
+            class_b_disabled: false,
+        };
+        assert_eq!(
+            select_next_fallback_model(&base),
+            ModelDowngradeOutcome::Selected("claude-sonnet-4-5".to_string())
+        );
+        assert_eq!(
+            select_next_fallback_model(&ModelDowngradeRequest {
+                class_b_disabled: true,
+                ..base
+            }),
+            ModelDowngradeOutcome::ClassBDisabled
+        );
+        assert_eq!(
+            select_next_fallback_model(&ModelDowngradeRequest {
+                scope: &RateLimitScope::AccountWide,
+                ..base
+            }),
+            ModelDowngradeOutcome::UnsupportedScope
+        );
+        assert_eq!(
+            select_next_fallback_model(&ModelDowngradeRequest {
+                zero_side_effects: false,
+                ..base
+            }),
+            ModelDowngradeOutcome::SideEffectsPresent
+        );
+
+        let windows = vec![
+            mk_window(
+                "claude",
+                "acc-c1",
+                "weekly-opus",
+                "limited",
+                Some("2026-12-07T00:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+            mk_window(
+                "claude",
+                "acc-c1",
+                "weekly-sonnet",
+                "limited",
+                Some("2026-12-06T15:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+        ];
+        assert_eq!(
+            select_next_fallback_model(&ModelDowngradeRequest {
+                windows: &windows,
+                ..base
+            }),
+            ModelDowngradeOutcome::Selected("claude-haiku-4-5".to_string())
+        );
+
+        let attempted = vec![
+            "claude-opus-4-6".to_string(),
+            "claude-haiku-4-5".to_string(),
+        ];
+        assert_eq!(
+            select_next_fallback_model(&ModelDowngradeRequest {
+                windows: &windows,
+                attempted_models: &attempted,
+                ..base
+            }),
+            ModelDowngradeOutcome::AllFallbackModelsLimited {
+                attempted_models: vec![
+                    "claude-opus-4-6".to_string(),
+                    "claude-haiku-4-5".to_string(),
+                    "claude-opus-4-5".to_string(),
+                    "claude-sonnet-4-5".to_string(),
+                ],
+                earliest_resets_at: Some("2026-12-06T15:00:00Z".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn per_model_limit_plan_never_pollutes_account_wide_cooldown_and_telemetry_never_forges_observed()
+     {
+        let dir = std::env::temp_dir().join(format!("af-g4-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+        db.create_provider_account(&json!({
+            "id": "acc-c1",
+            "providerKind": "claude",
+            "label": "c1",
+            "enabled": true,
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-c1"
+        }))
+        .unwrap();
+
+        let _ = plan_session_failover_on_db_with_scope(
+            &db,
+            &SessionFailoverPlanInput {
+                data_dir: &dir,
+                provider: "claude",
+                failed_account_id: Some("acc-c1"),
+                resets_at: Some("2099-01-01T00:00:00Z"),
+                session_id: "sess-1",
+                attempted: &["acc-c1".to_string()],
+                scope: &RateLimitScope::PerModel {
+                    window_id: "weekly-opus".to_string(),
+                },
+            },
+        );
+        let windows = db.usage_limits().unwrap().windows;
+        assert!(
+            windows
+                .iter()
+                .any(|w| w.window_id == "weekly-opus" && w.status == "limited")
+        );
+        assert!(!windows.iter().any(|w| w.window_id == "account"));
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert!(!is_account_wide_rate_limited(
+            &windows,
+            "claude",
+            Some("acc-c1"),
+            now_ms
+        ));
+        assert!(is_model_rate_limited(
+            &windows,
+            "claude",
+            Some("acc-c1"),
+            "claude-opus-4-6",
+            now_ms
+        ));
+        assert!(!is_model_rate_limited(
+            &windows,
+            "claude",
+            Some("acc-c1"),
+            "claude-sonnet-4-5",
+            now_ms
+        ));
+
+        let telemetry_unobserved = build_model_telemetry_payload(&TurnModelTelemetryInput {
+            session_id: "sess-1",
+            turn_id: "turn-1",
+            thread_id: "th-1",
+            project_id: None,
+            provider: "agy",
+            account_id: Some("acc-a1"),
+            status: "completed",
+            error_code: None,
+            model_requested: Some("claude-opus-5-5-high"),
+            model_executed: Some("claude-opus-5-5-high"),
+            model_observed: None,
+            downgraded: false,
+            limit_scope: None,
+            attempted_models: &["claude-opus-5-5-high".to_string()],
+        });
+        assert_eq!(
+            telemetry_unobserved["modelRequested"],
+            "claude-opus-5-5-high"
+        );
+        assert!(telemetry_unobserved["modelObserved"].is_null());
+
+        let downgrade_payload = build_model_downgrade_event_payload(&ModelDowngradeEventInput {
+            provider: "claude",
+            account_id: Some("acc-c1"),
+            account_label: Some("c1"),
+            model_requested: Some("claude-opus-4-6"),
+            model_executed: "claude-sonnet-4-5",
+            model_observed: Some("claude-sonnet-4-5-2026"),
+            attempted_models: &[
+                "claude-opus-4-6".to_string(),
+                "claude-sonnet-4-5".to_string(),
+            ],
+            resets_at: Some("2099-01-01T00:00:00Z"),
+            target_id: "sess-1",
+            project_id: None,
+        });
+        assert_eq!(downgrade_payload["reason"], "model_usage_limit_reached");
+        assert_eq!(downgrade_payload["from"]["model"], "claude-opus-4-6");
+        assert_eq!(downgrade_payload["to"]["model"], "claude-sonnet-4-5");
+        assert_eq!(downgrade_payload["modelRequested"], "claude-opus-4-6");
+        assert_eq!(downgrade_payload["modelObserved"], "claude-sonnet-4-5-2026");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

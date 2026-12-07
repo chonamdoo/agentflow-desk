@@ -304,7 +304,12 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
     for p in ["claude", "codex", "agy"] {
         assert_eq!(
             initial["providers"]["accountFailover"][p],
-            json!({"autoSwitchOnLimit":false,"backupAccountIds":[]})
+            json!({
+                "autoSwitchOnLimit": false,
+                "backupAccountIds": [],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            })
         );
         assert_eq!(
             legacy["providers"]["accountFailover"][p]["autoSwitchOnLimit"],
