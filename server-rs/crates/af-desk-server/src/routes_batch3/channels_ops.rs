@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
-    CHANNEL_PROVIDERS, CreateChannelTicketInput, IssueBotActionTicketInput, ct_eq_hex_64,
-    millis_to_iso_utc,
+    AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, CreateChannelTicketInput, IssueBotActionTicketInput,
+    ct_eq_hex_64, millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
@@ -1320,74 +1320,35 @@ pub async fn handle_bot_ticket_route(
                 .map(str::to_string);
 
             if kind == "answer" {
-                let selected = body
-                    .get("selectedOption")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !matches!(selected, "continue" | "cancel") {
-                    return ctx.err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_answer_option",
-                        "selectedOption must be 'continue' or 'cancel'",
-                    );
-                }
-                let run_id = body
-                    .get("runId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let bot_id = body
-                    .get("botId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if run_id.is_empty() || bot_id.is_empty() {
-                    return ctx.err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_answer_target",
-                        "botId and runId must be non-empty strings",
-                    );
-                }
-                let target_status = if selected == "continue" {
-                    "RUNNING"
-                } else {
-                    "CANCELLED"
+                let input = AnswerNeedsYouRunInput {
+                    bot_id: body
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    run_id: body
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    selected_option: body
+                        .get("selectedOption")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    approval_id: body
+                        .get("approvalId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    payload_sha256: body
+                        .get("payloadSha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    policy_epoch: body.get("policyEpoch").and_then(Value::as_i64),
+                    actor: ctx.actor.to_string(),
                 };
-                let run_owned = run_id.to_string();
-                let bot_owned = bot_id.to_string();
-                let now = now_millis();
-                let res = run_db(ctx.db, move |db| {
-                    db.with_conn(|conn| {
-                        let changed = conn.execute(
-                            "UPDATE bot_runs \
-                         SET state = ?3, updated_at = ?4, \
-                             finished_at = CASE WHEN ?3 = 'CANCELLED' THEN ?4 ELSE finished_at END \
-                         WHERE run_id = ?1 AND bot_id = ?2 AND state = 'NEEDS_YOU'",
-                            af_desk_db::rusqlite::params![run_owned, bot_owned, target_status, now],
-                        )?;
-                        Ok(changed > 0)
-                    })
-                })
-                .await;
-                return match res {
-                    Ok(true) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({
-                            "ok": true,
-                            "kind": "answer",
-                            "runId": run_id,
-                            "selectedOption": selected,
-                            "status": target_status,
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
-                    Ok(false) => ctx.err(
-                        StatusCode::NOT_FOUND,
-                        "needs_you_run_not_found",
-                        "No matching NEEDS_YOU bot run found",
-                    ),
+                return match run_db(ctx.db, move |db| db.answer_needs_you_bot_run(&input)).await {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
                 };
             }

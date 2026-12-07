@@ -57,6 +57,17 @@ pub struct IssueBotActionTicketInput {
     pub ttl_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AnswerNeedsYouRunInput {
+    pub bot_id: String,
+    pub run_id: String,
+    pub selected_option: String,
+    pub approval_id: Option<String>,
+    pub payload_sha256: Option<String>,
+    pub policy_epoch: Option<i64>,
+    pub actor: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotActionTicketRecord {
@@ -654,6 +665,332 @@ impl DeskDb {
                     "action": rec.action,
                     "status": next_approval_status,
                     "consumedAt": now,
+                }))
+            })
+        })
+    }
+
+    pub fn answer_needs_you_bot_run(
+        &self,
+        input: &AnswerNeedsYouRunInput,
+    ) -> Result<Value, DbError> {
+        let selected = input.selected_option.trim();
+        if !matches!(selected, "continue" | "cancel") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_answer_option",
+                message: "selectedOption must be 'continue' or 'cancel'".to_string(),
+            });
+        }
+        let bot_id = input.bot_id.trim();
+        let run_id = input.run_id.trim();
+        if bot_id.is_empty() || run_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_answer_target",
+                message: "botId and runId must be non-empty strings".to_string(),
+            });
+        }
+        let actor = input.actor.trim();
+        let now = now_millis();
+
+        if selected == "cancel" {
+            return self.with_conn(|conn| {
+                with_write_tx(conn, |tx| {
+                    let changed = tx.execute(
+                        "UPDATE bot_runs \
+                         SET state = 'CANCELLED', updated_at = ?3, finished_at = ?3 \
+                         WHERE run_id = ?1 AND bot_id = ?2 AND state = 'NEEDS_YOU'",
+                        params![run_id, bot_id, now],
+                    )?;
+                    if changed == 0 {
+                        return Err(DbError::NotFound {
+                            code: "needs_you_run_not_found",
+                            message: "No matching NEEDS_YOU bot run found".to_string(),
+                        });
+                    }
+                    let _ = tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' \
+                         WHERE bot_id = ?1 AND run_id = ?2 AND action_class = 'resume_run' \
+                           AND status IN ('pending', 'approved')",
+                        params![bot_id, run_id],
+                    );
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot_run.needs_you.cancelled",
+                        &json!({
+                            "botId": bot_id,
+                            "runId": run_id,
+                            "actor": actor,
+                        }),
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "kind": "answer",
+                        "runId": run_id,
+                        "selectedOption": "cancel",
+                        "status": "CANCELLED",
+                    }))
+                })
+            });
+        }
+
+        let approval_id = input
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::Conflict {
+                code: "resume_approval_required",
+                message: "Continuing a NEEDS_YOU bot run requires a matching resume_run approval"
+                    .to_string(),
+            })?;
+        let expected_sha = match input
+            .payload_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sha) => {
+                if !is_lower_hex_64(sha) {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_payload_sha256",
+                        message: "payloadSha256 must be 64 lowercase hex characters".to_string(),
+                    });
+                }
+                Some(sha)
+            }
+            None => None,
+        };
+        if let Some(ep) = input.policy_epoch
+            && ep < 1
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_policy_epoch",
+                message: "policyEpoch must be >= 1".to_string(),
+            });
+        }
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let estop_active = tx
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .as_deref()
+                    == Some("1");
+                if estop_active {
+                    return Err(DbError::Conflict {
+                        code: "estop_active",
+                        message: "Cannot resume bot run while E-Stop is active".to_string(),
+                    });
+                }
+
+                let run_state: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM bot_runs WHERE run_id = ?1 AND bot_id = ?2 LIMIT 1",
+                        params![run_id, bot_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if run_state.as_deref() != Some("NEEDS_YOU") {
+                    return Err(DbError::NotFound {
+                        code: "needs_you_run_not_found",
+                        message: "No matching NEEDS_YOU bot run found".to_string(),
+                    });
+                }
+
+                let bot_row: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT state, policy_epoch FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [bot_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((bot_state, live_epoch)) = bot_row else {
+                    return Err(DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {bot_id} not found"),
+                    });
+                };
+                if bot_state != "active" {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {bot_id} is not active (state={bot_state})"),
+                    });
+                }
+
+                struct ResumeApprovalRow {
+                    bot_id: String,
+                    run_id: String,
+                    action_class: String,
+                    payload_sha256: String,
+                    policy_epoch: i64,
+                    status: String,
+                    expires_at: i64,
+                    consumed_at: Option<i64>,
+                }
+
+                let appr_row: Option<ResumeApprovalRow> = tx
+                    .query_row(
+                        "SELECT bot_id, run_id, action_class, payload_sha256, policy_epoch, \
+                                status, expires_at, consumed_at \
+                         FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        [approval_id],
+                        |r| {
+                            Ok(ResumeApprovalRow {
+                                bot_id: r.get(0)?,
+                                run_id: r.get(1)?,
+                                action_class: r.get(2)?,
+                                payload_sha256: r.get(3)?,
+                                policy_epoch: r.get(4)?,
+                                status: r.get(5)?,
+                                expires_at: r.get(6)?,
+                                consumed_at: r.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(ResumeApprovalRow {
+                    bot_id: row_bot_id,
+                    run_id: row_run_id,
+                    action_class: row_action_class,
+                    payload_sha256: row_payload_sha,
+                    policy_epoch: row_policy_epoch,
+                    status: row_status,
+                    expires_at: row_expires_at,
+                    consumed_at: row_consumed_at,
+                }) = appr_row
+                else {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_not_found",
+                        message: "Matching resume_run approval not found".to_string(),
+                    });
+                };
+
+                if row_bot_id != bot_id || row_run_id != run_id {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_mismatch",
+                        message: "Resume approval does not match requested botId and runId"
+                            .to_string(),
+                    });
+                }
+                if row_action_class != "resume_run" {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_class_mismatch",
+                        message: "Approval actionClass must be 'resume_run' to resume a NEEDS_YOU run"
+                            .to_string(),
+                    });
+                }
+                if !matches!(row_status.as_str(), "pending" | "approved")
+                    || row_consumed_at.is_some()
+                {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_not_usable",
+                        message: format!("Resume approval is not usable (status={row_status})"),
+                    });
+                }
+                if row_expires_at <= now {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_expired",
+                        message: "Resume approval has expired".to_string(),
+                    });
+                }
+                if row_policy_epoch != live_epoch {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_epoch_mismatch",
+                        message: format!(
+                            "Resume approval policyEpoch ({row_policy_epoch}) does not match live bot epoch ({live_epoch})"
+                        ),
+                    });
+                }
+                if let Some(req_sha) = expected_sha
+                    && !ct_eq_hex_64(&row_payload_sha, req_sha)
+                {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_payload_mismatch",
+                        message: "Resume approval payloadSha256 mismatch".to_string(),
+                    });
+                }
+                if let Some(req_epoch) = input.policy_epoch
+                    && req_epoch != live_epoch
+                {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_epoch_mismatch",
+                        message: format!(
+                            "Requested policyEpoch ({req_epoch}) does not match live bot epoch ({live_epoch})"
+                        ),
+                    });
+                }
+
+                let bound_sha = expected_sha.unwrap_or(&row_payload_sha);
+                let bound_epoch = input.policy_epoch.unwrap_or(live_epoch);
+                let consumed = tx.execute(
+                    "UPDATE bot_approvals \
+                     SET status = 'consumed', \
+                         approved_at = COALESCE(approved_at, ?1), \
+                         consumed_at = ?1, \
+                         approved_by = COALESCE(NULLIF(approved_by, ''), ?2) \
+                     WHERE approval_id = ?3 \
+                       AND bot_id = ?4 \
+                       AND run_id = ?5 \
+                       AND action_class = 'resume_run' \
+                       AND payload_sha256 = ?6 \
+                       AND policy_epoch = ?7 \
+                       AND status IN ('pending', 'approved') \
+                       AND consumed_at IS NULL \
+                       AND expires_at > ?1",
+                    params![
+                        now,
+                        actor,
+                        approval_id,
+                        bot_id,
+                        run_id,
+                        bound_sha,
+                        bound_epoch
+                    ],
+                )?;
+                if consumed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_not_usable",
+                        message: "Resume approval CAS consumption failed".to_string(),
+                    });
+                }
+
+                let resumed = tx.execute(
+                    "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?3 \
+                     WHERE run_id = ?1 AND bot_id = ?2 AND state = 'NEEDS_YOU'",
+                    params![run_id, bot_id, now],
+                )?;
+                if resumed != 1 {
+                    return Err(DbError::NotFound {
+                        code: "needs_you_run_not_found",
+                        message: "No matching NEEDS_YOU bot run found".to_string(),
+                    });
+                }
+
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot_run.needs_you.resumed",
+                    &json!({
+                        "botId": bot_id,
+                        "runId": run_id,
+                        "approvalId": approval_id,
+                        "payloadSha256": bound_sha,
+                        "policyEpoch": live_epoch,
+                        "actor": actor,
+                    }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "kind": "answer",
+                    "runId": run_id,
+                    "approvalId": approval_id,
+                    "selectedOption": "continue",
+                    "status": "RUNNING",
                 }))
             })
         })

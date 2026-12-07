@@ -959,6 +959,56 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_tgt}");
     assert_eq!(bad_tgt["error"]["code"], "invalid_answer_target");
 
+    let (st, _, ans_no_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": "run-ny-1",
+            "selectedOption": "continue",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ans_no_appr}");
+    assert_eq!(ans_no_appr["error"]["code"], "resume_approval_required");
+    let st_after_reject: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM bot_runs WHERE run_id = 'run-ny-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query run-ny-1 state");
+    assert_eq!(st_after_reject, "NEEDS_YOU");
+
+    let (st, _, resume_appr) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals"),
+        Some(json!({
+            "runId": "run-ny-1",
+            "stepId": "resume-ny-1",
+            "actionClass": "resume_run",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{resume_appr}");
+    let resume_appr_id = resume_appr["approvalId"]
+        .as_str()
+        .expect("resume approvalId")
+        .to_string();
+    let resume_sha = resume_appr["payloadSha256"]
+        .as_str()
+        .expect("resume payloadSha256")
+        .to_string();
+    let resume_epoch = resume_appr["policyEpoch"]
+        .as_i64()
+        .expect("resume policyEpoch");
+
     let (st, _, ans_cont) = req_json(
         p,
         "POST",
@@ -968,6 +1018,9 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
             "botId": bot_id,
             "runId": "run-ny-1",
             "selectedOption": "continue",
+            "approvalId": resume_appr_id,
+            "payloadSha256": resume_sha,
+            "policyEpoch": resume_epoch,
         })),
     )
     .await;
@@ -998,6 +1051,9 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
             "botId": bot_id,
             "runId": "run-ny-1",
             "selectedOption": "continue",
+            "approvalId": resume_appr_id,
+            "payloadSha256": resume_sha,
+            "policyEpoch": resume_epoch,
         })),
     )
     .await;
@@ -1726,6 +1782,311 @@ async fn g32_local_confirmation_required_on_non_local_ticket_mutation() {
     let bytes3 = resp3.into_body().collect().await.expect("body").to_bytes();
     let val3: Value = serde_json::from_slice(&bytes3).expect("json");
     assert_eq!(val3["error"]["code"], "local_confirmation_required");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
+    let h = Harness::start("needs-you-resume-gate").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, _, created_bot) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "Recovery Gate Bot",
+            "role": "ops",
+            "provider": "claude",
+            "permissionTier": "T1",
+            "domains": ["inbox"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let bot_id = created_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| created_bot["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let now = now_millis();
+    let run_id = "run-recovered-ny-1";
+    let void_appr_id = "apr-void-pre-recovery";
+    let wrong_class_appr_id = "apr-wrong-class";
+    let expired_appr_id = "apr-expired-resume";
+    let valid_sha = "a".repeat(64);
+    let wrong_sha = "b".repeat(64);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET policy_epoch = 2 WHERE bot_id = ?1",
+            [&bot_id],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES (?1, ?2, 'inbox', 'chain-rec-1', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, ?3, ?3)",
+            af_desk_db::rusqlite::params![run_id, &bot_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, 'resume', 'resume_run', 0, 1, ?4, 1, 'void', ?5, ?6)",
+            af_desk_db::rusqlite::params![void_appr_id, &bot_id, run_id, &valid_sha, now, now + 600_000],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, 'act-write', 'write_external', 0, 1, ?4, 2, 'approved', ?5, ?6)",
+            af_desk_db::rusqlite::params![wrong_class_appr_id, &bot_id, run_id, &valid_sha, now, now + 600_000],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, 'resume-exp', 'resume_run', 0, 1, ?4, 2, 'approved', ?5, ?6)",
+            af_desk_db::rusqlite::params![expired_appr_id, &bot_id, run_id, &valid_sha, now - 10_000, now - 1_000],
+        )?;
+        Ok(())
+    })
+    .expect("seed recovered NEEDS_YOU run and approvals");
+
+    let run_state = || -> String {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM bot_runs WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read bot_runs.state")
+    };
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_required");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": void_appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_not_usable");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": wrong_class_appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_class_mismatch");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": expired_appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_expired");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, created_appr) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals"),
+        Some(json!({
+            "runId": run_id,
+            "stepId": "resume-recovered",
+            "actionClass": "resume_run",
+            "payloadSha256": valid_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_appr}");
+    assert_eq!(run_state(), "NEEDS_YOU");
+    let appr_id = created_appr["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    assert_eq!(created_appr["policyEpoch"], 2);
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": wrong_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_payload_mismatch");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "resume_approval_epoch_mismatch");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = ?1",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("enable estop");
+    let (st, _, resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "estop_active");
+    assert_eq!(run_state(), "NEEDS_YOU");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE desk_flags SET value = '0', updated_at = ?1 WHERE key = 'estop'",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("disable estop");
+
+    let (st, _, ok_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["status"], "RUNNING");
+    assert_eq!(ok_resp["approvalId"], appr_id);
+    assert_eq!(run_state(), "RUNNING");
+
+    let (appr_status, consumed_at): (String, Option<i64>) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status, consumed_at FROM bot_approvals WHERE approval_id = ?1",
+                [&appr_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query consumed resume approval");
+    assert_eq!(appr_status, "consumed");
+    assert!(consumed_at.is_some());
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_runs SET state = 'NEEDS_YOU', updated_at = ?2 WHERE run_id = ?1",
+            af_desk_db::rusqlite::params![run_id, now + 1],
+        )?;
+        Ok(())
+    })
+    .expect("re-pause run to NEEDS_YOU");
+    let (st, _, replay_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({
+            "kind": "answer",
+            "botId": bot_id,
+            "runId": run_id,
+            "selectedOption": "continue",
+            "approvalId": appr_id,
+            "payloadSha256": valid_sha,
+            "policyEpoch": 2,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{replay_resp}");
+    assert_eq!(replay_resp["error"]["code"], "resume_approval_not_usable");
+    assert_eq!(run_state(), "NEEDS_YOU");
 
     h.shutdown().await;
 }

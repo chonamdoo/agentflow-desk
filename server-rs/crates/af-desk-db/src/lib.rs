@@ -61,8 +61,9 @@ pub use channel_pairings::{
     PendingChannelPairingRecord, ct_eq_hex_64,
 };
 pub use channel_tickets::{
-    BotActionTicketRecord, ChannelActionTicketRecord, CreateChannelTicketInput,
-    DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS, IssueBotActionTicketInput,
+    AnswerNeedsYouRunInput, BotActionTicketRecord, ChannelActionTicketRecord,
+    CreateChannelTicketInput, DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS,
+    IssueBotActionTicketInput,
 };
 pub use connectors::{
     CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,
