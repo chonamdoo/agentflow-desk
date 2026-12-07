@@ -656,6 +656,21 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<String, String>,
     },
+    AfReviewStatusLoaded {
+        connection: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfReviewStatusResponse>, String>,
+    },
+    AfReviewConfigSaved {
+        connection: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfReviewMutationResponse>, String>,
+    },
+    AfReviewFloorSaved {
+        connection: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfReviewMutationResponse>, String>,
+    },
     OpenAfStartModal {
         project_id: String,
     },
@@ -808,6 +823,18 @@ impl BackendMsg {
                 ..
             }
             | Self::AfWorkflowModelDefaultsPatched {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewStatusLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewConfigSaved {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewFloorSaved {
                 connection: generation,
                 ..
             }
@@ -6177,6 +6204,94 @@ impl BackendController {
         self.runtime.spawn(async move {
             let res = client.start_af_run(&req).await.map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::AfRunStarted(res)).await;
+        });
+    }
+
+    pub fn load_af_review_status(&self, connection: u64, project_id: String, refresh: bool) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewStatusLoaded {
+                connection,
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_af_review_status(&project_id, refresh)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfReviewStatusLoaded {
+                    connection,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn update_af_review_config(
+        &self,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewConfigRequest,
+    ) {
+        let project_id = req.project_id.clone();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewConfigSaved {
+                connection,
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .update_af_review_config(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfReviewConfigSaved {
+                    connection,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn set_af_review_floor(
+        &self,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewFloorRequest,
+    ) {
+        let project_id = req.project_id.clone();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewFloorSaved {
+                connection,
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .set_af_review_floor(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfReviewFloorSaved {
+                    connection,
+                    project_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
