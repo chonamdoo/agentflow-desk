@@ -6,8 +6,6 @@ gpui GET /api/qa/browser/sessions/{param}/diagnostics | unguarded_capability:qa.
 gpui GET /api/qa/browser/sessions/{param}/screenshot | unguarded_capability:qa.headless_browser
 gpui GET /api/qa/mobile/devices | unguarded_capability:qa.mobile_tooling
 gpui GET /api/qa/mobile/devices/{param}/{param}/screenshot | unguarded_capability:qa.mobile_tooling
-gpui GET /api/voice/local | unguarded_capability:voice.local_stt
-gpui GET /api/voice/voices | unguarded_capability:voice.speech
 gpui POST /api/bots/tickets/biometric-challenge | unguarded_capability:mobile.biometric
 gpui POST /api/computer/permissions/open | unguarded_capability:bots.computer_control
 gpui POST /api/computer/permissions/reset | unguarded_capability:bots.computer_control
@@ -24,14 +22,11 @@ gpui POST /api/qa/mobile/devices/{param}/{param}/shutdown | unguarded_capability
 gpui POST /api/updates/install | unguarded_capability:app.self_update
 gpui POST /api/updates/restart | unguarded_capability:app.self_update
 gpui POST /api/updates/rollback | unguarded_capability:app.self_update
-web DELETE /api/voice/local/models/{param} | unguarded_capability:voice.local_stt
 web GET /api/automations/templates | unguarded_capability:automations.templates
 web GET /api/automations/upcoming | unguarded_capability:automations.upcoming
 web GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
 web GET /api/projects/{param}/factory/scout | unrouted_404
 web GET /api/projects/{param}/factory/tick | unrouted_404
-web GET /api/voice/local | unguarded_capability:voice.local_stt
-web GET /api/voice/voices | unguarded_capability:voice.speech
 web POST /api/bots/{param}/onboarding/first-chat/accept | unguarded_capability:bots.onboarding
 web POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
 web POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
@@ -45,10 +40,6 @@ web POST /api/sessions/{param}/handoff | unguarded_capability:sessions.handoff
 web POST /api/sessions/{param}/promote | unguarded_capability:sessions.promote
 web POST /api/sessions/{param}/review | unguarded_capability:sessions.review
 web POST /api/sessions/{param}/side-chat | unguarded_capability:sessions.side_chat
-web POST /api/stt | unguarded_capability:voice.speech
-web POST /api/tts | unguarded_capability:voice.speech
 web POST /api/updates/install | unguarded_capability:app.self_update
 web POST /api/updates/restart | unguarded_capability:app.self_update
 web POST /api/updates/rollback | unguarded_capability:app.self_update
-web POST /api/utility/speech-summary | unguarded_capability:voice.speech
-web POST /api/voice/local/models/{param}/download | unguarded_capability:voice.local_stt

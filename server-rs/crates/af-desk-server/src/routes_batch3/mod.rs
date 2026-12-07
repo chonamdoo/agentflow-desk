@@ -15,6 +15,7 @@ pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
+pub mod voice;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,7 @@ pub struct Batch3State {
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
+    pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
 }
 
@@ -954,6 +956,15 @@ pub async fn try_handle_batch3_with_headers(
         && trimmed.contains("/self-improvement")
         && let Some(resp) =
             crate::self_improvement::handle_project_route(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if (trimmed == "/stt"
+        || trimmed == "/tts"
+        || trimmed == "/voice"
+        || trimmed.starts_with("/voice/")
+        || trimmed == "/utility/speech-summary")
+        && let Some(resp) = voice::handle(method, trimmed, headers, ctx).await
     {
         return Some(resp);
     }

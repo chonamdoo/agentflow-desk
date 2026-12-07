@@ -108,6 +108,11 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
+    ("POST", "/api/stt", "voice.speech"),
+    ("POST", "/api/tts", "voice.speech"),
+    ("GET", "/api/voice/voices", "voice.speech"),
+    ("POST", "/api/utility/speech-summary", "voice.speech"),
+    ("GET", "/api/voice/local", "voice.local_stt"),
     (
         "GET",
         "/api/sessions/s-1/checkpoints",
@@ -209,12 +214,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "/api/updates/rollback",
         "app.self_update",
         "disabled",
-    ),
-    (
-        "POST",
-        "/api/utility/speech-summary",
-        "voice.speech",
-        "not_built",
     ),
     (
         "POST",
@@ -558,10 +557,7 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
 
     for (method, path) in [
         ("HEAD", "/api/automations/upcoming"),
-        ("PUT", "/api/voice/local"),
-        ("DELETE", "/api/voice/local/m-1"),
-        ("PATCH", "/api/tts"),
-        ("OPTIONS", "/api/stt"),
+        ("HEAD", "/api/automations/templates"),
     ] {
         let row = rows()
             .find(|row| {
@@ -762,9 +758,9 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     let rows_before = db_row_total(&h.data_dir);
     for (method, path, capability, reason) in [
         (
-            "POST",
-            "/api/utility/speech-summary",
-            "voice.speech",
+            "GET",
+            "/api/automations/templates",
+            "automations.templates",
             "not_built",
         ),
         (

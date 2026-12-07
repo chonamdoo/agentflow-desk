@@ -1061,6 +1061,11 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_voice_config(&self, cfg: Option<crate::routes_batch3::voice::VoiceTestConfig>) {
+        self.state.batch3_state.voice_state.set_test_config(cfg);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn test_bot_chat_runtime(&self) -> Option<crate::bot_chat_runner::BotChatRuntime> {
         Some(crate::bot_chat_runner::BotChatRuntime {
             db: Arc::clone(self.state.db.as_ref()?),
