@@ -166,7 +166,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       return get(`/sessions/${enc(id)}/snapshot${qs}`, (v) => SessionSnapshot.parse(v));
     },
     subscribe: (fromSeq, onMessage) => socket.subscribe(fromSeq, onMessage),
-    watchSession: (id, fromSeq, onMessage) => socket.watch(id, fromSeq, onMessage),
     onConnectionChange: (listener) => socket.onState(listener),
 
     getSessionDetail: (id) => get(`/sessions/${enc(id)}`, (v) => SessionDetail.parse(v)),

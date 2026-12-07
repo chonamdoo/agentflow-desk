@@ -74,7 +74,6 @@ import type {
   StartSideChatRequest,
   StartSideChatResponse,
   ToolOutputResponse,
-  TranscriptMessage,
   TranscriptSearchResponse,
   UiServerMessage,
   UpdateProjectRequest,
@@ -119,11 +118,6 @@ export type SessionDiffResult = DiffResult & {
 
 /** How a message is delivered while a turn is running. */
 export type SendMode = "send" | "queue" | "steer";
-
-/** Messages for one watched session transcript. */
-export type TranscriptWatchMessage =
-  | TranscriptMessage
-  | { type: "transcript_resync"; sessionId: string; seq: number };
 
 /** A transcript search (`GET /api/search/transcripts`): one page, newest matches first. */
 export interface TranscriptSearchRequest {
@@ -204,12 +198,6 @@ export interface CodeDenClient extends AfCompositionsApi {
    * Calling it again replaces the subscription. Returns an unsubscribe function.
    */
   subscribe(fromSeq: number, onMessage: (msg: UiServerMessage) => void): () => void;
-  /** Watch one session's transcript from `fromSeq` (its snapshot seq). Returns unwatch. */
-  watchSession(
-    sessionId: string,
-    fromSeq: number,
-    onMessage: (msg: TranscriptWatchMessage) => void,
-  ): () => void;
 
   /** Live connection state of the realtime socket. Returns an unsubscribe function. */
   onConnectionChange(listener: (state: "connecting" | "open" | "closed") => void): () => void;

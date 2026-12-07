@@ -242,15 +242,10 @@ export function BotCreateModal({
           `제안된 시작 방식: ${triggerLabel} · 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
         );
       }
-    } catch {
-      setDisplayName(trimmed.slice(0, 28));
-      setRole(trimmed.slice(0, 200));
-      setInstructionsMd(`# 작업 요청\n\n${trimmed}`);
+    } catch (err) {
       setNlSuggestedPermission(null);
       setNlSuggestedTools([]);
-      setNlHint(
-        `초안이 채워졌습니다. 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
-      );
+      setNlHint(err instanceof Error ? err.message : "초안 제안을 불러오지 못했습니다.");
     } finally {
       setNlBusy(false);
     }
