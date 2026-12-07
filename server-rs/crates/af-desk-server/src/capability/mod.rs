@@ -16,6 +16,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::Value;
 
+use crate::features::browser_live::LiveBrowserManager;
 use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
 
@@ -78,6 +79,7 @@ pub trait ComputerUseHelper {
 pub struct ProbeCtx<'a> {
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a QaBrowserManager>,
+    live_browser: Option<&'a LiveBrowserManager>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -85,11 +87,19 @@ impl<'a> ProbeCtx<'a> {
         Self {
             computer_use,
             qa_browser: None,
+            live_browser: None,
         }
     }
 
     pub(crate) fn with_qa_browser(self, qa_browser: Option<&'a QaBrowserManager>) -> Self {
         Self { qa_browser, ..self }
+    }
+
+    pub(crate) fn with_live_browser(self, live_browser: Option<&'a LiveBrowserManager>) -> Self {
+        Self {
+            live_browser,
+            ..self
+        }
     }
 
     fn computer_use_helper_installed(&self) -> bool {
@@ -116,6 +126,17 @@ fn disabled(_: &ProbeCtx<'_>) -> State {
 
 fn missing_dependency(_: &ProbeCtx<'_>) -> State {
     State::Unavailable(Reason::MissingDependency)
+}
+
+fn live_browser_available(probe: &ProbeCtx<'_>) -> State {
+    if probe
+        .live_browser
+        .is_some_and(LiveBrowserManager::has_browser_binary)
+    {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
 }
 
 fn qa_headless_browser(probe: &ProbeCtx<'_>) -> State {

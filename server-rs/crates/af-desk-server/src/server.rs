@@ -50,6 +50,7 @@ use crate::factory::loop_task::{
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
+use crate::features::browser_live::LiveBrowserManager;
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -164,6 +165,7 @@ pub struct ServerState {
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
     qa_browser: Option<Arc<QaBrowserManager>>,
+    live_browser: Option<Arc<LiveBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -184,6 +186,12 @@ impl ServerState {
 
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
         Arc::new(AfAttachRead::new(self.af_attach.clone()))
+    }
+
+    pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
+        if let Some(manager) = &self.live_browser {
+            manager.set_test_binary(bin).await;
+        }
     }
 
     pub(crate) fn publish_qa_mobile_activity(
@@ -518,11 +526,23 @@ impl ServerState {
         } else {
             None
         };
+        let live_browser = if upstream.is_none() && startup_plan.allows(StartupStep::StartQaBrowser)
+        {
+            let manager = LiveBrowserManager::start(
+                data_dir.as_deref().unwrap_or(&config.lock_home),
+                shutdown_tx.subscribe(),
+            )?;
+            manager.protect_port(bound_port);
+            Some(manager)
+        } else {
+            None
+        };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
+        batch3_state.set_live_browser(live_browser.clone());
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
             power_gate.spawn_poller(shutdown_tx.subscribe());
@@ -560,8 +580,13 @@ impl ServerState {
         let ssh_attach_enabled = config.headless_host
             && matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
             && config.legacy_upstream.is_none();
-        if ssh_attach_enabled && let Some(manager) = &qa_browser {
-            manager.protect_port(config.effective_attach_port());
+        if ssh_attach_enabled {
+            if let Some(manager) = &qa_browser {
+                manager.protect_port(config.effective_attach_port());
+            }
+            if let Some(manager) = &live_browser {
+                manager.protect_port(config.effective_attach_port());
+            }
         }
         let ssh_attach = Arc::new(SshAttachManager::new(
             ssh_attach_enabled,
@@ -727,6 +752,7 @@ impl ServerState {
             factory_supervisor: None,
             power_gate,
             qa_browser,
+            live_browser,
             executed_startup_steps,
             shutdown_tx,
             resume_deadline_tx,
@@ -753,6 +779,9 @@ impl ServerState {
         let listener = TcpListener::bind(("127.0.0.1", attach_port)).await?;
         let bound_port = listener.local_addr()?.port();
         if let Some(manager) = &state.qa_browser {
+            manager.protect_port(bound_port);
+        }
+        if let Some(manager) = &state.live_browser {
             manager.protect_port(bound_port);
         }
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1129,6 +1158,19 @@ impl RunningServer {
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         if let Some(manager) = &self.state.qa_browser {
             manager.set_test_binary(bin).await;
+        }
+    }
+
+    pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
+        if let Some(manager) = &self.state.live_browser {
+            manager.set_test_binary(bin).await;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn allow_test_bot_fixture_port(&self, port: u16) {
+        if let Some(manager) = &self.state.live_browser {
+            manager.allow_test_bot_fixture_port(port);
         }
     }
 
@@ -1554,6 +1596,9 @@ where
         attach.shutdown().await;
     }
     if let Some(manager) = &state.qa_browser {
+        manager.shutdown().await;
+    }
+    if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
     state.computer_use.terminate_all_helpers().await;
@@ -2739,6 +2784,12 @@ async fn handle_http_request(
                 drain_early_body(&parts.headers, body).await;
                 ctx.chunk_watch.prune_before(req_id + 1);
                 if is_ws_upgrade {
+                    if resp.status() == StatusCode::FORBIDDEN {
+                        return Ok(ws_capability_rejected_response(
+                            boxed_response(resp),
+                            is_head,
+                        ));
+                    }
                     return Ok(ws_rejected_response(boxed_response(resp), is_head));
                 }
                 return Ok(finalize_local_response(resp, is_head));
@@ -3019,6 +3070,7 @@ async fn handle_http_request(
                 skip_csp,
                 db,
                 realtime: &state.batch4_state,
+                live_browser: state.live_browser.as_ref(),
                 data_dir: state.data_dir.as_deref(),
                 server_version: &state.config.version,
                 on_upgrade,
@@ -3026,8 +3078,9 @@ async fn handle_http_request(
         {
             if let Some(fut) = fut_opt {
                 let _ = ctx.native_ws_tx.send((fut, pre_ws_watch));
+                return Ok(resp);
             }
-            return Ok(resp);
+            return Ok(ws_capability_rejected_response(resp, is_head));
         }
         let resp = boxed_response(attach_cookie(
             not_found_response(csp_host, skip_csp),
@@ -3133,7 +3186,9 @@ fn qa_artifact_too_large_response(
 }
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
-    ProbeCtx::new(Some(&*state.computer_use)).with_qa_browser(state.qa_browser.as_deref())
+    ProbeCtx::new(Some(&*state.computer_use))
+        .with_qa_browser(state.qa_browser.as_deref())
+        .with_live_browser(state.live_browser.as_deref())
 }
 
 fn is_boot_hold_blocked(

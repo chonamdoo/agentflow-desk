@@ -63,6 +63,7 @@ pub struct Batch3State {
     pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
     pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
+    pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
@@ -220,6 +221,22 @@ impl Batch3State {
 
     pub fn power_gate(&self) -> Option<Arc<crate::power_gate::PowerGate>> {
         self.power_gate.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn set_live_browser(
+        &self,
+        manager: Option<Arc<crate::features::browser_live::LiveBrowserManager>>,
+    ) {
+        if let Ok(mut guard) = self.live_browser.lock() {
+            *guard = manager;
+        }
+    }
+
+    pub fn live_browser(&self) -> Option<Arc<crate::features::browser_live::LiveBrowserManager>> {
+        self.live_browser
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 }
 
@@ -768,6 +785,13 @@ pub async fn try_handle_batch3(
         || trimmed.starts_with("/tool-approvals/")
         || (trimmed.starts_with("/sessions/") && trimmed.contains("/tool-approvals")))
         && let Some(resp) = crate::tool_approvals::handle_route(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if (trimmed == "/browser/dev-servers"
+        || (trimmed.starts_with("/sessions/") && trimmed.contains("/browser")))
+        && let Some(resp) =
+            crate::features::browser_live::workbench_routes::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }
