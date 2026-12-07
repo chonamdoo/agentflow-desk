@@ -83,6 +83,8 @@ pub type GenUiClickAction = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 
 pub type GenUiClickProbe = Arc<Mutex<BTreeMap<String, GenUiClickAction>>>;
 
+pub type GenUiValidationErrorHandler = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Callbacks wired by the host pane when rendering interactive GenUI blocks.
 #[derive(Clone, Default)]
 pub struct GenUiCallbacks {
@@ -100,6 +102,7 @@ pub struct GenUiRenderContext<'a> {
     pub callbacks: &'a GenUiCallbacks,
     pub form_values: Option<&'a HashMap<String, String>>,
     pub on_change_form_field: Option<GenUiFormFieldChangeHandler>,
+    pub on_form_validation_error: Option<GenUiValidationErrorHandler>,
     pub breakdown_values: Option<&'a HashMap<String, f64>>,
     pub on_submit_typed: Option<GenUiTypedSubmitHandler>,
     pub on_triangulate: Option<GenUiTriangulateHandler>,
@@ -126,6 +129,7 @@ impl<'a> GenUiRenderContext<'a> {
             callbacks,
             form_values: None,
             on_change_form_field: None,
+            on_form_validation_error: None,
             breakdown_values: None,
             on_submit_typed: None,
             on_triangulate: None,
@@ -712,6 +716,28 @@ fn dispatch_form_submit(
     }
 }
 
+fn format_first_form_validation_error(
+    fields: &[GenUiField],
+    errors: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    for field in fields {
+        let Some(msg) = errors.get(&field.id).and_then(|msgs| msgs.first()) else {
+            continue;
+        };
+        let trimmed = field.label.trim();
+        let name = if trimmed.is_empty() {
+            field.id.as_str()
+        } else {
+            trimmed
+        };
+        if msg == FORM_REQUIRED_FIELD_ERROR {
+            return Some(format!("필수 입력 항목을 입력해 주세요: {name}"));
+        }
+        return Some(format!("{name}: {msg}"));
+    }
+    None
+}
+
 fn try_submit_form_with_validation(
     scope_key: &str,
     block_id: &str,
@@ -720,11 +746,18 @@ fn try_submit_form_with_validation(
     a2ui_data_model: Option<&serde_json::Value>,
     typed_cb: Option<&GenUiTypedSubmitHandler>,
     legacy_cb: Option<&GenUiFormSubmitHandler>,
+    validation_err_cb: Option<&GenUiValidationErrorHandler>,
 ) -> bool {
     let latest_values = resolve_form_submit_values(scope_key, block_id, rendered_values);
     let errors = evaluate_form_field_errors(fields, &latest_values, a2ui_data_model);
     if !errors.is_empty() {
         mark_form_submit_attempted(scope_key, block_id);
+        if let (Some(cb), Some(msg)) = (
+            validation_err_cb,
+            format_first_form_validation_error(fields, &errors),
+        ) {
+            cb(msg);
+        }
         return false;
     }
     clear_form_submit_attempted(scope_key, block_id);
@@ -2104,6 +2137,7 @@ fn render_form_body(
         let data_model_owned = a2ui_data_model.cloned();
         let legacy_cb = ctx.callbacks.on_submit_form.clone();
         let typed_cb = ctx.on_submit_typed.clone();
+        let validation_err_cb = ctx.on_form_validation_error.clone();
         let submit_action: GenUiClickAction = Arc::new(move |window, _cx| {
             try_submit_form_with_validation(
                 &scope_owned,
@@ -2113,6 +2147,7 @@ fn render_form_body(
                 data_model_owned.as_ref(),
                 typed_cb.as_ref(),
                 legacy_cb.as_ref(),
+                validation_err_cb.as_ref(),
             );
             window.refresh();
         });
@@ -5466,6 +5501,12 @@ mod tests {
         assert!(email_errs.iter().any(|m| m == FORM_REQUIRED_FIELD_ERROR));
         assert!(email_errs.iter().any(|m| m.contains("올바른 이메일")));
 
+        let validation_errs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let validation_errs_ref = Arc::clone(&validation_errs);
+        let err_cb: GenUiValidationErrorHandler = Arc::new(move |msg| {
+            validation_errs_ref.lock().expect("errs").push(msg);
+        });
+
         assert!(!try_submit_form_with_validation(
             scope,
             bid,
@@ -5474,9 +5515,17 @@ mod tests {
             block.a2ui_data_model(),
             None,
             Some(&legacy_cb),
+            Some(&err_cb),
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(is_form_submit_attempted(scope, bid));
+        assert!(
+            validation_errs
+                .lock()
+                .expect("errs")
+                .first()
+                .is_some_and(|m| m.starts_with("필수 입력 항목을 입력해 주세요: "))
+        );
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
         let mut callbacks = GenUiCallbacks::default();
@@ -5495,6 +5544,7 @@ mod tests {
             block.a2ui_data_model(),
             None,
             Some(&legacy_cb),
+            None,
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
@@ -5548,8 +5598,10 @@ mod tests {
             block.a2ui_data_model(),
             None,
             Some(&legacy_cb),
+            Some(&err_cb),
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(validation_errs.lock().expect("errs").len(), 1);
         assert!(!is_form_submit_attempted(scope, bid));
 
         clear_form_draft_values(scope, bid);
