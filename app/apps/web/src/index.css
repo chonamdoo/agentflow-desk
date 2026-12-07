@@ -2559,7 +2559,7 @@
     font-size: var(--t-3xs);
     color: var(--fg2);
     line-height: 1.7;
-    word-break: break-all;
+    overflow-wrap: anywhere;
   }
   .wk-files {
     display: grid;
