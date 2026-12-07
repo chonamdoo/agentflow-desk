@@ -151,6 +151,7 @@ struct FactoryCfg {
     failures_pause_blocks_start: bool,
     roll_day_preserves_failure_streak: bool,
     non_failure_hold_excludes_streak: bool,
+    rereview_requires_gates_recheck: bool,
 }
 
 impl Default for FactoryCfg {
@@ -190,6 +191,7 @@ impl Default for FactoryCfg {
             failures_pause_blocks_start: true,
             roll_day_preserves_failure_streak: true,
             non_failure_hold_excludes_streak: true,
+            rereview_requires_gates_recheck: true,
         }
     }
 }
@@ -870,6 +872,26 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             nx[I_GATE_VISION_OK] = 0;
             push_prog(&mut out, "prog:plan(AfPublish) -> verifying(gates)", nx);
         }
+        if retried == 0 && live_runs == 0 {
+            let mut retry = *s;
+            retry[I_STAGE] = ST_QUEUED;
+            retry[I_REQ] = req + 1;
+            retry[I_ITEM_RUN] = 0;
+            retry[I_BOARD_RUN] = RUN_NONE;
+            retry[I_PR] = PR_NONE;
+            retry[I_PR_HEAD] = 0;
+            retry[I_GATE_HEAD] = 0;
+            retry[I_DONE_OBS] = 0;
+            retry[I_RETRIED] = 1;
+            retry[I_AUTO_MERGE] = 0;
+            retry[I_GATE_VISION_OK] = 0;
+            retry[I_COMMENT_VIOLATION] = 0;
+            push_env(
+                &mut out,
+                "human:Retry(rebuild) -> queued(새 request_id)",
+                retry,
+            );
+        }
     }
 
     if stage == ST_VERIFYING_GATES && kill == 0 && gate_hold == 0 {
@@ -996,6 +1018,43 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         );
     }
 
+    if matches!(stage, ST_VERIFYING_GATES | ST_VERIFYING_CI) && retried == 0 && live_runs == 0 {
+        let mut rebuild = *s;
+        rebuild[I_STAGE] = ST_QUEUED;
+        rebuild[I_REQ] = req + 1;
+        rebuild[I_ITEM_RUN] = 0;
+        rebuild[I_BOARD_RUN] = RUN_NONE;
+        rebuild[I_PR] = PR_NONE;
+        rebuild[I_PR_HEAD] = 0;
+        rebuild[I_GATE_HEAD] = 0;
+        rebuild[I_DONE_OBS] = 0;
+        rebuild[I_RETRIED] = 1;
+        rebuild[I_AUTO_MERGE] = 0;
+        rebuild[I_GATE_VISION_OK] = 0;
+        rebuild[I_COMMENT_VIOLATION] = 0;
+        push_env(
+            &mut out,
+            "human:Retry(rebuild) -> queued(새 request_id)",
+            rebuild,
+        );
+
+        if pr == PR_OPEN {
+            let mut rereview = *s;
+            rereview[I_STAGE] = if c.rereview_requires_gates_recheck {
+                ST_VERIFYING_GATES
+            } else {
+                ST_VERIFYING_CI
+            };
+            rereview[I_GATE_HEAD] = 0;
+            rereview[I_AUTO_MERGE] = 0;
+            if c.rereview_requires_gates_recheck {
+                rereview[I_GATE_VISION_OK] = 0;
+            }
+            rereview[I_RETRIED] = 1;
+            push_env(&mut out, "human:Rereview -> verifying(gates)", rereview);
+        }
+    }
+
     if stage == ST_READY {
         if pr_head == 1 {
             let mut moved = *s;
@@ -1035,6 +1094,43 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         closed[I_PR] = PR_CLOSED;
         closed[I_AUTO_MERGE] = 0;
         push_env(&mut out, "env:PrClosedObserved -> rejected", closed);
+
+        if retried == 0 && live_runs == 0 {
+            let mut rebuild = *s;
+            rebuild[I_STAGE] = ST_QUEUED;
+            rebuild[I_REQ] = req + 1;
+            rebuild[I_ITEM_RUN] = 0;
+            rebuild[I_BOARD_RUN] = RUN_NONE;
+            rebuild[I_PR] = PR_NONE;
+            rebuild[I_PR_HEAD] = 0;
+            rebuild[I_GATE_HEAD] = 0;
+            rebuild[I_DONE_OBS] = 0;
+            rebuild[I_RETRIED] = 1;
+            rebuild[I_AUTO_MERGE] = 0;
+            rebuild[I_GATE_VISION_OK] = 0;
+            rebuild[I_COMMENT_VIOLATION] = 0;
+            push_env(
+                &mut out,
+                "human:Retry(rebuild) -> queued(새 request_id)",
+                rebuild,
+            );
+
+            if pr == PR_OPEN {
+                let mut rereview = *s;
+                rereview[I_STAGE] = if c.rereview_requires_gates_recheck {
+                    ST_VERIFYING_GATES
+                } else {
+                    ST_VERIFYING_CI
+                };
+                rereview[I_GATE_HEAD] = 0;
+                rereview[I_AUTO_MERGE] = 0;
+                if c.rereview_requires_gates_recheck {
+                    rereview[I_GATE_VISION_OK] = 0;
+                }
+                rereview[I_RETRIED] = 1;
+                push_env(&mut out, "human:Rereview -> verifying(gates)", rereview);
+            }
+        }
     }
 
     if stage == ST_WATCHING {
@@ -1169,6 +1265,25 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             retry[I_GATE_VISION_OK] = 0;
             retry[I_COMMENT_VIOLATION] = 0;
             push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
+
+            if pr == PR_OPEN {
+                let mut rereview = *s;
+                rereview[I_STAGE] = if c.rereview_requires_gates_recheck {
+                    ST_VERIFYING_GATES
+                } else {
+                    ST_VERIFYING_CI
+                };
+                rereview[I_HELD] = HELD_NONE;
+                rereview[I_GATE_HEAD] = 0;
+                rereview[I_AUTO_MERGE] = 0;
+                rereview[I_BLOCKED_REASON] = 0;
+                rereview[I_GH_ISSUE_CLOSED] = 0;
+                if c.rereview_requires_gates_recheck {
+                    rereview[I_GATE_VISION_OK] = 0;
+                }
+                rereview[I_RETRIED] = 1;
+                push_env(&mut out, "human:Rereview -> verifying(gates)", rereview);
+            }
         }
         let mut rej = *s;
         rej[I_STAGE] = ST_REJECTED;
@@ -1535,6 +1650,14 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
             "mut_comment_policy_counts_failure 주석 금지 위반이 연속 실패 카운터를 증가",
             &["FAILURES"],
         ),
+        (
+            FactoryCfg {
+                rereview_requires_gates_recheck: false,
+                ..FactoryCfg::default()
+            },
+            "mut_rereview_skips_gates Rereview가 gates/VISION 재검증 없이 verifying(ci)로 건너뜀",
+            &["VISION", "COMMENT_POLICY"],
+        ),
     ]
 }
 
@@ -1644,6 +1767,20 @@ mod tests {
         }));
         assert!(res.state_table.iter().any(|s| s[I_DAILY_PAUSED] == 1));
         assert!(res.state_table.iter().any(|s| s[I_FAIL_STREAK] == 3));
+        assert!(res.state_table.iter().enumerate().any(|(sid, s)| {
+            s[I_STAGE] == ST_VERIFYING_GATES
+                && s[I_RETRIED] == 1
+                && res.parent[sid]
+                    .as_ref()
+                    .is_some_and(|(_, lab)| lab == "human:Rereview -> verifying(gates)")
+        }));
+        assert!(res.state_table.iter().enumerate().any(|(sid, s)| {
+            s[I_STAGE] == ST_QUEUED
+                && s[I_RETRIED] == 1
+                && res.parent[sid]
+                    .as_ref()
+                    .is_some_and(|(_, lab)| lab == "human:Retry(rebuild) -> queued(새 request_id)")
+        }));
     }
 
     #[test]

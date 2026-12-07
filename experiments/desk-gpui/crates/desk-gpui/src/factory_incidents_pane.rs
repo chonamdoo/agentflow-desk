@@ -303,11 +303,210 @@ pub enum FactoryErrorKind {
     General,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactoryConflictKind {
+    VisionRequired,
+    DailyBudgetRequired,
+    AutoMergeUnavailable,
+    DrainUnavailable,
+    FactoryDisabled,
+    FactoryLoopNotActive,
+    NotDarkFactoryMode,
+    HostBootHold,
+    GlobalKillSwitchActive,
+    ProjectKillSwitchActive,
+    RevisionConflict,
+    DuplicateItem,
+    NoOpenPr,
+    LiveRunActive,
+    UnconfirmedBuildRun,
+    TerminalItem,
+    ResumeRequired,
+    InvalidTransition,
+    SpecNotPending,
+    Other,
+}
+
+impl FactoryConflictKind {
+    pub const fn title_ko(self) -> &'static str {
+        match self {
+            Self::VisionRequired => "비전 문서 필요",
+            Self::DailyBudgetRequired => "일일 예산 필요",
+            Self::AutoMergeUnavailable | Self::DrainUnavailable => "지원하지 않는 설정",
+            Self::FactoryDisabled => "공장 기능 꺼짐",
+            Self::FactoryLoopNotActive | Self::NotDarkFactoryMode => "실행 방식 조건 미충족",
+            Self::HostBootHold | Self::GlobalKillSwitchActive | Self::ProjectKillSwitchActive => {
+                "안전 중지 상태"
+            }
+            Self::RevisionConflict => "동시 변경 충돌",
+            Self::DuplicateItem => "중복 항목",
+            Self::NoOpenPr => "열린 PR 없음",
+            Self::LiveRunActive => "실행 진행 중",
+            Self::UnconfirmedBuildRun => "실행 상태 확인 중",
+            Self::TerminalItem => "종료된 항목",
+            Self::ResumeRequired => "재개 확인 필요",
+            Self::InvalidTransition | Self::SpecNotPending | Self::Other => "요청 상태 충돌",
+        }
+    }
+
+    pub const fn should_offer_reload(self) -> bool {
+        matches!(
+            self,
+            Self::RevisionConflict
+                | Self::UnconfirmedBuildRun
+                | Self::InvalidTransition
+                | Self::SpecNotPending
+                | Self::LiveRunActive
+        )
+    }
+}
+
 /// User-facing plain Korean banner error parsed from server or transport errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactoryBannerError {
     pub kind: FactoryErrorKind,
+    pub conflict: Option<FactoryConflictKind>,
     pub message: String,
+}
+
+fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictKind, String) {
+    match code {
+        "vision_required" => (
+            FactoryErrorKind::VisionRequired,
+            FactoryConflictKind::VisionRequired,
+            "자동 실행 모드를 켜려면 먼저 비전 문서를 작성하고 저장해 주세요.".to_string(),
+        ),
+        "daily_budget_required" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::DailyBudgetRequired,
+            DAILY_BUDGET_REQUIRED_ERROR_KO.to_string(),
+        ),
+        "auto_merge_unavailable" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::AutoMergeUnavailable,
+            "이 공장에서는 자동 머지 기능을 사용할 수 없어요.".to_string(),
+        ),
+        "drain_unavailable" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::DrainUnavailable,
+            "진행 중인 작업만 마무리하는 중지 방식은 지원하지 않아요. 즉시 중지를 사용해 주세요."
+                .to_string(),
+        ),
+        "factory_disabled" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::FactoryDisabled,
+            "전역 설정에서 자동 개발 공장이 꺼져 있어요. 설정에서 공장 기능을 먼저 켜 주세요."
+                .to_string(),
+        ),
+        "factory_loop_not_active" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::FactoryLoopNotActive,
+            "실행 방식이 자동 개발 또는 무인 자동 운영일 때만 점검을 실행할 수 있어요."
+                .to_string(),
+        ),
+        "not_dark_factory_mode" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::NotDarkFactoryMode,
+            "할 일 찾기는 무인 자동 운영 모드에서만 실행할 수 있어요.".to_string(),
+        ),
+        "host_boot_hold" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::HostBootHold,
+            "호스트가 안전 대기 상태여서 새 작업을 시작할 수 없어요. 호스트를 먼저 재개해 주세요."
+                .to_string(),
+        ),
+        "factory_global_kill_switch_active" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::GlobalKillSwitchActive,
+            "전체 공장 긴급 중지가 켜져 있어요. 전체 긴급 중지를 먼저 해제한 뒤 다시 시도해 주세요."
+                .to_string(),
+        ),
+        "project_kill_switch_active" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::ProjectKillSwitchActive,
+            "이 프로젝트의 긴급 중지가 켜져 있어요. 프로젝트 공장을 먼저 재개해 주세요."
+                .to_string(),
+        ),
+        "factory_revision_required"
+        | "factory_revision_conflict"
+        | "factory_item_rev_mismatch"
+        | "conflict"
+        | "revision_conflict" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::RevisionConflict,
+            "다른 변경이 먼저 반영되어 요청을 처리하지 못했습니다. 새로고침한 뒤 다시 시도해 주세요."
+                .to_string(),
+        ),
+        "factory_item_work_key_exists" | "factory_item_origin_exists" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::DuplicateItem,
+            "같은 이슈나 작업 키를 가진 항목이 이미 목록에 있어요.".to_string(),
+        ),
+        "no_open_pr" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::NoOpenPr,
+            "열린 PR이 없어 다시 검토할 수 없어요. 다시 구현을 실행해 주세요.".to_string(),
+        ),
+        "live_run_active" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::LiveRunActive,
+            "작업 실행이 아직 진행 중이어서 다시 시도할 수 없어요. 실행이 끝난 뒤 다시 시도해 주세요."
+                .to_string(),
+        ),
+        "unconfirmed_build_run" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::UnconfirmedBuildRun,
+            "실행 상태를 확인하는 중이어서 아직 다시 시도할 수 없어요. 새로고침한 뒤 다시 시도해 주세요."
+                .to_string(),
+        ),
+        "terminal_factory_item" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::TerminalItem,
+            "이미 완료되거나 제외된 항목은 다시 시도할 수 없어요.".to_string(),
+        ),
+        "resume_required" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::ResumeRequired,
+            "중단 후 사람 확인이 필요한 항목이에요. 먼저 공장을 재개해 주세요.".to_string(),
+        ),
+        "invalid_factory_transition" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::InvalidTransition,
+            "현재 항목 상태에서는 요청한 작업을 실행할 수 없어요. 목록을 새로고침한 뒤 상태를 확인해 주세요."
+                .to_string(),
+        ),
+        "spec_not_pending" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::SpecNotPending,
+            "승인 대기 중인 구현 계획이 없어 처리할 수 없어요. 새로고침한 뒤 확인해 주세요."
+                .to_string(),
+        ),
+        _ => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::Other,
+            "현재 상태와 충돌해 요청을 처리하지 못했습니다. 상태를 확인하고 새로고침한 뒤 다시 시도해 주세요."
+                .to_string(),
+        ),
+    }
+}
+
+fn extract_inline_409_code(lower: &str) -> Option<&str> {
+    let rest = lower
+        .strip_prefix("409 ")
+        .or_else(|| lower.split_once("http error 409:").map(|(_, r)| r))
+        .or_else(|| lower.split_once("http error 409 ").map(|(_, r)| r))?;
+    let token = rest
+        .trim()
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Some(token)
+    } else {
+        None
+    }
 }
 
 /// Parses raw HTTP/JSON or transport error strings into plain Korean guidance.
@@ -333,9 +532,11 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
                 || lower.starts_with("vision_required")
                 || lower.contains("vision.md")))
     {
+        let (kind, conflict, message) = classify_409_conflict_code("vision_required");
         return FactoryBannerError {
-            kind: FactoryErrorKind::VisionRequired,
-            message: "자동 실행 모드를 켜려면 먼저 비전 문서를 작성하고 저장해 주세요.".to_string(),
+            kind,
+            conflict: Some(conflict),
+            message,
         };
     }
 
@@ -347,20 +548,40 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
                     || lower.contains(" daily_budget_required")
                     || lower.starts_with("daily_budget_required"))))
     {
+        let (kind, conflict, message) = classify_409_conflict_code("daily_budget_required");
         return FactoryBannerError {
-            kind: FactoryErrorKind::General,
-            message: DAILY_BUDGET_REQUIRED_ERROR_KO.to_string(),
+            kind,
+            conflict: Some(conflict),
+            message,
         };
     }
 
-    if matches!(
-        parsed_code.as_deref(),
-        Some("factory_revision_required" | "conflict" | "revision_conflict")
-    ) || lower.contains("http error 409")
-    {
+    let effective_409_code = parsed_code
+        .as_deref()
+        .filter(|_| !is_non_409_http_error)
+        .or_else(|| extract_inline_409_code(&lower));
+
+    if let Some(code) = effective_409_code {
+        let is_known_409_code = !matches!(
+            classify_409_conflict_code(code).1,
+            FactoryConflictKind::Other
+        );
+        if is_known_409_code || lower.contains("http error 409") || lower.starts_with("409 ") {
+            let (kind, conflict, message) = classify_409_conflict_code(code);
+            return FactoryBannerError {
+                kind,
+                conflict: Some(conflict),
+                message,
+            };
+        }
+    }
+
+    if lower.contains("http error 409") {
+        let (kind, conflict, message) = classify_409_conflict_code("");
         return FactoryBannerError {
-            kind: FactoryErrorKind::General,
-            message: "다른 변경이 먼저 반영되어 요청을 처리하지 못했습니다. 새로고침한 뒤 다시 시도해 주세요.".to_string(),
+            kind,
+            conflict: Some(conflict),
+            message,
         };
     }
 
@@ -371,6 +592,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
+            conflict: None,
             message: "선택한 프로젝트나 작업 항목을 찾지 못했습니다. 새로고침한 뒤 확인해 주세요."
                 .to_string(),
         };
@@ -382,6 +604,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
+            conflict: None,
             message: "권한이 없어 요청을 처리하지 못했습니다. 연결 상태를 확인해 주세요."
                 .to_string(),
         };
@@ -389,12 +612,19 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
 
     if matches!(
         parsed_code.as_deref(),
-        Some("bad_request" | "validation_error" | "invalid_argument" | "invalid_request")
+        Some(
+            "bad_request"
+                | "validation_error"
+                | "invalid_argument"
+                | "invalid_request"
+                | "invalid_retry_mode"
+        )
     ) || lower.contains("http error 400")
         || lower.contains("http error 422")
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
+            conflict: None,
             message: "입력한 내용을 처리하지 못했습니다. 필수 항목을 확인한 뒤 다시 시도해 주세요."
                 .to_string(),
         };
@@ -407,6 +637,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
+            conflict: None,
             message: "서버에서 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.".to_string(),
         };
     }
@@ -425,6 +656,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
+            conflict: None,
             message:
                 "로컬 서버에 연결하지 못했습니다. 서버 실행 상태를 확인한 뒤 다시 시도해 주세요."
                     .to_string(),
@@ -451,12 +683,14 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     if has_korean && !looks_raw_protocol {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
+            conflict: None,
             message: trimmed.to_string(),
         };
     }
 
     FactoryBannerError {
         kind: FactoryErrorKind::General,
+        conflict: None,
         message: "요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.".to_string(),
     }
 }
@@ -1374,6 +1608,14 @@ impl FactoryIncidentsPane {
         self.error_message.as_ref()
     }
 
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    pub fn factory_state(&self) -> Option<&FactoryProjectState> {
+        self.factory_state.as_ref()
+    }
+
     pub fn vision_text(&self) -> &str {
         self.vision_editor.text()
     }
@@ -2046,7 +2288,7 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn item_retry(&mut self, item_id: String, mode: &'static str, cx: &mut Context<Self>) {
+    pub fn item_retry(&mut self, item_id: String, mode: &'static str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -2070,6 +2312,14 @@ impl FactoryIncidentsPane {
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
+                            pane.status_message = Some(
+                                if mode == "rebuild" {
+                                    "다시 구현 대기열에 올렸습니다."
+                                } else {
+                                    "다시 검토를 요청했습니다."
+                                }
+                                .to_string(),
+                            );
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
@@ -3060,9 +3310,8 @@ impl FactoryIncidentsPane {
         &self,
         palette: &'static ThemePalette,
     ) -> Option<gpui::Div> {
-        let line = factory_worker_status_line_ko(
-            self.factory_state.as_ref().and_then(|s| s.worker.as_ref()),
-        )?;
+        let line =
+            factory_worker_status_line_ko(self.factory_state().and_then(|s| s.worker.as_ref()))?;
         Some(
             div()
                 .w_full()
@@ -4216,6 +4465,9 @@ impl FactoryIncidentsPane {
         let (_, _, danger_border) = danger_pill_colors(palette);
         let show_vision_cta = err.kind == FactoryErrorKind::VisionRequired
             && self.active_tab() != FactoryIncidentsTab::Vision;
+        let show_reload_cta = err
+            .conflict
+            .is_some_and(FactoryConflictKind::should_offer_reload);
         div()
             .flex()
             .flex_wrap()
@@ -4243,6 +4495,29 @@ impl FactoryIncidentsPane {
                             this.open_vision_editor(window, cx);
                         }))
                         .child("비전 문서 작성하기"),
+                )
+            })
+            .when(show_reload_cta, |d| {
+                d.child(
+                    div()
+                        .id("fi-error-reload")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX4_5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload(cx);
+                        }))
+                        .child("새로고침"),
                 )
             })
             .child(
@@ -4291,11 +4566,31 @@ impl FactoryIncidentsPane {
                 div()
                     .min_w(px(200.0))
                     .flex_1()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_UI))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(danger_fg)
-                    .child(err.message.clone()),
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .when_some(
+                        err.conflict.map(FactoryConflictKind::title_ko),
+                        |d, title| {
+                            d.child(
+                                div()
+                                    .id("fi-error-conflict-title")
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .child(title),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("fi-error-message")
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .child(err.message.clone()),
+                    ),
             )
             .child(self.render_error_banner_actions(err, palette, cx))
     }
@@ -4496,7 +4791,7 @@ impl Render for FactoryIncidentsPane {
 
         if let Some(err) = self.error_banner().cloned() {
             root = root.child(self.render_error_banner(&err, palette, cx));
-        } else if let Some(msg) = &self.status_message {
+        } else if let Some(msg) = self.status_message().map(str::to_owned) {
             root = root.child(
                 div()
                     .id("fi-status-banner")
@@ -4519,7 +4814,7 @@ impl Render for FactoryIncidentsPane {
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.done))
-                            .child(msg.clone()),
+                            .child(msg),
                     )
                     .child(
                         div()
@@ -5841,11 +6136,24 @@ mod tests {
         let other_409 = super::format_factory_error(
             r#"http error 409: {"error":{"code":"factory_disabled","message":"Dark Factory is disabled"}}"#,
         );
+        assert_eq!(
+            other_409.conflict,
+            Some(super::FactoryConflictKind::FactoryDisabled)
+        );
         assert_ne!(
             other_409.message,
             "일일 예산이 없어 공장 모드를 켤 수 없어요."
         );
-        assert!(other_409.message.contains("새로고침"));
+        assert!(other_409.message.contains("전역 설정"));
+
+        let unknown_409 = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"some_future_conflict","message":"conflict"}}"#,
+        );
+        assert_eq!(
+            unknown_409.conflict,
+            Some(super::FactoryConflictKind::Other)
+        );
+        assert!(unknown_409.message.contains("새로고침"));
 
         let non_409 = super::format_factory_error(
             r#"http error 500: {"error":{"code":"daily_budget_required"}}"#,
@@ -5967,5 +6275,179 @@ mod tests {
             super::format_daily_spend_summary_ko(Some(7.25), Some(0.0)).as_deref(),
             Some("오늘 사용 $7.25")
         );
+    }
+
+    #[test]
+    fn format_factory_error_classifies_structured_409_conflict_taxonomy() {
+        let cases = [
+            (
+                "vision_required",
+                super::FactoryErrorKind::VisionRequired,
+                super::FactoryConflictKind::VisionRequired,
+                false,
+            ),
+            (
+                "daily_budget_required",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::DailyBudgetRequired,
+                false,
+            ),
+            (
+                "auto_merge_unavailable",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::AutoMergeUnavailable,
+                false,
+            ),
+            (
+                "drain_unavailable",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::DrainUnavailable,
+                false,
+            ),
+            (
+                "factory_disabled",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::FactoryDisabled,
+                false,
+            ),
+            (
+                "factory_loop_not_active",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::FactoryLoopNotActive,
+                false,
+            ),
+            (
+                "not_dark_factory_mode",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::NotDarkFactoryMode,
+                false,
+            ),
+            (
+                "host_boot_hold",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::HostBootHold,
+                false,
+            ),
+            (
+                "factory_global_kill_switch_active",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::GlobalKillSwitchActive,
+                false,
+            ),
+            (
+                "project_kill_switch_active",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::ProjectKillSwitchActive,
+                false,
+            ),
+            (
+                "factory_revision_required",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::RevisionConflict,
+                true,
+            ),
+            (
+                "factory_revision_conflict",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::RevisionConflict,
+                true,
+            ),
+            (
+                "factory_item_rev_mismatch",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::RevisionConflict,
+                true,
+            ),
+            (
+                "factory_item_work_key_exists",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::DuplicateItem,
+                false,
+            ),
+            (
+                "factory_item_origin_exists",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::DuplicateItem,
+                false,
+            ),
+            (
+                "no_open_pr",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::NoOpenPr,
+                false,
+            ),
+            (
+                "live_run_active",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::LiveRunActive,
+                true,
+            ),
+            (
+                "unconfirmed_build_run",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::UnconfirmedBuildRun,
+                true,
+            ),
+            (
+                "terminal_factory_item",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::TerminalItem,
+                false,
+            ),
+            (
+                "resume_required",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::ResumeRequired,
+                false,
+            ),
+            (
+                "invalid_factory_transition",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::InvalidTransition,
+                true,
+            ),
+            (
+                "spec_not_pending",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::SpecNotPending,
+                true,
+            ),
+        ];
+
+        for (code, expected_kind, expected_conflict, expected_reload) in cases {
+            let raw = format!(
+                r#"http error 409: {{"error":{{"code":"{code}","message":"raw server message"}}}}"#
+            );
+            let parsed = super::format_factory_error(&raw);
+            assert_eq!(parsed.kind, expected_kind, "code={code}");
+            assert_eq!(parsed.conflict, Some(expected_conflict), "code={code}");
+            assert_eq!(
+                expected_conflict.should_offer_reload(),
+                expected_reload,
+                "reload mismatch code={code}"
+            );
+            assert!(!parsed.message.is_empty(), "code={code}");
+            assert!(!parsed.message.contains("http error"), "code={code}");
+            assert!(!parsed.message.contains("409"), "code={code}");
+            assert!(!parsed.message.contains(code), "code={code}");
+            assert!(!parsed.message.contains('{'), "code={code}");
+            assert!(
+                !expected_conflict.title_ko().is_empty(),
+                "empty title for code={code}"
+            );
+        }
+
+        let no_open_pr = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"no_open_pr","message":"Item x has no open PR"}}"#,
+        );
+        let live_run = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"live_run_active","message":"cannot retry"}}"#,
+        );
+        let terminal = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"terminal_factory_item","message":"terminal"}}"#,
+        );
+        assert_ne!(no_open_pr.message, live_run.message);
+        assert_ne!(no_open_pr.message, terminal.message);
+        assert_ne!(live_run.message, terminal.message);
     }
 }
