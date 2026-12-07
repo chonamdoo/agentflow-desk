@@ -11,7 +11,9 @@ use gpui::{
 
 use crate::add_bot_modal::{AddBotField, AddBotModal};
 use crate::composer::ComposerBuffer;
-use crate::theme::{ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+};
 
 pub type LoadTemplatesHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PreviewTemplateHandler = Arc<dyn Fn(String, u32) + Send + Sync>;
@@ -151,6 +153,13 @@ impl GalleryImportState {
             .collect()
     }
 
+    pub fn has_preview_input(&self) -> bool {
+        match self.import_mode {
+            ImportInputMode::Link => !self.url_composer.text().trim().is_empty(),
+            ImportInputMode::PasteBundle => !self.bundle_composer.text().trim().is_empty(),
+        }
+    }
+
     pub fn can_approve(&self) -> bool {
         if self.committing || self.preview_loading {
             return false;
@@ -204,7 +213,10 @@ pub fn default_korean_categories() -> Vec<(String, String)> {
         ("support_triage".to_string(), "지원·분류".to_string()),
         ("planning_docs".to_string(), "기획·문서".to_string()),
         ("ops_incident".to_string(), "운영·장애".to_string()),
-        ("personal_channels".to_string(), "개인 비서·채널".to_string()),
+        (
+            "personal_channels".to_string(),
+            "개인 비서·채널".to_string(),
+        ),
     ]
 }
 
@@ -278,10 +290,10 @@ pub fn render_gallery_tab(
     let total_count = import_state.templates.len();
     let mut grid_body = div()
         .w_full()
-        .py(px(8.0))
+        .py(px(space::S2U))
         .flex()
         .flex_col()
-        .gap_1p5();
+        .gap(px(space::S1_5U));
 
     if import_state.loading_templates && total_count == 0 {
         grid_body = grid_body.child(
@@ -313,7 +325,8 @@ pub fn render_gallery_tab(
         for tpl in filtered.into_iter().take(40) {
             let tpl_id = tpl.template_id.clone();
             let tpl_version = tpl.pack_version.max(1);
-            let is_selected = import_state.selected_template_id.as_deref() == Some(&tpl.template_id);
+            let is_selected =
+                import_state.selected_template_id.as_deref() == Some(&tpl.template_id);
             let setup_badge = if tpl.needs_setup {
                 "연동 설정 필요"
             } else {
@@ -359,7 +372,10 @@ pub fn render_gallery_tab(
 
             grid_body = grid_body.child(
                 div()
-                    .id(gpui::SharedString::from(format!("tpl-card-{}", tpl.template_id)))
+                    .id(gpui::SharedString::from(format!(
+                        "tpl-card-{}",
+                        tpl.template_id
+                    )))
                     .relative()
                     .w_full()
                     .min_w_0()
@@ -535,7 +551,8 @@ pub fn render_import_tab(
         );
     }
 
-    let (btn_bg, btn_fg) = primary_action_style(palette, !import_state.preview_loading);
+    let can_preview = !import_state.preview_loading && import_state.has_preview_input();
+    let (btn_bg, btn_fg) = primary_action_style(palette, can_preview);
     let mut form = div().flex().flex_col().gap_2();
     match import_state.import_mode {
         ImportInputMode::Link => {
@@ -580,14 +597,15 @@ pub fn render_import_tab(
                         .text_color(rgb(palette.fg2))
                         .child("YAML (agents.yaml / skills.yaml), BOT.md 또는 JSON 설정 붙여넣기"),
                 )
-                .child(modal.render_input_box(
-                    AddBotField::ImportBundleText,
-                    "---\nname: 연구 보조 봇\n---\n# BOT.md 또는 agents.yaml 붙여넣기",
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                ));
+                .child(modal.render_bundle_input(caret_visible, palette, cx));
+            if import_state.bundle_composer.text().trim().is_empty() {
+                form = form.child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.fg4))
+                        .child("설정을 붙여 넣으면 안전 미리보기를 실행할 수 있습니다."),
+                );
+            }
         }
     }
 
@@ -616,7 +634,12 @@ pub fn render_import_tab(
         ),
     );
 
-    let mut root = div().flex().flex_col().gap_2p5().child(mode_row).child(form);
+    let mut root = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U))
+        .child(mode_row)
+        .child(form);
     if let Some(preview) = &import_state.active_preview {
         root = root.child(render_preview_inspection(modal, preview, palette, cx));
     }
@@ -810,7 +833,8 @@ fn render_preview_inspection(
     if let Some(pack) = &inst.pack
         && !pack.instructions_md.trim().is_empty()
     {
-        let snippet = crate::ui_components::truncate_utf8_preview(pack.instructions_md.trim(), 280, "…");
+        let snippet =
+            crate::ui_components::truncate_utf8_preview(pack.instructions_md.trim(), 280, "…");
         container = container.child(
             div()
                 .id("gpui-import-untrusted-prose")
@@ -952,6 +976,29 @@ mod tests {
     }
 
     #[test]
+    fn has_preview_input_tracks_link_and_paste_bundle_whitespace() {
+        let mut state = GalleryImportState {
+            import_mode: ImportInputMode::PasteBundle,
+            ..Default::default()
+        };
+        assert!(!state.has_preview_input());
+        state.bundle_composer.replace_text_in_range(None, "   \n  ");
+        assert!(!state.has_preview_input());
+        state
+            .bundle_composer
+            .replace_text_in_range(None, "name: safe-bot\n");
+        assert!(state.has_preview_input());
+
+        state.import_mode = ImportInputMode::Link;
+        assert!(!state.has_preview_input());
+        state.url_composer.replace_text_in_range(
+            None,
+            "https://github.com/org/repo/blob/0123456789abcdef0123456789abcdef01234567/BOT.md",
+        );
+        assert!(state.has_preview_input());
+    }
+
+    #[test]
     fn tabs_and_korean_categories_avoid_internal_jargon() {
         let joined: String = AddBotTab::ALL
             .iter()
@@ -972,7 +1019,10 @@ mod tests {
             "TinkerBot",
             "Eggbot",
         ] {
-            assert!(!joined.contains(forbidden), "forbidden token found: {forbidden}");
+            assert!(
+                !joined.contains(forbidden),
+                "forbidden token found: {forbidden}"
+            );
         }
     }
 }

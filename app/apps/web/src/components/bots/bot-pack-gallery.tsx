@@ -29,6 +29,9 @@ export interface BotPackGalleryProps {
   readonly botMessagesByBotId?: Readonly<Record<string, readonly BotChatMessageRow[]>>;
   readonly installingPackId?: string | null;
   readonly estopActive?: boolean;
+  readonly templatesOpen?: boolean;
+  readonly onTemplatesOpenChange?: (open: boolean) => void;
+  readonly externalTemplatesData?: BotTemplatesResponse | null;
   readonly onPreviewPack: (pack: ScenarioPackV1) => void;
   readonly onOpenCreateBot?: () => void;
   readonly onSelectExistingBot?: (botId: string) => void;
@@ -47,6 +50,9 @@ export function BotPackGallery({
   botMessagesByBotId = {},
   installingPackId = null,
   estopActive = false,
+  templatesOpen: controlledTemplatesOpen,
+  onTemplatesOpenChange,
+  externalTemplatesData = null,
   onPreviewPack,
   onOpenCreateBot,
   onSelectExistingBot,
@@ -55,10 +61,21 @@ export function BotPackGallery({
   initialTemplatesData = null,
 }: BotPackGalleryProps) {
   const { lang, t } = useI18n();
-  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [internalTemplatesOpen, setInternalTemplatesOpen] = useState(false);
+  const templatesOpen = controlledTemplatesOpen ?? internalTemplatesOpen;
+  const setTemplatesOpen = useCallback(
+    (next: boolean) => {
+      if (controlledTemplatesOpen === undefined) {
+        setInternalTemplatesOpen(next);
+      }
+      onTemplatesOpenChange?.(next);
+    },
+    [controlledTemplatesOpen, onTemplatesOpenChange],
+  );
   const [templatesData, setTemplatesData] = useState<BotTemplatesResponse | null>(
     initialTemplatesData,
   );
+  const effectiveTemplatesData = templatesData ?? externalTemplatesData ?? initialTemplatesData;
   const [loadingTemplates, setLoadingTemplates] = useState(false);
   const [templateSelection, setTemplateSelection] = useState<BotTemplateInstallSelection | null>(
     null,
@@ -85,7 +102,7 @@ export function BotPackGallery({
         setLoadingTemplates(false);
       }
     },
-    [initialTemplatesData, selectedBotId, t],
+    [initialTemplatesData, selectedBotId, setTemplatesOpen, t],
   );
 
   useEffect(() => {
@@ -129,9 +146,7 @@ export function BotPackGallery({
     onTemplateCommitted?.(committed.botId);
   };
 
-  if (packs.length === 0 && !initialTemplatesData) return null;
-
-  const templateCount = templatesData?.templates.length || DEFAULT_BUILTIN_TEMPLATE_COUNT;
+  const templateCount = effectiveTemplatesData?.templates.length || DEFAULT_BUILTIN_TEMPLATE_COUNT;
 
   return (
     <section
@@ -171,51 +186,53 @@ export function BotPackGallery({
         </p>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-        {packs.map((pack) => {
-          const isLoading = installingPackId === pack.packId;
-          const localizedCopy = resolveLocalizedPackCopy(pack, lang);
-          return (
-            <article
-              key={pack.packId}
-              data-testid={`scenario-pack-card-${pack.packId}`}
-              className="flex flex-col justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
-            >
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center gap-2">
-                  <BotCharacter
-                    seed={`${pack.packId}:${pack.title}`}
-                    state="PAUSED"
-                    size={24}
-                    ground="var(--s2, var(--secondary))"
-                  />
-                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground">
-                    {localizedCopy.title}
-                  </span>
+      {packs.length > 0 ? (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+          {packs.map((pack) => {
+            const isLoading = installingPackId === pack.packId;
+            const localizedCopy = resolveLocalizedPackCopy(pack, lang);
+            return (
+              <article
+                key={pack.packId}
+                data-testid={`scenario-pack-card-${pack.packId}`}
+                className="flex flex-col justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+              >
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <BotCharacter
+                      seed={`${pack.packId}:${pack.title}`}
+                      state="PAUSED"
+                      size={24}
+                      ground="var(--s2, var(--secondary))"
+                    />
+                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground">
+                      {localizedCopy.title}
+                    </span>
+                  </div>
+                  <p className="line-clamp-3 text-[11.5px] leading-[1.5] text-muted-foreground">
+                    {sanitizeBotSummaryDisplay(localizedCopy.summary)}
+                  </p>
                 </div>
-                <p className="line-clamp-3 text-[11.5px] leading-[1.5] text-muted-foreground">
-                  {sanitizeBotSummaryDisplay(localizedCopy.summary)}
-                </p>
-              </div>
-              <div className="flex items-center justify-end gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
-                <button
-                  type="button"
-                  data-testid={`install-pack-btn-${pack.packId}`}
-                  disabled={estopActive || installingPackId !== null}
-                  onClick={() => onPreviewPack(pack)}
-                  className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
-                >
-                  {isLoading ? t("bots.gallery.preparing") : t("bots.gallery.addBtn")}
-                </button>
-              </div>
-            </article>
-          );
-        })}
-      </div>
+                <div className="flex items-center justify-end gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
+                  <button
+                    type="button"
+                    data-testid={`install-pack-btn-${pack.packId}`}
+                    disabled={estopActive || installingPackId !== null}
+                    onClick={() => onPreviewPack(pack)}
+                    className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
+                  >
+                    {isLoading ? t("bots.gallery.preparing") : t("bots.gallery.addBtn")}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : null}
 
       <BotTemplatesModal
         open={templatesOpen}
-        data={templatesData}
+        data={effectiveTemplatesData}
         selectedBotId={selectedBotId}
         bots={bots}
         botRunsByBotId={botRunsByBotId}

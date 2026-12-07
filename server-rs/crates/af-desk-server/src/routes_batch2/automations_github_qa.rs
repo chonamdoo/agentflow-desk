@@ -642,6 +642,15 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Err(msg) = validate_usage_settings_payload(&body) {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_usage_settings",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -670,6 +679,108 @@ pub async fn handle(
         return Some(handle_remote_image_fetch(id, ctx).await);
     }
     None
+}
+
+fn require_non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a str, String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{ctx}.{key} must be a non-empty string"))
+}
+
+fn validate_percent_range(val: &Value, label: &str) -> Result<(), String> {
+    match val.as_i64() {
+        Some(pct) if (1..=100).contains(&pct) => Ok(()),
+        _ => Err(format!("{label} must be an integer between 1 and 100")),
+    }
+}
+
+fn validate_usage_settings_payload(body: &Value) -> Result<(), String> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "usage settings body must be a JSON object".to_string())?;
+    if let Some(tz) = obj.get("timezone").filter(|v| !v.is_null()) {
+        let s = tz.as_str().ok_or("timezone must be a string or null")?;
+        if s.trim().len() > 128 {
+            return Err("timezone exceeds maximum length".to_string());
+        }
+    }
+    if let Some(rw) = obj.get("rateLimitWarnPercent").filter(|v| !v.is_null()) {
+        validate_percent_range(rw, "rateLimitWarnPercent")?;
+    }
+    if let Some(budgets_val) = obj.get("budgets").filter(|v| !v.is_null()) {
+        let budgets = budgets_val.as_array().ok_or("budgets must be an array")?;
+        let mut seen = std::collections::HashSet::new();
+        for (ix, entry) in budgets.iter().enumerate() {
+            let ctx = format!("budgets[{ix}]");
+            let b = entry
+                .as_object()
+                .ok_or_else(|| format!("{ctx} must be an object"))?;
+            let id = require_non_empty_str(b, "id", &ctx)?;
+            if !seen.insert(id.to_string()) {
+                return Err(format!("duplicate budget id '{id}'"));
+            }
+            if let Some(pid) = b.get("projectId").filter(|v| !v.is_null())
+                && pid
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Err(format!(
+                    "{ctx}.projectId must be a non-empty string or null"
+                ));
+            }
+            if !matches!(
+                b.get("period").and_then(Value::as_str),
+                Some("daily" | "monthly")
+            ) {
+                return Err(format!("{ctx}.period must be daily or monthly"));
+            }
+            let limit = b.get("limitUsd").and_then(Value::as_f64).unwrap_or(-1.0);
+            if !limit.is_finite() || limit <= 0.0 {
+                return Err(format!("{ctx}.limitUsd must be greater than 0"));
+            }
+            if let Some(warn) = b.get("warnAtPercent").filter(|v| !v.is_null()) {
+                validate_percent_range(warn, &format!("{ctx}.warnAtPercent"))?;
+            }
+            if let Some(en) = b.get("enabled").filter(|v| !v.is_null())
+                && !en.is_boolean()
+            {
+                return Err(format!("{ctx}.enabled must be a boolean"));
+            }
+        }
+    }
+    if let Some(prices_val) = obj.get("prices").filter(|v| !v.is_null()) {
+        let prices = prices_val.as_array().ok_or("prices must be an array")?;
+        for (ix, entry) in prices.iter().enumerate() {
+            let ctx = format!("prices[{ix}]");
+            let p = entry
+                .as_object()
+                .ok_or_else(|| format!("{ctx} must be an object"))?;
+            require_non_empty_str(p, "provider", &ctx)?;
+            require_non_empty_str(p, "model", &ctx)?;
+            for field in [
+                "inputPerMTok",
+                "outputPerMTok",
+                "cacheReadPerMTok",
+                "cacheWritePerMTok",
+            ] {
+                if let Some(val) = p.get(field).filter(|v| !v.is_null()) {
+                    let rate = val.as_f64().unwrap_or(-1.0);
+                    if !rate.is_finite() || rate < 0.0 {
+                        return Err(format!("{ctx}.{field} must be non-negative"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn handle_triage_route(
@@ -971,6 +1082,67 @@ async fn handle_automations(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if crate::automation_engine::is_sharing_source_payload(&body) {
+            let source = body.get("source").cloned().unwrap_or_else(|| body.clone());
+            let pid = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let select = match body.get("select").filter(|v| !v.is_null()) {
+                Some(Value::Array(arr)) if arr.len() <= 50 => Some(
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                ),
+                Some(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "select must be an array of at most 50 file names",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                None => None,
+            };
+            let res = run_db(ctx.db, move |db| {
+                crate::automation_engine::import_sharing_source(
+                    db,
+                    &source,
+                    pid.as_deref(),
+                    select.as_deref(),
+                )
+            })
+            .await;
+            return Some(match res {
+                Ok((created, failed)) => {
+                    if !created.is_empty()
+                        && let Some(ref server_state) = ctx.server_state
+                    {
+                        crate::event_hub::sync_db_events_and_notify(
+                            ctx.db,
+                            &server_state.batch4_state,
+                        )
+                        .await;
+                    }
+                    let status = if created.is_empty() {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    };
+                    json_response_opts(
+                        status,
+                        &json!({ "created": created, "failed": failed }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
         let items = match crate::automation_engine::extract_import_items(&body) {
             Ok(v) => v,
             Err(msg) => {
@@ -1009,6 +1181,26 @@ async fn handle_automations(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if crate::automation_engine::is_sharing_source_payload(&body) {
+            let source = body.get("source").unwrap_or(&body);
+            return Some(
+                match crate::automation_engine::preview_sharing_source(source) {
+                    Ok(items) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "items": items }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(msg) => json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                },
+            );
+        }
         let items = match crate::automation_engine::extract_import_items(&body) {
             Ok(v) => v,
             Err(msg) => {
@@ -1042,26 +1234,29 @@ async fn handle_automations(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if !raw_url.starts_with("https://") {
+        if raw_url.is_empty()
+            || raw_url.len() > MAX_REMOTE_IMAGE_URL_LEN
+            || !raw_url.starts_with("https://")
+        {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "Automation import link must use https://",
+                "Automation import link must be an https:// URL of at most 2048 characters",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
         }
         if let Err(msg) = validate_ssrf_remote_image_url(raw_url) {
             return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
+                StatusCode::FORBIDDEN,
+                "ssrf_blocked",
                 &msg,
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
         }
-        if let Some(bundle) = body.get("bundle") {
-            let items = match crate::automation_engine::extract_import_items(bundle) {
+        let (fetch_url, is_gist_api) =
+            match crate::automation_engine::rewrite_automation_link_url(raw_url) {
                 Ok(v) => v,
                 Err(msg) => {
                     return Some(json_error_opts(
@@ -1073,55 +1268,57 @@ async fn handle_automations(
                     ));
                 }
             };
-            let res = run_db(ctx.db, move |db| db.import_automations(&items)).await;
-            return Some(match res {
-                Ok(imported) => json_response_opts(
-                    StatusCode::CREATED,
-                    &json!({
-                        "ok": true,
-                        "url": raw_url,
-                        "count": imported.len(),
-                        "imported": imported,
-                    }),
+        let (content_type, payload) =
+            match fetch_remote_automation_link(&fetch_url, is_gist_api, ctx).await {
+                Ok(v) => v,
+                Err(failure) => {
+                    return Some(json_error_opts(
+                        failure.status,
+                        failure.code,
+                        &failure.message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+        return Some(
+            match crate::automation_engine::parse_downloaded_link_payload(
+                &fetch_url,
+                is_gist_api,
+                &content_type,
+                &payload,
+            ) {
+                Ok((source, items)) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "source": source, "items": items }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        return Some(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Remote link import requires a verified bundle payload",
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+                Err(msg) => json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            },
+        );
     }
     if path == "/automations/reload" && *method == Method::POST {
-        let res = run_db(ctx.db, |db| {
-            let list = db.list_automations()?;
-            let mut active = 0usize;
-            for auto in list {
-                if !auto.enabled {
-                    continue;
-                }
-                let pid = auto
-                    .target
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if !db.is_automation_paused(&auto.id, pid)? {
-                    active += 1;
-                }
-            }
-            Ok(active)
-        })
+        let res = run_db(
+            ctx.db,
+            crate::automation_engine::build_automation_list_response,
+        )
         .await;
         return Some(match res {
-            Ok(active_count) => json_response_opts(
+            Ok((active_count, automations)) => json_response_opts(
                 StatusCode::OK,
-                &json!({ "ok": true, "activeCount": active_count }),
+                &json!({
+                    "ok": true,
+                    "activeCount": active_count,
+                    "automations": automations,
+                    "errors": [],
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
@@ -1258,7 +1455,12 @@ async fn handle_automations(
                 crate::automation_engine::cancel_automation_run_with_turn(rt.as_ref(), ctx.db, rid)
                     .await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1266,7 +1468,12 @@ async fn handle_automations(
             let run_id = rest.to_string();
             let res = run_db(ctx.db, move |db| db.get_automation_run(&run_id)).await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1373,6 +1580,8 @@ async fn handle_automations(
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
+                let context = body.get("context").filter(|v| !v.is_null()).cloned();
                 if let Some(ref server_state) = ctx.server_state {
                     let runtime = crate::automation_engine::AutomationRuntime {
                         db: Arc::clone(ctx.db),
@@ -1380,33 +1589,66 @@ async fn handle_automations(
                         realtime: Arc::clone(&server_state.batch4_state),
                         data_dir: ctx.data_dir.to_path_buf(),
                     };
+                    use crate::automation_engine::{AutomationExecuteError, ManualRunOutcome};
                     return Some(
-                        match crate::automation_engine::execute_automation_run(
+                        match crate::automation_engine::execute_manual_automation_run(
                             &runtime,
                             &id,
                             pid.as_deref(),
-                            "manual",
-                            None,
-                            None,
+                            conflict.as_ref(),
                             force,
+                            context.as_ref(),
                         )
                         .await
                         {
-                            Ok(run) => {
-                                json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp)
-                            }
-                            Err(crate::automation_engine::AutomationExecuteError::Paused) => {
-                                json_error_opts(
-                                    StatusCode::CONFLICT,
-                                    "automation_paused",
-                                    "Automation or project automations are paused",
+                            Ok(outcome) => {
+                                let out_body = match outcome {
+                                    ManualRunOutcome::Started(run) => {
+                                        json!({ "status": "started", "run": crate::automation_engine::run_to_contract(&run), "sessionId": run.session_id })
+                                    }
+                                    ManualRunOutcome::Skipped(run) => {
+                                        json!({ "status": "skipped", "run": crate::automation_engine::run_to_contract(&run) })
+                                    }
+                                    ManualRunOutcome::Queued {
+                                        run,
+                                        session_id,
+                                        behind,
+                                    } => {
+                                        json!({ "status": "queued", "run": crate::automation_engine::run_to_contract(&run), "sessionId": session_id, "behind": behind })
+                                    }
+                                    ManualRunOutcome::Joined { session_id } => {
+                                        json!({ "status": "joined", "sessionId": session_id })
+                                    }
+                                };
+                                json_response_opts(
+                                    StatusCode::OK,
+                                    &out_body,
                                     ctx.csp_host,
                                     ctx.skip_csp,
                                 )
                             }
-                            Err(crate::automation_engine::AutomationExecuteError::Db(err)) => {
-                                db_error_response(err, &b1)
-                            }
+                            Err(AutomationExecuteError::Conflict(existing)) => json_response_opts(
+                                StatusCode::CONFLICT,
+                                &json!({
+                                    "error": {
+                                        "code": "automation_run_conflict",
+                                        "message": "Automation already has an active run",
+                                        "existing": existing,
+                                    },
+                                    "status": "conflict",
+                                    "existing": existing,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Paused) => json_error_opts(
+                                StatusCode::CONFLICT,
+                                "automation_paused",
+                                "Automation or project automations are paused",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Db(err)) => db_error_response(err, &b1),
                         },
                     );
                 }
@@ -1493,61 +1735,504 @@ async fn handle_automations(
     None
 }
 
+fn gh_json(status: StatusCode, val: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    json_response_opts(status, val, ctx.csp_host, ctx.skip_csp)
+}
+fn gh_err(
+    s: StatusCode,
+    code: &'static str,
+    msg: &str,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    json_error_opts(s, code, msg, ctx.csp_host, ctx.skip_csp)
+}
+fn gh_bad_req(msg: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    gh_err(StatusCode::BAD_REQUEST, "invalid_request", msg, ctx)
+}
+fn repo_or_err(
+    p: &af_desk_db::ProjectRecord,
+    ctx: &Batch2Context<'_>,
+) -> Result<crate::factory::ports::RepoRef, Box<Response<Full<Bytes>>>> {
+    crate::factory::loop_task::resolve_project_repo(p).ok_or_else(|| {
+        Box::new(gh_err(
+            StatusCode::CONFLICT,
+            "github_repo_not_configured",
+            "Project has no GitHub repository configured",
+            ctx,
+        ))
+    })
+}
+async fn load_project_repo(
+    ctx: &Batch2Context<'_>,
+    pid: &str,
+) -> Result<crate::factory::ports::RepoRef, Box<Response<Full<Bytes>>>> {
+    let p_id = pid.to_string();
+    let project = run_db(ctx.db, move |db| db.get_project(&p_id))
+        .await
+        .map_err(|e| Box::new(db_error_response(e, &ctx.as_batch1())))?;
+    repo_or_err(&project, ctx)
+}
+fn github_port_error_response(
+    err: crate::factory::ports::PortError,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    use crate::factory::ports::PortError;
+    let (st, code, msg) = match err {
+        PortError::GhNotFound => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gh_not_found",
+            "GitHub CLI (gh) is not installed".into(),
+        ),
+        PortError::GhUnauthenticated(m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
+        PortError::NotFound(m) => (StatusCode::NOT_FOUND, "github_not_found", m),
+        PortError::Conflict(m) => (StatusCode::CONFLICT, "github_merge_conflict", m),
+        PortError::InvalidInput(m) => (StatusCode::BAD_REQUEST, "invalid_request", m),
+        other => (
+            StatusCode::BAD_GATEWAY,
+            "github_cli_failed",
+            other.to_string(),
+        ),
+    };
+    gh_err(st, code, &msg, ctx)
+}
+fn parse_merge_head_sha(body: &Value) -> Result<Option<String>, String> {
+    let opt = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty()
+                || t.starts_with('-')
+                || t.bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(format!("{k} must be a valid commit SHA"));
+            }
+            Ok(Some(t.to_string()))
+        }
+        Some(_) => Err(format!("{k} must be a string")),
+    };
+    match (opt("sha")?, opt("headSha")?) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => {
+            Err("sha and headSha must match when both are provided".into())
+        }
+        (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+fn filter_github_list(items: &mut Vec<Value>, raw_query: Option<&str>, is_pr: bool) {
+    let q = parse_query_map(raw_query);
+    if let Some(st) = q.get("state").map(|s| s.trim().to_ascii_lowercase())
+        && matches!(st.as_str(), "open" | "closed")
+    {
+        let open = st == "open";
+        items.retain(|v| {
+            let s = v.get("state").and_then(Value::as_str).unwrap_or("");
+            if open {
+                s == "open" || (is_pr && s == "draft")
+            } else {
+                s == "closed" || (is_pr && s == "merged")
+            }
+        });
+    }
+    if let Some(limit) = q.get("limit").and_then(|v| v.parse::<usize>().ok()) {
+        items.truncate(limit.clamp(1, 500));
+    }
+}
+async fn fail_sync(
+    ctx: &Batch2Context<'_>,
+    project_id: &str,
+    err: crate::factory::ports::PortError,
+) -> Response<Full<Bytes>> {
+    let (pid, msg) = (project_id.to_string(), err.to_string());
+    let _ = run_db(ctx.db, move |db| db.record_github_sync_error(&pid, &msg)).await;
+    github_port_error_response(err, ctx)
+}
+async fn find_pr_and_project(
+    ctx: &Batch2Context<'_>,
+    pr_ref: String,
+    project_id: Option<String>,
+) -> Result<(Value, Option<af_desk_db::ProjectRecord>), Box<Response<Full<Bytes>>>> {
+    run_db(ctx.db, move |db| {
+        let pr = db.find_github_pr(&pr_ref, project_id.as_deref())?;
+        let project = pr
+            .get("projectId")
+            .and_then(Value::as_str)
+            .and_then(|pid| db.get_project(pid).ok());
+        Ok((pr, project))
+    })
+    .await
+    .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))
+}
+async fn list_project_github(
+    ctx: &Batch2Context<'_>,
+    gh: &crate::factory::github_gh::GhCli,
+    pid: String,
+    is_pr: bool,
+) -> Response<Full<Bytes>> {
+    let (conn, res) = tokio::join!(
+        gh.connection_status(),
+        run_db(ctx.db, move |db| Ok((
+            if is_pr {
+                db.list_github_prs(&pid)?
+            } else {
+                db.list_github_issues(&pid)?
+            },
+            db.get_github_sync_status(&pid)?
+        ))),
+    );
+    match res {
+        Ok((mut list, sync)) => {
+            filter_github_list(&mut list, ctx.raw_query, is_pr);
+            gh_json(
+                StatusCode::OK,
+                &json!({ "connection": conn, "sync": sync, (if is_pr { "prs" } else { "issues" }): list }),
+                ctx,
+            )
+        }
+        Err(err) => db_error_response(err, &ctx.as_batch1()),
+    }
+}
+
 async fn handle_github(
     method: &Method,
     path: &str,
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    use crate::factory::ports::{GithubPort, PortError, PrState};
     let b1 = ctx.as_batch1();
+    let gh = crate::factory::github_gh::GhCli::new();
+    let is_get = *method == Method::GET || *method == Method::HEAD;
+    if path == "/github/connection" && is_get {
+        return Some(gh_json(StatusCode::OK, &gh.connection_status().await, ctx));
+    }
+
+    if let Some(rest) = path.strip_prefix("/sessions/")
+        && let Some(sid) = rest.strip_suffix("/github")
+        && !sid.is_empty()
+        && !sid.contains('/')
+        && is_get
+    {
+        let session_id = sid.to_string();
+        let (conn, res) = tokio::join!(
+            gh.connection_status(),
+            run_db(ctx.db, move |db| db.list_session_github(&session_id))
+        );
+        return Some(match res {
+            Ok(links) => gh_json(
+                StatusCode::OK,
+                &json!({
+                    "connection": conn,
+                    "issue": links.get("issue").cloned().unwrap_or(Value::Null),
+                    "pr": links.get("pr").cloned().unwrap_or(Value::Null),
+                }),
+                ctx,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(pr_rest) = path.strip_prefix("/prs/") {
+        if let Some(pr_id) = pr_rest.strip_suffix("/merge")
+            && *method == Method::POST
+        {
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let merge_method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("squash")
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(merge_method.as_str(), "squash" | "merge" | "rebase") {
+                return Some(gh_bad_req(
+                    "merge method must be squash, merge, or rebase",
+                    ctx,
+                ));
+            }
+            let expected_sha = match parse_merge_head_sha(&body) {
+                Ok(v) => v,
+                Err(msg) => return Some(gh_bad_req(&msg, ctx)),
+            };
+            let project_id_opt = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let pr_ref = pr_id.trim().trim_matches('/').to_string();
+            if pr_ref.is_empty() {
+                return Some(gh_bad_req("Pull request identifier is required", ctx));
+            }
+            let (pr, project_opt) = match find_pr_and_project(ctx, pr_ref, project_id_opt).await {
+                Ok(pair) => pair,
+                Err(resp) => return Some(*resp),
+            };
+            let Some(project) = project_opt else {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Project not found",
+                    ctx,
+                ));
+            };
+            let repo = match repo_or_err(&project, ctx) {
+                Ok(r) => r,
+                Err(resp) => return Some(*resp),
+            };
+            let Some(number) = pr.get("number").and_then(Value::as_u64).filter(|&n| n > 0) else {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Pull request number not found",
+                    ctx,
+                ));
+            };
+            if let Some(ref sha) = expected_sha {
+                match gh.pr_status(&repo, number).await {
+                    Ok(live) if live.state != PrState::Open => {
+                        return Some(gh_err(
+                            StatusCode::CONFLICT,
+                            "github_merge_conflict",
+                            "Pull request is not open",
+                            ctx,
+                        ));
+                    }
+                    Ok(live) if !live.head_sha.eq_ignore_ascii_case(sha) => {
+                        return Some(gh_err(
+                            StatusCode::CONFLICT,
+                            "head_sha_mismatch",
+                            &format!(
+                                "Pull request head SHA '{}' does not match expected '{sha}'",
+                                live.head_sha
+                            ),
+                            ctx,
+                        ));
+                    }
+                    Err(
+                        err @ (PortError::NotFound(_)
+                        | PortError::GhNotFound
+                        | PortError::GhUnauthenticated(_)),
+                    ) => {
+                        return Some(github_port_error_response(err, ctx));
+                    }
+                    _ => {}
+                }
+            }
+            let merge_sha = match gh
+                .merge_pr(&repo, number, &merge_method, expected_sha.as_deref())
+                .await
+            {
+                Ok(sha_opt) => sha_opt,
+                Err(err) => return Some(github_port_error_response(err, ctx)),
+            };
+            let pid_mark = project.id.clone();
+            let number_i64 = i64::try_from(number).unwrap_or(i64::MAX);
+            return Some(
+                match run_db(ctx.db, move |db| {
+                    db.mark_github_pr_merged(&pid_mark, number_i64)
+                })
+                .await
+                {
+                    Ok(pr_val) => gh_json(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "merged": true, "sha": merge_sha, "pr": pr_val }),
+                        ctx,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
+        }
+        if is_get {
+            let pr_ref = pr_rest.trim().trim_matches('/').to_string();
+            if pr_ref.is_empty() {
+                return Some(gh_bad_req("Pull request identifier is required", ctx));
+            }
+            let project_id = parse_query_map(ctx.raw_query)
+                .get("projectId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (mut pr, project_opt) = match find_pr_and_project(ctx, pr_ref, project_id).await {
+                Ok(pair) => pair,
+                Err(resp) => return Some(*resp),
+            };
+            let number = pr["number"].as_u64().unwrap_or(0);
+            if number > 0
+                && let Some(repo) = project_opt
+                    .as_ref()
+                    .and_then(crate::factory::loop_task::resolve_project_repo)
+                && let Ok(mut live) = gh.view_pr_details(&repo, number).await
+                && let (Some(live_obj), Some(cached_obj)) = (live.as_object_mut(), pr.as_object())
+            {
+                for key in ["id", "projectId", "sessionId"] {
+                    if let Some(val) = cached_obj.get(key) {
+                        live_obj.insert(key.into(), val.clone());
+                    }
+                }
+                pr = live;
+            }
+            if let Some(obj) = pr.as_object_mut() {
+                for (k, def) in [
+                    ("body", json!("")),
+                    ("additions", json!(0)),
+                    ("deletions", json!(0)),
+                    ("changedFiles", json!(0)),
+                    ("files", json!([])),
+                ] {
+                    obj.entry(k).or_insert(def);
+                }
+            }
+            return Some(gh_json(StatusCode::OK, &pr, ctx));
+        }
+    }
+
     if let Some(rest) = path.strip_prefix("/projects/")
         && let Some((pid, sub)) = rest.split_once("/github")
     {
+        if pid.is_empty() || pid.contains('/') {
+            return Some(gh_bad_req("Project id is invalid", ctx));
+        }
         let project_id = pid.to_string();
+        if sub == "/sync" && *method == Method::POST {
+            let repo = match load_project_repo(ctx, &project_id).await {
+                Ok(r) => r,
+                Err(resp) => return Some(*resp),
+            };
+            let issues = match gh.sync_project_issues(&repo).await {
+                Ok(list) => list,
+                Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
+            };
+            let prs = match gh.sync_project_prs(&repo).await {
+                Ok(list) => list,
+                Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
+            };
+            let pid_save = project_id.clone();
+            let res = run_db(ctx.db, move |db| {
+                let (saved_issues, saved_prs) = db.sync_github_cache(&pid_save, &issues, &prs)?;
+                Ok((
+                    saved_issues,
+                    saved_prs,
+                    db.get_github_sync_status(&pid_save)?,
+                ))
+            })
+            .await;
+            return Some(match res {
+                Ok((saved_issues, saved_prs, sync_status)) => {
+                    let mut payload = json!({
+                        "ok": true, "projectId": project_id, "lastSyncAt": Value::Null,
+                        "lastError": Value::Null, "intervalMs": 60_000, "nextSyncAt": Value::Null,
+                        "repo": repo.slug(), "syncedIssues": saved_issues.len(), "syncedPrs": saved_prs.len(),
+                        "issues": saved_issues, "prs": saved_prs,
+                    });
+                    if let (Some(dst), Some(src)) = (
+                        payload.as_object_mut(),
+                        sync_status.and_then(|v| v.as_object().cloned()),
+                    ) {
+                        for (k, v) in src {
+                            dst.insert(k, v);
+                        }
+                    }
+                    gh_json(StatusCode::OK, &payload, ctx)
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
         if sub == "/issues" {
             return match *method {
-                Method::GET => {
-                    let res = run_db(ctx.db, move |db| db.list_github_issues(&project_id)).await;
-                    Some(match res {
-                        Ok(list) => json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "issues": list }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
-                        Err(err) => db_error_response(err, &b1),
-                    })
-                }
+                Method::GET => Some(list_project_github(ctx, &gh, project_id, false).await),
                 Method::POST => {
                     let body = match parse_json_body(ctx.body, ctx) {
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
-                    let res =
-                        run_db(ctx.db, move |db| db.upsert_github_issue(&project_id, &body)).await;
-                    Some(match res {
-                        Ok(issue) => json_response_opts(
-                            StatusCode::CREATED,
-                            &issue,
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
-                        Err(err) => db_error_response(err, &b1),
-                    })
+                    let Some(title) = body
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                    else {
+                        return Some(gh_bad_req("Issue title is required", ctx));
+                    };
+                    let issue_body = body
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let labels: Vec<String> = body
+                        .get("labels")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .collect();
+                    let repo = match load_project_repo(ctx, &project_id).await {
+                        Ok(r) => r,
+                        Err(resp) => return Some(*resp),
+                    };
+                    let created = match gh
+                        .create_issue(&repo, &title, issue_body.as_deref(), &labels)
+                        .await
+                    {
+                        Ok(val) => val,
+                        Err(err) => return Some(github_port_error_response(err, ctx)),
+                    };
+                    Some(
+                        match run_db(ctx.db, move |db| {
+                            db.upsert_github_issue(&project_id, &created)
+                        })
+                        .await
+                        {
+                            Ok(issue) => gh_json(StatusCode::CREATED, &issue, ctx),
+                            Err(err) => db_error_response(err, &b1),
+                        },
+                    )
                 }
                 _ => None,
             };
         }
+        if let Some(num_raw) = sub.strip_prefix("/issues/")
+            && !num_raw.contains('/')
+            && is_get
+        {
+            let Some(number) = num_raw.parse::<i64>().ok().filter(|&n| n > 0) else {
+                return Some(gh_bad_req("Issue number must be a positive integer", ctx));
+            };
+            if let Ok(repo) = load_project_repo(ctx, &project_id).await
+                && let Ok((live_issue, comments)) =
+                    gh.view_issue_details(&repo, number as u64).await
+            {
+                let pid_up = project_id.clone();
+                if let Ok(mut saved) = run_db(ctx.db, move |db| {
+                    db.upsert_github_issue(&pid_up, &live_issue)
+                })
+                .await
+                {
+                    if let Some(obj) = saved.as_object_mut() {
+                        obj.insert("recentComments".into(), Value::Array(comments));
+                    }
+                    return Some(gh_json(StatusCode::OK, &saved, ctx));
+                }
+            }
+            return Some(
+                match run_db(ctx.db, move |db| db.get_github_issue(&project_id, number)).await {
+                    Ok(mut issue) => {
+                        if let Some(obj) = issue.as_object_mut() {
+                            obj.insert("recentComments".into(), json!([]));
+                        }
+                        gh_json(StatusCode::OK, &issue, ctx)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
+        }
         if sub == "/prs" && *method == Method::GET {
-            let res = run_db(ctx.db, move |db| db.list_github_prs(&project_id)).await;
-            return Some(match res {
-                Ok(list) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "prs": list }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
+            return Some(list_project_github(ctx, &gh, project_id, true).await);
         }
     }
     None
@@ -2510,6 +3195,44 @@ async fn handle_remote_image_fetch(id: &str, ctx: &Batch2Context<'_>) -> Respons
     }
 }
 
+async fn fetch_remote_automation_link(
+    url: &str,
+    is_gist_api: bool,
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, Vec<u8>), RemoteImageFailure> {
+    let max_bytes = if is_gist_api {
+        4 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    let accept = if is_gist_api {
+        "application/vnd.github+json"
+    } else {
+        "text/markdown, text/plain, application/json, application/zip, */*"
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(REMOTE_IMAGE_TIMEOUT_SECS),
+        fetch_remote_response(url, ctx, true, 5, max_bytes, accept),
+    )
+    .await
+    .unwrap_or_else(|_| Err(RemoteImageFailure::failed("The link download timed out")))?;
+    if response.status != 200 {
+        return Err(RemoteImageFailure::failed(format!(
+            "Remote link answered {}",
+            response.status
+        )));
+    }
+    let ct = response.header("content-type").unwrap_or("").to_string();
+    let declared = response
+        .header("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if declared > max_bytes || response.body.len() > max_bytes {
+        return Err(RemoteImageFailure::too_large());
+    }
+    Ok((ct, response.body))
+}
+
 async fn fetch_remote_image(
     url: &str,
     ctx: &Batch2Context<'_>,
@@ -2526,6 +3249,26 @@ async fn fetch_remote_image_hops(
     url: &str,
     ctx: &Batch2Context<'_>,
 ) -> Result<(String, Vec<u8>), RemoteImageFailure> {
+    let response = fetch_remote_response(
+        url,
+        ctx,
+        false,
+        MAX_REMOTE_IMAGE_REDIRECTS,
+        MAX_REMOTE_IMAGE_BYTES,
+        "image/*",
+    )
+    .await?;
+    read_remote_image(response)
+}
+
+async fn fetch_remote_response(
+    url: &str,
+    ctx: &Batch2Context<'_>,
+    https_only: bool,
+    max_redirects: usize,
+    max_bytes: usize,
+    accept: &str,
+) -> Result<RemoteImageResponse, RemoteImageFailure> {
     let mut target = url.to_string();
     let mut redirects = 0usize;
     loop {
@@ -2535,12 +3278,19 @@ async fn fetch_remote_image_hops(
             .map_err(|_| RemoteImageFailure::failed("The image check did not finish"))?
             .map_err(RemoteImageFailure::blocked)?;
         let parsed = Url::parse(&target).map_err(|_| RemoteImageFailure::failed("Invalid URL"))?;
+        if https_only && parsed.scheme() != "https" {
+            return Err(RemoteImageFailure::blocked(
+                "Only https URLs are allowed".to_string(),
+            ));
+        }
         let connect_addr = remote_image_connect_addr(&parsed, ctx).await?;
-        let response = run_remote_image_request(&parsed, connect_addr).await?;
+        let response =
+            run_remote_fetch_request(&parsed, connect_addr, ctx, https_only, max_bytes, accept)
+                .await?;
         if (300..400).contains(&response.status)
             && let Some(location) = response.header("location")
         {
-            if redirects >= MAX_REMOTE_IMAGE_REDIRECTS {
+            if redirects >= max_redirects {
                 return Err(RemoteImageFailure::failed(
                     "The image redirected too many times",
                 ));
@@ -2549,7 +3299,7 @@ async fn fetch_remote_image_hops(
             target = remote_image_redirect_target(&parsed, location)?.to_string();
             continue;
         }
-        return read_remote_image(response);
+        return Ok(response);
     }
 }
 
@@ -2609,15 +3359,42 @@ async fn remote_image_connect_addr(
         .ok_or_else(|| RemoteImageFailure::failed(format!("Couldn't resolve {host}")))
 }
 
-async fn run_remote_image_request(
+async fn run_remote_fetch_request(
     parsed: &Url,
     connect_addr: SocketAddr,
+    ctx: &Batch2Context<'_>,
+    https_only: bool,
+    max_bytes: usize,
+    accept: &str,
 ) -> Result<RemoteImageResponse, RemoteImageFailure> {
     let host = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(443);
     let connect_ip = match connect_addr.ip() {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let has_test_override = ctx
+        .state
+        .remote_image_connect_override(&format!("{host}:{port}"))
+        .is_some();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let has_test_override = {
+        let _ = ctx;
+        false
+    };
+    let proto = if https_only && !has_test_override {
+        "=https"
+    } else {
+        "=http,https"
+    };
+    let target_url = if has_test_override && https_only && parsed.scheme() == "https" {
+        let mut rewritten = parsed.clone();
+        let _ = rewritten.set_scheme("http");
+        let _ = rewritten.set_port(Some(port));
+        rewritten.to_string()
+    } else {
+        parsed.as_str().to_string()
     };
     let mut cmd = Command::new("curl");
     cmd.env_clear();
@@ -2628,7 +3405,7 @@ async fn run_remote_image_request(
         .arg("--noproxy")
         .arg("*")
         .arg("--proto")
-        .arg("=http,https")
+        .arg(proto)
         .arg("--proto-redir")
         .arg("-all")
         .arg("--globoff")
@@ -2639,7 +3416,7 @@ async fn run_remote_image_request(
         .arg("--max-time")
         .arg(REMOTE_IMAGE_TIMEOUT_SECS.to_string())
         .arg("--max-filesize")
-        .arg(MAX_REMOTE_IMAGE_BYTES.to_string())
+        .arg(max_bytes.to_string())
         .arg("--connect-to")
         .arg(format!(
             "{host}:{port}:{connect_ip}:{}",
@@ -2649,11 +3426,11 @@ async fn run_remote_image_request(
         .arg("--dump-header")
         .arg("-")
         .arg("-H")
-        .arg("Accept: image/*")
+        .arg(format!("Accept: {accept}"))
         .arg("-H")
         .arg("User-Agent: AgentFlow-Desk/1.0")
         .arg("--")
-        .arg(parsed.as_str())
+        .arg(target_url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2665,7 +3442,7 @@ async fn run_remote_image_request(
         .stdout
         .take()
         .ok_or_else(|| RemoteImageFailure::failed("The image download could not start"))?;
-    let limit = MAX_REMOTE_IMAGE_HEADER_BYTES + MAX_REMOTE_IMAGE_BYTES + 1;
+    let limit = MAX_REMOTE_IMAGE_HEADER_BYTES + max_bytes + 1;
     let mut buf = Vec::new();
     let read = stdout.take(limit as u64).read_to_end(&mut buf).await;
     if buf.len() >= limit {

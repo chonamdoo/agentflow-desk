@@ -214,6 +214,30 @@ pub enum StageData {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecApprovalState {
+    Pending,
+    Approved,
+    ChangesRequested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecApprovalRecord {
+    pub state: SpecApprovalState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub rounds: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemState {
     pub id: String,
@@ -225,6 +249,12 @@ pub struct ItemState {
     pub protected_touched: bool,
     #[serde(default)]
     pub retry_count: u32,
+    #[serde(
+        default,
+        rename = "specApproval",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spec_approval: Option<SpecApprovalRecord>,
     pub data: StageData,
 }
 
@@ -238,6 +268,7 @@ impl ItemState {
             last_request_id: None,
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data: StageData::Candidate,
         }
     }
@@ -296,7 +327,37 @@ impl ItemState {
         }
     }
 
+    pub fn is_spec_pending(&self) -> bool {
+        matches!(self.data, StageData::Building { run: None, .. })
+            && matches!(
+                self.spec_approval.as_ref().map(|s| s.state),
+                Some(SpecApprovalState::Pending)
+            )
+    }
+
+    pub fn is_spec_changes_requested(&self) -> bool {
+        matches!(self.data, StageData::Building { run: None, .. })
+            && matches!(
+                self.spec_approval.as_ref().map(|s| s.state),
+                Some(SpecApprovalState::ChangesRequested)
+            )
+    }
+
+    pub fn is_spec_blocking_build(&self) -> bool {
+        self.is_spec_pending() || self.is_spec_changes_requested()
+    }
+
+    pub fn is_spec_approved(&self) -> bool {
+        matches!(
+            self.spec_approval.as_ref().map(|s| s.state),
+            Some(SpecApprovalState::Approved)
+        )
+    }
+
     pub fn has_unconfirmed_build_run(&self) -> bool {
+        if self.is_spec_blocking_build() {
+            return false;
+        }
         match &self.data {
             StageData::Building { run: None, .. } => true,
             StageData::Held { previous, .. } => matches!(

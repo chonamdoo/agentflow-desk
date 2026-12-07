@@ -119,6 +119,7 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub items: Vec<ThreadItemView>,
+    pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
@@ -205,6 +206,11 @@ pub enum BackendMsg {
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
     SelectSession(String),
+    JumpToSearchHit {
+        session_id: String,
+        thread_id: String,
+        anchor_item_id: String,
+    },
     SelectProject(String),
     NavigateHome,
     NavigateConfirm,
@@ -214,12 +220,14 @@ pub enum BackendMsg {
     NavigateAutomations,
     SelectSchedule,
     SelectHealthStudio,
+    OpenGlobalSearch,
     HealthStudioLoaded {
         request_gen: u64,
         snapshot: desk_protocol::HealthStudioSnapshot,
     },
     OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
     OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
+    HillClimbRunStarted(Result<desk_protocol::StartHillClimbResponse, String>),
     ScheduleCalendarLoaded {
         request_gen: u64,
         result: Result<ScheduleCalendarResponse, String>,
@@ -1597,6 +1605,15 @@ impl BackendController {
                         let id = rec.item.id().unwrap_or("item").to_string();
                         Some((id, sanitize_user_prompt(&u.input.text)))
                     });
+                    let mut item_thread_ids = HashMap::new();
+                    for rec in &snap.items {
+                        if let Some(id) = rec.item.id()
+                            && !rec.thread_id.is_empty()
+                        {
+                            item_thread_ids.insert(id.to_string(), rec.thread_id.clone());
+                            item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
+                        }
+                    }
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
@@ -1611,6 +1628,7 @@ impl BackendController {
                         title,
                         status,
                         items: views,
+                        item_thread_ids,
                         raw_item_count,
                         work_items,
                         seq,
@@ -5563,6 +5581,23 @@ impl BackendController {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::OncallReproPlanDecided(res)).await;
+        });
+    }
+
+    pub fn start_hill_climb_run(&self, req: desk_protocol::StartHillClimbRequest) {
+        let Some(client) = self.client_slot.lock().ok().and_then(|g| g.clone()) else {
+            let _ = self.ui_tx.try_send(BackendMsg::HillClimbRunStarted(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .start_hill_climb_run(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HillClimbRunStarted(res)).await;
         });
     }
 

@@ -303,6 +303,20 @@ fn make_reports_fixture(
             percent: Some(88.0),
             state: Some("warning".to_string()),
         },
+        UsageBudgetEntry {
+            budget: UsageBudget {
+                id: "b-3".to_string(),
+                project_id: None,
+                period: "daily".to_string(),
+                limit_usd: 5.0,
+                warn_at_percent: 80,
+                enabled: false,
+            },
+            period_start: Some("2026-11-30".to_string()),
+            spent_usd: Some(18.4),
+            percent: Some(368.0),
+            state: Some("ok".to_string()),
+        },
     ];
 
     let prices = vec![UsageModelPrice {
@@ -461,6 +475,7 @@ fn measure_reports_pane(
         metric: ReportChartMetric::Cost,
         projects: &projects,
         selected_project_id: None,
+        selected_day: if populated { Some("2026-11-30") } else { None },
         report: &report,
         buckets: &report.by_provider,
         limits: &limits,

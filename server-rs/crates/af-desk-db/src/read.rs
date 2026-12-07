@@ -2258,6 +2258,10 @@ impl DeskDb {
                     .get("warnAtPercent")
                     .and_then(Value::as_i64)
                     .unwrap_or(80);
+                let enabled = budget_obj
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let (period_start, raw_spent) = if period == "monthly" {
                     let spent = match project_id.as_deref() {
                         Some(pid) => monthly_by_proj.get(pid).copied().unwrap_or(0.0),
@@ -2277,13 +2281,16 @@ impl DeskDb {
                 } else {
                     0.0
                 };
-                let state = if limit_usd > 0.0 && percent >= 100.0 {
+                let state = if !enabled {
+                    "ok"
+                } else if limit_usd > 0.0 && percent >= 100.0 {
                     "exceeded"
                 } else if limit_usd > 0.0 && percent >= warn_at_percent as f64 {
                     "warning"
                 } else {
                     "ok"
                 };
+                budget_obj.insert("enabled".to_string(), Value::Bool(enabled));
                 budget_obj.insert("spentUsd".to_string(), json!(spent_usd));
                 Some(json!({
                     "budget": Value::Object(budget_obj),
@@ -4435,7 +4442,9 @@ mod tests {
             serde_json::to_string(&json!({
                 "budgets": [
                     { "id": "b-daily", "projectId": null, "period": "daily", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
-                    { "id": "b-monthly", "projectId": "p1", "period": "monthly", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true }
+                    { "id": "b-monthly", "projectId": "p1", "period": "monthly", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
+                    { "id": "b-disabled-over", "projectId": null, "period": "daily", "limitUsd": 1.0, "warnAtPercent": 80, "enabled": false },
+                    { "id": "b-enabled-over", "projectId": null, "period": "daily", "limitUsd": 1.0, "warnAtPercent": 80, "enabled": true }
                 ]
             }))
             .expect("json"),
@@ -4443,7 +4452,7 @@ mod tests {
         .expect("write settings");
 
         let resp = db.usage_budgets_with_tz(Some(&dir), 0).expect("budgets");
-        assert_eq!(resp.budgets.len(), 2);
+        assert_eq!(resp.budgets.len(), 4);
         assert_eq!(resp.budgets[0]["periodStart"], today);
         assert_eq!(resp.budgets[0]["spentUsd"], 2.5);
         assert_eq!(resp.budgets[0]["budget"]["spentUsd"], 2.5);
@@ -4452,6 +4461,15 @@ mod tests {
         let expected_monthly = if Utc::now().day() > 1 { 10.0 } else { 2.5 };
         assert_eq!(resp.budgets[1]["spentUsd"], expected_monthly);
         assert_eq!(resp.budgets[1]["budget"]["spentUsd"], expected_monthly);
+
+        assert_eq!(resp.budgets[2]["budget"]["id"], "b-disabled-over");
+        assert_eq!(resp.budgets[2]["budget"]["enabled"], false);
+        assert_eq!(resp.budgets[2]["spentUsd"], 2.5);
+        assert_eq!(resp.budgets[2]["state"], "ok");
+
+        assert_eq!(resp.budgets[3]["budget"]["id"], "b-enabled-over");
+        assert_eq!(resp.budgets[3]["budget"]["enabled"], true);
+        assert_eq!(resp.budgets[3]["state"], "exceeded");
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

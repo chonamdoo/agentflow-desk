@@ -1,0 +1,469 @@
+use rusqlite::params;
+use serde_json::{Value, json};
+
+use crate::channel_pairings::ct_eq_hex_64;
+use crate::migrate::{DbError, DeskDb};
+use crate::write::{new_uuid, now_millis, with_write_tx};
+
+const INSTALL_INTENT_TTL_MS: i64 = 15 * 60 * 1000;
+const INSTALL_APPROVAL_TTL_MS: i64 = 10 * 60 * 1000;
+const DEFAULT_OWNER_ID: &str = "local";
+
+#[derive(Debug, Clone)]
+pub struct UpsertInstallIntentInput {
+    pub format: String,
+    pub bundle_sha256: String,
+    pub preview_sha256: String,
+    pub pack_sha256: Option<String>,
+    pub pack_json: Option<String>,
+    pub loss_report_json: String,
+    pub findings_json: String,
+    pub has_blockers: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallIntentRecord {
+    pub intent_id: String,
+    pub format: String,
+    pub bundle_sha256: String,
+    pub preview_sha256: String,
+    pub pack_sha256: Option<String>,
+    pub pack_json: Option<String>,
+    pub has_blockers: bool,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitPackInstallInput {
+    pub intent_id: String,
+    pub preview_sha256: String,
+    pub approval_id: String,
+    pub policy_epoch: i64,
+    pub bundle_sha256: String,
+    pub pack_sha256: String,
+    pub display_name: String,
+    pub slug: String,
+    pub role: String,
+    pub instructions_md: String,
+    pub origin_template_id: Option<String>,
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn conflict(code: &'static str, msg: impl Into<String>) -> DbError {
+    DbError::Conflict {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn invalid(code: &'static str, msg: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn not_found(code: &'static str, msg: impl Into<String>) -> DbError {
+    DbError::NotFound {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn insert_intent_row(
+    tx: &rusqlite::Connection,
+    input: &UpsertInstallIntentInput,
+    expires_at: i64,
+    now: i64,
+) -> Result<String, DbError> {
+    let new_id = format!("intent-{}", new_uuid());
+    tx.execute(
+        "INSERT INTO p45_install_intents (intent_id, owner_id, format, importer_version, \
+         bundle_sha256, preview_sha256, pack_sha256, pack_json, loss_report_json, findings_json, \
+         has_blockers, state, expires_at, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'previewed', ?11, ?12, ?12)",
+        params![
+            new_id,
+            DEFAULT_OWNER_ID,
+            input.format,
+            input.bundle_sha256,
+            input.preview_sha256,
+            input.pack_sha256,
+            input.pack_json,
+            input.loss_report_json,
+            input.findings_json,
+            i64::from(input.has_blockers),
+            expires_at,
+            now,
+        ],
+    )?;
+    Ok(new_id)
+}
+
+struct StoredIntentRow {
+    bundle_sha: String,
+    preview_sha: String,
+    pack_sha: Option<String>,
+    pack_json: Option<String>,
+    has_blockers: i64,
+    state: String,
+    expires_at: i64,
+}
+
+impl DeskDb {
+    pub fn current_policy_epoch(&self) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            let max_epoch: i64 = conn
+                .query_row("SELECT COALESCE(MAX(policy_epoch), 1) FROM bots", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(1);
+            Ok(max_epoch.max(1))
+        })
+    }
+
+    pub fn upsert_p45_install_intent(
+        &self,
+        input: &UpsertInstallIntentInput,
+    ) -> Result<InstallIntentRecord, DbError> {
+        if !is_lower_hex_64(&input.bundle_sha256) || !is_lower_hex_64(&input.preview_sha256) {
+            return Err(invalid(
+                "invalid_digest",
+                "bundleSha256 and previewSha256 must be 64-char hex",
+            ));
+        }
+        let now = now_millis();
+        let expires_at = now + INSTALL_INTENT_TTL_MS;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT intent_id, state FROM p45_install_intents \
+                         WHERE owner_id = ?1 AND bundle_sha256 = ?2 AND preview_sha256 = ?3",
+                        params![DEFAULT_OWNER_ID, input.bundle_sha256, input.preview_sha256],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let (intent_id, state) = match existing {
+                    Some((id, st)) if st == "previewed" => {
+                        tx.execute(
+                            "UPDATE p45_install_intents SET format = ?1, pack_sha256 = ?2, \
+                             pack_json = ?3, loss_report_json = ?4, findings_json = ?5, \
+                             has_blockers = ?6, expires_at = ?7, updated_at = ?8 WHERE intent_id = ?9",
+                            params![
+                                input.format,
+                                input.pack_sha256,
+                                input.pack_json,
+                                input.loss_report_json,
+                                input.findings_json,
+                                i64::from(input.has_blockers),
+                                expires_at,
+                                now,
+                                id,
+                            ],
+                        )?;
+                        (id, st)
+                    }
+                    Some((id, st)) if st == "committed" => (id, st),
+                    Some((old_id, _)) => {
+                        tx.execute("DELETE FROM owner_install_approvals WHERE intent_id = ?1", params![old_id])?;
+                        tx.execute("DELETE FROM p45_install_intents WHERE intent_id = ?1", params![old_id])?;
+                        (insert_intent_row(tx, input, expires_at, now)?, "previewed".to_string())
+                    }
+                    None => (insert_intent_row(tx, input, expires_at, now)?, "previewed".to_string()),
+                };
+                Ok(InstallIntentRecord {
+                    intent_id,
+                    format: input.format.clone(),
+                    bundle_sha256: input.bundle_sha256.clone(),
+                    preview_sha256: input.preview_sha256.clone(),
+                    pack_sha256: input.pack_sha256.clone(),
+                    pack_json: input.pack_json.clone(),
+                    has_blockers: input.has_blockers,
+                    state,
+                })
+            })
+        })
+    }
+
+    pub fn create_owner_install_approval(
+        &self,
+        intent_id: &str,
+        payload_sha256: &str,
+        policy_epoch: Option<i64>,
+    ) -> Result<Value, DbError> {
+        let tid = intent_id.trim();
+        let sha = payload_sha256.trim().to_ascii_lowercase();
+        if tid.is_empty() || !is_lower_hex_64(&sha) {
+            return Err(invalid(
+                "invalid_install_approval",
+                "intentId and 64-char hex payloadSha256 are required",
+            ));
+        }
+        let now = now_millis();
+        let expires_at = now + INSTALL_APPROVAL_TTL_MS;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let row: Option<(String, i64, String, i64)> = tx
+                    .query_row(
+                        "SELECT preview_sha256, has_blockers, state, expires_at \
+                         FROM p45_install_intents WHERE intent_id = ?1",
+                        params![tid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .ok();
+                let Some((stored_sha, has_blockers, state, exp)) = row else {
+                    return Err(not_found("intent_not_found", format!("Install intent '{tid}' not found")));
+                };
+                if state != "previewed" {
+                    return Err(conflict("intent_not_previewed", format!("Install intent is '{state}'")));
+                }
+                if has_blockers != 0 {
+                    return Err(conflict("intent_has_blockers", "Cannot approve install intent with blockers"));
+                }
+                if exp <= now {
+                    return Err(conflict("intent_expired", "Install intent expired; re-run preview"));
+                }
+                if !ct_eq_hex_64(&stored_sha, &sha) {
+                    return Err(conflict("payload_sha256_mismatch", "payloadSha256 mismatches previewSha256"));
+                }
+                let epoch = policy_epoch.unwrap_or(1).max(1);
+                let aid = format!("appr-install-{}", new_uuid());
+                tx.execute(
+                    "INSERT INTO owner_install_approvals (approval_id, owner_id, intent_id, \
+                     payload_sha256, policy_epoch, status, created_at, expires_at, channel) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, 'desk')",
+                    params![aid, DEFAULT_OWNER_ID, tid, sha, epoch, now, expires_at],
+                )?;
+                Ok(json!({ "approval": { "approvalId": aid, "intentId": tid, "policyEpoch": epoch } }))
+            })
+        })
+    }
+
+    pub fn approve_owner_install_approval(
+        &self,
+        approval_id: &str,
+        approved_by: &str,
+    ) -> Result<Value, DbError> {
+        let aid = approval_id.trim();
+        if aid.is_empty() {
+            return Err(invalid(
+                "invalid_approval_id",
+                "approvalId must not be empty",
+            ));
+        }
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let row: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT status, expires_at FROM owner_install_approvals WHERE approval_id = ?1",
+                        params![aid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let Some((status, exp)) = row else {
+                    return Err(not_found("approval_not_found", format!("Install approval '{aid}' not found")));
+                };
+                if exp <= now {
+                    tx.execute(
+                        "UPDATE owner_install_approvals SET status = 'expired' WHERE approval_id = ?1 AND status = 'pending'",
+                        params![aid],
+                    )?;
+                    return Err(conflict("approval_expired", "Install approval has expired"));
+                }
+                if status != "pending" {
+                    return Err(conflict("approval_not_pending", format!("Install approval is '{status}'")));
+                }
+                let updated = tx.execute(
+                    "UPDATE owner_install_approvals SET status = 'approved', approved_at = ?1, approved_by = ?2 \
+                     WHERE approval_id = ?3 AND status = 'pending' AND expires_at > ?1",
+                    params![now, approved_by, aid],
+                )?;
+                if updated == 0 {
+                    return Err(conflict("approval_not_pending", "Install approval could not be approved"));
+                }
+                Ok(json!({ "approved": true, "approvalId": aid }))
+            })
+        })
+    }
+
+    pub fn commit_owner_install_pack(
+        &self,
+        input: &CommitPackInstallInput,
+    ) -> Result<Value, DbError> {
+        let tid = input.intent_id.trim();
+        let aid = input.approval_id.trim();
+        let prev_sha = input.preview_sha256.trim().to_ascii_lowercase();
+        let bdl_sha = input.bundle_sha256.trim().to_ascii_lowercase();
+        let pack_sha = input.pack_sha256.trim().to_ascii_lowercase();
+        if tid.is_empty()
+            || aid.is_empty()
+            || !is_lower_hex_64(&prev_sha)
+            || !is_lower_hex_64(&bdl_sha)
+            || !is_lower_hex_64(&pack_sha)
+        {
+            return Err(invalid(
+                "invalid_pack_commit",
+                "intentId, approvalId, and valid digests are required",
+            ));
+        }
+        let now = now_millis();
+
+        let pack_json_opt = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let appr_row: Option<(String, String, i64, String, i64)> = tx
+                    .query_row(
+                        "SELECT intent_id, payload_sha256, policy_epoch, status, expires_at \
+                         FROM owner_install_approvals WHERE approval_id = ?1",
+                        params![aid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .ok();
+                let Some((a_intent, a_sha, a_epoch, a_status, a_exp)) = appr_row else {
+                    return Err(not_found("approval_not_found", format!("Install approval '{aid}' not found")));
+                };
+                if a_status == "consumed" {
+                    return Err(conflict("approval_already_consumed", "Install approval already consumed"));
+                }
+                if a_status != "approved" {
+                    return Err(conflict("approval_not_approved", format!("Install approval must be approved (got '{a_status}')")));
+                }
+                if a_exp <= now {
+                    return Err(conflict("approval_expired", "Install approval has expired"));
+                }
+                if a_intent != tid {
+                    return Err(conflict("intent_mismatch", "approvalId does not match intentId"));
+                }
+                if a_epoch != input.policy_epoch {
+                    return Err(conflict("policy_epoch_mismatch", "policyEpoch mismatches approved epoch"));
+                }
+                if !ct_eq_hex_64(&a_sha, &prev_sha) {
+                    return Err(conflict("preview_sha256_mismatch", "previewSha256 mismatches approved digest"));
+                }
+
+                let intent_row: Option<StoredIntentRow> = tx
+                    .query_row(
+                        "SELECT bundle_sha256, preview_sha256, pack_sha256, pack_json, has_blockers, state, expires_at \
+                         FROM p45_install_intents WHERE intent_id = ?1",
+                        params![tid],
+                        |r| Ok(StoredIntentRow {
+                            bundle_sha: r.get(0)?,
+                            preview_sha: r.get(1)?,
+                            pack_sha: r.get(2)?,
+                            pack_json: r.get(3)?,
+                            has_blockers: r.get(4)?,
+                            state: r.get(5)?,
+                            expires_at: r.get(6)?,
+                        }),
+                    )
+                    .ok();
+                let Some(intent) = intent_row else {
+                    return Err(not_found("intent_not_found", format!("Install intent '{tid}' not found")));
+                };
+                if intent.state != "previewed" {
+                    return Err(conflict("intent_already_finalized", format!("Install intent is '{}'", intent.state)));
+                }
+                if intent.has_blockers != 0 {
+                    return Err(conflict("intent_has_blockers", "Cannot commit install intent with blockers"));
+                }
+                if intent.expires_at <= now {
+                    return Err(conflict("intent_expired", "Install intent has expired"));
+                }
+                if !ct_eq_hex_64(&intent.preview_sha, &prev_sha) || !ct_eq_hex_64(&intent.bundle_sha, &bdl_sha) {
+                    return Err(conflict("bundle_tampered", "Submitted bundle files do not match previewed digest"));
+                }
+                let Some(stored_pack_sha) = intent
+                    .pack_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .filter(|s| is_lower_hex_64(s))
+                else {
+                    return Err(conflict(
+                        "pack_sha256_mismatch",
+                        "Stored install intent is missing a valid packSha256 digest",
+                    ));
+                };
+                if !ct_eq_hex_64(&stored_pack_sha, &pack_sha) {
+                    return Err(conflict(
+                        "pack_sha256_mismatch",
+                        "Submitted packSha256 does not match previewed pack digest",
+                    ));
+                }
+                let consumed = tx.execute(
+                    "UPDATE owner_install_approvals SET status = 'consumed', consumed_at = ?1 \
+                     WHERE approval_id = ?2 AND status = 'approved' AND expires_at > ?1",
+                    params![now, aid],
+                )?;
+                if consumed == 0 {
+                    return Err(conflict("approval_already_consumed", "Install approval was already consumed"));
+                }
+                Ok(intent.pack_json)
+            })
+        })?;
+
+        let parsed: Value = pack_json_opt
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let pick = |key: &str, fallback: &str| {
+            parsed
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let mut bot_payload = json!({
+            "slug": input.slug,
+            "displayName": pick("title", &input.display_name),
+            "kind": "specialist",
+            "role": pick("summary", &input.role),
+            "instructionsMd": pick("instructionsMd", &input.instructions_md),
+            "autonomyLevel": 0,
+            "writeMode": "read_only",
+            "approvalMode": "ask_every_time",
+            "execTier": 1,
+        });
+        if let Some(origin) = &input.origin_template_id
+            && let Some(obj) = bot_payload.as_object_mut()
+        {
+            obj.insert("originTemplateId".to_string(), json!(origin));
+        }
+
+        let created = self.create_bot(&bot_payload)?;
+        let bot_id = created
+            .get("botId")
+            .or_else(|| created.get("bot").and_then(|b| b.get("botId")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if bot_id.is_empty() {
+            return Err(invalid(
+                "bot_provision_failed",
+                "Provisioned bot did not return botId",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE p45_install_intents SET state = 'committed', provisioned_bot_id = ?1, \
+                     approval_id = ?2, pack_sha256 = ?3, updated_at = ?4 WHERE intent_id = ?5",
+                    params![bot_id, aid, pack_sha, now, tid],
+                )?;
+                Ok(())
+            })
+        })?;
+        Ok(
+            json!({ "status": "committed", "intentId": tid, "botId": bot_id, "packSha256": pack_sha }),
+        )
+    }
+}

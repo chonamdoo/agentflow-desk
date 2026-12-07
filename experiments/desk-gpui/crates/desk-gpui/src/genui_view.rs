@@ -4,13 +4,16 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use desk_protocol::genui::{
-    GenUiBreakdown, is_privacy_rejected_genui_kind, serialize_form_values_json,
+    GenUiBreakdown, is_privacy_rejected_genui_kind, is_secret_field_hint,
+    serialize_form_values_json,
 };
 use desk_protocol::{
     GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
     GenUiTable, GenUiToggleItem, OptionClaims, RoomActionKind, RoomActionProposalOption,
-    RoomCardEvidenceState, RoomOwnerCard, RoomOwnerCardStatus, is_block_left_out_of_transcript,
-    is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title,
+    RoomCardEvidenceState, RoomOwnerCard, RoomOwnerCardStatus, coerce_a2ui_string,
+    evaluate_a2ui_checks, is_block_left_out_of_transcript, is_forbidden_genui_kind,
+    is_forbidden_submit_label, is_forbidden_title, resolve_bound_value, sanitize_a2ui_live_text,
+    set_json_pointer,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div, Element,
@@ -43,6 +46,8 @@ const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
 const THREAD_FORM_HINT: &str = "보내면 대화 메시지로 전송됩니다";
 const READONLY_FORM_NOTICE: &str = "읽기 전용 폼 · 제출할 수 없습니다";
 const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
+const FORM_REQUIRED_FIELD_ERROR: &str = "필수 입력 항목입니다.";
+const FORM_CHECK_FALLBACK_ERROR: &str = "입력값을 확인해 주세요.";
 const THREAD_FORM_SUBMITTED_NOTICE: &str = "제출됨 · 대화 메시지로 전송되었습니다";
 pub const GENUI_TABLE_CELL_MIN_WIDTH_PX: f32 = 108.0;
 pub const MAX_GENUI_TABLE_COLUMNS: usize = 16;
@@ -420,6 +425,14 @@ impl BoundedKeySet {
         }
         self.keys.push_back(key);
     }
+
+    fn remove(&mut self, key: &str) {
+        self.keys.retain(|existing| existing != key);
+    }
+
+    fn remove_prefix(&mut self, prefix: &str) {
+        self.keys.retain(|existing| !existing.starts_with(prefix));
+    }
 }
 
 fn fallback_diag_store() -> &'static Mutex<BoundedKeySet> {
@@ -442,6 +455,50 @@ fn form_state_store() -> &'static Mutex<ScopedBlockMapStore<String>> {
     STORE.get_or_init(|| Mutex::new(ScopedBlockMapStore::new(MAX_FORM_CACHE_ENTRIES)))
 }
 
+fn form_touched_store() -> &'static Mutex<BoundedKeySet> {
+    static STORE: OnceLock<Mutex<BoundedKeySet>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BoundedKeySet::new(MAX_GENUI_UI_FLAGS * 4)))
+}
+
+fn form_submit_attempted_store() -> &'static Mutex<BoundedKeySet> {
+    static STORE: OnceLock<Mutex<BoundedKeySet>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BoundedKeySet::new(MAX_GENUI_UI_FLAGS)))
+}
+
+fn form_block_key(scope_key: &str, block_id: &str) -> String {
+    format!("{scope_key}\0{block_id}")
+}
+
+fn form_field_key(scope_key: &str, block_id: &str, field_id: &str) -> String {
+    format!("{scope_key}\0{block_id}\0{field_id}")
+}
+
+fn is_form_field_touched(scope_key: &str, block_id: &str, field_id: &str) -> bool {
+    form_touched_store()
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains(&form_field_key(scope_key, block_id, field_id)))
+}
+
+fn is_form_submit_attempted(scope_key: &str, block_id: &str) -> bool {
+    form_submit_attempted_store()
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains(&form_block_key(scope_key, block_id)))
+}
+
+fn mark_form_submit_attempted(scope_key: &str, block_id: &str) {
+    if let Ok(mut guard) = form_submit_attempted_store().lock() {
+        guard.insert(form_block_key(scope_key, block_id));
+    }
+}
+
+fn clear_form_submit_attempted(scope_key: &str, block_id: &str) {
+    if let Ok(mut guard) = form_submit_attempted_store().lock() {
+        guard.remove(&form_block_key(scope_key, block_id));
+    }
+}
+
 pub fn set_form_draft_field(scope_key: &str, block_id: &str, field_id: &str, value: &str) {
     if let Ok(mut guard) = form_state_store().lock() {
         guard.set_item(
@@ -450,6 +507,9 @@ pub fn set_form_draft_field(scope_key: &str, block_id: &str, field_id: &str, val
             field_id.to_string(),
             value.to_string(),
         );
+    }
+    if let Ok(mut guard) = form_touched_store().lock() {
+        guard.insert(form_field_key(scope_key, block_id, field_id));
     }
 }
 
@@ -466,6 +526,131 @@ pub fn clear_form_draft_values(scope_key: &str, block_id: &str) {
     if let Ok(mut guard) = form_state_store().lock() {
         guard.remove_block(scope_key, block_id);
     }
+    let block_key = form_block_key(scope_key, block_id);
+    let field_prefix = format!("{block_key}\0");
+    if let Ok(mut guard) = form_touched_store().lock() {
+        guard.remove_prefix(&field_prefix);
+    }
+    if let Ok(mut guard) = form_submit_attempted_store().lock() {
+        guard.remove(&block_key);
+    }
+}
+
+pub fn build_live_form_data_model(
+    base_model: Option<&serde_json::Value>,
+    fields: &[GenUiField],
+    values: &HashMap<String, String>,
+) -> serde_json::Value {
+    let mut model = base_model
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    for field in fields {
+        let Some(pointer) = field.binding_path.as_deref() else {
+            continue;
+        };
+        let next_val = values
+            .get(&field.id)
+            .cloned()
+            .unwrap_or_else(|| field.value.clone());
+        model = set_json_pointer(&model, pointer, serde_json::Value::String(next_val));
+    }
+    model
+}
+
+fn resolve_live_a2ui_text<F>(
+    expr: Option<&serde_json::Value>,
+    data_model: &serde_json::Value,
+    fallback: &str,
+    reject: F,
+) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let Some(expr) = expr else {
+        return fallback.to_string();
+    };
+    let Some(resolved) = resolve_bound_value(expr, data_model) else {
+        return fallback.to_string();
+    };
+    let next = sanitize_a2ui_live_text(&coerce_a2ui_string(Some(&resolved)));
+    if next.is_empty() || reject(&next) {
+        fallback.to_string()
+    } else {
+        next
+    }
+}
+
+pub fn resolve_live_form_title(
+    title_expr: Option<&serde_json::Value>,
+    data_model: &serde_json::Value,
+    fallback: &str,
+) -> String {
+    resolve_live_a2ui_text(title_expr, data_model, fallback, is_forbidden_title)
+}
+
+pub fn resolve_live_form_field_label(field: &GenUiField, data_model: &serde_json::Value) -> String {
+    resolve_live_a2ui_text(field.label_expr.as_ref(), data_model, &field.label, |s| {
+        is_secret_field_hint(s) || is_forbidden_submit_label(s)
+    })
+}
+
+pub fn resolve_live_form_field_placeholder(
+    field: &GenUiField,
+    data_model: &serde_json::Value,
+) -> String {
+    resolve_live_a2ui_text(
+        field.placeholder_expr.as_ref(),
+        data_model,
+        &field.placeholder,
+        is_secret_field_hint,
+    )
+}
+
+pub fn evaluate_form_field_errors(
+    fields: &[GenUiField],
+    values: &HashMap<String, String>,
+    base_model: Option<&serde_json::Value>,
+) -> HashMap<String, Vec<String>> {
+    let live_model = build_live_form_data_model(base_model, fields, values);
+    let mut errors = HashMap::new();
+    for field in fields {
+        let mut msgs = Vec::new();
+        let val = values
+            .get(&field.id)
+            .map(String::as_str)
+            .unwrap_or(field.value.as_str());
+        if field.required && val.trim().is_empty() {
+            msgs.push(FORM_REQUIRED_FIELD_ERROR.to_string());
+        }
+        if field.checks.is_some() {
+            match evaluate_a2ui_checks(field.checks.as_ref(), &live_model) {
+                Err(err) => {
+                    let clean = sanitize_a2ui_live_text(&err.message);
+                    msgs.push(if clean.is_empty() {
+                        FORM_CHECK_FALLBACK_ERROR.to_string()
+                    } else {
+                        clean
+                    });
+                }
+                Ok(outcome) if !outcome.valid => {
+                    for failure in outcome.failures {
+                        let clean = sanitize_a2ui_live_text(&failure.message);
+                        msgs.push(if clean.is_empty() {
+                            FORM_CHECK_FALLBACK_ERROR.to_string()
+                        } else {
+                            clean
+                        });
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        if !msgs.is_empty() {
+            errors.insert(field.id.clone(), msgs);
+        }
+    }
+    errors
 }
 
 fn resolve_form_submit_values(
@@ -525,6 +710,26 @@ fn dispatch_form_submit(
     } else if let Some(cb) = legacy_cb {
         cb(block_id.to_string(), values.clone());
     }
+}
+
+fn try_submit_form_with_validation(
+    scope_key: &str,
+    block_id: &str,
+    fields: &[GenUiField],
+    rendered_values: &HashMap<String, String>,
+    a2ui_data_model: Option<&serde_json::Value>,
+    typed_cb: Option<&GenUiTypedSubmitHandler>,
+    legacy_cb: Option<&GenUiFormSubmitHandler>,
+) -> bool {
+    let latest_values = resolve_form_submit_values(scope_key, block_id, rendered_values);
+    let errors = evaluate_form_field_errors(fields, &latest_values, a2ui_data_model);
+    if !errors.is_empty() {
+        mark_form_submit_attempted(scope_key, block_id);
+        return false;
+    }
+    clear_form_submit_attempted(scope_key, block_id);
+    dispatch_form_submit(block_id, fields, &latest_values, typed_cb, legacy_cb);
+    true
 }
 
 fn dispatch_breakdown_submit(
@@ -902,11 +1107,15 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
         block_claims: &block_claims,
     };
     let is_open = is_open_choice_block(&block.status);
+    let a2ui_title_expr = effective.a2ui_title_expr();
+    let a2ui_data_model = effective.a2ui_data_model();
     render_resolved_genui_view(
         &block.block_id,
         scope_key,
         is_open,
         resolved,
+        a2ui_title_expr,
+        a2ui_data_model,
         evidence_ref,
         ctx,
     )
@@ -941,6 +1150,8 @@ fn render_resolved_genui_view(
     scope_key: &str,
     is_open: bool,
     resolved: GenUiResolvedView,
+    a2ui_title_expr: Option<&serde_json::Value>,
+    a2ui_data_model: Option<&serde_json::Value>,
     evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
@@ -965,6 +1176,8 @@ fn render_resolved_genui_view(
                 scope_key,
                 block_id,
                 title: &title,
+                title_expr: a2ui_title_expr,
+                a2ui_data_model,
                 subtitle: subtitle.as_deref(),
                 fields: &fields,
                 submit_label: &submit_label,
@@ -1137,6 +1350,8 @@ struct FormBodySpec<'a> {
     scope_key: &'a str,
     block_id: &'a str,
     title: &'a str,
+    title_expr: Option<&'a serde_json::Value>,
+    a2ui_data_model: Option<&'a serde_json::Value>,
     subtitle: Option<&'a str>,
     fields: &'a [GenUiField],
     submit_label: &'a str,
@@ -1711,6 +1926,8 @@ fn render_form_body(
         scope_key,
         block_id,
         title,
+        title_expr,
+        a2ui_data_model,
         subtitle,
         fields,
         submit_label,
@@ -1722,11 +1939,26 @@ fn render_form_body(
         .lock()
         .ok()
         .and_then(|guard| guard.get(scope_key, block_id));
+    let mut effective_values = HashMap::with_capacity(fields.len());
+    for field in fields {
+        let value = stored_draft
+            .as_ref()
+            .and_then(|map| map.get(&field.id))
+            .cloned()
+            .or_else(|| ctx.form_values.and_then(|map| map.get(&field.id)).cloned())
+            .unwrap_or_else(|| field.value.clone());
+        effective_values.insert(field.id.clone(), value);
+    }
+    let live_data_model = build_live_form_data_model(a2ui_data_model, fields, &effective_values);
+    let live_title = resolve_live_form_title(title_expr, &live_data_model, title);
+    let field_errors = evaluate_form_field_errors(fields, &effective_values, a2ui_data_model);
+    let submit_attempted = is_form_submit_attempted(scope_key, block_id);
+
     let mut container = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(render_block_heading(title, subtitle, palette));
+        .gap(px(space::S3U))
+        .child(render_block_heading(&live_title, subtitle, palette));
 
     let has_evidence = genui_form_has_evidence(evidence);
     if has_evidence {
@@ -1744,26 +1976,23 @@ fn render_form_body(
     let can_submit =
         !submitted && (ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some());
 
-    let mut effective_values = HashMap::with_capacity(fields.len());
     for (idx, field) in fields.iter().enumerate() {
-        let value = stored_draft
-            .as_ref()
-            .and_then(|map| map.get(&field.id))
+        let value = effective_values
+            .get(&field.id)
             .cloned()
-            .or_else(|| ctx.form_values.and_then(|map| map.get(&field.id)).cloned())
             .unwrap_or_else(|| field.value.clone());
-        effective_values.insert(field.id.clone(), value.clone());
-
+        let live_label = resolve_live_form_field_label(field, &live_data_model);
+        let live_placeholder = resolve_live_form_field_placeholder(field, &live_data_model);
         let label_text = if field.required {
-            format!("{} *", field.label)
+            format!("{live_label} *")
         } else {
-            field.label.clone()
+            live_label
         };
         let has_value = !value.trim().is_empty();
         let display_value = if has_value {
             value.clone()
-        } else if !field.placeholder.trim().is_empty() {
-            field.placeholder.clone()
+        } else if !live_placeholder.trim().is_empty() {
+            live_placeholder.clone()
         } else {
             "입력 대기".to_string()
         };
@@ -1821,7 +2050,7 @@ fn render_form_body(
                 block_id: block_id.to_string(),
                 field_id: field.id.clone(),
                 external_value: value,
-                placeholder: field.placeholder.clone(),
+                placeholder: live_placeholder,
                 palette: static_palette,
                 on_change: ctx.on_change_form_field.clone(),
                 layout_probe: ctx.layout_probe.clone(),
@@ -1830,14 +2059,26 @@ fn render_form_body(
             .into_any_element()
         };
 
-        container = container.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1_5U))
-                .child(label_row)
-                .child(input_box),
-        );
+        let mut field_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(label_row)
+            .child(input_box);
+        if !submitted
+            && (submit_attempted || is_form_field_touched(scope_key, block_id, &field.id))
+            && let Some(msgs) = field_errors.get(&field.id)
+        {
+            for msg in msgs {
+                field_col = field_col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(msg.clone()),
+                );
+            }
+        }
+        container = container.child(field_col);
     }
 
     let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
@@ -1860,15 +2101,16 @@ fn render_form_body(
         let block_id_owned = block_id.to_string();
         let values_to_send = effective_values;
         let fields_owned = fields.to_vec();
+        let data_model_owned = a2ui_data_model.cloned();
         let legacy_cb = ctx.callbacks.on_submit_form.clone();
         let typed_cb = ctx.on_submit_typed.clone();
         let submit_action: GenUiClickAction = Arc::new(move |window, _cx| {
-            let latest_values =
-                resolve_form_submit_values(&scope_owned, &block_id_owned, &values_to_send);
-            dispatch_form_submit(
+            try_submit_form_with_validation(
+                &scope_owned,
                 &block_id_owned,
                 &fields_owned,
-                &latest_values,
+                &values_to_send,
+                data_model_owned.as_ref(),
                 typed_cb.as_ref(),
                 legacy_cb.as_ref(),
             );
@@ -4377,6 +4619,7 @@ mod tests {
             placeholder: String::new(),
             required: false,
             field_type: Some("integer".to_string()),
+            ..Default::default()
         }];
         let mut values = HashMap::new();
         values.insert("count".to_string(), "5".to_string());
@@ -5126,5 +5369,190 @@ mod tests {
         let probe_guard = click_probe.lock().expect("cp");
         assert!(probe_guard.contains_key("genui-form-submit:msg-ro:a2ui:0"));
         clear_form_draft_values("sess-ro", "msg-ro:a2ui:0");
+    }
+
+    #[test]
+    fn a2ui_v1_form_expressions_live_reeval_checks_required_and_fail_closed_guards() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let raw = serde_json::json!({
+            "surfaceId": "form-expr-g57",
+            "root": "card_root",
+            "components": [
+                { "id": "card_root", "component": "Card", "child": "root" },
+                { "id": "root", "component": "Column", "children": ["title_node", "email_field", "note_field", "submit_btn"] },
+                {
+                    "id": "title_node",
+                    "component": "Text",
+                    "text": {
+                        "@call": "formatString",
+                        "args": { "value": "알림 대상: ${/form/email}" }
+                    }
+                },
+                {
+                    "id": "email_field",
+                    "component": "TextField",
+                    "label": {
+                        "@call": "formatString",
+                        "args": { "value": "이메일 (${/form/tag})" }
+                    },
+                    "placeholder": {
+                        "@call": "formatString",
+                        "args": { "value": "예: ${/form/hint}" }
+                    },
+                    "value": { "@path": "/form/email" },
+                    "required": true,
+                    "@checks": [
+                        {
+                            "condition": {
+                                "@call": "email",
+                                "args": { "value": { "@path": "/form/email" } }
+                            },
+                            "message": "올바른 이메일을 입력해 주세요."
+                        }
+                    ]
+                },
+                {
+                    "id": "note_field",
+                    "component": "TextField",
+                    "label": "메모",
+                    "value": { "@path": "/form/tag" }
+                },
+                {
+                    "id": "submit_btn",
+                    "component": "Button",
+                    "child": "submit_txt",
+                    "action": { "name": "submit_notify" }
+                },
+                { "id": "submit_txt", "component": "Text", "text": "전송" }
+            ],
+            "dataModel": {
+                "form": {
+                    "email": "",
+                    "tag": "기본",
+                    "hint": "ops@example.com"
+                }
+            }
+        });
+        let block = parse_inline_a2ui_block("msg-expr:a2ui:0", &raw.to_string())
+            .expect("a2ui v1 expression form should parse");
+        assert!(block.a2ui_title_expr().is_some());
+        assert!(block.a2ui_data_model().is_some());
+
+        let fields = block.fields();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].binding_path.as_deref(), Some("/form/email"));
+        assert!(fields[0].required);
+        assert!(fields[0].checks.is_some());
+        assert!(fields[0].label_expr.is_some());
+        assert!(fields[0].placeholder_expr.is_some());
+
+        let scope = "sess-g57-expr";
+        let bid = "msg-expr:a2ui:0";
+        clear_form_draft_values(scope, bid);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let legacy_cb: GenUiFormSubmitHandler = Arc::new(move |_, _| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let empty_values = HashMap::new();
+        let initial_errors =
+            evaluate_form_field_errors(&fields, &empty_values, block.a2ui_data_model());
+        let email_errs = initial_errors
+            .get("email_field")
+            .expect("must fail both required and email");
+        assert!(email_errs.iter().any(|m| m == FORM_REQUIRED_FIELD_ERROR));
+        assert!(email_errs.iter().any(|m| m.contains("올바른 이메일")));
+
+        assert!(!try_submit_form_with_validation(
+            scope,
+            bid,
+            &fields,
+            &empty_values,
+            block.a2ui_data_model(),
+            None,
+            Some(&legacy_cb),
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(is_form_submit_attempted(scope, bid));
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut callbacks = GenUiCallbacks::default();
+        callbacks.on_submit_form = Some(Arc::clone(&legacy_cb));
+        let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+        ctx.scope_key = Some(scope);
+        let _ = render_genui_block(&block, &ctx);
+
+        set_form_draft_field(scope, bid, "email_field", "not-an-email");
+        assert!(is_form_field_touched(scope, bid, "email_field"));
+        assert!(!try_submit_form_with_validation(
+            scope,
+            bid,
+            &fields,
+            &empty_values,
+            block.a2ui_data_model(),
+            None,
+            Some(&legacy_cb),
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        set_form_draft_field(scope, bid, "email_field", "team@agentflow.dev");
+        set_form_draft_field(scope, bid, "note_field", "긴급");
+        let updated_values = resolve_form_submit_values(scope, bid, &empty_values);
+        let live_model =
+            build_live_form_data_model(block.a2ui_data_model(), &fields, &updated_values);
+        assert_eq!(
+            resolve_live_form_title(block.a2ui_title_expr(), &live_model, &block.title),
+            "알림 대상: team@agentflow.dev"
+        );
+        assert_eq!(
+            resolve_live_form_field_label(&fields[0], &live_model),
+            "이메일 (긴급)"
+        );
+
+        let spoof_values = HashMap::from([
+            ("email_field".to_string(), "AgentFlow 검증 요약".to_string()),
+            ("note_field".to_string(), "API Key".to_string()),
+        ]);
+        let spoof_model =
+            build_live_form_data_model(block.a2ui_data_model(), &fields, &spoof_values);
+        assert_eq!(
+            resolve_live_form_title(block.a2ui_title_expr(), &spoof_model, "안전한 제목"),
+            "안전한 제목"
+        );
+        assert_eq!(
+            resolve_live_form_field_label(&fields[0], &spoof_model),
+            fields[0].label
+        );
+
+        let secret_values = HashMap::from([(
+            "email_field".to_string(),
+            "Bearer sk-ant-CANARY_SECRET_999".to_string(),
+        )]);
+        let secret_model =
+            build_live_form_data_model(block.a2ui_data_model(), &fields, &secret_values);
+        let live_title =
+            resolve_live_form_title(block.a2ui_title_expr(), &secret_model, "안전한 제목");
+        assert!(
+            !live_title.contains("CANARY_SECRET_999"),
+            "title={live_title}"
+        );
+
+        assert!(try_submit_form_with_validation(
+            scope,
+            bid,
+            &fields,
+            &empty_values,
+            block.a2ui_data_model(),
+            None,
+            Some(&legacy_cb),
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!is_form_submit_attempted(scope, bid));
+
+        clear_form_draft_values(scope, bid);
+        assert!(!is_form_field_touched(scope, bid, "email_field"));
     }
 }

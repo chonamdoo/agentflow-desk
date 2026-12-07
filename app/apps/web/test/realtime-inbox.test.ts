@@ -152,7 +152,6 @@ describe("realtime inbox", () => {
       const counts: Array<number | undefined> = [];
       vi.stubGlobal("WebSocket", MockWebSocket);
       const offCache = queryClient.getQueryCache().subscribe(() => counts.push(alertCount()));
-      const unwatch = socket.watch("session-1", snapshot.seq, () => {});
       stop = startRealtime(client, queryClient);
 
       try {
@@ -202,7 +201,6 @@ describe("realtime inbox", () => {
         expect(ws.readyState).toBe(MockWebSocket.OPEN);
       } finally {
         stop?.();
-        unwatch();
         offCache();
         vi.unstubAllGlobals();
       }
