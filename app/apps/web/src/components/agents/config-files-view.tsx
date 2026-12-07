@@ -15,9 +15,9 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { PROVIDER_LABELS } from "./agent-config-labels";
 import { ConfigFileEditor } from "./config-file-editor";
 import type { NewConfigKind } from "./config-templates";
-import { PROVIDER_LABELS } from "./hook-dialog";
 import { NewConfigFileDialog } from "./new-config-file-dialog";
 
 const PROVIDERS = AgentConfigProvider.options.map((id) => ({ id, label: PROVIDER_LABELS[id] }));
@@ -89,16 +89,16 @@ export function ConfigFilesView({
   };
   const deleted = (deletedFile: AgentConfigFile) => {
     const targetKey = fileKey(deletedFile);
-    queryClient.setQueryData<AgentConfigListResponse>(
-      ["agent-config-files", projectId],
-      (prev) =>
-        prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
+    queryClient.setQueryData<AgentConfigListResponse>(["agent-config-files", projectId], (prev) =>
+      prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
     );
     setSelectedKey(null);
     setFileOpen(false);
   };
   const list = (files.data?.files ?? [])
-    .filter((f) => kinds.includes(f.kind) || (kinds.includes("memory") && isUnifiedInstructionsFile(f)))
+    .filter(
+      (f) => kinds.includes(f.kind) || (kinds.includes("memory") && isUnifiedInstructionsFile(f)),
+    )
     .sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.path.localeCompare(b.path));
   const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
   const unifiedKeys = new Set(unifiedGroup.map(fileKey));

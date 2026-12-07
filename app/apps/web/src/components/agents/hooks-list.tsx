@@ -1,32 +1,11 @@
-import type {
-  AgentConfigDiff,
-  HookChangeRequest,
-  HookEntry,
-  HookListResponse,
-  HookSource,
-} from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Pencil, Plus, Power, PowerOff, Trash2, Webhook } from "lucide-react";
-import { useState } from "react";
-import { toast } from "sonner";
+import type { HookEntry, HookSource } from "@codeden/contracts";
+import { useQuery } from "@tanstack/react-query";
+import { AlertTriangle, Webhook } from "lucide-react";
 import { EmptyState, ProviderMark } from "@/components/common/bits";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { HookDialog, hookTarget, PROVIDER_LABELS, SCOPE_LABELS } from "./hook-dialog";
-import { hookSummary, isEditableHook } from "./hook-form";
-import { PatchDialog } from "./patch-dialog";
+import { hookSummary, PROVIDER_LABELS, SCOPE_LABELS } from "./agent-config-labels";
 
 const chip = "chip px-2 py-px text-3xs";
 
@@ -35,83 +14,15 @@ const sourceKey = (s: Pick<HookSource, "provider" | "scope" | "projectId">) =>
 const hookKey = (h: HookEntry) =>
   h.shelfId ?? `${sourceKey(h)}:${h.event}:${h.groupIndex}:${h.handlerIndex}`;
 
-/** A change waiting for its diff to be confirmed. */
-interface Pending {
-  title: string;
-  confirmLabel: string;
-  done: string;
-  req: HookChangeRequest;
-}
-
-/** Hooks from each provider's settings files, by file (§12.4). */
 export function HooksList({ projectId }: { projectId: string | null }) {
   const client = useClient();
-  const queryClient = useQueryClient();
-  const queryKey = ["agent-config-hooks", projectId];
-  const list = useQuery({ queryKey, queryFn: () => client.agentConfig.listHooks(projectId) });
-  /** Every change returns the list as it is now, for this page's project. */
-  const setHooks = (hooks: HookListResponse) => queryClient.setQueryData(queryKey, hooks);
-  const view = projectId ? { listProjectId: projectId } : {};
-  const [dialog, setDialog] = useState<{ editing: HookEntry | null } | null>(null);
-  const [pending, setPending] = useState<Pending | null>(null);
-  const [diff, setDiff] = useState<AgentConfigDiff | undefined>();
-  const [diffError, setDiffError] = useState<string | null>(null);
-  const [forgetting, setForgetting] = useState<HookEntry | null>(null);
-
-  const ask = async (next: Pending) => {
-    setPending(next);
-    setDiff(undefined);
-    setDiffError(null);
-    try {
-      setDiff(await client.agentConfig.diffHook(next.req));
-    } catch (e) {
-      setDiffError(e instanceof Error ? e.message : String(e));
-    }
-  };
-  const change = useMutation({
-    mutationFn: (p: Pending) => client.agentConfig.changeHook(p.req),
-    onSuccess: (res, p) => {
-      setPending(null);
-      setForgetting(null);
-      setHooks(res.hooks);
-      toast.success(p.done, {
-        description: res.backupPath ? `Backup: ${res.backupPath}` : (res.file ?? undefined),
-      });
-    },
-    onError: (e) => toast.error("Not changed", { description: e.message }),
+  const list = useQuery({
+    queryKey: ["agent-config-hooks", projectId],
+    queryFn: () => client.agentConfig.listHooks(projectId),
   });
 
   const sources = list.data?.sources ?? [];
   const hooks = list.data?.hooks ?? [];
-  const label = (h: HookEntry) => `${h.event} hook${h.matcher ? ` (${h.matcher})` : ""}`;
-  const remove = (h: HookEntry) => {
-    if (h.shelfId) {
-      setForgetting(h);
-      return;
-    }
-    void ask({
-      title: `Delete the ${label(h)}`,
-      confirmLabel: "Delete hook",
-      done: `Deleted the ${label(h)}`,
-      req: { action: "remove", target: hookTarget(h), ...view },
-    });
-  };
-  const toggle = (h: HookEntry) =>
-    void ask(
-      h.shelfId
-        ? {
-            title: `Enable the ${label(h)}`,
-            confirmLabel: "Enable hook",
-            done: `Enabled the ${label(h)}`,
-            req: { action: "enable", target: { shelfId: h.shelfId }, ...view },
-          }
-        : {
-            title: `Disable the ${label(h)}`,
-            confirmLabel: "Disable hook",
-            done: `Disabled the ${label(h)}`,
-            req: { action: "disable", target: hookTarget(h), ...view },
-          },
-    );
 
   return (
     <div data-testid="hooks-list">
@@ -119,34 +30,22 @@ export function HooksList({ projectId }: { projectId: string | null }) {
         <div>
           <h2 className="text-[15px] font-semibold tracking-tight">Hooks</h2>
           <p className="text-[13px] text-muted-foreground">
-            Commands your agents run on lifecycle events, from each settings file's hooks key,
-            edited in place.
+            Commands your agents run on lifecycle events, read from each provider settings file.
           </p>
         </div>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!sources.some((s) => !s.error)}
-          onClick={() => setDialog({ editing: null })}
-        >
-          <Plus /> Add hook
-        </Button>
       </div>
       {list.isLoading && <Skeleton className="h-24 rounded-xl" />}
       {list.error && <p className="p-4 text-xs text-status-failed">{list.error.message}</p>}
       {list.data && hooks.length === 0 && sources.every((s) => !s.error) && (
         <div className="rounded-xl border border-border bg-card">
           <EmptyState icon={<Webhook />} title="No hooks configured">
-            Add one to run a command before or after a tool call, when a prompt is sent or when the
-            agent stops.
+            Configure lifecycle hooks directly in your provider settings files.
           </EmptyState>
         </div>
       )}
       <div className="space-y-4">
         {sources.map((source) => {
           const own = hooks.filter((h) => sourceKey(h) === sourceKey(source));
-          // With no hooks at all, only files with something to say (an error, or
-          // disableAllHooks) are shown under the empty state.
           const notice = source.error || source.disableAllHooks;
           if (own.length === 0 && !notice && hooks.length === 0) return null;
           return (
@@ -178,84 +77,18 @@ export function HooksList({ projectId }: { projectId: string | null }) {
                 </p>
               )}
               {own.map((h) => (
-                <HookRow
-                  key={hookKey(h)}
-                  hook={h}
-                  offByFile={source.disableAllHooks}
-                  onEdit={() => setDialog({ editing: h })}
-                  onToggle={() => toggle(h)}
-                  onRemove={() => remove(h)}
-                />
+                <HookRow key={hookKey(h)} hook={h} offByFile={source.disableAllHooks} />
               ))}
             </section>
           );
         })}
       </div>
-      <HookDialog
-        open={dialog !== null}
-        onOpenChange={(open) => !open && setDialog(null)}
-        projectId={projectId}
-        sources={sources}
-        editing={dialog?.editing ?? null}
-        onSaved={setHooks}
-      />
-      <PatchDialog
-        open={pending !== null}
-        onOpenChange={(open) => !open && setPending(null)}
-        title={pending?.title ?? ""}
-        diff={diff}
-        error={diffError}
-        onConfirm={() => pending && change.mutate(pending)}
-        saving={change.isPending}
-        confirmLabel={pending?.confirmLabel}
-      />
-      <AlertDialog open={forgetting !== null} onOpenChange={(open) => !open && setForgetting(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete this disabled hook?</AlertDialogTitle>
-            <AlertDialogDescription>
-              It is no longer in {forgetting?.file ?? "its settings file"}, so only AgentFlow's copy
-              is removed. This can't be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() =>
-                forgetting?.shelfId &&
-                change.mutate({
-                  title: "",
-                  confirmLabel: "",
-                  done: `Deleted the ${label(forgetting)}`,
-                  req: { action: "remove", target: { shelfId: forgetting.shelfId }, ...view },
-                })
-              }
-            >
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   );
 }
 
-function HookRow({
-  hook: h,
-  offByFile,
-  onEdit,
-  onToggle,
-  onRemove,
-}: {
-  hook: HookEntry;
-  offByFile: boolean;
-  onEdit: () => void;
-  onToggle: () => void;
-  onRemove: () => void;
-}) {
+function HookRow({ hook: h, offByFile }: { hook: HookEntry; offByFile: boolean }) {
   const off = !h.enabled || offByFile;
-  const name = `${h.event} ${h.matcher ?? ""}`.trim();
   return (
     <div data-hook={h.event} className="lrow">
       <Webhook className="g size-4 shrink-0 text-fg4" />
@@ -272,25 +105,6 @@ function HookRow({
           {!h.enabled && <span className={chip}>disabled</span>}
         </div>
         <div className="truncate font-mono text-3xs text-fg4">{hookSummary(h.handler)}</div>
-      </div>
-      <div className="flex gap-1">
-        {h.enabled && isEditableHook(h.handler) && (
-          <Button size="icon-sm" variant="ghost" aria-label={`Edit ${name}`} onClick={onEdit}>
-            <Pencil />
-          </Button>
-        )}
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label={`${h.enabled ? "Disable" : "Enable"} ${name}`}
-          title={h.enabled ? "Disable (keeps a copy in AgentFlow)" : "Enable"}
-          onClick={onToggle}
-        >
-          {h.enabled ? <PowerOff /> : <Power />}
-        </Button>
-        <Button size="icon-sm" variant="ghost" aria-label={`Delete ${name}`} onClick={onRemove}>
-          <Trash2 />
-        </Button>
       </div>
     </div>
   );
