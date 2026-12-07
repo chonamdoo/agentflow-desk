@@ -2,27 +2,17 @@
 
 이 문서는 AgentFlow Desk(`af-desk-server`, Mac GPUI, Android, iOS)의 기능 수정·추가 시 반복 실행하는 **전 플랫폼 실기·에뮬레이터·통합 회귀 테스트 시나리오와 기준 결과**를 정리한 표준 플레이북입니다.
 
-- **최종 검증 일시**: 2026-12-04
-- **기준 버전**: Desk `v0.7.10`, Android `v0.7.10 (24)`, iOS `build 20`, `af` kit `2.0.0-alpha.2`
-- **절대 안전 규칙 (`AGENTS.md` §3)**:
-  - 모든 자동화/실기 테스트는 격리된 임시 `AFDESK_HOME` 및 임시 포트(`4392`~`4399`)에서만 수행하며 프로덕션 `~/.agentflow-desk/`와 실행 중인 데몬(`4317`)을 건드리지 않습니다.
-  - 비밀 파일(토큰·인증서·로그인 파일)을 읽거나 커밋하지 않습니다.
-  - 커밋된 자동화 테스트에는 유료 LLM 호출을 넣지 않으며, 실 CLI 멀티 모델 검증은 수동/온디맨드 시나리오(Group H)로 분리합니다.
+- **기준 버전**: Desk `v0.7.10`, Android `v0.7.10 (24)`, iOS `build 20`, `af` kit `2.0.0-alpha.2` (`2026-12-04`)
+- **안전·정적 게이트**: 격리 `AFDESK_HOME`/임시 포트(`4392`~`4399`), 비밀 파일 보호, 유료 LLM 호출 금지는 [`AGENTS.md`](../../AGENTS.md) §3을 따르며 정적 게이트는 `sh tools/lint-diff.sh --staged` · `bash tools/check-adr-ci.sh`로 강제합니다.
 
 ---
 
-## 1. 플랫폼별 빠른 회귀 게이트 명령
-
-기능 추가·수정 후 커밋/배포 전에 아래 게이트를 순서대로 통과시킵니다.
+## 1. 플랫폼별 E2E 회귀 스위트 (공통 CI 게이트 외)
 
 ```bash
-# 1) Rust 서버 핵심 회귀 테스트 (26개 기본 통합 스위트 + skills_sync_e2e + 단위 테스트)
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
-  --lib schedule::tests
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
-  --lib auth::cds_denied_path_tests
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
-  --lib features::af_cli::compositions::tests
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --lib schedule::tests
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --lib auth::cds_denied_path_tests
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --lib features::af_cli::compositions::tests
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --test schedule_calendar --test deep_drill_bot_e2e --test room_runner_e2e \
   --test mobile_pair_e2e --test mobile_bot_chat_tailscale_e2e --test mobile_qa_contract \
@@ -33,22 +23,12 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --test desk_ux_reliability_wave_b --test oncall_repro_e2e --test qa_browser_cdp \
   --test qa_mobile_local_e2e --test qa_summary_e2e --test runtime_reliability_hardening
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync --test skills_sync_e2e
-
-# 2) Mac GPUI 프로토콜 + 실측 레이아웃 감사 (Dark/Light, 좁은 폭 포함)
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --tests
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --test pane_layout_audit
-
-# 3) Android 단위 테스트 + 디버그/릴리스 빌드
 ANDROID_HOME="$HOME/Library/Android/sdk" ./mobile/android/gradlew -p mobile/android \
   :core:model:test :core:network:testDebugUnitTest :domain:test :data:testDebugUnitTest :app:assembleDebug
-
-# 4) iOS AgentFlowKit 전체 단위 테스트 + 시뮬레이터 빌드
 (cd mobile/ios/Packages/AgentFlowKit && swift test)
-xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow \
-  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' build
-
-# 5) 변경분 안티패턴·주석 린트
-sh tools/lint-diff.sh --staged
+xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow -destination 'platform=iOS Simulator,name=iPhone 18 Pro' build
 ```
 
 ---

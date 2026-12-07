@@ -1,14 +1,6 @@
 # AgentFlow Desk User-POV Feature Map (GPUI · Web · iOS · Android)
 
-이 문서는 `control-desk` 검증 스킬이 AgentFlow Desk의 4개 클라이언트(GPUI 데스크톱, 웹, iOS, Android)와 Rust 서버(`af-desk-server`)를 사용자 관점(User POV)에서 조작·검증할 때 참조하는 단일 출처입니다.
-
-모든 셀렉터와 API 경로는 아래 접두사 토큰으로 표기하며, `cargo run --locked --quiet --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root .`가 실제 저장소 소스 코드에 해당 토큰이 존재하는지 정적으로 검증합니다.
-
-- `testid:` — 웹 클라이언트(`app/apps/web/src/`)의 `data-testid` 값
-- `gpui-id:` — GPUI 데스크톱(`experiments/desk-gpui/crates/desk-gpui/src/`)의 `.id(...)` 값
-- `ios-id:` — iOS 클라이언트(`mobile/ios/`)의 `accessibilityIdentifier(...)` 값
-- `android-tag:` — Android 클라이언트(`mobile/android/`)의 `testTag(...)` 값
-- `api:` — Rust 서버(`server-rs/crates/af-desk-server/src/`)의 운영 HTTP 라우트
+토큰 접두사(`testid:` Web · `gpui-id:` GPUI · `ios-id:` iOS · `android-tag:` Android · `api:` Server)는 `af-feature-map-check` 및 `.agent-flow/arch-rules.toml`(`control-desk-sync`)가 실제 소스·락과 대조 검증합니다.
 
 ---
 
@@ -120,13 +112,6 @@
 
 ---
 
-## 8. 정적 무결성 검증 (Disable-to-Fail)
+## 8. 정적 검증 포인터
 
-이 문서의 셀렉터·식별자·API 경로는 다음 명령으로 100% 정적 검증됩니다.
-
-```bash
-cargo run --locked --quiet --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root .
-```
-
-- 문서에 기재된 `testid:`, `gpui-id:`, `ios-id:`, `android-tag:`, `api:` 토큰 중 하나라도 실제 소스에서 사라지거나 변경되면 즉시 비영 종료 코드(`1`)를 반환합니다.
-- 자가 검증(`--self-test`)으로 존재하지 않는 토큰을 임시 문서에 주입했을 때 실패하는지 확인할 수 있습니다.
+`sh tools/check-skills-ci.sh`(`af-feature-map-check --self-test` 포함)와 `.agent-flow/checks/control-desk-sync.sh`가 누락 토큰과 번들 락 불일치를 비영 종료 코드(`1`)로 차단합니다.

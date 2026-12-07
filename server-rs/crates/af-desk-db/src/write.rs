@@ -264,6 +264,8 @@ impl DeskDb {
         let no_comment_policy =
             parse_optional_bool_field(input, "noCommentPolicy", "invalid_no_comment_policy")?
                 .unwrap_or(false);
+        let agent_ci_env =
+            parse_optional_bool_field(input, "agentCiEnv", "invalid_agent_ci_env")?.unwrap_or(true);
         let path_str = input
             .get("path")
             .and_then(Value::as_str)
@@ -345,7 +347,7 @@ impl DeskDb {
                         factory_limits, kill_switch, timezone, agent_ci_env, execution_backend,
                         pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at,
                         no_comment_policy
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL, ?16)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.agent-flow/VISION.md', NULL, 0, NULL, ?12, ?13, 0, ?14, ?15, NULL, ?16, ?16, NULL, ?17)",
                     params![
                         proj_id,
                         kind,
@@ -358,6 +360,7 @@ impl DeskDb {
                         input.get("defaultModel").and_then(Value::as_str),
                         input.get("defaultEffort").and_then(Value::as_str),
                         input.get("autonomy").and_then(Value::as_str),
+                        i64::from(agent_ci_env),
                         backend,
                         max_sort,
                         github_json,
@@ -381,6 +384,7 @@ impl DeskDb {
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
         let no_comment_policy =
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
+        let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
         let _ = self.get_project(id)?;
         let now = now_iso();
         let pid = id.to_string();
@@ -409,6 +413,12 @@ impl DeskDb {
                     tx.execute(
                         "UPDATE projects SET no_comment_policy = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ncp), now, pid],
+                    )?;
+                }
+                if let Some(ci_env) = agent_ci_env {
+                    tx.execute(
+                        "UPDATE projects SET agent_ci_env = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![i64::from(ci_env), now, pid],
                     )?;
                 }
                 if let Some(val) = patch_clone.get("defaultBranch") {

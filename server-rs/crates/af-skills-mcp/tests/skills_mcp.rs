@@ -1274,6 +1274,7 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
     let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
     for (id, expected_ver) in [
         ("app-qa", "1.0.0"),
+        ("codebase-gardener", "1.0.0"),
         ("control-desk", "1.0.3"),
         ("deep-research", "1.0.0"),
         ("oncall-repro", "1.0.0"),
@@ -1297,6 +1298,40 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
                     .iter()
                     .any(|f| f["relPath"] == "references/desk-feature-map.md"),
                 "control-desk@1.0.3 must serve references/desk-feature-map.md"
+            );
+        }
+        if id == "codebase-gardener" {
+            let files = skill["files"].as_array().expect("files");
+            assert_eq!(files.len(), 2);
+            let tpl = files
+                .iter()
+                .find(|f| f["relPath"] == "references/report-template.md")
+                .expect("codebase-gardener@1.0.0 must include references/report-template.md");
+            let tpl_uri = tpl["uri"].as_str().expect("tpl uri");
+            let tpl_read = wire
+                .dispatch_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "resources/read",
+                    "params": { "uri": tpl_uri }
+                }))
+                .expect("resources/read report-template.md");
+            assert_eq!(
+                tpl_read["result"]["contents"][0]["text"], tpl["text"],
+                "skills_get and resources/read must serve identical report-template.md bytes"
+            );
+            let skill_uri = files[0]["uri"].as_str().expect("skill uri");
+            let skill_read = wire
+                .dispatch_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "resources/read",
+                    "params": { "uri": skill_uri }
+                }))
+                .expect("resources/read SKILL.md");
+            assert_eq!(
+                skill_read["result"]["contents"][0]["text"], files[0]["text"],
+                "skills_get and resources/read must serve identical SKILL.md bytes"
             );
         }
     }

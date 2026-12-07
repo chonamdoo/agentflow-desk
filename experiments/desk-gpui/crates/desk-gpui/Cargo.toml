@@ -118,3 +118,7 @@ harness = false
 [[test]]
 name = "genui_thread_g57_real_server"
 harness = false
+
+[[test]]
+name = "remote_attach_real_server"
+harness = false

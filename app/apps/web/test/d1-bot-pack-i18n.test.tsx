@@ -38,6 +38,7 @@ const ORIGINAL_BUILTIN_EN_TITLES: Record<(typeof BUILTIN_BOT_PACK_IDS)[number], 
   ops_incident: "Ops & Incident Triage Bot",
   data_analyst: "Data Analyst Bot",
   coding_coordinator: "Coding Coordinator Bot",
+  codebase_gardener: "Codebase Gardener",
   tinkerbot: "TinkerBot (Draft Tool Spec Builder)",
   eggbot: "Dr. Eggbot (0-LLM Routine Doctor)",
 };
@@ -122,7 +123,7 @@ afterEach(() => {
 });
 
 describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chips", () => {
-  it("switches all 8 built-in packs and gallery chrome across ko -> en -> ko without mutating pack objects", () => {
+  it("switches all 9 built-in packs and gallery chrome across ko -> en -> ko without mutating pack objects", () => {
     const packs = makeAllBuiltinPacks().map((p) => Object.freeze({ ...p }));
     const onPreviewPack = vi.fn();
 
@@ -133,7 +134,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     render(<BotPackGallery packs={packs} onPreviewPack={onPreviewPack} />);
 
     const gallery = screen.getByTestId("bot-pack-gallery");
-    expect(gallery.textContent).toContain("추천 봇 팩 (8)");
+    expect(gallery.textContent).toContain("추천 봇 팩 (9)");
     expect(gallery.textContent).toContain("안전 모드 추가");
     expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe("35개 템플릿 갤러리");
 
@@ -147,7 +148,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
       useLocaleStore.getState().setLanguage("en");
     });
 
-    expect(gallery.textContent).toContain("Recommended bot packs (8)");
+    expect(gallery.textContent).toContain("Recommended bot packs (9)");
     expect(gallery.textContent).toContain("Safe mode install");
     expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe(
       "35 template gallery",
@@ -408,9 +409,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
       />,
     );
 
-    expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain(
-      "코딩 추가",
-    );
+    expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain("코딩 추가");
     expect(screen.getByTestId("pack-installer-summary").textContent).toContain(
       translate("ko", "bots.pack.coding_coordinator.summary"),
     );
@@ -546,7 +545,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     expect(mergedUpdated.originTemplateId).toBe("data_analyst");
   });
 
-  it("enforces ADR-0003 and exact safety boundaries across all 8 Korean pack descriptions", () => {
+  it("enforces ADR-0003 and exact safety boundaries across all 9 Korean pack descriptions", () => {
     const forbiddenExternalRe = /\b(?:orca|rakazo|hermes|openclaw|nanoclaw|goose|paseo)\b/i;
 
     for (const id of BUILTIN_BOT_PACK_IDS) {
@@ -570,6 +569,20 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
 
     const eggKo = resolveLocalizedPackCopy({ packId: "eggbot" }, "ko").summary;
     expect(eggKo).toContain("0회");
+
+    const gardenerKo = resolveLocalizedPackCopy({ originTemplateId: "codebase-gardener" }, "ko");
+    expect(gardenerKo.packId).toBe("codebase_gardener");
+    expect(gardenerKo.title).toBe("코드 정원사");
+    expect(gardenerKo.summary).toContain("읽기 전용");
+    expect(gardenerKo.summary).toContain("3건");
+    expect(gardenerKo.summary).toContain("HTML");
+    expect(gardenerKo.summary).not.toContain("run.done");
+
+    const gardenerEn = resolveLocalizedPackCopy({ originTemplateId: "codebase-gardener" }, "en");
+    expect(gardenerEn.title).toBe("Codebase Gardener");
+    expect(gardenerEn.summary).toContain("read-only");
+    expect(gardenerEn.summary).toContain("3");
+    expect(gardenerEn.summary).toContain("HTML");
   });
 
   it("matches legacy built-in bots missing originTemplateId via canonical role+alias and fills starter prompt only on chip click without auto-submit", () => {

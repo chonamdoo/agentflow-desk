@@ -1634,11 +1634,39 @@ fn write_fake_af_script(
     af_bin
 }
 
+fn write_fake_gh_script(bin_dir: &Path, issues_file: &Path, head_sha: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin_dir).expect("create bin_dir");
+    let gh_bin = bin_dir.join("gh");
+    let issues_path = issues_file.display();
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"api\" ] && [ \"$2\" = \"user\" ]; then\n\
+           printf '{{\"login\":\"maintainer\"}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"list\" ]; then\n\
+           cat \"{issues_path}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n\
+           printf '{{\"number\":777,\"url\":\"https://github.com/acme/demo/pull/777\",\"state\":\"OPEN\",\"headRefOid\":\"{head_sha}\",\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":[{{\"__typename\":\"CheckRun\",\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}}]}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         printf '[]\\n'\n"
+    );
+    std::fs::write(&gh_bin, script).expect("write fake gh");
+    std::fs::set_permissions(&gh_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake gh");
+    gh_bin
+}
+
 fn start_isolated_factory_server(
     root: &Path,
     data_dir: &Path,
     fake_host_home: &Path,
     af_bin: &Path,
+    gh_bin: Option<&Path>,
     token: &str,
 ) -> (String, ChildGuard) {
     use std::os::unix::fs::PermissionsExt;
@@ -1665,30 +1693,32 @@ fn start_isolated_factory_server(
         "migrations_dir missing: {}",
         migrations_dir.display()
     );
-    let child = Command::new(bin)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--token-file",
-            tok_file.to_str().expect("tok_file utf8"),
-            "--lock-home",
-            lock_dir.to_str().expect("lock_dir utf8"),
-            "--data-dir",
-            data_dir.to_str().expect("data_dir utf8"),
-            "--migrations-dir",
-            migrations_dir.to_str().expect("migrations_dir utf8"),
-        ])
-        .env("AF_BIN", af_bin)
-        .env("AFDESK_HOME", root)
-        .env("AF_DESK_HOME", root)
-        .env("HOME", fake_host_home)
-        .env_remove("AGY_HOME")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--token-file",
+        tok_file.to_str().expect("tok_file utf8"),
+        "--lock-home",
+        lock_dir.to_str().expect("lock_dir utf8"),
+        "--data-dir",
+        data_dir.to_str().expect("data_dir utf8"),
+        "--migrations-dir",
+        migrations_dir.to_str().expect("migrations_dir utf8"),
+    ])
+    .env("AF_BIN", af_bin)
+    .env("AFDESK_HOME", root)
+    .env("AF_DESK_HOME", root)
+    .env("HOME", fake_host_home)
+    .env_remove("AGY_HOME")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    if let Some(gh_path) = gh_bin {
+        cmd.env("AFDESK_TEST_GH_BIN", gh_path);
+    }
+    let child = cmd.spawn().expect("spawn af-desk-server");
     let mut server_guard = ChildGuard(Some(child));
     let stdout = server_guard
         .0
@@ -1721,6 +1751,8 @@ struct ProbeRoot {
     incidents_measure_done: Arc<AtomicBool>,
     error_banner_measure_ready: Arc<AtomicBool>,
     error_banner_measure_done: Arc<AtomicBool>,
+    scout_measure_ready: Arc<AtomicBool>,
+    scout_measure_done: Arc<AtomicBool>,
     server_guard: Arc<Mutex<Option<ChildGuard>>>,
     tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
 }
@@ -1735,6 +1767,8 @@ impl Render for ProbeRoot {
         let incidents_measure_done = Arc::clone(&self.incidents_measure_done);
         let error_banner_measure_ready = Arc::clone(&self.error_banner_measure_ready);
         let error_banner_measure_done = Arc::clone(&self.error_banner_measure_done);
+        let scout_measure_ready = Arc::clone(&self.scout_measure_ready);
+        let scout_measure_done = Arc::clone(&self.scout_measure_done);
         let server_guard = Arc::clone(&self.server_guard);
         let tmp_guard = Arc::clone(&self.tmp_guard);
         canvas(
@@ -1859,6 +1893,34 @@ impl Render for ProbeRoot {
                     }
                     error_banner_measure_done.store(true, Ordering::Release);
                 }
+                if let Some(pane) = measure_pane.borrow().as_ref().cloned()
+                    && scout_measure_ready.load(Ordering::Acquire)
+                    && !scout_measure_done.load(Ordering::Acquire)
+                {
+                    let mut failures = Vec::new();
+                    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                        let palette = ThemePalette::for_mode(theme);
+                        let tab_div =
+                            pane.update(cx, |p, cx| p.render_factory_tab(window, palette, cx));
+                        let (outer, children) = measure_direct_children(tab_div, 960.0, window, cx);
+                        check_horizontal_bounds(
+                            &format!("real_server_scout_factory_tab/{theme:?}"),
+                            outer,
+                            960.0,
+                            &mut failures,
+                        );
+                        for (ix, child) in children.iter().enumerate() {
+                            let tag = format!("real_server_scout_child[{ix}]/{theme:?}");
+                            check_horizontal_bounds(&tag, *child, 960.0, &mut failures);
+                            check_vertical_crush(&tag, *child, &mut failures);
+                        }
+                    }
+                    if !failures.is_empty() {
+                        cleanup_isolated_guards(&server_guard, &tmp_guard);
+                        panic!("scout real-server FactoryIncidentsPane layout failures: {failures:?}");
+                    }
+                    scout_measure_done.store(true, Ordering::Release);
+                }
             },
             |_, _, _, _| {},
         )
@@ -1881,17 +1943,26 @@ fn main() {
     let bin_dir = root.join("bin");
     let cost_file = root.join("cost_usd.txt");
     let board_mode_file = root.join("board_mode.txt");
+    let gh_issues_file = root.join("gh_issues.json");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
     std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
     std::fs::write(&cost_file, "22.5").expect("write initial cost_usd");
     std::fs::write(&board_mode_file, "empty").expect("write initial board_mode");
+    std::fs::write(&gh_issues_file, "[]").expect("write initial gh_issues");
     let repo_head_sha = setup_fake_git_repo(&repo_dir);
     let af_bin = write_fake_af_script(&bin_dir, &cost_file, &board_mode_file, &repo_head_sha);
+    let gh_bin = write_fake_gh_script(&bin_dir, &gh_issues_file, &repo_head_sha);
 
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let token = "factory-spend-today-real-server-token-0123456789";
-    let (base_url, server_guard) =
-        start_isolated_factory_server(&root, &data_dir, &fake_host_home, &af_bin, token);
+    let (base_url, server_guard) = start_isolated_factory_server(
+        &root,
+        &data_dir,
+        &fake_host_home,
+        &af_bin,
+        Some(&gh_bin),
+        token,
+    );
     let server_guard = Arc::new(Mutex::new(Some(server_guard)));
     let panic_server_guard = Arc::clone(&server_guard);
     let panic_tmp_guard = Arc::clone(&tmp_guard);
@@ -2067,6 +2138,8 @@ fn main() {
         let incidents_measure_done = Arc::new(AtomicBool::new(false));
         let error_banner_measure_ready = Arc::new(AtomicBool::new(false));
         let error_banner_measure_done = Arc::new(AtomicBool::new(false));
+        let scout_measure_ready = Arc::new(AtomicBool::new(false));
+        let scout_measure_done = Arc::new(AtomicBool::new(false));
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         let win_started = Rc::clone(&checks_started);
         let win_done = Rc::clone(&checks_done);
@@ -2076,6 +2149,8 @@ fn main() {
         let win_inc_done = Arc::clone(&incidents_measure_done);
         let win_err_ready = Arc::clone(&error_banner_measure_ready);
         let win_err_done = Arc::clone(&error_banner_measure_done);
+        let win_scout_ready = Arc::clone(&scout_measure_ready);
+        let win_scout_done = Arc::clone(&scout_measure_done);
         let win_server_guard = Arc::clone(&server_guard);
         let win_tmp_guard = Arc::clone(&tmp_guard);
         let win = cx
@@ -2096,6 +2171,8 @@ fn main() {
                         incidents_measure_done: win_inc_done,
                         error_banner_measure_ready: win_err_ready,
                         error_banner_measure_done: win_err_done,
+                        scout_measure_ready: win_scout_ready,
+                        scout_measure_done: win_scout_done,
                         server_guard: win_server_guard,
                         tmp_guard: win_tmp_guard,
                     })
@@ -2519,14 +2596,21 @@ fn main() {
                         .await
                         .expect("poll verifying/held with PR state");
                     if st.items.iter().any(|it| {
+                        let pr_num = it
+                            .item
+                            .get("data")
+                            .and_then(|d| {
+                                if it.stage == "held" {
+                                    d.get("previous").and_then(|p| p.get("pr"))
+                                } else {
+                                    d.get("pr")
+                                }
+                            })
+                            .and_then(|pr| pr.get("number"))
+                            .and_then(Value::as_u64);
                         it.id == retry_item_id
                             && (it.stage == "verifying" || it.stage == "held")
-                            && it.item
-                                .get("data")
-                                .and_then(|d| d.get("pr"))
-                                .and_then(|pr| pr.get("number"))
-                                .and_then(Value::as_u64)
-                                == Some(777)
+                            && pr_num == Some(777)
                     }) {
                         break;
                     }
@@ -2619,6 +2703,319 @@ fn main() {
                 );
                 cx.background_executor().timer(Duration::from_millis(20)).await;
             }
+
+            let scout_repo_dir = root.join("scout-repo");
+            let _ = setup_fake_git_repo(&scout_repo_dir);
+            std::fs::write(&cost_file_clone, "5.0").expect("reset cost_usd to 5.0");
+            std::fs::write(&board_mode_file_clone, "empty").expect("reset board_mode to empty");
+            let (scout_proj_status, scout_proj_json) = http_post_json(
+                &base_url,
+                "/api/projects",
+                token,
+                &json!({
+                    "name": "Scout & Tick Real Server",
+                    "path": scout_repo_dir.display().to_string(),
+                    "kind": "github",
+                    "github": { "owner": "acme", "repo": "demo" }
+                }),
+            );
+            assert_eq!(scout_proj_status, 201, "create scout project failed: {scout_proj_json}");
+            let scout_pid = scout_proj_json["project"]["id"]
+                .as_str()
+                .expect("scout project id")
+                .to_string();
+
+            rt_clone.block_on(async {
+                client_clone
+                    .update_project_vision(&scout_pid, "# 목표\n- Scout 실서버 검증\n# 원칙\n- 안전")
+                    .await
+                    .expect("set scout vision");
+                client_clone
+                    .set_project_autonomy(
+                        &scout_pid,
+                        &json!({
+                            "mode": "dark_factory",
+                            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }
+                        }),
+                    )
+                    .await
+                    .expect("enable dark_factory for scout project");
+                let settle_deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < settle_deadline {
+                    let st = client_clone
+                        .get_factory_state(&scout_pid)
+                        .await
+                        .expect("poll scout worker attach");
+                    if st
+                        .worker
+                        .as_ref()
+                        .is_some_and(|w| w.attached && w.reason.is_empty())
+                        && st.loop_state.as_ref().is_some_and(|l| {
+                            l.loop_data.get("lastIntakeAt").is_some_and(|v| !v.is_null())
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
+
+            std::fs::write(
+                &gh_issues_file,
+                serde_json::to_vec(&json!([
+                    {
+                        "number": 901,
+                        "title": "Fix scout intake telemetry",
+                        "body": "Body 901",
+                        "author": { "login": "maintainer" },
+                        "labels": [{ "name": "bug" }, { "name": "af-factory" }],
+                        "state": "OPEN",
+                        "createdAt": "2027-01-01T00:01:00Z",
+                        "updatedAt": "2027-01-01T00:01:00Z",
+                        "url": "https://github.com/acme/demo/issues/901"
+                    },
+                    {
+                        "number": 902,
+                        "title": "Queue second scout item",
+                        "body": "Body 902",
+                        "author": { "login": "maintainer" },
+                        "labels": [{ "name": "af-factory" }],
+                        "state": "OPEN",
+                        "createdAt": "2027-01-01T00:02:00Z",
+                        "updatedAt": "2027-01-01T00:02:00Z",
+                        "url": "https://github.com/acme/demo/issues/902"
+                    },
+                    {
+                        "number": 903,
+                        "title": "External untrusted scout item",
+                        "body": "Body 903",
+                        "author": { "login": "external-contributor" },
+                        "labels": [{ "name": "af-factory" }],
+                        "state": "OPEN",
+                        "createdAt": "2027-01-01T00:03:00Z",
+                        "updatedAt": "2027-01-01T00:03:00Z",
+                        "url": "https://github.com/acme/demo/issues/903"
+                    }
+                ]))
+                .expect("serialize gh issues"),
+            )
+            .expect("write gh issues");
+
+            pane.update(cx, |p, cx| {
+                p.set_context(
+                    Some(client_clone.clone()),
+                    Some(scout_pid.clone()),
+                    Some("Scout & Tick Real Server".to_string()),
+                    Some("dark_factory"),
+                    cx,
+                );
+            })
+            .expect("switch pane to scout project");
+
+            let deadline_ctx = Instant::now() + Duration::from_secs(10);
+            loop {
+                let ctx_ready = pane
+                    .read_with(cx, |p, _| {
+                        p.factory_state().is_some_and(|st| st.project_id == scout_pid)
+                    })
+                    .expect("poll scout project context");
+                if ctx_ready {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline_ctx,
+                    "FactoryIncidentsPane did not switch to scout project"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.update(cx, |p, cx| {
+                p.run_factory_control("factory/scout", cx);
+            })
+            .expect("trigger factory/scout from FactoryIncidentsPane");
+
+            let deadline_scout = Instant::now() + Duration::from_secs(10);
+            loop {
+                let scouted = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_none()
+                            && p.factory_state().is_some_and(|st| {
+                                st.project_id == scout_pid
+                                    && st.items.len() == 3
+                                    && st.loop_state.as_ref().is_some_and(|rec| {
+                                        rec.loop_data.get("lastAction").and_then(Value::as_str)
+                                            == Some("scout")
+                                    })
+                            })
+                    })
+                    .expect("poll factory/scout completion");
+                if scouted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline_scout,
+                    "FactoryIncidentsPane factory/scout did not intake 3 issues"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.read_with(cx, |p, _| {
+                let st = p.factory_state().expect("scout factory state");
+                let rec = st.loop_state.as_ref().expect("scout loop record");
+                assert_eq!(rec.loop_data.get("executed"), Some(&Value::Bool(true)));
+                assert_eq!(rec.loop_data.get("intakenQueued").and_then(Value::as_u64), Some(2));
+                assert_eq!(rec.loop_data.get("intakenIgnored").and_then(Value::as_u64), Some(1));
+                assert_eq!(rec.loop_data.get("buildsStarted").and_then(Value::as_u64), Some(1));
+                assert_eq!(rec.loop_data.get("queuedCount").and_then(Value::as_u64), Some(1));
+                assert_eq!(rec.loop_data.get("executedCount").and_then(Value::as_u64), Some(4));
+                assert_eq!(
+                    p.status_message(),
+                    Some("할 일 찾기를 실행했습니다 (가져옴 3건 · 대기 1건).")
+                );
+                assert!(st.items.iter().any(|i| i.work_key == "issue:acme/demo#901" && i.stage == "building"));
+                assert!(st.items.iter().any(|i| i.work_key == "issue:acme/demo#902" && i.stage == "queued"));
+                assert!(st.items.iter().any(|i| i.work_key == "issue:acme/demo#903" && i.stage == "ignored"));
+            })
+            .expect("assert FactoryIncidentsPane scout state");
+
+            scout_measure_ready.store(true, Ordering::Release);
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("measure FactoryIncidentsPane after scout");
+            assert!(
+                scout_measure_done.load(Ordering::Acquire),
+                "scout real-server FactoryIncidentsPane layout check did not run during window.draw"
+            );
+
+            std::fs::write(&board_mode_file_clone, "done").expect("set board_mode=done for tick");
+            pane.update(cx, |p, cx| {
+                p.run_factory_control("factory/tick", cx);
+            })
+            .expect("trigger factory/tick from FactoryIncidentsPane");
+
+            let deadline_tick1 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let ticked = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_none()
+                            && p.factory_state().is_some_and(|st| {
+                                st.items
+                                    .iter()
+                                    .any(|i| i.work_key == "issue:acme/demo#902" && i.stage == "building")
+                                    && st.loop_state.as_ref().is_some_and(|rec| {
+                                        rec.loop_data.get("lastAction").and_then(Value::as_str)
+                                            == Some("tick")
+                                            && rec.loop_data.get("executed") == Some(&Value::Bool(true))
+                                    })
+                            })
+                    })
+                    .expect("poll factory/tick execution");
+                if ticked {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline_tick1,
+                    "FactoryIncidentsPane factory/tick did not execute queued work"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.read_with(cx, |p, _| {
+                let rec = p
+                    .factory_state()
+                    .and_then(|st| st.loop_state.as_ref())
+                    .expect("tick loop record");
+                assert_eq!(rec.loop_data.get("executed"), Some(&Value::Bool(true)));
+                assert_eq!(rec.loop_data.get("queuedCount").and_then(Value::as_u64), Some(0));
+                assert_eq!(rec.loop_data.get("buildsStarted").and_then(Value::as_u64), Some(1));
+                let exec_count = rec
+                    .loop_data
+                    .get("executedCount")
+                    .and_then(Value::as_u64)
+                    .expect("executedCount");
+                assert!(exec_count >= 2, "expected executedCount >= 2, got {exec_count}");
+                assert_eq!(
+                    p.status_message(),
+                    Some(format!("다음 단계를 실행했습니다 (실행 {exec_count}건 · 대기 0건).").as_str())
+                );
+            })
+            .expect("assert FactoryIncidentsPane active tick counts");
+
+            std::fs::write(&board_mode_file_clone, "live").expect("set board_mode=live for settle");
+            pane.update(cx, |p, cx| {
+                p.run_factory_control("factory/tick", cx);
+            })
+            .expect("trigger settle factory/tick");
+
+            let deadline_settle = Instant::now() + Duration::from_secs(10);
+            loop {
+                let settled_901 = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_none()
+                            && p.factory_state().is_some_and(|st| {
+                                st.items.iter().any(|i| {
+                                    i.work_key == "issue:acme/demo#901"
+                                        && matches!(i.stage.as_str(), "ready" | "held")
+                                })
+                            })
+                    })
+                    .expect("poll #901 gates settle");
+                if settled_901 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline_settle,
+                    "FactoryIncidentsPane #901 did not settle to ready/held"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.update(cx, |p, cx| {
+                p.run_factory_control("factory/tick", cx);
+            })
+            .expect("trigger idle factory/tick");
+
+            let deadline_tick2 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let idle_ticked = pane
+                    .read_with(cx, |p, _| {
+                        p.error_banner().is_none()
+                            && p.factory_state().and_then(|st| st.loop_state.as_ref()).is_some_and(|rec| {
+                                rec.loop_data.get("lastAction").and_then(Value::as_str)
+                                    == Some("tick")
+                                    && rec.loop_data.get("executed") == Some(&Value::Bool(false))
+                            })
+                    })
+                    .expect("poll idle factory/tick");
+                if idle_ticked {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline_tick2,
+                    "FactoryIncidentsPane idle factory/tick did not report executed=false"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.read_with(cx, |p, _| {
+                let rec = p
+                    .factory_state()
+                    .and_then(|st| st.loop_state.as_ref())
+                    .expect("idle tick loop record");
+                assert_eq!(rec.loop_data.get("executed"), Some(&Value::Bool(false)));
+                assert_eq!(rec.loop_data.get("executedCount").and_then(Value::as_u64), Some(0));
+                assert_eq!(rec.loop_data.get("queuedCount").and_then(Value::as_u64), Some(0));
+                assert_eq!(p.status_message(), Some("요청을 받았지만 실행하지 않았습니다."));
+            })
+            .expect("assert FactoryIncidentsPane idle tick counts");
+
+            rt_clone.block_on(async {
+                let _ = client_clone
+                    .set_project_autonomy(&scout_pid, &json!({ "mode": "manual" }))
+                    .await;
+            });
 
             cleanup_isolated_guards(&server_guard_exit, &tmp_guard_exit);
             println!(

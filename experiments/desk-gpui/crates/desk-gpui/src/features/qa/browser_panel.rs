@@ -32,7 +32,7 @@ const PRESETS: [(QaBrowserPreset, &str); 4] = [
     (QaBrowserPreset::Android, "Android"),
     (QaBrowserPreset::Tablet, "태블릿"),
 ];
-const DEFAULT_IOS_TOUCH_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+const DEFAULT_IOS_TOUCH_BLOCKED_REASON: &str = "iOS 시뮬레이터 터치·텍스트 입력 도구를 사용할 수 없어 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 비활성화되었습니다.";
 const DEFAULT_DEVICE_TOUCH_BLOCKED_REASON: &str =
     "이 기기는 현재 화면 보기만 지원하며 터치와 텍스트 자동 입력은 지원되지 않습니다.";
 const DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON: &str =
@@ -2180,6 +2180,28 @@ mod tests {
         assert_eq!(
             device_touch_blocked_reason(&android_unavailable, false),
             DEFAULT_DEVICE_TOUCH_BLOCKED_REASON
+        );
+    }
+
+    #[test]
+    fn booted_ios_device_with_can_touch_enables_input_controls_and_label() {
+        use desk_protocol::QaPlatform;
+
+        let ios_ready = QaMobileDevice {
+            platform: QaPlatform::Ios,
+            device_id: "19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string(),
+            name: "iPhone 18 Pro".to_string(),
+            state: "Booted".to_string(),
+            can_touch: true,
+            touch_blocked_reason: None,
+        };
+        assert_eq!(device_state_badge(&ios_ready).1, "실행 중");
+        assert_eq!(device_capability_label(&ios_ready, true), "터치 가능");
+        assert!(can_shutdown_device(&ios_ready));
+        assert_eq!(
+            pick_running_mobile_device(std::slice::from_ref(&ios_ready), Some("ios"), None)
+                .map(|d| d.device_id),
+            Some("19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string())
         );
     }
 

@@ -1,6 +1,6 @@
 use super::{
     Capability, Row, Verb, automations_power_gate, available, disabled, missing_dependency,
-    not_built, oncall_repro, qa_headless_browser, qa_mobile_tooling, route,
+    not_built, oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub(super) const ROWS: &[Row] = &[
@@ -121,7 +121,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::QaIosSimulatorInput,
         routes: &[],
-        state: not_built,
+        state: qa_ios_simulator_input,
     },
     Row {
         capability: Capability::OncallRepro,
