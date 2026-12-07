@@ -368,6 +368,18 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText],
     },
+    LimitSwitchModal => {
+        key: "modal.limit-switch",
+        entries: fixtures::limit_switch_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, Busy, LongText],
+    },
+    WorkspaceEmpty => {
+        key: "workspace.empty",
+        entries: fixtures::main_workspace::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,7 +551,7 @@ macro_rules! navigation_table {
 navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Home => [],
     Setup => [SetupView],
-    WorkspaceEmpty => [],
+    WorkspaceEmpty => [WorkspaceEmpty],
     Project => [ProjectHeader],
     Confirm => [InboxPane],
     Bots => [BotsChat, DecisionCardRoom, DecisionCardChoice],
