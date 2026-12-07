@@ -2311,6 +2311,8 @@ pub struct BotsPane {
     mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
+    slash_skill_active_index: usize,
+    slash_skill_dismissed_start: Option<usize>,
     expanded_bot_calls: HashSet<String>,
     submitted_inline_a2ui_labels: HashMap<String, String>,
     inline_a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
@@ -2494,6 +2496,8 @@ impl BotsPane {
             mention_candidates: Vec::new(),
             mention_active_index: 0,
             mention_dismissed_start: None,
+            slash_skill_active_index: 0,
+            slash_skill_dismissed_start: None,
             expanded_bot_calls: HashSet::new(),
             submitted_inline_a2ui_labels: HashMap::new(),
             inline_a2ui_toggle_overrides: HashMap::new(),
@@ -2664,6 +2668,83 @@ impl BotsPane {
         set_composer_text(&mut self.composer, &next_text);
         self.composer.set_cursor_utf8(next_cursor);
         self.reset_mention_nav();
+        self.reset_slash_skill_nav();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn reset_slash_skill_nav(&mut self) {
+        self.slash_skill_active_index = 0;
+        self.slash_skill_dismissed_start = None;
+    }
+
+    fn active_slash_skill_popup(&self) -> Option<(Range<usize>, Vec<BotSkillItem>, usize)> {
+        if self.is_input_disabled()
+            || self.active_room_id.is_some()
+            || self.composer.is_composing()
+            || self.search_focused
+        {
+            return None;
+        }
+        let bot_id = self.selected_bot_id.as_deref()?;
+        let skills = self.skills_by_bot.get(bot_id)?;
+        if skills.is_empty() {
+            return None;
+        }
+        let cursor_byte = self.composer.selected_range().end;
+        let (range, query) = crate::bot_genui_skills_view::extract_slash_skill_query(
+            self.composer.text(),
+            cursor_byte,
+        )?;
+        if self.slash_skill_dismissed_start == Some(range.start) {
+            return None;
+        }
+        let filtered: Vec<BotSkillItem> =
+            crate::bot_genui_skills_view::filter_slash_skill_candidates(skills, &query)
+                .into_iter()
+                .cloned()
+                .collect();
+        if filtered.is_empty() {
+            return None;
+        }
+        let active_ix = self.slash_skill_active_index.min(filtered.len() - 1);
+        Some((range, filtered, active_ix))
+    }
+
+    fn apply_slash_skill_pick(
+        &mut self,
+        range: Range<usize>,
+        skill_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active_id = self.selected_bot_id.clone();
+        self.auto_fill.mark_manual_edit(active_id.as_deref());
+        let (next_text, next_cursor) = crate::bot_genui_skills_view::apply_slash_skill_pick(
+            self.composer.text(),
+            range,
+            skill_id,
+        );
+        set_composer_text(&mut self.composer, &next_text);
+        self.composer.set_cursor_utf8(next_cursor);
+        self.reset_slash_skill_nav();
+        self.reset_mention_nav();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn open_slash_skill_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_input_disabled() || self.active_room_id.is_some() {
+            return;
+        }
+        let active_id = self.selected_bot_id.clone();
+        self.auto_fill.mark_manual_edit(active_id.as_deref());
+        let (next_text, next_cursor) =
+            crate::bot_genui_skills_view::open_slash_skill_draft(self.composer.text());
+        set_composer_text(&mut self.composer, &next_text);
+        self.composer.set_cursor_utf8(next_cursor);
+        self.reset_slash_skill_nav();
+        self.reset_mention_nav();
+        self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -5083,6 +5164,11 @@ impl BotsPane {
         skills: Vec<BotSkillItem>,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_bot_id.as_deref() == Some(bot_id)
+            && self.skills_by_bot.get(bot_id) != Some(&skills)
+        {
+            self.slash_skill_active_index = 0;
+        }
         self.skills_by_bot.insert(bot_id.to_string(), skills);
         cx.notify();
     }
@@ -6468,6 +6554,7 @@ impl BotsPane {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                 }
                 self.reset_mention_nav();
+                self.reset_slash_skill_nav();
             }
             self.touch_active_cursor_blink(cx);
             cx.notify();
@@ -7238,6 +7325,44 @@ impl BotsPane {
                 _ => {}
             }
         }
+        if !ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && let Some((range, filtered, active_ix)) = self.active_slash_skill_popup()
+        {
+            let count = filtered.len();
+            match ks.key.as_str() {
+                "up" => {
+                    self.slash_skill_active_index = if active_ix == 0 {
+                        count - 1
+                    } else {
+                        active_ix - 1
+                    };
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.slash_skill_active_index = (active_ix + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" => {
+                    self.apply_slash_skill_pick(range, &filtered[active_ix].skill_id, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.slash_skill_dismissed_start = Some(range.start);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let active_id = self.selected_bot_id.clone();
         match ks.key.as_str() {
             "enter" => {
@@ -7248,6 +7373,7 @@ impl BotsPane {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.composer.insert_newline();
                     self.reset_mention_nav();
+                    self.reset_slash_skill_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.trigger_submit(cx);
@@ -7262,6 +7388,7 @@ impl BotsPane {
                 if self.composer.backspace() {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.reset_mention_nav();
+                    self.reset_slash_skill_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -7274,6 +7401,7 @@ impl BotsPane {
                 if self.composer.delete() {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.reset_mention_nav();
+                    self.reset_slash_skill_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -7413,6 +7541,7 @@ impl EntityInputHandler for BotsPane {
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(range_utf16, text);
         self.reset_mention_nav();
+        self.reset_slash_skill_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -7443,6 +7572,7 @@ impl EntityInputHandler for BotsPane {
         self.composer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
         self.reset_mention_nav();
+        self.reset_slash_skill_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -8405,6 +8535,32 @@ impl Render for BotsPane {
                     let range = replace_range.clone();
                     pane_for_pick.update(app, |this, cx| {
                         this.apply_mention_pick(range, picked.mention_name(), cx);
+                        this.focus_handle.focus(window);
+                    });
+                }),
+            ));
+        } else if let Some((replace_range, filtered, active_ix)) = self.active_slash_skill_popup() {
+            let refs: Vec<&BotSkillItem> = filtered.iter().collect();
+            let pane_for_hover = cx.entity().clone();
+            let pane_for_pick = cx.entity().clone();
+            root = root.child(crate::bot_genui_skills_view::render_bot_slash_skill_popup(
+                "bots-slash-skill-popup",
+                &refs,
+                active_ix,
+                self.composer_bounds,
+                palette,
+                Arc::new(move |ix, app| {
+                    pane_for_hover.update(app, |this, cx| {
+                        if this.slash_skill_active_index != ix {
+                            this.slash_skill_active_index = ix;
+                            cx.notify();
+                        }
+                    });
+                }),
+                Arc::new(move |picked, window, app| {
+                    let range = replace_range.clone();
+                    pane_for_pick.update(app, |this, cx| {
+                        this.apply_slash_skill_pick(range, &picked.skill_id, cx);
                         this.focus_handle.focus(window);
                     });
                 }),
@@ -12961,9 +13117,31 @@ impl BotsPane {
             .child(crate::ui_components::render_composer_hint_chip(
                 palette, "@ 멘션",
             ))
-            .child(crate::ui_components::render_composer_hint_chip(
-                palette, "/ 스킬",
-            ))
+            .child(if !disabled && self.active_room_id.is_none() {
+                div()
+                    .id("bots-slash-skill-chip")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3))
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg3))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_slash_skill_menu(window, cx);
+                    }))
+                    .child("/ 스킬")
+                    .into_any_element()
+            } else {
+                crate::ui_components::render_composer_hint_chip(palette, "/ 스킬")
+                    .into_any_element()
+            })
             .child({
                 let bot_for_dd = bot.clone();
                 let dd_active = self.bot_deep_drill_enabled(bot);
