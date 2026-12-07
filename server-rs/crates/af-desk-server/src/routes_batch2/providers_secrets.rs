@@ -1,26 +1,43 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{
-    DbError, KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, is_setup_completed,
-    normalize_provider_id, read_disabled_providers, read_settings_json,
+    DbError, KNOWN_PROVIDER_IDS, RateLimitWindowRecord, is_known_provider_id, is_provider_disabled,
+    is_setup_completed, normalize_provider_id, read_disabled_providers, read_settings_json,
 };
+use af_redact::redact_sensitive_text;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use http::{Method, StatusCode};
+use http::header::{AUTHORIZATION, HOST};
+use http::{Method, Request, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use url::Url;
 
-use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::agy_account::{is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir};
+use crate::providers::drivers::{
+    apply_isolated_env_clear, isolated_bin_dir_from_env, resolve_account_env_for_spec,
+};
 use crate::providers::{ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::setup_status::{
+    CommandRun, LOGIN_EXPIRY_WARNING_DAYS, SetupProbeEnv, contains_ascii_ci, expires_within,
+    find_executable, format_run_detail, parse_claude_auth, parse_codex_login,
+};
 
 pub async fn handle(
     method: &Method,
@@ -35,8 +52,8 @@ pub async fn handle(
                 let res = run_db(ctx.db, |db| db.list_provider_accounts()).await;
                 Some(match res {
                     Ok(list) => {
-                        let secrets = read_secrets_map(ctx.data_dir);
-                        let payload = build_provider_accounts_list_response(list, &secrets);
+                        let status_ctx = load_account_status_context(ctx).await;
+                        let payload = build_provider_accounts_list_response(list, &status_ctx);
                         json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                     }
                     Err(err) => db_error_response(err, &b1),
@@ -133,7 +150,9 @@ pub async fn handle(
                         } else {
                             read_secrets_map(ctx.data_dir)
                         };
-                        let wrapped = wrap_provider_account_with_status(acc, &secrets);
+                        let status_ctx =
+                            AccountStatusContext::with_secrets_and_probes(ctx.data_dir, secrets);
+                        let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
                         json_response_opts(
                             StatusCode::CREATED,
                             &wrapped,
@@ -167,8 +186,8 @@ pub async fn handle(
         let res = run_db(ctx.db, move |db| db.reorder_provider_accounts(&ids)).await;
         return Some(match res {
             Ok(list) => {
-                let secrets = read_secrets_map(ctx.data_dir);
-                let payload = build_provider_accounts_list_response(list, &secrets);
+                let status_ctx = load_account_status_context(ctx).await;
+                let payload = build_provider_accounts_list_response(list, &status_ctx);
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
@@ -243,6 +262,7 @@ pub async fn handle(
         return Some(match res {
             Ok(list) => {
                 let secrets = read_secrets_map(ctx.data_dir);
+                let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
                 let mut candidates: Vec<(SupportedProvider, String, Option<&Value>)> = Vec::new();
                 for provider in SupportedProvider::ALL
                     .into_iter()
@@ -268,8 +288,24 @@ pub async fn handle(
                 let mut pending = stream::FuturesUnordered::new();
                 let mut results = Vec::new();
                 for (provider, id, account) in candidates {
+                    let env_ref = &probe_env;
                     pending.push(async move {
                         let outcome = probe_account_quota(provider, &id, account, ctx).await;
+                        if let Some(acc) = account {
+                            let snapshot = match outcome {
+                                Ok(Some(true)) => AccountProbeSnapshot::ready(Some("ok")),
+                                _ => {
+                                    probe_subscription_cli_account(
+                                        provider,
+                                        acc,
+                                        ctx.data_dir,
+                                        env_ref,
+                                    )
+                                    .await
+                                }
+                            };
+                            persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                        }
                         batch_quota_probe_result(&id, outcome)
                     });
                     if pending.len() == 4
@@ -282,7 +318,50 @@ pub async fn handle(
                     results.extend(result);
                 }
                 drop(pending);
-                let mut payload = build_provider_accounts_list_response(list, &secrets);
+
+                let mut other_pending = stream::FuturesUnordered::new();
+                for acc in &list {
+                    let Some(acc_id) = acc.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if acc.get("enabled").and_then(Value::as_bool) != Some(true)
+                        || !acc["archivedAt"].is_null()
+                    {
+                        continue;
+                    }
+                    let resolved = acc
+                        .get("providerKind")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| SupportedProvider::from_id(raw).ok());
+                    if let Some(provider) = resolved
+                        && matches!(
+                            provider.descriptor().quota_refresh,
+                            QuotaRefreshPolicy::ManualOnly | QuotaRefreshPolicy::AutomaticProbe
+                        )
+                    {
+                        continue;
+                    }
+                    let acc_id_owned = acc_id.to_owned();
+                    let secrets_ref = &secrets;
+                    let env_ref = &probe_env;
+                    other_pending.push(async move {
+                        let (snapshot, _) =
+                            probe_non_quota_account(acc, ctx.data_dir, secrets_ref, env_ref).await;
+                        (acc_id_owned, snapshot)
+                    });
+                    if other_pending.len() == 4
+                        && let Some((acc_id_owned, snapshot)) = other_pending.next().await
+                    {
+                        persist_probe_entry(ctx.data_dir, &acc_id_owned, &snapshot);
+                    }
+                }
+                while let Some((acc_id_owned, snapshot)) = other_pending.next().await {
+                    persist_probe_entry(ctx.data_dir, &acc_id_owned, &snapshot);
+                }
+                drop(other_pending);
+
+                let status_ctx = load_account_status_context_with_secrets(ctx, secrets).await;
+                let mut payload = build_provider_accounts_list_response(list, &status_ctx);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("results".to_string(), Value::Array(results));
                 }
@@ -315,6 +394,10 @@ pub async fn handle(
                             ));
                         }
                     };
+                    let patch_id = id.clone();
+                    let invalidate_probe = api_key.is_some()
+                        || body.get("enabled").is_some()
+                        || body.get("endpointUrl").is_some();
                     if let Some(ref key_value) = api_key {
                         let lookup_id = id.clone();
                         let existing =
@@ -359,8 +442,16 @@ pub async fn handle(
                                     .await;
                             return Some(match res {
                                 Ok(acc) => {
+                                    if invalidate_probe {
+                                        remove_probe_entry(ctx.data_dir, &patch_id);
+                                    }
+                                    let status_ctx = load_account_status_context_with_secrets(
+                                        ctx,
+                                        updated_secrets,
+                                    )
+                                    .await;
                                     let wrapped =
-                                        wrap_provider_account_with_status(acc, &updated_secrets);
+                                        wrap_provider_account_with_status(acc, &status_ctx);
                                     json_response_opts(
                                         StatusCode::OK,
                                         &wrapped,
@@ -384,14 +475,18 @@ pub async fn handle(
                         run_db(ctx.db, move |db| db.update_provider_account(&id, &body)).await;
                     return Some(match res {
                         Ok(acc) => {
-                            let secrets = read_secrets_map(ctx.data_dir);
-                            let wrapped = wrap_provider_account_with_status(acc, &secrets);
+                            if invalidate_probe {
+                                remove_probe_entry(ctx.data_dir, &patch_id);
+                            }
+                            let status_ctx = load_account_status_context(ctx).await;
+                            let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
                             json_response_opts(StatusCode::OK, &wrapped, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
                     });
                 }
                 (&Method::DELETE, None) => {
+                    let delete_id = id.clone();
                     let res = run_db(ctx.db, move |db| {
                         let existing = db.get_provider_account(&id)?;
                         db.delete_provider_account(&id)?;
@@ -425,6 +520,7 @@ pub async fn handle(
                                     ctx.skip_csp,
                                 ));
                             }
+                            remove_probe_entry(ctx.data_dir, &delete_id);
                             json_response_opts(
                                 StatusCode::OK,
                                 &json!({ "ok": true }),
@@ -432,12 +528,15 @@ pub async fn handle(
                                 ctx.skip_csp,
                             )
                         }
-                        Ok(None) => json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "ok": true }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
+                        Ok(None) => {
+                            remove_probe_entry(ctx.data_dir, &delete_id);
+                            json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "ok": true }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
                         Err(err) => db_error_response(err, &b1),
                     });
                 }
@@ -455,11 +554,24 @@ pub async fn handle(
                         if !manual_refresh {
                             return Some(manual_refresh_required_response(ctx, desc.display_name));
                         }
-                        let secrets = read_secrets_map(ctx.data_dir);
-                        let wrapped = wrap_provider_account_with_status(
-                            build_default_legacy_probe_account(&id, legacy_provider),
-                            &secrets,
-                        );
+                        let legacy_account =
+                            build_default_legacy_probe_account(&id, legacy_provider);
+                        let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
+                        let snapshot = probe_subscription_cli_account(
+                            legacy_provider,
+                            &legacy_account,
+                            ctx.data_dir,
+                            &probe_env,
+                        )
+                        .await;
+                        persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                        let ok = snapshot.probe_ok();
+                        let status_ctx = load_account_status_context(ctx).await;
+                        let mut wrapped =
+                            wrap_provider_account_with_status(legacy_account, &status_ctx);
+                        if let Some(obj) = wrapped.as_object_mut() {
+                            obj.insert("ok".to_string(), Value::Bool(ok));
+                        }
                         return Some(json_response_opts(
                             StatusCode::OK,
                             &wrapped,
@@ -470,11 +582,20 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            let acc_id = acc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
                             let resolved = acc
                                 .get("providerKind")
                                 .and_then(Value::as_str)
                                 .and_then(|raw| SupportedProvider::from_id(raw).ok());
-                            let fresh = match resolved.map(|p| (p, p.descriptor().quota_refresh)) {
+                            let secrets = read_secrets_map(ctx.data_dir);
+                            let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
+                            let (snapshot, ok) = match resolved
+                                .map(|p| (p, p.descriptor().quota_refresh))
+                            {
                                 Some((provider, QuotaRefreshPolicy::ManualOnly)) => {
                                     if !manual_refresh {
                                         return Some(manual_refresh_required_response(
@@ -482,20 +603,75 @@ pub async fn handle(
                                             provider.descriptor().display_name,
                                         ));
                                     }
-                                    None
+                                    let snap = if acc.get("enabled").and_then(Value::as_bool)
+                                        != Some(true)
+                                        || !acc["archivedAt"].is_null()
+                                    {
+                                        AccountProbeSnapshot::not_connected(None)
+                                    } else if acc.get("authMode").and_then(Value::as_str)
+                                        == Some("api_key")
+                                    {
+                                        probe_api_key_account(&acc, &secrets).await
+                                    } else {
+                                        probe_subscription_cli_account(
+                                            provider,
+                                            &acc,
+                                            ctx.data_dir,
+                                            &probe_env,
+                                        )
+                                        .await
+                                    };
+                                    let ok = snap.probe_ok();
+                                    (snap, ok)
                                 }
                                 Some((provider, QuotaRefreshPolicy::AutomaticProbe)) => {
-                                    match refresh_account_quota(provider, &acc, ctx).await {
-                                        Ok(fresh) => fresh,
-                                        Err(err) => return Some(db_error_response(err, &b1)),
+                                    let quota_fresh =
+                                        match refresh_account_quota(provider, &acc, ctx).await {
+                                            Ok(fresh) => fresh,
+                                            Err(err) => return Some(db_error_response(err, &b1)),
+                                        };
+                                    if acc.get("enabled").and_then(Value::as_bool) != Some(true)
+                                        || !acc["archivedAt"].is_null()
+                                    {
+                                        (AccountProbeSnapshot::not_connected(None), false)
+                                    } else if acc.get("authMode").and_then(Value::as_str)
+                                        == Some("api_key")
+                                    {
+                                        let snap = probe_api_key_account(&acc, &secrets).await;
+                                        let ok = snap.probe_ok();
+                                        (snap, ok)
+                                    } else if quota_fresh == Some(true) {
+                                        (AccountProbeSnapshot::ready(Some("ok")), true)
+                                    } else {
+                                        let snap = probe_subscription_cli_account(
+                                            provider,
+                                            &acc,
+                                            ctx.data_dir,
+                                            &probe_env,
+                                        )
+                                        .await;
+                                        let ok = snap.probe_ok() && quota_fresh != Some(false);
+                                        (snap, ok)
                                     }
                                 }
-                                Some((_, QuotaRefreshPolicy::NotTracked)) | None => None,
+                                Some((_, QuotaRefreshPolicy::NotTracked)) | None => {
+                                    probe_non_quota_account(
+                                        &acc,
+                                        ctx.data_dir,
+                                        &secrets,
+                                        &probe_env,
+                                    )
+                                    .await
+                                }
                             };
-                            let secrets = read_secrets_map(ctx.data_dir);
-                            let mut wrapped = wrap_provider_account_with_status(acc, &secrets);
-                            if let (Some(obj), Some(fresh)) = (wrapped.as_object_mut(), fresh) {
-                                obj.insert("ok".to_string(), Value::Bool(fresh));
+                            if !acc_id.is_empty() {
+                                persist_probe_entry(ctx.data_dir, &acc_id, &snapshot);
+                            }
+                            let status_ctx =
+                                load_account_status_context_with_secrets(ctx, secrets).await;
+                            let mut wrapped = wrap_provider_account_with_status(acc, &status_ctx);
+                            if let Some(obj) = wrapped.as_object_mut() {
+                                obj.insert("ok".to_string(), Value::Bool(ok));
                             }
                             json_response_opts(StatusCode::OK, &wrapped, ctx.csp_host, ctx.skip_csp)
                         }
@@ -856,6 +1032,625 @@ pub(crate) fn detect_current_host_kind() -> &'static str {
     }
 }
 
+const PROBE_CACHE_FILE_NAME: &str = "provider-account-probes.json";
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct AccountProbeSnapshot {
+    auth_state: String,
+    #[serde(default)]
+    account_email: Option<String>,
+    #[serde(default)]
+    login_expires_at: Option<String>,
+    last_checked_at: String,
+    #[serde(default)]
+    error_message: Option<String>,
+    #[serde(default)]
+    quota_status: Option<String>,
+}
+
+impl AccountProbeSnapshot {
+    fn ready(quota_status: Option<&str>) -> Self {
+        Self {
+            auth_state: "ready".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message: None,
+            quota_status: quota_status.map(ToString::to_string),
+        }
+    }
+
+    fn not_connected(error_message: Option<String>) -> Self {
+        Self {
+            auth_state: "not_connected".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message,
+            quota_status: None,
+        }
+    }
+
+    fn needs_login(
+        account_email: Option<String>,
+        login_expires_at: Option<String>,
+        error_message: String,
+    ) -> Self {
+        Self {
+            auth_state: "needs_login".to_string(),
+            account_email,
+            login_expires_at,
+            last_checked_at: now_iso(),
+            error_message: Some(error_message),
+            quota_status: None,
+        }
+    }
+
+    fn error(error_message: String) -> Self {
+        Self {
+            auth_state: "error".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message: Some(error_message),
+            quota_status: None,
+        }
+    }
+
+    fn probe_ok(&self) -> bool {
+        matches!(self.auth_state.as_str(), "ready" | "expiring" | "unknown")
+    }
+}
+
+struct AccountStatusContext {
+    secrets_map: BTreeMap<String, String>,
+    probes_map: BTreeMap<String, AccountProbeSnapshot>,
+    windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>>,
+}
+
+impl AccountStatusContext {
+    fn with_secrets_and_probes(data_dir: &Path, secrets_map: BTreeMap<String, String>) -> Self {
+        Self {
+            secrets_map,
+            probes_map: read_probes_map(data_dir),
+            windows_by_account: HashMap::new(),
+        }
+    }
+}
+
+async fn load_account_status_context(ctx: &Batch2Context<'_>) -> AccountStatusContext {
+    let secrets = read_secrets_map(ctx.data_dir);
+    load_account_status_context_with_secrets(ctx, secrets).await
+}
+
+async fn load_account_status_context_with_secrets(
+    ctx: &Batch2Context<'_>,
+    secrets_map: BTreeMap<String, String>,
+) -> AccountStatusContext {
+    let probes_map = read_probes_map(ctx.data_dir);
+    let windows = run_db(ctx.db, |db| db.usage_limits())
+        .await
+        .map(|resp| resp.windows)
+        .unwrap_or_default();
+    let mut windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>> = HashMap::new();
+    for win in windows {
+        windows_by_account
+            .entry(win.account_id.clone())
+            .or_default()
+            .push(win);
+    }
+    AccountStatusContext {
+        secrets_map,
+        probes_map,
+        windows_by_account,
+    }
+}
+
+fn read_probes_map(data_dir: &Path) -> BTreeMap<String, AccountProbeSnapshot> {
+    let file = data_dir.join(PROBE_CACHE_FILE_NAME);
+    match fs::read_to_string(&file) {
+        Ok(raw) => {
+            serde_json::from_str::<BTreeMap<String, AccountProbeSnapshot>>(&raw).unwrap_or_default()
+        }
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn persist_probe_entry(data_dir: &Path, account_id: &str, snapshot: &AccountProbeSnapshot) {
+    let _guard = PROBE_CACHE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_probes_map(data_dir);
+    map.insert(account_id.to_string(), snapshot.clone());
+    if let Ok(encoded) = serde_json::to_vec_pretty(&map) {
+        let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
+    }
+}
+
+fn remove_probe_entry(data_dir: &Path, account_id: &str) {
+    let _guard = PROBE_CACHE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_probes_map(data_dir);
+    if map.remove(account_id).is_some()
+        && let Ok(encoded) = serde_json::to_vec_pretty(&map)
+    {
+        let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
+    }
+}
+
+fn indicates_needs_login(output: &str) -> bool {
+    contains_ascii_ci(output, "not logged in")
+        || contains_ascii_ci(output, "logged out")
+        || contains_ascii_ci(output, "login required")
+        || contains_ascii_ci(output, "please login")
+        || contains_ascii_ci(output, "unauthenticated")
+        || contains_ascii_ci(output, "auth expired")
+        || contains_ascii_ci(output, "token expired")
+}
+
+async fn run_account_cli_command(
+    program: &Path,
+    args: &[&str],
+    env: &SetupProbeEnv,
+    extra_env: &BTreeMap<String, String>,
+    env_remove: &[String],
+    profile_env_key: &str,
+) -> CommandRun {
+    let mut cmd = Command::new(program);
+    if isolated_bin_dir_from_env().is_some() || !env.use_enriched_home_dirs {
+        apply_isolated_env_clear(&mut cmd);
+    }
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    if !env.use_enriched_home_dirs && !extra_env.contains_key(profile_env_key) {
+        cmd.env_remove(profile_env_key);
+    }
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("PATH", env.effective_search_path())
+        .env("HOME", &env.home)
+        .envs(extra_env);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(err.to_string()),
+            };
+        }
+    };
+
+    match tokio::time::timeout(env.command_timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => CommandRun {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+            spawn_error: None,
+        },
+        Ok(Err(err)) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: Some(err.to_string()),
+        },
+        Err(_) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            spawn_error: None,
+        },
+    }
+}
+
+fn resolve_cli_probe_env(
+    provider: SupportedProvider,
+    account: &Value,
+    data_dir: &Path,
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    let isolated = account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    let profile_dir = if isolated {
+        let dir = ensure_isolated_profile_dir(data_dir, account)
+            .map_err(|err| match err {
+                ProfileDirError::Invalid(m) | ProfileDirError::Io(m) => m,
+            })?
+            .ok_or_else(|| "격리된 프로필 경로가 누락되었습니다".to_string())?;
+        Some(dir.display().to_string())
+    } else {
+        None
+    };
+    let extra_env = resolve_account_env_for_spec(
+        provider.descriptor().account_env,
+        data_dir,
+        profile_dir.as_deref(),
+    );
+    let env_remove = provider
+        .descriptor()
+        .account_env
+        .subscription_removals(isolated);
+    Ok((extra_env, env_remove))
+}
+
+async fn probe_subscription_cli_account(
+    provider: SupportedProvider,
+    account: &Value,
+    data_dir: &Path,
+    env: &SetupProbeEnv,
+) -> AccountProbeSnapshot {
+    let desc = provider.descriptor();
+    let Some(bin) = find_executable(desc.binary_name, env) else {
+        return AccountProbeSnapshot::not_connected(Some(format!(
+            "{} CLI가 설치되지 않았습니다",
+            desc.display_name
+        )));
+    };
+
+    match provider {
+        SupportedProvider::Agy => {
+            let env_agy_home =
+                if isolated_bin_dir_from_env().is_some() || !env.use_enriched_home_dirs {
+                    None
+                } else {
+                    std::env::var("AGY_HOME").ok()
+                };
+            let resolved = resolve_agy_account_env(
+                data_dir,
+                &env.home,
+                env_agy_home.as_deref(),
+                Some(account),
+            );
+            let agy_path = PathBuf::from(&resolved.agy_home);
+            if !is_agy_dir_initialized(&agy_path) {
+                return AccountProbeSnapshot {
+                    auth_state: "needs_login".to_string(),
+                    account_email: None,
+                    login_expires_at: None,
+                    last_checked_at: now_iso(),
+                    error_message: Some("Antigravity 로그인이 필요합니다".to_string()),
+                    quota_status: Some("manual_only".to_string()),
+                };
+            }
+            AccountProbeSnapshot {
+                auth_state: "unknown".to_string(),
+                account_email: None,
+                login_expires_at: None,
+                last_checked_at: now_iso(),
+                error_message: Some("세션 시작 시 인증 확인 (자동 사용량 조회 미지원)".to_string()),
+                quota_status: Some("manual_only".to_string()),
+            }
+        }
+        SupportedProvider::Claude => {
+            let (extra_env, env_remove) = match resolve_cli_probe_env(provider, account, data_dir) {
+                Ok(pair) => pair,
+                Err(msg) => return AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
+            };
+            let run = run_account_cli_command(
+                &bin,
+                &["auth", "status"],
+                env,
+                &extra_env,
+                &env_remove,
+                desc.account_env.profile_dir.env_var_name(),
+            )
+            .await;
+            if run.timed_out {
+                return AccountProbeSnapshot::error(
+                    "Claude Code 로그인 상태 확인 시간이 초과되었습니다".to_string(),
+                );
+            }
+            if run.spawn_error.is_some() {
+                return AccountProbeSnapshot::error(format_run_detail("claude auth status", &run));
+            }
+            if let Some(auth) = parse_claude_auth(&run.stdout) {
+                if !auth.logged_in {
+                    return AccountProbeSnapshot::needs_login(
+                        auth.account,
+                        auth.login_expires_at,
+                        "Claude Code 로그인이 필요합니다".to_string(),
+                    );
+                }
+                if expires_within(auth.login_expires_at.as_deref(), LOGIN_EXPIRY_WARNING_DAYS) {
+                    return AccountProbeSnapshot {
+                        auth_state: "expiring".to_string(),
+                        account_email: auth.account,
+                        login_expires_at: auth.login_expires_at,
+                        last_checked_at: now_iso(),
+                        error_message: Some(
+                            "Claude Code 로그인이 곧 만료됩니다. 다시 로그인하세요".to_string(),
+                        ),
+                        quota_status: None,
+                    };
+                }
+                return AccountProbeSnapshot {
+                    auth_state: "ready".to_string(),
+                    account_email: auth.account,
+                    login_expires_at: auth.login_expires_at,
+                    last_checked_at: now_iso(),
+                    error_message: None,
+                    quota_status: None,
+                };
+            }
+            let combined = format!("{}\n{}", run.stdout, run.stderr);
+            if indicates_needs_login(&combined)
+                || (run.code == Some(1) && combined.trim().is_empty())
+            {
+                return AccountProbeSnapshot::needs_login(
+                    None,
+                    None,
+                    "Claude Code 로그인이 필요합니다".to_string(),
+                );
+            }
+            AccountProbeSnapshot::error(format_run_detail("claude auth status", &run))
+        }
+        SupportedProvider::Codex => {
+            let (extra_env, env_remove) = match resolve_cli_probe_env(provider, account, data_dir) {
+                Ok(pair) => pair,
+                Err(msg) => return AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
+            };
+            let run = run_account_cli_command(
+                &bin,
+                &["login", "status"],
+                env,
+                &extra_env,
+                &env_remove,
+                desc.account_env.profile_dir.env_var_name(),
+            )
+            .await;
+            if run.timed_out {
+                return AccountProbeSnapshot::error(
+                    "Codex 로그인 상태 확인 시간이 초과되었습니다".to_string(),
+                );
+            }
+            if run.spawn_error.is_some() {
+                return AccountProbeSnapshot::error(format_run_detail("codex login status", &run));
+            }
+            let combined = format!("{}\n{}", run.stdout, run.stderr);
+            let parsed = parse_codex_login(run.code, &combined);
+            if parsed.logged_in {
+                return AccountProbeSnapshot::ready(None);
+            }
+            if indicates_needs_login(&combined)
+                || (run.code == Some(1) && combined.trim().is_empty())
+            {
+                return AccountProbeSnapshot::needs_login(
+                    None,
+                    None,
+                    "Codex 로그인이 필요합니다".to_string(),
+                );
+            }
+            AccountProbeSnapshot::error(format_run_detail("codex login status", &run))
+        }
+    }
+}
+
+fn default_endpoint_for_provider(provider_kind: &str) -> Option<&'static str> {
+    match provider_kind.trim().to_ascii_lowercase().as_str() {
+        "ollama" => Some("http://127.0.0.1:11434"),
+        "lmstudio" => Some("http://127.0.0.1:1234"),
+        _ => None,
+    }
+}
+
+fn build_endpoint_probe_path(provider_kind: &str, url: &Url) -> String {
+    let base = url.path().trim_end_matches('/');
+    if provider_kind.trim().eq_ignore_ascii_case("ollama") && !base.ends_with("/v1") {
+        format!("{base}/api/tags")
+    } else if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    }
+}
+
+async fn probe_http_endpoint_account(
+    provider_kind: &str,
+    auth_mode: &str,
+    raw_endpoint: Option<&str>,
+    api_key: Option<&str>,
+) -> AccountProbeSnapshot {
+    let Some(endpoint) = raw_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_endpoint_for_provider(provider_kind))
+    else {
+        return AccountProbeSnapshot::error("엔드포인트 URL이 설정되지 않았습니다".to_string());
+    };
+    let Ok(url) = Url::parse(endpoint) else {
+        return AccountProbeSnapshot::error("올바르지 않은 엔드포인트 URL입니다".to_string());
+    };
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return AccountProbeSnapshot::error("http 또는 https 엔드포인트만 지원합니다".to_string());
+    }
+    let Some(host) = url.host_str() else {
+        return AccountProbeSnapshot::error("엔드포인트 호스트가 비어 있습니다".to_string());
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return AccountProbeSnapshot::error("엔드포인트 포트를 확인할 수 없습니다".to_string());
+    };
+    let host_owned = host.trim_matches(['[', ']']).to_string();
+
+    if scheme == "https" {
+        return match tokio::time::timeout(
+            HTTP_PROBE_TIMEOUT,
+            TcpStream::connect((host_owned.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => AccountProbeSnapshot::ready(None),
+            Ok(Err(err)) => AccountProbeSnapshot::error(redact_sensitive_text(&format!(
+                "엔드포인트 연결 실패: {err}"
+            ))),
+            Err(_) => {
+                AccountProbeSnapshot::error("엔드포인트 연결 시간이 초과되었습니다".to_string())
+            }
+        };
+    }
+
+    let target_path = build_endpoint_probe_path(provider_kind, &url);
+    let host_header = if url.port().is_some() {
+        format!("{host}:{port}")
+    } else {
+        host.to_string()
+    };
+    let key_owned = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
+        let stream = TcpStream::connect((host_owned.as_str(), port))
+            .await
+            .map_err(|err| format!("엔드포인트 연결 실패: {err}"))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|err| format!("엔드포인트 연결 실패: {err}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(&target_path)
+            .header(HOST, &host_header);
+        if let Some(ref key) = key_owned {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let req = builder
+            .body(Full::new(Bytes::new()))
+            .map_err(|err| format!("요청 생성 실패: {err}"))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|err| format!("엔드포인트 응답 실패: {err}"))?;
+        Ok::<StatusCode, String>(resp.status())
+    })
+    .await;
+
+    match probe_res {
+        Ok(Ok(status)) if status.is_success() => AccountProbeSnapshot::ready(None),
+        Ok(Ok(status)) if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN => {
+            if auth_mode == "api_key" {
+                AccountProbeSnapshot::error(format!(
+                    "엔드포인트 인증 실패 (HTTP {})",
+                    status.as_u16()
+                ))
+            } else {
+                AccountProbeSnapshot::needs_login(
+                    None,
+                    None,
+                    format!("엔드포인트 인증이 필요합니다 (HTTP {})", status.as_u16()),
+                )
+            }
+        }
+        Ok(Ok(status)) => {
+            AccountProbeSnapshot::error(format!("엔드포인트 응답 오류 (HTTP {})", status.as_u16()))
+        }
+        Ok(Err(msg)) => AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
+        Err(_) => AccountProbeSnapshot::error("엔드포인트 연결 시간이 초과되었습니다".to_string()),
+    }
+}
+
+async fn probe_api_key_account(
+    account: &Value,
+    secrets_map: &BTreeMap<String, String>,
+) -> AccountProbeSnapshot {
+    let key_value = account_vault_secret_key(account)
+        .and_then(|k| secrets_map.get(k))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(secret) = key_value else {
+        return AccountProbeSnapshot {
+            auth_state: "missing_key".to_string(),
+            account_email: None,
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            error_message: Some("API 키가 설정되지 않았습니다".to_string()),
+            quota_status: None,
+        };
+    };
+    let endpoint = account
+        .get("endpointUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = account
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if endpoint.is_some() || default_endpoint_for_provider(kind).is_some() {
+        return probe_http_endpoint_account(kind, "api_key", endpoint, Some(secret)).await;
+    }
+    AccountProbeSnapshot::ready(None)
+}
+
+async fn probe_non_quota_account(
+    account: &Value,
+    data_dir: &Path,
+    secrets_map: &BTreeMap<String, String>,
+    env: &SetupProbeEnv,
+) -> (AccountProbeSnapshot, bool) {
+    if account.get("enabled").and_then(Value::as_bool) != Some(true)
+        || !account["archivedAt"].is_null()
+    {
+        return (AccountProbeSnapshot::not_connected(None), false);
+    }
+    let auth_mode = account
+        .get("authMode")
+        .and_then(Value::as_str)
+        .unwrap_or("subscription_cli");
+    if auth_mode == "api_key" {
+        let snap = probe_api_key_account(account, secrets_map).await;
+        let ok = snap.probe_ok();
+        return (snap, ok);
+    }
+    let kind = account
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let endpoint = account.get("endpointUrl").and_then(Value::as_str);
+    if auth_mode == "local_none"
+        || default_endpoint_for_provider(kind).is_some()
+        || kind.trim().eq_ignore_ascii_case("openai_compat")
+    {
+        let snap = probe_http_endpoint_account(kind, auth_mode, endpoint, None).await;
+        let ok = snap.probe_ok();
+        return (snap, ok);
+    }
+    if let Ok(provider) = SupportedProvider::from_id(kind) {
+        let snap = probe_subscription_cli_account(provider, account, data_dir, env).await;
+        let ok = snap.probe_ok();
+        return (snap, ok);
+    }
+    let snap = AccountProbeSnapshot {
+        auth_state: "unknown".to_string(),
+        account_email: None,
+        login_expires_at: None,
+        last_checked_at: now_iso(),
+        error_message: Some("자동 상태 점검을 지원하지 않는 프로바이더입니다".to_string()),
+        quota_status: None,
+    };
+    (snap, true)
+}
+
 fn infer_account_auth_state(
     account: &Value,
     secrets_map: &BTreeMap<String, String>,
@@ -878,6 +1673,134 @@ fn infer_account_auth_state(
         return "not_connected";
     }
     "ready"
+}
+
+fn build_account_quota_snapshot(
+    windows: Option<&Vec<RateLimitWindowRecord>>,
+    fallback_status: Option<&str>,
+) -> Value {
+    let Some(list) = windows.filter(|w| !w.is_empty()) else {
+        return json!({
+            "windows": [],
+            "worstRemainingPercent": Value::Null,
+            "status": fallback_status.unwrap_or("unknown"),
+            "resetsAt": Value::Null,
+        });
+    };
+    let mut worst_remaining: Option<f64> = None;
+    let mut resets_at: Option<String> = None;
+    let mut has_limited = false;
+    let mut has_restricted = false;
+    let mut has_warning = false;
+    let mut all_stale = true;
+    for w in list {
+        let is_stale = w.stale || w.status.eq_ignore_ascii_case("stale");
+        if !is_stale {
+            all_stale = false;
+            if let Some(used) = w.used_percent
+                && used.is_finite()
+            {
+                let rem = (100.0 - used).clamp(0.0, 100.0);
+                worst_remaining = Some(worst_remaining.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+        if w.status.eq_ignore_ascii_case("limited") {
+            has_limited = true;
+        } else if w.status.eq_ignore_ascii_case("restricted") {
+            has_restricted = true;
+        } else if w.status.eq_ignore_ascii_case("warning") {
+            has_warning = true;
+        }
+        if resets_at.is_none() {
+            resets_at = w.resets_at.clone();
+        }
+    }
+    let status = if all_stale {
+        "stale"
+    } else if has_limited {
+        "limited"
+    } else if has_restricted {
+        "restricted"
+    } else if has_warning {
+        "warning"
+    } else {
+        "ok"
+    };
+    json!({
+        "windows": list,
+        "worstRemainingPercent": worst_remaining,
+        "status": status,
+        "resetsAt": resets_at,
+    })
+}
+
+fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusContext) -> Value {
+    let account_id = account
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let enabled = account
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let archived = !account["archivedAt"].is_null();
+    let auth_mode = account
+        .get("authMode")
+        .and_then(Value::as_str)
+        .unwrap_or("subscription_cli");
+    let baseline_auth = infer_account_auth_state(&account, &status_ctx.secrets_map);
+    let stored =
+        if !enabled || archived || (auth_mode == "api_key" && baseline_auth == "missing_key") {
+            None
+        } else {
+            status_ctx.probes_map.get(&account_id)
+        };
+    let (auth_state, account_email, login_expires_at, checked_at, error_message, quota_status) =
+        match stored {
+            Some(snap) => (
+                snap.auth_state.as_str(),
+                snap.account_email.as_deref(),
+                snap.login_expires_at.as_deref(),
+                snap.last_checked_at.clone(),
+                snap.error_message.as_deref(),
+                snap.quota_status.as_deref(),
+            ),
+            None => (baseline_auth, None, None, now_iso(), None, None),
+        };
+    let host_compat = infer_account_host_compatibility(&account);
+    let quota_snapshot =
+        build_account_quota_snapshot(status_ctx.windows_by_account.get(&account_id), quota_status);
+    json!({
+        "id": account_id,
+        "account": account,
+        "status": {
+            "accountId": account_id,
+            "authState": auth_state,
+            "accountEmail": account_email,
+            "loginExpiresAt": login_expires_at,
+            "quotaSnapshot": quota_snapshot,
+            "cooldownUntil": Value::Null,
+            "lastCheckedAt": checked_at,
+            "hostCompatibility": host_compat,
+            "errorMessage": error_message,
+        }
+    })
+}
+
+fn build_provider_accounts_list_response(
+    accounts: Vec<Value>,
+    status_ctx: &AccountStatusContext,
+) -> Value {
+    let wrapped: Vec<Value> = accounts
+        .into_iter()
+        .map(|acc| wrap_provider_account_with_status(acc, status_ctx))
+        .collect();
+    json!({
+        "accounts": wrapped,
+        "hostKind": detect_current_host_kind(),
+        "isBOff": false,
+    })
 }
 
 fn infer_account_host_compatibility(account: &Value) -> &'static str {
@@ -988,55 +1911,6 @@ async fn probe_account_quota(
     })
     .await?;
     Ok(Some(applied && fresh))
-}
-
-fn wrap_provider_account_with_status(
-    account: Value,
-    secrets_map: &BTreeMap<String, String>,
-) -> Value {
-    let account_id = account
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let auth_state = infer_account_auth_state(&account, secrets_map);
-    let host_compat = infer_account_host_compatibility(&account);
-    let checked_at = now_iso();
-    json!({
-        "id": account_id,
-        "account": account,
-        "status": {
-            "accountId": account_id,
-            "authState": auth_state,
-            "accountEmail": Value::Null,
-            "loginExpiresAt": Value::Null,
-            "quotaSnapshot": {
-                "windows": [],
-                "worstRemainingPercent": Value::Null,
-                "status": "unknown",
-                "resetsAt": Value::Null,
-            },
-            "cooldownUntil": Value::Null,
-            "lastCheckedAt": checked_at,
-            "hostCompatibility": host_compat,
-            "errorMessage": Value::Null,
-        }
-    })
-}
-
-fn build_provider_accounts_list_response(
-    accounts: Vec<Value>,
-    secrets_map: &BTreeMap<String, String>,
-) -> Value {
-    let wrapped: Vec<Value> = accounts
-        .into_iter()
-        .map(|acc| wrap_provider_account_with_status(acc, secrets_map))
-        .collect();
-    json!({
-        "accounts": wrapped,
-        "hostKind": detect_current_host_kind(),
-        "isBOff": false,
-    })
 }
 
 fn has_explicit_manual_refresh(raw_query: Option<&str>, body: &Value) -> bool {
@@ -1636,10 +2510,14 @@ fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
-    fs::create_dir_all(data_dir).map_err(|_| ())?;
-    let file = data_dir.join("secrets.json");
-    let tmp = file.with_extension(format!("{}.tmp", new_uuid()));
     let encoded = serde_json::to_vec_pretty(map).map_err(|_| ())?;
+    write_private_json_file(data_dir, "secrets.json", &encoded)
+}
+
+fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8]) -> Result<(), ()> {
+    fs::create_dir_all(data_dir).map_err(|_| ())?;
+    let file = data_dir.join(file_name);
+    let tmp = file.with_extension(format!("{}.tmp", new_uuid()));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1650,7 +2528,7 @@ fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = opts.open(&tmp)?;
-        f.write_all(&encoded)?;
+        f.write_all(encoded)?;
         f.flush()?;
         #[cfg(unix)]
         {
@@ -2040,5 +2918,247 @@ mod tests {
         assert_eq!(agy_payload["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_subscription_cli_reports_missing_needs_login_expiring_and_ready() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("af-g30-cli-unit-{nanos}"));
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let env = crate::setup_status::SetupProbeEnv::for_isolated_path(
+            bin_dir.clone(),
+            home_dir.clone(),
+            std::time::Duration::from_secs(2),
+        );
+        let claude_acc = json!({
+            "id": "c-iso",
+            "providerKind": "claude",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/c-iso",
+            "enabled": true,
+        });
+
+        let missing = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Claude,
+            &claude_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(missing.auth_state, "not_connected");
+        assert!(missing.error_message.is_some());
+
+        let write_bin = |name: &str, body: &str| {
+            let path = bin_dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let claude_script = format!(
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "auth" ] && [ "$2" = "status" ]
+[ "${{CLAUDE_CONFIG_DIR:-}}" = "{}/profiles/c-iso" ]
+if [ -f "$CLAUDE_CONFIG_DIR/expiring" ]; then
+  IFS= read -r EXP < "$CLAUDE_CONFIG_DIR/expiring"
+  printf '{{"loggedIn":true,"email":"exp@example.com","loginExpiresAt":"%s"}}\n' "$EXP"
+  exit 0
+fi
+if [ -f "$CLAUDE_CONFIG_DIR/ready" ]; then
+  echo '{{"loggedIn":true,"email":"ok@example.com","loginExpiresAt":"2099-01-01T00:00:00Z"}}'
+  exit 0
+fi
+echo '{{"loggedIn":false,"email":"need@example.com"}}'
+exit 1
+"#,
+            data_dir.display()
+        );
+        write_bin("claude", &claude_script);
+
+        let needs_login = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Claude,
+            &claude_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(needs_login.auth_state, "needs_login");
+        assert_eq!(
+            needs_login.account_email.as_deref(),
+            Some("need@example.com")
+        );
+
+        let iso_dir = data_dir.join("profiles/c-iso");
+        let soon = (chrono::Utc::now() + chrono::Duration::hours(12)).to_rfc3339();
+        std::fs::write(iso_dir.join("expiring"), format!("{soon}\n")).unwrap();
+        let expiring = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Claude,
+            &claude_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(expiring.auth_state, "expiring");
+        assert_eq!(expiring.account_email.as_deref(), Some("exp@example.com"));
+
+        std::fs::remove_file(iso_dir.join("expiring")).unwrap();
+        std::fs::write(iso_dir.join("ready"), "1").unwrap();
+        let ready = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Claude,
+            &claude_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(ready.auth_state, "ready");
+        assert_eq!(ready.account_email.as_deref(), Some("ok@example.com"));
+        assert!(ready.error_message.is_none());
+
+        let agy_marker = root.join("agy-called");
+        write_bin(
+            "agy",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", agy_marker.display()),
+        );
+        let agy_acc = json!({
+            "id": "a-iso",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/a-iso",
+            "enabled": true,
+        });
+        let agy_uninit = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Agy,
+            &agy_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(agy_uninit.auth_state, "needs_login");
+        assert_eq!(agy_uninit.quota_status.as_deref(), Some("manual_only"));
+        assert!(!agy_marker.exists());
+
+        std::fs::create_dir_all(data_dir.join("profiles/a-iso")).unwrap();
+        std::fs::write(data_dir.join("profiles/a-iso/settings.json"), "{}").unwrap();
+        let agy_init = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Agy,
+            &agy_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(agy_init.auth_state, "unknown");
+        assert!(!agy_marker.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn probe_http_endpoint_reports_closed_port_auth_required_and_ready() {
+        use http::StatusCode;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let closed = super::probe_http_endpoint_account(
+            "ollama",
+            "local_none",
+            Some(&format!("http://127.0.0.1:{closed_port}")),
+            None,
+        )
+        .await;
+        assert_eq!(closed.auth_state, "error");
+        assert!(closed.error_message.is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(|req: Request<Incoming>| async move {
+                                let status = match req.uri().path() {
+                                    "/api/tags" => StatusCode::OK,
+                                    "/v1/models" => {
+                                        let auth = req
+                                            .headers()
+                                            .get("authorization")
+                                            .and_then(|v| v.to_str().ok());
+                                        if auth == Some("Bearer sk-valid-test-token") {
+                                            StatusCode::OK
+                                        } else {
+                                            StatusCode::UNAUTHORIZED
+                                        }
+                                    }
+                                    _ => StatusCode::NOT_FOUND,
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let ok_ollama = super::probe_http_endpoint_account(
+            "ollama",
+            "local_none",
+            Some(&format!("http://127.0.0.1:{port}")),
+            None,
+        )
+        .await;
+        assert_eq!(ok_ollama.auth_state, "ready");
+        assert!(ok_ollama.error_message.is_none());
+
+        let unauth_compat = super::probe_http_endpoint_account(
+            "openai_compat",
+            "local_none",
+            Some(&format!("http://127.0.0.1:{port}")),
+            None,
+        )
+        .await;
+        assert_eq!(unauth_compat.auth_state, "needs_login");
+
+        let ok_compat = super::probe_http_endpoint_account(
+            "openai_compat",
+            "api_key",
+            Some(&format!("http://127.0.0.1:{port}")),
+            Some("sk-valid-test-token"),
+        )
+        .await;
+        assert_eq!(ok_compat.auth_state, "ready");
+
+        task.abort();
     }
 }
