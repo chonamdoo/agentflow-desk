@@ -10,17 +10,17 @@ use desk_protocol::realtime::{BotChatPhase, BotChatProgress};
 use desk_protocol::{
     ActiveComputerSessionDto, AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent,
     BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
-    BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotPinnedSkillItem,
-    BotProviderBinding, BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary,
-    BotSkillItem, BotToneFile, BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus,
-    GenUiBlock, GenUiField, HostMode, McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform,
-    QaRequest, QaRequestState, QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision,
-    RecoveryFailureKind, RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
-    RoomMode, RoomProgressEvent, RoomReplyTarget, RoomSendMode, RoomSummary,
-    SendRoomMessageRequest, SessionLiveness, ToolOutputBlobResponse, UntrustedWebSnippet,
-    UpdateRoomRequest, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, clean_bot_response, extract_untrusted_web_snippets, is_broken_stream,
-    merge_room_messages_page, project_bot_liveness, read_firing,
+    BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
+    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotSkillItem, BotToneFile,
+    BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, GenUiField, HostMode,
+    McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState,
+    QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
+    RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode,
+    RoomProgressEvent, RoomReplyTarget, RoomSendMode, RoomSummary, SendRoomMessageRequest,
+    SessionLiveness, ToolOutputBlobResponse, UntrustedWebSnippet, UpdateRoomRequest,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
+    project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClipboardItem, Context, Corner,
@@ -2205,7 +2205,7 @@ pub struct BotsPane {
     updating_execution_modes: HashSet<String>,
     upgrading_template_bot_ids: HashSet<String>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
-    bot_skills_by_bot: HashMap<String, Vec<BotPinnedSkillItem>>,
+    bot_skills_by_bot: HashMap<String, Vec<BotSkillItem>>,
     browser_state_by_bot: HashMap<String, BotBrowserViewState>,
     routines_by_bot: HashMap<String, Vec<BotRoutineSummary>>,
     workflows_by_bot: HashMap<String, Vec<WorkflowDefinitionRecord>>,
@@ -2675,7 +2675,7 @@ impl BotsPane {
     pub fn set_bot_skills(
         &mut self,
         bot_id: &str,
-        skills: Vec<BotPinnedSkillItem>,
+        skills: Vec<BotSkillItem>,
         cx: &mut Context<Self>,
     ) {
         let changed = self.bot_skills_by_bot.get(bot_id) != Some(&skills);
@@ -2691,7 +2691,7 @@ impl BotsPane {
         self.slash_skill_dismissed_start = None;
     }
 
-    fn active_slash_skill_popup(&self) -> Option<(Range<usize>, Vec<BotPinnedSkillItem>, usize)> {
+    fn active_slash_skill_popup(&self) -> Option<(Range<usize>, Vec<BotSkillItem>, usize)> {
         if self.is_input_disabled()
             || self.active_room_id.is_some()
             || self.composer.is_composing()
@@ -2712,7 +2712,7 @@ impl BotsPane {
         if self.slash_skill_dismissed_start == Some(range.start) {
             return None;
         }
-        let filtered: Vec<BotPinnedSkillItem> =
+        let filtered: Vec<BotSkillItem> =
             crate::bot_genui_skills_view::filter_slash_skill_candidates(skills, &query)
                 .into_iter()
                 .cloned()
@@ -8549,7 +8549,7 @@ impl Render for BotsPane {
                 }),
             ));
         } else if let Some((replace_range, filtered, active_ix)) = self.active_slash_skill_popup() {
-            let refs: Vec<&BotPinnedSkillItem> = filtered.iter().collect();
+            let refs: Vec<&BotSkillItem> = filtered.iter().collect();
             let pane_for_hover = cx.entity().clone();
             let pane_for_pick = cx.entity().clone();
             root = root.child(crate::bot_genui_skills_view::render_bot_slash_skill_popup(

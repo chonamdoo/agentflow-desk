@@ -31,9 +31,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{
-    BotPinnedSkillItem, BotSummary, CreateBotRequest, DeskClient, DeskConfig, HostMode,
-};
+use desk_protocol::{BotSkillItem, BotSummary, CreateBotRequest, DeskClient, DeskConfig, HostMode};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityInputHandler,
     IntoElement, Keystroke, Modifiers, ParentElement, Render, Styled, Window, WindowBounds,
@@ -416,7 +414,7 @@ fn main() {
         .await;
         assert_eq!(st, 201, "{pinned}");
 
-        let skills: Vec<BotPinnedSkillItem> = client
+        let skills: Vec<BotSkillItem> = client
             .list_bot_skills(&created.bot_id)
             .await
             .expect("list_bot_skills");

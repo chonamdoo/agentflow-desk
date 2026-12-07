@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use desk_protocol::{BotPinnedSkillItem, GenUiField};
+use desk_protocol::{BotSkillItem, GenUiField};
 use gpui::{
     AnyElement, App, Bounds, Corner, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
@@ -13,8 +13,7 @@ use crate::composer::floor_char_boundary;
 use crate::theme::{MONO_FONT_FAMILY, ThemePalette, bot_slash_popup, radius, space, type_scale};
 
 pub type SlashSkillHoverHandler = Arc<dyn Fn(usize, &mut App) + Send + Sync>;
-pub type SlashSkillPickHandler =
-    Arc<dyn Fn(BotPinnedSkillItem, &mut Window, &mut App) + Send + Sync>;
+pub type SlashSkillPickHandler = Arc<dyn Fn(BotSkillItem, &mut Window, &mut App) + Send + Sync>;
 
 /// Extracts an active `/...` or `/skill:...` token at `cursor_byte` if at start or preceded by whitespace.
 pub fn extract_slash_skill_query(text: &str, cursor_byte: usize) -> Option<(Range<usize>, String)> {
@@ -40,9 +39,9 @@ pub fn extract_slash_skill_query(text: &str, cursor_byte: usize) -> Option<(Rang
 
 /// Filters pinned skills for the bot composer slash autocomplete, preferring prefix matches.
 pub fn filter_slash_skill_candidates<'a>(
-    skills: &'a [BotPinnedSkillItem],
+    skills: &'a [BotSkillItem],
     query: &str,
-) -> Vec<&'a BotPinnedSkillItem> {
+) -> Vec<&'a BotSkillItem> {
     let trimmed = query.trim().to_ascii_lowercase();
     let needle = trimmed.strip_prefix("skill:").unwrap_or(&trimmed).trim();
     if needle.is_empty() {
@@ -119,7 +118,7 @@ pub fn open_slash_skill_draft(text: &str) -> (String, usize) {
 
 pub fn render_bot_slash_skill_popup(
     id_prefix: &'static str,
-    skills: &[&BotPinnedSkillItem],
+    skills: &[&BotSkillItem],
     active_index: usize,
     composer_bounds: Option<Bounds<Pixels>>,
     palette: &'static ThemePalette,
@@ -320,19 +319,19 @@ pub fn format_bot_a2ui_form_reply(
 mod tests {
     use super::*;
 
-    fn sample_skill(id: &str, name: &str, desc: &str, triggers: &[&str]) -> BotPinnedSkillItem {
-        BotPinnedSkillItem {
+    fn sample_skill(id: &str, name: &str, desc: &str, triggers: &[&str]) -> BotSkillItem {
+        BotSkillItem {
             bot_id: "bot-1".to_string(),
             skill_id: id.to_string(),
             name: name.to_string(),
             description: desc.to_string(),
             version: Some("1.0.0".to_string()),
+            origin: "reviewed".to_string(),
+            tree_sha256: String::new(),
+            instructions_bytes: 0,
+            pinned_at: 0,
             triggers: triggers.iter().map(|s| (*s).to_string()).collect(),
             allowed_tools: Vec::new(),
-            origin: "reviewed".to_string(),
-            git_commit: String::new(),
-            tree_sha256: String::new(),
-            pinned_at: None,
         }
     }
 
