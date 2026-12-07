@@ -945,6 +945,22 @@ impl ResolvedPermission {
             && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
             && !self.unattended_non_full
     }
+
+    /// Returns `true` when this permission and isolation scope allow attaching read-only `af skill mcp`.
+    pub const fn allows_skill_mcp(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker => false,
+            IsolationScope::Session => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+                    && !self.unattended_non_full
+            }
+            IsolationScope::Bot => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+            }
+        }
+    }
 }
 
 /// Shared global + project `INSTRUCTIONS.md` loaded from disk (or built-in 10+8 baseline).
@@ -1157,6 +1173,28 @@ impl SessionWorkItemsMcpAttachment {
     }
 }
 
+/// Per-turn read-only stdio MCP attachment spawning `af skill mcp --pin-manifest <path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMcpAttachment {
+    pub server_name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl SkillMcpAttachment {
+    /// Returns the ACP `mcpServers` stdio entry object for AGY sessions.
+    pub fn acp_server_entry(&self) -> Value {
+        json!({
+            "name": self.server_name,
+            "command": self.command.display().to_string(),
+            "args": self.args,
+            "env": [],
+        })
+    }
+}
+
 /// Normalized turn launch request accepted by `TurnLauncher`.
 pub struct TurnRequest<'a> {
     pub prompt: &'a str,
@@ -1171,6 +1209,7 @@ pub struct TurnRequest<'a> {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    pub skill_mcp: Option<SkillMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
     pub extra_readable_dirs: &'a [PathBuf],
     pub cwd: Option<&'a Path>,
@@ -1191,6 +1230,11 @@ pub enum StreamDialect {
     CodexJsonl,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeControlStdioSpec {
+    pub initial_user_message: String,
+}
+
 /// Transport produced by `TurnLauncher` and executed by `drivers::run_turn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnTransport {
@@ -1198,6 +1242,7 @@ pub enum TurnTransport {
         spawn: ProcessSpec,
         dialect: StreamDialect,
         startup_timeout: StartupTimeout,
+        interactive_control: Option<ClaudeControlStdioSpec>,
     },
     AcpSession {
         spawn: ProcessSpec,

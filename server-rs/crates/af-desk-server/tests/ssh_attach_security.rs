@@ -1390,12 +1390,13 @@ async fn ssh_attach_ws_revoked_mid_request_gets_401_before_capability_gate() {
     .await
     .expect("spawn server");
 
+    srv.set_test_live_browser_bin(None).await;
     let (attach_port, _code, exchanged, cookie_pair) =
         issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
 
     let (status, body) =
         attach_ws_upgrade_with_delayed_body(attach_port, &cookie_pair, async {}).await;
-    assert_eq!(status, 501, "{body}");
+    assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["capability"], "workbench.browser", "{body}");
 
     let state = srv.state();

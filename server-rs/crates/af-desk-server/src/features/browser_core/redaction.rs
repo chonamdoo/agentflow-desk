@@ -154,10 +154,15 @@ fn decode_entity_at(after_amp: &str) -> Option<(char, usize)> {
         let semi = usize::from(rest.as_bytes().get(len) == Some(&b';'));
         return Some((ch, 1 + usize::from(hex) + len + semi));
     }
-    let (name, _) = after_amp.split_once(';')?;
-    if name.is_empty() || name.len() > 16 {
+    let semi_idx = after_amp
+        .as_bytes()
+        .iter()
+        .take(17)
+        .position(|&b| b == b';')?;
+    if semi_idx == 0 {
         return None;
     }
+    let name = &after_amp[..semi_idx];
     let ch = if name.eq_ignore_ascii_case("bsol") {
         '\\'
     } else {
@@ -253,13 +258,13 @@ fn parse_tag_attrs(attrs: &str, is_input: bool, signals: &mut HtmlInputSignals) 
                 attr_val = attrs[vs..pos].trim_end_matches('/');
             }
         }
-        let decoded = decode_html_attr_entities(attr_val);
-        if is_input
-            && attr_name.eq_ignore_ascii_case("type")
-            && decoded.trim().eq_ignore_ascii_case("password")
-        {
-            signals.has_password = true;
+        if is_input && attr_name.eq_ignore_ascii_case("type") {
+            let decoded = decode_html_attr_entities(attr_val);
+            if decoded.trim().eq_ignore_ascii_case("password") {
+                signals.has_password = true;
+            }
         } else if attr_name.eq_ignore_ascii_case("autocomplete") {
+            let decoded = decode_html_attr_entities(attr_val);
             for tok in decoded.split_whitespace() {
                 let lower = tok.to_ascii_lowercase();
                 signals.has_otp |= lower == "one-time-code";

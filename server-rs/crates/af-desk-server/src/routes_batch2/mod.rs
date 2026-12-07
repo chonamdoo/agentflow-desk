@@ -152,6 +152,7 @@ pub struct Batch2State {
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
+    pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
 }
 
 impl Batch2State {

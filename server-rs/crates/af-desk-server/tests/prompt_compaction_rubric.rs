@@ -59,6 +59,7 @@ fn claude_launch_args(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        skill_mcp: None,
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: None,
