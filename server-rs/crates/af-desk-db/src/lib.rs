@@ -13,6 +13,7 @@ pub mod bot_workflows;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
+pub mod derived_sessions;
 pub mod doctor_probe;
 pub mod factory;
 pub mod history_paging;

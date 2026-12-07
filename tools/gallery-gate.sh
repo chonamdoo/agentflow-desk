@@ -24,7 +24,7 @@ BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
 BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
-CACHE_SCHEMA_SALT="tree-v2"
+CACHE_SCHEMA_SALT="tree-v3"
 CACHE_TMP=""
 
 usage() {

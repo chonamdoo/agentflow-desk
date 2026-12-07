@@ -133,6 +133,7 @@ impl ProviderAdapter for AgyAdapter {
             af_coding_delegation: false,
             text_only_one_shot: false,
             supports_isolated_bot_resume: true,
+            read_only: false,
             usage_mode: UsageMode::DeduplicatedAcpSession,
         },
     };
