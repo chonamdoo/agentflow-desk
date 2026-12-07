@@ -352,7 +352,7 @@ pub fn check_repo_with_options(repo_root: &Path, options: &GateOptions) -> GateR
     report
 }
 
-fn validate_safe_repo_file(
+pub(crate) fn validate_safe_repo_file(
     canon_root: &Path,
     repo_root: &Path,
     rel: &str,
@@ -391,7 +391,7 @@ fn validate_safe_repo_file(
     Ok((rel_canon.to_string_lossy().replace('\\', "/"), canon_file))
 }
 
-fn read_safe_repo_file(
+pub(crate) fn read_safe_repo_file(
     canon_root: &Path,
     repo_root: &Path,
     rel: &str,
@@ -542,7 +542,7 @@ fn verify_verified_entry(
     }
 }
 
-fn rust_test_path_matches_target(canon_rel: &str, target_name: &str) -> bool {
+pub(crate) fn rust_test_path_matches_target(canon_rel: &str, target_name: &str) -> bool {
     if !format!("/{canon_rel}").contains("/tests/") {
         return false;
     }
@@ -558,7 +558,7 @@ fn rust_test_path_matches_target(canon_rel: &str, target_name: &str) -> bool {
     matches!(file_name, Some("main.rs" | "mod.rs")) && parent_name == Some(target_name)
 }
 
-fn run_cargo_test(
+pub(crate) fn run_cargo_test(
     canon_root: &Path,
     package: &str,
     target_kind: CargoTargetKind,
@@ -775,6 +775,15 @@ fn run_vitest_test(
 }
 
 fn parse_pending_list(raw: &str, label: &str, errors: &mut Vec<String>) -> Vec<(String, String)> {
+    parse_pending_list_with_prefix(raw, label, "G3-", errors)
+}
+
+pub(crate) fn parse_pending_list_with_prefix(
+    raw: &str,
+    label: &str,
+    prefix: &str,
+    errors: &mut Vec<String>,
+) -> Vec<(String, String)> {
     let (mut entries, mut seen_nums, mut prev_num) =
         (Vec::new(), BTreeSet::new(), None::<(u64, String)>);
     for (idx, raw_line) in raw.lines().enumerate() {
@@ -790,7 +799,7 @@ fn parse_pending_list(raw: &str, label: &str, errors: &mut Vec<String>) -> Vec<(
             continue;
         }
         let (g_id, key) = (cols[0].trim(), cols[1].trim());
-        let Some(num) = parse_g_id_num(g_id) else {
+        let Some(num) = parse_prefixed_g_id(g_id, prefix) else {
             errors.push(format!("{label}:{line_no}: invalid pending ID `{g_id}`"));
             continue;
         };
@@ -840,9 +849,12 @@ fn run_git_stdout(
     }
 }
 
-fn check_shrink_only_against_base(
+pub(crate) fn check_shrink_only_for(
     repo_root: &Path,
     base_ref: &str,
+    pending_path: &str,
+    registry_path: &str,
+    prefix: &str,
     current_map: &BTreeMap<String, String>,
     errors: &mut Vec<String>,
 ) -> Option<usize> {
@@ -866,8 +878,8 @@ fn check_shrink_only_against_base(
             "--name-only",
             &sha,
             "--",
-            PENDING_PATH,
-            REGISTRY_PATH,
+            pending_path,
+            registry_path,
         ],
         "ls-tree failed",
         errors,
@@ -877,20 +889,20 @@ fn check_shrink_only_against_base(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    if !present.contains(PENDING_PATH) {
-        if present.contains(REGISTRY_PATH) {
-            errors.push(format!("base `{base_ref}` has {REGISTRY_PATH} without {PENDING_PATH}; refusing to bypass shrink-only check"));
+    if !present.contains(pending_path) {
+        if present.contains(registry_path) {
+            errors.push(format!("base `{base_ref}` has {registry_path} without {pending_path}; refusing to bypass shrink-only check"));
         }
         return None;
     }
-    let spec = format!("{sha}:{PENDING_PATH}");
+    let spec = format!("{sha}:{pending_path}");
     let raw_base = run_git_stdout(
         repo_root,
         &["show", &spec],
         &format!("read `{spec}` failed"),
         errors,
     )?;
-    let base_entries = parse_pending_list(&raw_base, &spec, errors);
+    let base_entries = parse_pending_list_with_prefix(&raw_base, &spec, prefix, errors);
     let base_map: BTreeMap<String, String> = base_entries.iter().cloned().collect();
     for (g_id, key) in current_map {
         match base_map.get(g_id) {
@@ -906,11 +918,32 @@ fn check_shrink_only_against_base(
     Some(base_entries.len())
 }
 
-fn parse_g_id_num(s: &str) -> Option<u64> {
-    let digits = s.strip_prefix("G3-")?;
+fn check_shrink_only_against_base(
+    repo_root: &Path,
+    base_ref: &str,
+    current_map: &BTreeMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Option<usize> {
+    check_shrink_only_for(
+        repo_root,
+        base_ref,
+        PENDING_PATH,
+        REGISTRY_PATH,
+        "G3-",
+        current_map,
+        errors,
+    )
+}
+
+pub(crate) fn parse_prefixed_g_id(s: &str, prefix: &str) -> Option<u64> {
+    let digits = s.strip_prefix(prefix)?;
     (digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()))
         .then(|| digits.parse::<u64>().ok())
         .flatten()
+}
+
+fn parse_g_id_num(s: &str) -> Option<u64> {
+    parse_prefixed_g_id(s, "G3-")
 }
 
 fn is_js_test_file(rel: &str) -> bool {
@@ -964,7 +997,7 @@ fn contains_code_identifier(source: &str, target: &str, is_js: bool) -> bool {
     false
 }
 
-fn strip_rust_cfg_test(source: &str) -> String {
+pub(crate) fn strip_rust_cfg_test(source: &str) -> String {
     let bytes = source.as_bytes();
     let (mut prod, mut copy_from, mut pos) = (String::with_capacity(source.len()), 0usize, 0usize);
     while pos < bytes.len() {
