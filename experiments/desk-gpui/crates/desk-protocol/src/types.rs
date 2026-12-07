@@ -113,7 +113,7 @@ pub enum ModelRefreshDto {
     Unknown,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderCapabilitiesDto {
     #[serde(default)]
@@ -124,6 +124,20 @@ pub struct ProviderCapabilitiesDto {
     pub auto_fallback: bool,
     #[serde(default)]
     pub af_coding_delegation: bool,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+}
+
+impl Default for ProviderCapabilitiesDto {
+    fn default() -> Self {
+        Self {
+            reasoning_effort: false,
+            routing_tools: false,
+            auto_fallback: false,
+            af_coding_delegation: false,
+            read_only: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +170,12 @@ pub struct ProviderDescriptorDto {
     pub cli_sync_path: Option<String>,
     #[serde(default)]
     pub config_root: Option<String>,
+}
+
+impl ProviderDescriptorDto {
+    pub fn supports_read_only(&self) -> bool {
+        self.capabilities.read_only
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -191,6 +211,13 @@ impl ProviderRegistry {
                     .get("reasoningEffort")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let read_only = p
+                    .capabilities
+                    .get("readOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(
+                        !id.eq_ignore_ascii_case("agy") && !id.eq_ignore_ascii_case("antigravity"),
+                    );
                 Some(ProviderDescriptorDto {
                     id: id.to_string(),
                     display_name: display_name.clone(),
@@ -207,6 +234,7 @@ impl ProviderRegistry {
                         routing_tools: false,
                         auto_fallback: false,
                         af_coding_delegation: false,
+                        read_only,
                     },
                     cli_sync_supported: false,
                     cli_sync_path: None,
@@ -321,6 +349,16 @@ impl ProviderRegistry {
             })
             .map(|d| d.id.as_str())
             .collect()
+    }
+
+    pub fn supports_read_only(&self, raw: &str) -> bool {
+        let key = raw.trim();
+        if key.is_empty() || key.eq_ignore_ascii_case("auto") {
+            return true;
+        }
+        self.resolve(key)
+            .map(ProviderDescriptorDto::supports_read_only)
+            .unwrap_or(!key.eq_ignore_ascii_case("agy") && !key.eq_ignore_ascii_case("antigravity"))
     }
 }
 
@@ -1151,6 +1189,7 @@ mod tests {
                     routing_tools: false,
                     auto_fallback: true,
                     af_coding_delegation: true,
+                    read_only: true,
                 },
                 ..Default::default()
             },
@@ -1173,6 +1212,7 @@ mod tests {
                     routing_tools: true,
                     auto_fallback: false,
                     af_coding_delegation: false,
+                    read_only: false,
                 },
             },
         ]);
@@ -1187,6 +1227,10 @@ mod tests {
         assert!(registry.is_manual_refresh_only("antigravity", ""));
         assert!(registry.is_manual_refresh_only("", "default:agy"));
         assert!(!registry.is_manual_refresh_only("claude", "default:claude"));
+        assert!(registry.supports_read_only("claude"));
+        assert!(registry.supports_read_only("auto"));
+        assert!(!registry.supports_read_only("agy"));
+        assert!(!registry.supports_read_only("AntiGravity"));
         assert_eq!(registry.config_root_ids(), vec!["claude"]);
         assert_eq!(registry.cli_sync_ids(), vec!["claude", "agy"]);
     }
@@ -1200,15 +1244,25 @@ mod tests {
                 "providers": [{
                     "id": "codex",
                     "displayName": "Codex",
-                    "capabilities": { "reasoningEffort": true },
+                    "capabilities": { "reasoningEffort": true, "readOnly": true },
+                    "models": []
+                }, {
+                    "id": "agy",
+                    "displayName": "Antigravity",
+                    "capabilities": { "reasoningEffort": false, "readOnly": false },
                     "models": []
                 }]
             }
         }))
         .expect("legacy snapshot");
         let legacy_reg = legacy.provider_registry();
-        assert_eq!(legacy_reg.ids(), vec!["codex"]);
+        assert_eq!(legacy_reg.ids(), vec!["codex", "agy"]);
         assert!(legacy_reg.descriptors()[0].capabilities.reasoning_effort);
+        assert!(legacy_reg.supports_read_only("codex"));
+        assert!(!legacy_reg.supports_read_only("agy"));
+        let decoded_caps: ProviderCapabilitiesDto =
+            serde_json::from_value(json!({})).expect("default caps");
+        assert!(decoded_caps.read_only);
 
         let empty: Snapshot = serde_json::from_value(json!({
             "seq": 2,

@@ -1611,7 +1611,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
     let compact: Vec<u8> = encoded
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())

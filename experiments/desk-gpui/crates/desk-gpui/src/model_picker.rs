@@ -14,6 +14,9 @@ use crate::theme::{ThemePalette, radius, space, type_scale};
 
 const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바이더 모델만 변경 가능";
 const UNAVAILABLE_PROVIDER_NOTICE_KO: &str = "이 세션의 프로바이더를 현재 사용할 수 없습니다.";
+pub const READ_ONLY_UNSUPPORTED_BADGE_KO: &str = "읽기 전용 미지원";
+pub const READ_ONLY_UNSUPPORTED_INFO_KO: &str =
+    "Antigravity(agy)는 읽기 전용 잠금을 지원하지 않아 편집 가능한 세션에서만 사용할 수 있습니다.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerModelOption {

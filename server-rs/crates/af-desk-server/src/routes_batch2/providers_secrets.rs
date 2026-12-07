@@ -2978,7 +2978,7 @@ fn read_secrets_map_strict(data_dir: &Path) -> Result<BTreeMap<String, String>, 
     }
 }
 
-fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
+pub(crate) fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
     read_secrets_map_strict(data_dir).unwrap_or_default()
 }
 

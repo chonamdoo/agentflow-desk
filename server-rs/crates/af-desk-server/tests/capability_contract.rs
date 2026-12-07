@@ -108,6 +108,15 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
+    (
+        "GET",
+        "/api/sessions/s-1/checkpoints",
+        "sessions.checkpoints",
+    ),
+    ("POST", "/api/sessions/s-1/restore", "sessions.checkpoints"),
+    ("POST", "/api/sessions/s-1/review", "sessions.review"),
+    ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
+    ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
     (
         "POST",
@@ -144,6 +153,9 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/api/bots/packs/commit", "bots.templates"),
     ("POST", "/api/bots/draft", "bots.templates"),
+    ("POST", "/api/images/test", "images.connection_test"),
+    ("GET", "/api/setup/claude-sdk", "setup.claude_sdk"),
+    ("POST", "/api/setup/claude-sdk/install", "setup.claude_sdk"),
     (
         "GET",
         "/api/bots/b-1/workflows/w-1",
@@ -175,12 +187,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "POST",
-        "/api/sessions/s-1/restore",
-        "sessions.checkpoints",
-        "not_built",
-    ),
-    (
-        "POST",
         "/api/updates/install",
         "app.self_update",
         "disabled",
@@ -207,12 +213,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/projects/a/b/automations/starter",
         "automations.starter",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/sessions//review",
-        "sessions.review",
         "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
@@ -750,8 +750,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/sessions/s-1/restore",
-            "sessions.checkpoints",
+            "/api/studios/bot/command",
+            "studios.bot_command",
             "not_built",
         ),
         (
