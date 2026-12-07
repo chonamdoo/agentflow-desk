@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 85);
+    assert_eq!(releases.len(), 86);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -82,6 +82,10 @@ fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     assert!(
         embedded_ids.contains("oncall-repro"),
         "Bundled oncall-repro skill missing from embedded skills.lock.json"
+    );
+    assert!(
+        embedded_ids.contains("codebase-gardener"),
+        "Bundled codebase-gardener skill missing from embedded skills.lock.json"
     );
     let affinity_vec = affinity_skill_ids();
     let affinity_ids: BTreeSet<&str> = affinity_vec.iter().copied().collect();
@@ -1439,6 +1443,18 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
             AutoSkillTaskKind::General,
             "온콜 장애 재현 회귀 재현",
         ),
+        (
+            "codebase-gardener",
+            "1.0.0",
+            AutoSkillTaskKind::General,
+            "codebase-gardener paired-fixture af-arch-lint revert-mining",
+        ),
+        (
+            "codebase-gardener",
+            "1.0.0",
+            AutoSkillTaskKind::General,
+            "코드 정원사 리버트 채굴 쌍 픽스처 산문 절감",
+        ),
     ];
 
     for (expected_id, expected_ver, task_kind, query) in cases {
@@ -1483,7 +1499,13 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
     ] {
         let res = resolve_auto_skills(&rust_ws.root, task_kind, query, DEFAULT_MAX_AUTO_SKILLS)
             .expect("resolve unrelated");
-        for niche_id in ["app-qa", "control-desk", "deep-research", "oncall-repro"] {
+        for niche_id in [
+            "app-qa",
+            "control-desk",
+            "deep-research",
+            "oncall-repro",
+            "codebase-gardener",
+        ] {
             assert!(
                 !res.skills.iter().any(|s| s.id == niche_id),
                 "unrelated ({task_kind:?}, {query:?}) must not include {niche_id}: {:?}",

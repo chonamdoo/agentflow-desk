@@ -14,7 +14,7 @@ use syn::{
 
 use super::AgyCheckMode::*;
 use super::patterns::*;
-use super::{AgyCheckMode, Emitter, has_cfg_test, in_words, is_kc};
+use super::{AgyCheckMode, Emitter, has_cfg_test, in_words, is_forbidden_kc_ident};
 
 const R: usize = 0;
 const W: usize = 1;
@@ -240,6 +240,7 @@ fn fs_op(n: &str) -> Option<&'static str> {
     }
 }
 fn walk_use(
+    path: &str,
     pfx: &mut Vec<String>,
     t: &UseTree,
     line: usize,
@@ -253,7 +254,7 @@ fn walk_use(
     let is_fs =
         |out: &Imports, p: &[String]| is_fs_pfx(p) || (p.len() == 1 && has_alias(out, &p[0], "fs"));
     let reg = |orig: &str, alias: &str, out: &mut Imports| {
-        if pfx.is_empty() && is_kc(orig) {
+        if pfx.is_empty() && is_forbidden_kc_ident(path, orig) {
             out.kc_uses.push(line);
         }
         if orig == "TurnTransport" || (orig == "self" && pfx.last().is_some_and(|x| is_tt(out, x)))
@@ -286,17 +287,17 @@ fn walk_use(
     match t {
         UseTree::Path(p) => {
             let s = p.ident.to_string();
-            if pfx.is_empty() && is_kc(&s) {
+            if pfx.is_empty() && is_forbidden_kc_ident(path, &s) {
                 out.kc_uses.push(line);
             }
             pfx.push(s);
-            walk_use(pfx, &p.tree, line, base, out);
+            walk_use(path, pfx, &p.tree, line, base, out);
             pfx.pop();
         }
         UseTree::Group(g) => g
             .items
             .iter()
-            .for_each(|i| walk_use(pfx, i, line, base, out)),
+            .for_each(|i| walk_use(path, pfx, i, line, base, out)),
         UseTree::Glob(_) => {
             if is_fs(out, pfx) {
                 out.fs_wild = true;
@@ -484,6 +485,7 @@ fn resolve_str_with<'a>(
         .or_else(|| expr_id(e).and_then(|id| lookup(&id).map(|v| (v.to_string(), ln(e.span())))))
 }
 fn collect_top(
+    path: &str,
     items: &[Item],
     skip_t: bool,
     imp: &mut Imports,
@@ -506,7 +508,7 @@ fn collect_top(
         match item {
             Item::Mod(m) if !(skip_t && has_cfg_test(&m.attrs)) => {
                 if let Some((_, sub)) = &m.content {
-                    collect_top(sub, skip_t, imp, cf, ce);
+                    collect_top(path, sub, skip_t, imp, cf, ce);
                 }
             }
             Item::Impl(im) if !(skip_t && has_cfg_test(&im.attrs)) => {
@@ -532,6 +534,7 @@ fn collect_top(
                     frames: &[],
                 };
                 walk_use(
+                    path,
                     &mut Vec::new(),
                     &u.tree,
                     ln(u.use_token.span),
@@ -544,7 +547,7 @@ fn collect_top(
                 imp.kc_uses.extend(cur.kc_uses);
             }
             Item::ExternCrate(ec) if !(skip_t && has_cfg_test(&ec.attrs)) => {
-                if is_kc(&ec.ident.to_string()) {
+                if is_forbidden_kc_ident(path, &ec.ident.to_string()) {
                     imp.kc_uses.push(ln(ec.extern_token.span));
                 }
             }
@@ -570,7 +573,7 @@ struct Scope {
 pub(crate) fn check_rust_file(mode: AgyCheckMode, path: &str, file: &File, em: &mut Emitter) {
     let skip_t = mode != Fs && mode != Keychain;
     let (mut imp, mut cf, mut ce) = (Imports::default(), Vec::new(), Vec::new());
-    collect_top(&file.items, skip_t, &mut imp, &mut cf, &mut ce);
+    collect_top(path, &file.items, skip_t, &mut imp, &mut cf, &mut ce);
     if mode == Keychain {
         imp.kc_uses
             .iter()
@@ -724,6 +727,7 @@ impl Walker<'_> {
                     let mut cur = Imports::default();
                     let chain = self.imp_chain();
                     walk_use(
+                        self.path,
                         &mut Vec::new(),
                         &u.tree,
                         ln(u.use_token.span),
@@ -739,7 +743,7 @@ impl Walker<'_> {
                     }
                 }
                 Item::ExternCrate(ec) if !self.skip(&ec.attrs) => {
-                    if is_kc(&ec.ident.to_string()) {
+                    if is_forbidden_kc_ident(self.path, &ec.ident.to_string()) {
                         let line = ln(ec.extern_token.span);
                         kc.push(line);
                         if let Some(top) = self.block_imps.last_mut() {
@@ -1125,7 +1129,9 @@ impl Walker<'_> {
         collect_ts(tokens, &mut strs, &mut ids);
         strs.into_iter().for_each(|(v, l)| self.handle_str(&v, l));
         for (id, l) in ids {
-            if self.mode == Keychain && (in_words(KEYCHAIN_API_IDENTS, &id) || is_kc(&id)) {
+            if self.mode == Keychain
+                && (in_words(KEYCHAIN_API_IDENTS, &id) || is_forbidden_kc_ident(self.path, &id))
+            {
                 self.emit(l, MSG_KC_API);
             }
             let hc = self.has_const(&id);
@@ -1344,7 +1350,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         visit::visit_path_segment(self, seg);
     }
     fn visit_path(&mut self, p: &'ast Path) {
-        if self.mode == Keychain && p.segments.len() >= 2 && is_kc(&p.segments[0].ident.to_string())
+        if self.mode == Keychain
+            && p.segments.len() >= 2
+            && is_forbidden_kc_ident(self.path, &p.segments[0].ident.to_string())
         {
             self.emit(ln(p.span()), MSG_KC_API);
         }

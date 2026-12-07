@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use af_journey_runner::sandbox::build_sanitized_server_env;
+use af_journey_runner::sandbox::build_sanitized_server_env_slices;
 use af_leader_mcp::config::LeaderBridgeConfig;
 use af_leader_mcp::tools::LeaderBridgeState;
 use af_leader_mcp::transport::serve_stdio;
@@ -878,20 +878,12 @@ pub fn probe_leader_mcp_version(state: &LeaderBridgeState) -> Result<String, Str
 }
 
 fn measure_rust_sanitize_env(iterations: usize) -> Result<(f64, String), String> {
-    let parent_env: Vec<(String, String)> = SANITIZE_PARENT_ENV
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect();
-    let extra_env: Vec<(String, String)> = SANITIZE_EXTRA_ENV
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect();
     let sandbox_root = Path::new(SANITIZE_SANDBOX_ROOT);
     let warmup = iterations.min(5);
     for _ in 0..warmup {
-        let map = build_sanitized_server_env(
-            black_box(parent_env.iter().cloned()),
-            black_box(&extra_env),
+        let map = build_sanitized_server_env_slices(
+            black_box(&SANITIZE_PARENT_ENV),
+            black_box(&SANITIZE_EXTRA_ENV),
             sandbox_root,
         );
         black_box(map.len());
@@ -901,9 +893,9 @@ fn measure_rust_sanitize_env(iterations: usize) -> Result<(f64, String), String>
     for slot in &mut samples {
         let t0 = Instant::now();
         for _ in 0..iterations {
-            last_map = build_sanitized_server_env(
-                black_box(parent_env.iter().cloned()),
-                black_box(&extra_env),
+            last_map = build_sanitized_server_env_slices(
+                black_box(&SANITIZE_PARENT_ENV),
+                black_box(&SANITIZE_EXTRA_ENV),
                 sandbox_root,
             );
             black_box(last_map.len());

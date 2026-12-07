@@ -184,6 +184,7 @@ impl PublishCredentialHandle {
     ) -> BTreeMap<String, String> {
         let mut next = base_env.clone();
         next.remove(CODEDEN_GIT_CREDENTIAL_FILE_ENV);
+        af_vault::scrub_vault_env_map(&mut next);
         next.insert("GH_TOKEN".to_string(), self.token.clone());
         next.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
         next.insert(PUBLISH_GIT_USERNAME_ENV.to_string(), self.username.clone());
@@ -207,6 +208,7 @@ impl PublishCredentialHandle {
         append_git_config_entries(&mut overrides, start_idx, &self.scope);
 
         cmd.env_remove(CODEDEN_GIT_CREDENTIAL_FILE_ENV)
+            .env_remove(af_vault::AFDESK_VAULT_KEY_ENV)
             .env("GH_TOKEN", &self.token)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env(PUBLISH_GIT_USERNAME_ENV, &self.username)
@@ -273,6 +275,7 @@ pub fn strip_publish_credential_env_with_isolation(cmd: &mut Command, isolation_
     for key in ALWAYS_STRIPPED_PUBLISH_ENV_KEYS {
         cmd.env_remove(key);
     }
+    crate::vault::scrub_child_command_env(cmd);
     if isolation_active || is_publish_credential_env_active() {
         cmd.env_remove("GH_TOKEN");
     }
@@ -283,6 +286,7 @@ pub fn strip_publish_credential_std_env(cmd: &mut std::process::Command) {
     for key in ALWAYS_STRIPPED_PUBLISH_ENV_KEYS {
         cmd.env_remove(key);
     }
+    crate::vault::scrub_std_command_env(cmd);
     if is_publish_credential_env_active() {
         cmd.env_remove("GH_TOKEN");
     }

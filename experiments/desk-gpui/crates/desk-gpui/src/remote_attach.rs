@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -11,6 +12,8 @@ use desk_protocol::{
 
 use crate::backend::BackendMsg;
 use crate::cli::Args;
+
+const LOCAL_FALLBACK_PREVENTED_NOTICE: &str = "로컬 서버를 대신 띄우지 않았습니다. 띄웠다면 이 Mac의 작업 기록을 원격 서버 기록으로 착각할 수 있습니다.";
 
 #[derive(Debug, Clone)]
 pub struct RemoteAttachOptions {
@@ -55,10 +58,91 @@ pub enum RemoteAttachStepState {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAttachFailureStage {
+    Destination,
+    IssueCode,
+    Forward,
+    VerifyExchange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAttachFailure {
+    pub destination: String,
+    pub local_port: Option<u16>,
+    pub remote_port: Option<u16>,
+    pub stage: RemoteAttachFailureStage,
+    pub reason: String,
+}
+
+impl fmt::Display for RemoteAttachFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reason)
+    }
+}
+
+impl std::error::Error for RemoteAttachFailure {}
+
+impl RemoteAttachFailure {
+    pub fn to_progress(&self) -> RemoteAttachProgress {
+        RemoteAttachProgress::failed_at(
+            self.stage,
+            self.destination.clone(),
+            self.local_port,
+            self.remote_port,
+            self.reason.clone(),
+        )
+    }
+
+    pub fn from_message(
+        destination: impl Into<String>,
+        local_port: Option<u16>,
+        remote_port: Option<u16>,
+        reason: impl Into<String>,
+    ) -> Self {
+        let reason = reason.into();
+        let stage = classify_failure_stage(&reason);
+        Self {
+            destination: destination.into(),
+            local_port,
+            remote_port,
+            stage,
+            reason,
+        }
+    }
+}
+
+fn classify_failure_stage(reason: &str) -> RemoteAttachFailureStage {
+    if reason.contains("1단계")
+        || reason.contains("목적지")
+        || reason.contains("attach 포트")
+        || reason.contains("remote_ssh")
+        || reason.contains("cannot be combined with --remote-ssh")
+        || reason.contains("--remote-attach-port")
+    {
+        RemoteAttachFailureStage::Destination
+    } else if reason.contains("2단계")
+        || reason.contains("일회용 코드 발급")
+        || reason.contains("ssh session issue")
+    {
+        RemoteAttachFailureStage::IssueCode
+    } else if reason.contains("4단계")
+        || reason.contains("instance mismatch")
+        || reason.contains("서버 신원")
+        || reason.contains("버전 불일치")
+        || reason.contains("일회용 코드 교환")
+    {
+        RemoteAttachFailureStage::VerifyExchange
+    } else {
+        RemoteAttachFailureStage::Forward
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAttachProgress {
     pub destination: String,
     pub local_port: Option<u16>,
+    pub remote_port: Option<u16>,
     pub step_destination: RemoteAttachStepState,
     pub step_issue_code: RemoteAttachStepState,
     pub step_forward: RemoteAttachStepState,
@@ -67,15 +151,114 @@ pub struct RemoteAttachProgress {
 }
 
 impl RemoteAttachProgress {
+    pub fn checking_destination(destination: impl Into<String>) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port: None,
+            remote_port: None,
+            step_destination: RemoteAttachStepState::Active,
+            step_issue_code: RemoteAttachStepState::Pending,
+            step_forward: RemoteAttachStepState::Pending,
+            step_verify_exchange: RemoteAttachStepState::Pending,
+            fallback_prevented_notice: None,
+        }
+    }
+
     pub fn connecting(destination: impl Into<String>) -> Self {
         Self {
             destination: destination.into(),
             local_port: None,
+            remote_port: None,
             step_destination: RemoteAttachStepState::Done,
             step_issue_code: RemoteAttachStepState::Active,
             step_forward: RemoteAttachStepState::Pending,
             step_verify_exchange: RemoteAttachStepState::Pending,
             fallback_prevented_notice: None,
+        }
+    }
+
+    pub fn forwarding(
+        destination: impl Into<String>,
+        local_port: Option<u16>,
+        remote_port: Option<u16>,
+    ) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port,
+            remote_port,
+            step_destination: RemoteAttachStepState::Done,
+            step_issue_code: RemoteAttachStepState::Done,
+            step_forward: RemoteAttachStepState::Active,
+            step_verify_exchange: RemoteAttachStepState::Pending,
+            fallback_prevented_notice: None,
+        }
+    }
+
+    pub fn verifying_exchange(
+        destination: impl Into<String>,
+        local_port: u16,
+        remote_port: Option<u16>,
+    ) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port: Some(local_port),
+            remote_port,
+            step_destination: RemoteAttachStepState::Done,
+            step_issue_code: RemoteAttachStepState::Done,
+            step_forward: RemoteAttachStepState::Done,
+            step_verify_exchange: RemoteAttachStepState::Active,
+            fallback_prevented_notice: None,
+        }
+    }
+
+    pub fn connected(
+        destination: impl Into<String>,
+        local_port: u16,
+        remote_port: Option<u16>,
+    ) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port: Some(local_port),
+            remote_port,
+            step_destination: RemoteAttachStepState::Done,
+            step_issue_code: RemoteAttachStepState::Done,
+            step_forward: RemoteAttachStepState::Done,
+            step_verify_exchange: RemoteAttachStepState::Done,
+            fallback_prevented_notice: None,
+        }
+    }
+
+    pub fn destination_failed(
+        destination: impl Into<String>,
+        remote_port: Option<u16>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port: None,
+            remote_port,
+            step_destination: RemoteAttachStepState::Failed(reason.into()),
+            step_issue_code: RemoteAttachStepState::Pending,
+            step_forward: RemoteAttachStepState::Pending,
+            step_verify_exchange: RemoteAttachStepState::Pending,
+            fallback_prevented_notice: Some(LOCAL_FALLBACK_PREVENTED_NOTICE.to_string()),
+        }
+    }
+
+    pub fn issue_code_failed(
+        destination: impl Into<String>,
+        remote_port: Option<u16>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port: None,
+            remote_port,
+            step_destination: RemoteAttachStepState::Done,
+            step_issue_code: RemoteAttachStepState::Failed(reason.into()),
+            step_forward: RemoteAttachStepState::Pending,
+            step_verify_exchange: RemoteAttachStepState::Pending,
+            fallback_prevented_notice: Some(LOCAL_FALLBACK_PREVENTED_NOTICE.to_string()),
         }
     }
 
@@ -87,16 +270,80 @@ impl RemoteAttachProgress {
         Self {
             destination: destination.into(),
             local_port,
+            remote_port: None,
             step_destination: RemoteAttachStepState::Done,
             step_issue_code: RemoteAttachStepState::Done,
             step_forward: RemoteAttachStepState::Failed(reason.into()),
             step_verify_exchange: RemoteAttachStepState::Pending,
-            fallback_prevented_notice: Some(
-                "로컬 서버를 대신 띄우지 않았습니다. 띄웠다면 이 Mac의 작업 기록을 원격 서버 기록으로 착각할 수 있습니다."
-                    .to_string(),
-            ),
+            fallback_prevented_notice: Some(LOCAL_FALLBACK_PREVENTED_NOTICE.to_string()),
         }
     }
+
+    pub fn verify_exchange_failed(
+        destination: impl Into<String>,
+        local_port: Option<u16>,
+        remote_port: Option<u16>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            destination: destination.into(),
+            local_port,
+            remote_port,
+            step_destination: RemoteAttachStepState::Done,
+            step_issue_code: RemoteAttachStepState::Done,
+            step_forward: RemoteAttachStepState::Done,
+            step_verify_exchange: RemoteAttachStepState::Failed(reason.into()),
+            fallback_prevented_notice: Some(LOCAL_FALLBACK_PREVENTED_NOTICE.to_string()),
+        }
+    }
+
+    pub fn failed_at(
+        stage: RemoteAttachFailureStage,
+        destination: impl Into<String>,
+        local_port: Option<u16>,
+        remote_port: Option<u16>,
+        reason: impl Into<String>,
+    ) -> Self {
+        match stage {
+            RemoteAttachFailureStage::Destination => {
+                Self::destination_failed(destination, remote_port, reason)
+            }
+            RemoteAttachFailureStage::IssueCode => {
+                Self::issue_code_failed(destination, remote_port, reason)
+            }
+            RemoteAttachFailureStage::Forward => {
+                Self::forward_failed(destination, local_port, reason).with_remote_port(remote_port)
+            }
+            RemoteAttachFailureStage::VerifyExchange => {
+                Self::verify_exchange_failed(destination, local_port, remote_port, reason)
+            }
+        }
+    }
+
+    pub fn with_remote_port(mut self, remote_port: Option<u16>) -> Self {
+        self.remote_port = remote_port;
+        self
+    }
+
+    pub fn failed_stage(&self) -> Option<RemoteAttachFailureStage> {
+        if matches!(self.step_destination, RemoteAttachStepState::Failed(_)) {
+            Some(RemoteAttachFailureStage::Destination)
+        } else if matches!(self.step_issue_code, RemoteAttachStepState::Failed(_)) {
+            Some(RemoteAttachFailureStage::IssueCode)
+        } else if matches!(self.step_forward, RemoteAttachStepState::Failed(_)) {
+            Some(RemoteAttachFailureStage::Forward)
+        } else if matches!(self.step_verify_exchange, RemoteAttachStepState::Failed(_)) {
+            Some(RemoteAttachFailureStage::VerifyExchange)
+        } else {
+            None
+        }
+    }
+}
+
+pub enum StartupBootstrapOutcome<Local> {
+    RemoteConnected(RemoteAttachedDesk),
+    RemoteFailed(RemoteAttachFailure),
+    Local(Local),
 }
 
 pub struct ManagedSshTunnel {
@@ -134,56 +381,278 @@ pub struct RemoteAttachedDesk {
     pub host_mode: Option<HostMode>,
 }
 
+pub fn resolve_startup_with_autostart<Local>(
+    runtime: &tokio::runtime::Runtime,
+    args: &Args,
+    tunnel_exit_tx: Option<async_channel::Sender<BackendMsg>>,
+    mut on_progress: impl FnMut(RemoteAttachProgress),
+    local_autostart: impl FnOnce() -> Result<Local>,
+) -> Result<StartupBootstrapOutcome<Local>> {
+    if args.is_remote_mode() || args.remote_ssh.is_some() {
+        let opts = match RemoteAttachOptions::from_args(args) {
+            Ok(opts) => opts,
+            Err(err) => {
+                let destination = args.remote_ssh.clone().unwrap_or_default();
+                let remote_port = (args.remote_attach_port != 0).then_some(args.remote_attach_port);
+                let failure = RemoteAttachFailure {
+                    destination,
+                    local_port: None,
+                    remote_port,
+                    stage: RemoteAttachFailureStage::Destination,
+                    reason: format!(
+                        "1단계(목적지 확인) 실패 — 로컬 서버로 대체하지 않습니다: {err}"
+                    ),
+                };
+                on_progress(failure.to_progress());
+                return Ok(StartupBootstrapOutcome::RemoteFailed(failure));
+            }
+        };
+        return match runtime.block_on(connect_remote_desk_with_progress(
+            &opts,
+            tunnel_exit_tx,
+            on_progress,
+        )) {
+            Ok(attached) => Ok(StartupBootstrapOutcome::RemoteConnected(attached)),
+            Err(failure) => Ok(StartupBootstrapOutcome::RemoteFailed(failure)),
+        };
+    }
+
+    local_autostart().map(StartupBootstrapOutcome::Local)
+}
+
+pub async fn resolve_remote_or_local_with_autostart<Local, F, Fut>(
+    args: &Args,
+    tunnel_exit_tx: Option<async_channel::Sender<BackendMsg>>,
+    mut on_progress: impl FnMut(RemoteAttachProgress),
+    local_autostart: F,
+) -> Result<StartupBootstrapOutcome<Local>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Local>>,
+{
+    if args.is_remote_mode() || args.remote_ssh.is_some() {
+        let opts = match RemoteAttachOptions::from_args(args) {
+            Ok(opts) => opts,
+            Err(err) => {
+                let destination = args.remote_ssh.clone().unwrap_or_default();
+                let remote_port = (args.remote_attach_port != 0).then_some(args.remote_attach_port);
+                let failure = RemoteAttachFailure {
+                    destination,
+                    local_port: None,
+                    remote_port,
+                    stage: RemoteAttachFailureStage::Destination,
+                    reason: format!(
+                        "1단계(목적지 확인) 실패 — 로컬 서버로 대체하지 않습니다: {err}"
+                    ),
+                };
+                on_progress(failure.to_progress());
+                return Ok(StartupBootstrapOutcome::RemoteFailed(failure));
+            }
+        };
+        return match connect_remote_desk_with_progress(&opts, tunnel_exit_tx, on_progress).await {
+            Ok(attached) => Ok(StartupBootstrapOutcome::RemoteConnected(attached)),
+            Err(failure) => Ok(StartupBootstrapOutcome::RemoteFailed(failure)),
+        };
+    }
+
+    local_autostart().await.map(StartupBootstrapOutcome::Local)
+}
+
 pub async fn connect_remote_desk(
     opts: &RemoteAttachOptions,
     on_exit: Option<async_channel::Sender<BackendMsg>>,
 ) -> Result<RemoteAttachedDesk> {
-    if opts.destination.trim().is_empty() {
-        bail!("원격 SSH 목적지가 비어 있습니다");
+    connect_remote_desk_with_progress(opts, on_exit, |_| {})
+        .await
+        .map_err(anyhow::Error::new)
+}
+
+pub async fn connect_remote_desk_with_progress(
+    opts: &RemoteAttachOptions,
+    on_exit: Option<async_channel::Sender<BackendMsg>>,
+    mut on_progress: impl FnMut(RemoteAttachProgress),
+) -> std::result::Result<RemoteAttachedDesk, RemoteAttachFailure> {
+    let trimmed_dest = opts.destination.trim().to_string();
+    let remote_port = (opts.remote_attach_port != 0).then_some(opts.remote_attach_port);
+    on_progress(
+        RemoteAttachProgress::checking_destination(&trimmed_dest).with_remote_port(remote_port),
+    );
+
+    if trimmed_dest.is_empty() {
+        let reason = "1단계(목적지 확인) 실패: 원격 SSH 목적지가 비어 있습니다".to_string();
+        let failure = RemoteAttachFailure {
+            destination: trimmed_dest,
+            local_port: None,
+            remote_port,
+            stage: RemoteAttachFailureStage::Destination,
+            reason,
+        };
+        on_progress(failure.to_progress());
+        return Err(failure);
+    }
+    if trimmed_dest.starts_with('-') {
+        let reason = format!(
+            "1단계(목적지 확인) 실패: 잘못된 원격 SSH 목적지 '{}'",
+            trimmed_dest
+        );
+        let failure = RemoteAttachFailure {
+            destination: trimmed_dest,
+            local_port: None,
+            remote_port,
+            stage: RemoteAttachFailureStage::Destination,
+            reason,
+        };
+        on_progress(failure.to_progress());
+        return Err(failure);
     }
     if opts.remote_attach_port == 0 {
-        bail!("원격 attach 포트는 0일 수 없습니다");
+        let reason = "1단계(목적지 확인) 실패: 원격 attach 포트는 0일 수 없습니다".to_string();
+        let failure = RemoteAttachFailure {
+            destination: trimmed_dest,
+            local_port: None,
+            remote_port: None,
+            stage: RemoteAttachFailureStage::Destination,
+            reason,
+        };
+        on_progress(failure.to_progress());
+        return Err(failure);
     }
 
-    let issued = run_ssh_session_issue(opts)
-        .await
-        .context("1단계(일회용 코드 발급) 실패 — 로컬 서버로 대체하지 않습니다")?;
+    on_progress(RemoteAttachProgress::connecting(&trimmed_dest).with_remote_port(remote_port));
+    let issued = match run_ssh_session_issue(opts).await {
+        Ok(issued) => issued,
+        Err(err) => {
+            let reason =
+                format!("2단계(일회용 코드 발급) 실패 — 로컬 서버로 대체하지 않습니다: {err}");
+            let failure = RemoteAttachFailure {
+                destination: trimmed_dest,
+                local_port: None,
+                remote_port,
+                stage: RemoteAttachFailureStage::IssueCode,
+                reason,
+            };
+            on_progress(failure.to_progress());
+            return Err(failure);
+        }
+    };
 
-    let local_port = reserve_ephemeral_loopback_port()?;
-    let mut tunnel = spawn_ssh_forward_tunnel(opts, local_port)?;
+    on_progress(RemoteAttachProgress::forwarding(
+        &trimmed_dest,
+        None,
+        remote_port,
+    ));
+    let local_port = match reserve_ephemeral_loopback_port() {
+        Ok(port) => port,
+        Err(err) => {
+            let reason =
+                format!("3단계(SSH 포워드) 실패 — 로컬 서버를 대신 띄우지 않았습니다: {err}");
+            let failure = RemoteAttachFailure {
+                destination: trimmed_dest,
+                local_port: None,
+                remote_port,
+                stage: RemoteAttachFailureStage::Forward,
+                reason,
+            };
+            on_progress(failure.to_progress());
+            return Err(failure);
+        }
+    };
+    on_progress(RemoteAttachProgress::forwarding(
+        &trimmed_dest,
+        Some(local_port),
+        remote_port,
+    ));
+
+    let mut tunnel = match spawn_ssh_forward_tunnel(opts, local_port) {
+        Ok(tunnel) => tunnel,
+        Err(err) => {
+            let reason =
+                format!("3단계(SSH 포워드) 실패 — 로컬 서버를 대신 띄우지 않았습니다: {err}");
+            let failure = RemoteAttachFailure {
+                destination: trimmed_dest,
+                local_port: Some(local_port),
+                remote_port,
+                stage: RemoteAttachFailureStage::Forward,
+                reason,
+            };
+            on_progress(failure.to_progress());
+            return Err(failure);
+        }
+    };
 
     let base_url = format!("http://127.0.0.1:{local_port}");
     let health = match poll_tunnel_health(&base_url, &mut tunnel, opts.health_timeout).await {
         Ok(h) => h,
         Err(err) => {
             tunnel.shutdown();
-            return Err(err).context(
-                "3단계(SSH 포워드 및 헬스 확인) 실패 — 로컬 서버를 대신 띄우지 않았습니다",
+            let reason = format!(
+                "3단계(SSH 포워드 및 헬스 확인) 실패 — 로컬 서버를 대신 띄우지 않았습니다: {err}"
             );
+            let failure = RemoteAttachFailure {
+                destination: trimmed_dest,
+                local_port: Some(local_port),
+                remote_port,
+                stage: RemoteAttachFailureStage::Forward,
+                reason,
+            };
+            on_progress(failure.to_progress());
+            return Err(failure);
         }
     };
 
     if !health.ok {
         tunnel.shutdown();
-        bail!("원격 서버가 정상 상태(ok=true)를 반환하지 않았습니다");
+        let reason = "3단계(SSH 포워드 및 헬스 확인) 실패: 원격 서버가 정상 상태(ok=true)를 반환하지 않았습니다".to_string();
+        let failure = RemoteAttachFailure {
+            destination: trimmed_dest,
+            local_port: Some(local_port),
+            remote_port,
+            stage: RemoteAttachFailureStage::Forward,
+            reason,
+        };
+        on_progress(failure.to_progress());
+        return Err(failure);
     }
+
+    on_progress(RemoteAttachProgress::verifying_exchange(
+        &trimmed_dest,
+        local_port,
+        remote_port,
+    ));
 
     let actual_instance = health.instance_id.clone().unwrap_or_default();
     if actual_instance != issued.instance_id {
         tunnel.shutdown();
-        return Err(DeskError::InstanceMismatch {
+        let mismatch = DeskError::InstanceMismatch {
             expected: issued.instance_id,
             actual: actual_instance,
-        }
-        .into());
+        };
+        let reason = format!("4단계(서버 신원 확인) 실패: {mismatch}");
+        let failure = RemoteAttachFailure {
+            destination: trimmed_dest,
+            local_port: Some(local_port),
+            remote_port,
+            stage: RemoteAttachFailureStage::VerifyExchange,
+            reason,
+        };
+        on_progress(failure.to_progress());
+        return Err(failure);
     }
     if health.version != issued.version {
         tunnel.shutdown();
-        bail!(
-            "원격 서버 버전 불일치: 기대 '{}', 실제 '{}' — 코드를 전송하지 않았습니다",
-            issued.version,
-            health.version
+        let reason = format!(
+            "4단계(서버 신원 확인) 실패: 원격 서버 버전 불일치: 기대 '{}', 실제 '{}' — 코드를 전송하지 않았습니다",
+            issued.version, health.version
         );
+        let failure = RemoteAttachFailure {
+            destination: trimmed_dest,
+            local_port: Some(local_port),
+            remote_port,
+            stage: RemoteAttachFailureStage::VerifyExchange,
+            reason,
+        };
+        on_progress(failure.to_progress());
+        return Err(failure);
     }
 
     let exchange_req = DeviceExchangeRequest {
@@ -196,12 +665,36 @@ pub async fn connect_remote_desk(
             Ok(pair) => pair,
             Err(err) => {
                 tunnel.shutdown();
-                return Err(err).context("4단계(일회용 코드 교환) 실패");
+                let reason = format!("4단계(일회용 코드 교환) 실패: {err}");
+                let failure = RemoteAttachFailure {
+                    destination: trimmed_dest,
+                    local_port: Some(local_port),
+                    remote_port,
+                    stage: RemoteAttachFailureStage::VerifyExchange,
+                    reason,
+                };
+                on_progress(failure.to_progress());
+                return Err(failure);
             }
         };
     drop(exchange_req);
 
-    let client = DeskClient::new_with_gate(config, tunnel.gate().clone())?;
+    let client = match DeskClient::new_with_gate(config, tunnel.gate().clone()) {
+        Ok(client) => client,
+        Err(err) => {
+            tunnel.shutdown();
+            let reason = format!("4단계(일회용 코드 교환) 실패: {err}");
+            let failure = RemoteAttachFailure {
+                destination: trimmed_dest,
+                local_port: Some(local_port),
+                remote_port,
+                stage: RemoteAttachFailureStage::VerifyExchange,
+                reason,
+            };
+            on_progress(failure.to_progress());
+            return Err(failure);
+        }
+    };
     let host_mode = health.host_mode;
 
     #[cfg(test)]
@@ -216,10 +709,16 @@ pub async fn connect_remote_desk(
         on_exit,
     );
 
+    on_progress(RemoteAttachProgress::connected(
+        &trimmed_dest,
+        local_port,
+        remote_port,
+    ));
+
     Ok(RemoteAttachedDesk {
         client,
         tunnel,
-        destination: opts.destination.clone(),
+        destination: trimmed_dest,
         instance_id: exchange_res.instance_id,
         local_port,
         host_mode,
@@ -292,7 +791,10 @@ fn spawn_ssh_forward_tunnel(
     if let Some(key) = &opts.ssh_key {
         cmd.arg("-i").arg(key).arg("-o").arg("IdentitiesOnly=yes");
     }
-    let forward_spec = format!("127.0.0.1:{local_port}:127.0.0.1:{}", opts.remote_attach_port);
+    let forward_spec = format!(
+        "127.0.0.1:{local_port}:127.0.0.1:{}",
+        opts.remote_attach_port
+    );
     cmd.arg("-L")
         .arg(forward_spec)
         .arg(&opts.destination)
@@ -538,12 +1040,24 @@ while True:
         )
     }
 
+    fn parse_test_args(argv: &[&str]) -> Args {
+        clap::Parser::try_parse_from(argv).expect("parse test args")
+    }
+
     #[tokio::test]
     async fn remote_attach_forward_failure_never_falls_back_to_local_server() {
         let dir = make_temp_dir("fwd-fail");
-        let ssh_script = write_executable_script(
+        let ssh_issue_fail = write_executable_script(
             &dir,
-            "fake-ssh-fail.sh",
+            "fake-ssh-issue-fail.sh",
+            r#"#!/bin/sh
+echo "ssh: connect to host 10.6.4.21 port 22: Operation timed out" >&2
+exit 255
+"#,
+        );
+        let ssh_fwd_fail = write_executable_script(
+            &dir,
+            "fake-ssh-fwd-fail.sh",
             r#"#!/bin/sh
 for arg in "$@"; do
   if [ "$arg" = "-N" ]; then
@@ -554,19 +1068,310 @@ done
 printf '{"code":"ONE_TIME_FAIL_CODE","instanceId":"inst-1","version":"0.9.1"}\n'
 "#,
         );
+        let (mock_port, _health_hits, _exchange_hits) =
+            spawn_mock_attach_server("inst-ACTUAL-999", "0.9.1", "COOKIE_NEVER_USED").await;
+        let pid_file = dir.join("ssh-mismatch.pid");
+        let ssh_mismatch = write_executable_script(
+            &dir,
+            "fake-ssh-mismatch.sh",
+            &fake_ssh_forwarding_script(
+                mock_port,
+                "SECRET_CODE_NEVER_SENT",
+                "inst-EXPECTED-111",
+                "0.9.1",
+                &pid_file,
+            ),
+        );
+
         let local_autostart_calls = Arc::new(AtomicUsize::new(0));
-        let opts = RemoteAttachOptions {
-            destination: "afdesk@10.6.4.21".to_string(),
-            ssh_key: None,
-            remote_attach_port: 4327,
-            ssh_bin: ssh_script,
-            device_label: "test-mac".to_string(),
-            health_timeout: Duration::from_secs(2),
-            revoke_on_exit: true,
-        };
-        let res = connect_remote_desk(&opts, None).await;
-        assert!(res.is_err());
-        assert_eq!(local_autostart_calls.load(Ordering::SeqCst), 0);
+
+        let empty_dest_args = parse_test_args(&["desk-gpui", "--remote-ssh", ""]);
+        let issue_fail_args = parse_test_args(&[
+            "desk-gpui",
+            "--remote-ssh",
+            "afdesk@10.6.4.21",
+            "--ssh-bin",
+            ssh_issue_fail.to_str().expect("utf8 path"),
+        ]);
+        let fwd_fail_args = parse_test_args(&[
+            "desk-gpui",
+            "--remote-ssh",
+            "afdesk@10.6.4.21",
+            "--ssh-bin",
+            ssh_fwd_fail.to_str().expect("utf8 path"),
+        ]);
+        let mismatch_args = parse_test_args(&[
+            "desk-gpui",
+            "--remote-ssh",
+            "afdesk@10.6.4.21",
+            "--ssh-bin",
+            ssh_mismatch.to_str().expect("utf8 path"),
+        ]);
+
+        let expected_stages = [
+            (&empty_dest_args, RemoteAttachFailureStage::Destination),
+            (&issue_fail_args, RemoteAttachFailureStage::IssueCode),
+            (&fwd_fail_args, RemoteAttachFailureStage::Forward),
+            (&mismatch_args, RemoteAttachFailureStage::VerifyExchange),
+        ];
+
+        for (args, expected_stage) in expected_stages {
+            let calls = local_autostart_calls.clone();
+            let mut snapshots = Vec::new();
+            let outcome = resolve_remote_or_local_with_autostart(
+                args,
+                None,
+                |progress| snapshots.push(progress),
+                move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("unexpected-local-fallback")
+                },
+            )
+            .await
+            .expect("bootstrap outcome");
+            assert_eq!(
+                local_autostart_calls.load(Ordering::SeqCst),
+                0,
+                "remote attach failure at {expected_stage:?} must never invoke local autostart"
+            );
+            match outcome {
+                StartupBootstrapOutcome::RemoteFailed(failure) => {
+                    assert_eq!(failure.stage, expected_stage);
+                    let last = snapshots.last().expect("at least one progress snapshot");
+                    assert_eq!(last.failed_stage(), Some(expected_stage));
+                    assert!(last.fallback_prevented_notice.is_some());
+                    match expected_stage {
+                        RemoteAttachFailureStage::Destination => {
+                            assert!(matches!(
+                                last.step_destination,
+                                RemoteAttachStepState::Failed(_)
+                            ));
+                            assert_eq!(last.step_issue_code, RemoteAttachStepState::Pending);
+                            assert_eq!(last.step_forward, RemoteAttachStepState::Pending);
+                            assert_eq!(last.step_verify_exchange, RemoteAttachStepState::Pending);
+                        }
+                        RemoteAttachFailureStage::IssueCode => {
+                            assert_eq!(last.step_destination, RemoteAttachStepState::Done);
+                            assert!(matches!(
+                                last.step_issue_code,
+                                RemoteAttachStepState::Failed(_)
+                            ));
+                            assert_eq!(last.step_forward, RemoteAttachStepState::Pending);
+                            assert_eq!(last.step_verify_exchange, RemoteAttachStepState::Pending);
+                        }
+                        RemoteAttachFailureStage::Forward => {
+                            assert_eq!(last.step_destination, RemoteAttachStepState::Done);
+                            assert_eq!(last.step_issue_code, RemoteAttachStepState::Done);
+                            assert!(matches!(
+                                last.step_forward,
+                                RemoteAttachStepState::Failed(_)
+                            ));
+                            assert_eq!(last.step_verify_exchange, RemoteAttachStepState::Pending);
+                        }
+                        RemoteAttachFailureStage::VerifyExchange => {
+                            assert_eq!(last.step_destination, RemoteAttachStepState::Done);
+                            assert_eq!(last.step_issue_code, RemoteAttachStepState::Done);
+                            assert_eq!(last.step_forward, RemoteAttachStepState::Done);
+                            assert!(matches!(
+                                last.step_verify_exchange,
+                                RemoteAttachStepState::Failed(_)
+                            ));
+                        }
+                    }
+                }
+                other => panic!(
+                    "expected RemoteFailed({expected_stage:?}), got {}",
+                    match other {
+                        StartupBootstrapOutcome::RemoteConnected(_) => "RemoteConnected",
+                        StartupBootstrapOutcome::RemoteFailed(_) => "RemoteFailed",
+                        StartupBootstrapOutcome::Local(_) => "Local",
+                    }
+                ),
+            }
+        }
+
+        let local_args = parse_test_args(&["desk-gpui"]);
+        let calls = local_autostart_calls.clone();
+        let local_outcome = resolve_remote_or_local_with_autostart(
+            &local_args,
+            None,
+            |_| {},
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok("local-desk")
+            },
+        )
+        .await
+        .expect("local bootstrap");
+        assert!(matches!(
+            local_outcome,
+            StartupBootstrapOutcome::Local("local-desk")
+        ));
+        assert_eq!(local_autostart_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_startup_with_autostart_isolates_remote_failures_and_tracks_live_steps() {
+        let dir = make_temp_dir("startup-seam");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        let ssh_fwd_fail = write_executable_script(
+            &dir,
+            "fake-ssh-fwd-fail.sh",
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-N" ]; then
+    echo "forward refused" >&2
+    exit 255
+  fi
+done
+printf '{"code":"CODE-1","instanceId":"inst-1","version":"0.9.1"}\n'
+"#,
+        );
+        let remote_args = parse_test_args(&[
+            "desk-gpui",
+            "--remote-ssh",
+            "afdesk@10.6.4.21",
+            "--ssh-bin",
+            ssh_fwd_fail.to_str().expect("utf8 path"),
+        ]);
+
+        let autostart_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_remote = autostart_calls.clone();
+        let mut snapshots = Vec::new();
+        let outcome = resolve_startup_with_autostart(
+            &rt,
+            &remote_args,
+            None,
+            |p| snapshots.push(p),
+            move || {
+                calls_for_remote.fetch_add(1, Ordering::SeqCst);
+                Ok("local-fallback")
+            },
+        )
+        .expect("startup outcome");
+        assert_eq!(autostart_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            outcome,
+            StartupBootstrapOutcome::RemoteFailed(RemoteAttachFailure {
+                stage: RemoteAttachFailureStage::Forward,
+                ..
+            })
+        ));
+        assert!(
+            snapshots
+                .iter()
+                .any(|p| p.step_destination == RemoteAttachStepState::Active)
+        );
+        assert!(snapshots.iter().any(|p| {
+            p.step_destination == RemoteAttachStepState::Done
+                && p.step_issue_code == RemoteAttachStepState::Active
+        }));
+        assert!(snapshots.iter().any(|p| {
+            p.step_issue_code == RemoteAttachStepState::Done
+                && p.step_forward == RemoteAttachStepState::Active
+        }));
+        assert!(matches!(
+            snapshots.last().map(|p| &p.step_forward),
+            Some(RemoteAttachStepState::Failed(_))
+        ));
+
+        let (mock_port, _h, _e) = rt.block_on(spawn_mock_attach_server(
+            "inst-live-1",
+            "0.9.1",
+            "SYNTHETIC_LIVE_COOKIE",
+        ));
+        let pid_file = dir.join("ssh-ok.pid");
+        let ssh_ok = write_executable_script(
+            &dir,
+            "fake-ssh-ok.sh",
+            &fake_ssh_forwarding_script(
+                mock_port,
+                "SYNTHETIC_LIVE_CODE",
+                "inst-live-1",
+                "0.9.1",
+                &pid_file,
+            ),
+        );
+        let ok_args = parse_test_args(&[
+            "desk-gpui",
+            "--remote-ssh",
+            "afdesk@10.6.4.21",
+            "--remote-attach-port",
+            &mock_port.to_string(),
+            "--ssh-bin",
+            ssh_ok.to_str().expect("utf8 path"),
+        ]);
+        let calls_for_ok = autostart_calls.clone();
+        let mut ok_snapshots = Vec::new();
+        let ok_outcome = resolve_startup_with_autostart(
+            &rt,
+            &ok_args,
+            None,
+            |p| ok_snapshots.push(p),
+            move || {
+                calls_for_ok.fetch_add(1, Ordering::SeqCst);
+                Ok("local-fallback")
+            },
+        )
+        .expect("ok startup");
+        assert_eq!(autostart_calls.load(Ordering::SeqCst), 0);
+        match ok_outcome {
+            StartupBootstrapOutcome::RemoteConnected(mut attached) => {
+                assert_eq!(attached.instance_id, "inst-live-1");
+                attached.tunnel.shutdown();
+            }
+            _ => panic!("expected RemoteConnected"),
+        }
+        assert!(
+            ok_snapshots
+                .iter()
+                .any(|p| p.step_destination == RemoteAttachStepState::Active)
+        );
+        assert!(
+            ok_snapshots
+                .iter()
+                .any(|p| p.step_issue_code == RemoteAttachStepState::Active)
+        );
+        assert!(ok_snapshots.iter().any(|p| {
+            p.step_forward == RemoteAttachStepState::Active && p.local_port.is_some()
+        }));
+        assert!(ok_snapshots.iter().any(|p| {
+            p.step_verify_exchange == RemoteAttachStepState::Active && p.local_port.is_some()
+        }));
+        let final_snap = ok_snapshots.last().expect("final snapshot");
+        assert_eq!(final_snap.step_destination, RemoteAttachStepState::Done);
+        assert_eq!(final_snap.step_issue_code, RemoteAttachStepState::Done);
+        assert_eq!(final_snap.step_forward, RemoteAttachStepState::Done);
+        assert_eq!(final_snap.step_verify_exchange, RemoteAttachStepState::Done);
+        assert_eq!(final_snap.remote_port, Some(mock_port));
+        assert!(final_snap.fallback_prevented_notice.is_none());
+
+        let local_args = parse_test_args(&["desk-gpui"]);
+        let calls_for_local = autostart_calls.clone();
+        let local_outcome = resolve_startup_with_autostart(
+            &rt,
+            &local_args,
+            None,
+            |_| {},
+            move || {
+                calls_for_local.fetch_add(1, Ordering::SeqCst);
+                Ok("local-desk")
+            },
+        )
+        .expect("local startup");
+        assert!(matches!(
+            local_outcome,
+            StartupBootstrapOutcome::Local("local-desk")
+        ));
+        assert_eq!(autostart_calls.load(Ordering::SeqCst), 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -677,7 +1482,9 @@ printf '{"code":"ONE_TIME_FAIL_CODE","instanceId":"inst-1","version":"0.9.1"}\n'
                     rc.fetch_add(1, Ordering::SeqCst);
                 }
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
@@ -719,7 +1526,9 @@ printf '{"code":"ONE_TIME_FAIL_CODE","instanceId":"inst-1","version":"0.9.1"}\n'
                     lh.fetch_add(1, Ordering::SeqCst);
                 }
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });

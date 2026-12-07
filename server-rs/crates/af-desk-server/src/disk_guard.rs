@@ -113,7 +113,9 @@ fn probe_available_bytes_df(dir: &Path) -> Result<u64, String> {
     } else {
         dir.parent().unwrap_or_else(|| Path::new("/"))
     };
-    let output = Command::new("df")
+    let mut cmd = Command::new("df");
+    crate::vault::scrub_std_command_env(&mut cmd);
+    let output = cmd
         .arg("-Pk")
         .arg("--")
         .arg(target)
