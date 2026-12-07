@@ -1,13 +1,19 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader};
+#[cfg(target_os = "macos")]
+use std::io::{Read, Write};
+#[cfg(target_os = "macos")]
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::qa_browser::{QaMobileInput, QaMobileInputKind};
 use desk_protocol::{DeskClient, DeskConfig, DeskError, QaPlatform};
@@ -36,10 +42,12 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct SimShutdownGuard {
     udid: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for SimShutdownGuard {
     fn drop(&mut self) {
         if let Some(udid) = self.udid.take() {

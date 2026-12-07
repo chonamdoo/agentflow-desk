@@ -1801,6 +1801,7 @@ async fn axe_tool_capture(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(
     }
     let mut cmd = Command::new(executable);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
