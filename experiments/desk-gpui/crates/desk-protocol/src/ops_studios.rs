@@ -590,6 +590,74 @@ struct VaultEnvelope {
     items: Vec<StudioDeliverableRecord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkSessionMode {
+    Ideation,
+    General,
+    Doc,
+}
+
+impl ThinkSessionMode {
+    pub const ALL: [Self; 3] = [Self::Ideation, Self::General, Self::Doc];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ideation" => Some(Self::Ideation),
+            "general" => Some(Self::General),
+            "doc" => Some(Self::Doc),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Ideation => "ideation",
+            Self::General => "general",
+            Self::Doc => "doc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkLensKind {
+    FreeBrainstorm,
+    DevilsAdvocate,
+    Decision2x2,
+    WritingPlanning,
+    LifeCareerOps,
+}
+
+impl ThinkLensKind {
+    pub const ALL: [Self; 5] = [
+        Self::FreeBrainstorm,
+        Self::DevilsAdvocate,
+        Self::Decision2x2,
+        Self::WritingPlanning,
+        Self::LifeCareerOps,
+    ];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "free_brainstorm" => Some(Self::FreeBrainstorm),
+            "devils_advocate" => Some(Self::DevilsAdvocate),
+            "decision_2x2" => Some(Self::Decision2x2),
+            "writing_planning" => Some(Self::WritingPlanning),
+            "life_career_ops" => Some(Self::LifeCareerOps),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::FreeBrainstorm => "free_brainstorm",
+            Self::DevilsAdvocate => "devils_advocate",
+            Self::Decision2x2 => "decision_2x2",
+            Self::WritingPlanning => "writing_planning",
+            Self::LifeCareerOps => "life_career_ops",
+        }
+    }
+}
+
 /// Request payload for starting a Think-mode everyday session via `POST /api/sessions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1327,12 +1395,22 @@ impl DeskClient {
                 "think prompt text must not be empty".to_string(),
             ));
         }
+        let session_mode =
+            ThinkSessionMode::from_wire_str(&request.session_mode).ok_or_else(|| {
+                DeskError::InvalidConfig(format!(
+                    "invalid think sessionMode: {}",
+                    request.session_mode.trim()
+                ))
+            })?;
+        let lens = ThinkLensKind::from_wire_str(&request.lens).ok_or_else(|| {
+            DeskError::InvalidConfig(format!("invalid think lens: {}", request.lens.trim()))
+        })?;
         let url = self.config().http_url("api/sessions")?;
         let wire = StartThinkSessionWire {
             project_id: None,
             role: "agent",
-            session_mode: request.session_mode.trim(),
-            lens: request.lens.trim(),
+            session_mode: session_mode.as_wire_str(),
+            lens: lens.as_wire_str(),
             input: ThinkInput { text: trimmed },
         };
         self.bots_send_json(Method::POST, url, Some(&wire)).await
@@ -1678,5 +1756,98 @@ mod tests {
         assert_eq!(vis.path.as_deref(), Some(".agent-flow/VISION.md"));
         assert_eq!(vis.exists, Some(true));
         assert_eq!(vis.vision_text(), "# Goals");
+    }
+
+    #[tokio::test]
+    async fn start_think_session_rejects_invalid_mode_and_lens_fail_closed() {
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9999", "tok").unwrap()).unwrap();
+        let bad_mode = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "code".to_string(),
+                lens: "decision_2x2".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await;
+        assert!(matches!(bad_mode, Err(DeskError::InvalidConfig(_))));
+
+        let empty_mode = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "   ".to_string(),
+                lens: "free_brainstorm".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await;
+        assert!(matches!(empty_mode, Err(DeskError::InvalidConfig(_))));
+
+        let bad_lens = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "ideation".to_string(),
+                lens: "unknown_lens".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await;
+        assert!(matches!(bad_lens, Err(DeskError::InvalidConfig(_))));
+
+        let empty_text = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "doc".to_string(),
+                lens: "writing_planning".to_string(),
+                text: "   ".to_string(),
+            })
+            .await;
+        assert!(matches!(empty_text, Err(DeskError::InvalidConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn start_think_session_emits_top_level_mode_and_all_five_lenses() {
+        for mode in ThinkSessionMode::ALL {
+            for lens in ThinkLensKind::ALL {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (_, raw_body) = req.split_once("\r\n\r\n").unwrap();
+                    let body_json: Value = serde_json::from_str(raw_body.trim()).unwrap();
+                    let resp_body = json!({
+                        "status": "started",
+                        "sessionId": "sess-think-1",
+                        "seq": 1
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                    body_json
+                });
+                let client =
+                    DeskClient::new(DeskConfig::new(format!("http://{addr}"), "tok").unwrap())
+                        .unwrap();
+                let outcome = client
+                    .start_think_session(&StartThinkSessionRequest {
+                        session_mode: format!(" {} ", mode.as_wire_str().to_ascii_uppercase()),
+                        lens: format!(" {} ", lens.as_wire_str().to_ascii_uppercase()),
+                        text: "  Explore strategy  ".to_string(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    StartSessionOutcome::Started { session_id, .. } if session_id == "sess-think-1"
+                ));
+                let sent = server.await.unwrap();
+                assert_eq!(sent["projectId"], Value::Null);
+                assert_eq!(sent["role"], json!("agent"));
+                assert_eq!(sent["sessionMode"], json!(mode.as_wire_str()));
+                assert_eq!(sent["lens"], json!(lens.as_wire_str()));
+                assert_eq!(sent["input"]["text"], json!("Explore strategy"));
+            }
+        }
     }
 }
