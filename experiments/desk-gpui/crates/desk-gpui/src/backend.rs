@@ -9612,11 +9612,20 @@ fn parse_thread_minute_timestamp(raw: &str) -> Option<DateTime<chrono::FixedOffs
 fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
     let tool_name = t.tool_name.trim();
     let badge = match tool_name.to_ascii_lowercase().as_str() {
-        "" => "도구".to_string(),
+        "" | "mcp_tool_call" => t
+            .tool
+            .as_deref()
+            .and_then(clean_non_json_inline)
+            .unwrap_or_else(|| {
+                if tool_name.is_empty() {
+                    "도구".to_string()
+                } else {
+                    "MCP 도구".to_string()
+                }
+            }),
         "command_execution" => "명령 실행".to_string(),
         "file_change" => "파일 변경".to_string(),
         "web_search" => "웹 검색".to_string(),
-        "mcp_tool_call" => "MCP 도구".to_string(),
         _ => tool_name.to_string(),
     };
 
@@ -9626,8 +9635,11 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         .and_then(clean_non_json_inline)
         .or_else(|| t.command.as_deref().and_then(clean_non_json_inline))
         .or_else(|| t.path.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| t.changes.as_deref().and_then(summarize_file_changes_slice))
         .or_else(|| t.query.as_deref().and_then(clean_non_json_inline))
         .or_else(|| t.url.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| format_mcp_target(t.server.as_deref(), t.tool.as_deref()))
+        .or_else(|| t.action.as_deref().and_then(clean_non_json_inline))
         .or_else(|| t.input.as_ref().and_then(summarize_json_value))
         .or_else(|| {
             t.output
@@ -9887,6 +9899,35 @@ fn format_codex_plan_summary(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn summarize_file_changes_slice(changes: &[serde_json::Value]) -> Option<String> {
+    let paths: Vec<String> = changes
+        .iter()
+        .filter_map(|c| {
+            c.get("path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(first_meaningful_line)
+        })
+        .collect();
+    if paths.is_empty() {
+        None
+    } else if paths.len() == 1 {
+        Some(paths[0].clone())
+    } else {
+        Some(format!("{} 외 {}개 파일", paths[0], paths.len() - 1))
+    }
+}
+
+fn format_mcp_target(server: Option<&str>, tool: Option<&str>) -> Option<String> {
+    let clean_tool = tool.and_then(first_meaningful_line);
+    let clean_server = server.and_then(first_meaningful_line);
+    match (clean_server, clean_tool) {
+        (Some(srv), Some(t)) => Some(format!("{srv}/{t}")),
+        (None, Some(t)) => Some(t),
+        (Some(srv), None) => Some(srv),
+        (None, None) => None,
+    }
+}
+
 fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
     match val {
         serde_json::Value::String(s) => first_meaningful_line(s),
@@ -9915,35 +9956,16 @@ fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
                     return Some(text);
                 }
             }
-            if let Some(changes) = map.get("changes").and_then(serde_json::Value::as_array) {
-                let paths: Vec<String> = changes
-                    .iter()
-                    .filter_map(|c| {
-                        c.get("path")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(first_meaningful_line)
-                    })
-                    .collect();
-                if !paths.is_empty() {
-                    if paths.len() == 1 {
-                        return Some(paths[0].clone());
-                    }
-                    return Some(format!("{} 외 {}개 파일", paths[0], paths.len() - 1));
-                }
-            }
-            if let Some(tool) = map
-                .get("tool")
-                .and_then(serde_json::Value::as_str)
-                .and_then(first_meaningful_line)
+            if let Some(changes) = map.get("changes").and_then(serde_json::Value::as_array)
+                && let Some(summary) = summarize_file_changes_slice(changes)
             {
-                let server = map
-                    .get("server")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(first_meaningful_line);
-                return Some(match server {
-                    Some(srv) => format!("{srv}/{tool}"),
-                    None => tool,
-                });
+                return Some(summary);
+            }
+            if let Some(target) = format_mcp_target(
+                map.get("server").and_then(serde_json::Value::as_str),
+                map.get("tool").and_then(serde_json::Value::as_str),
+            ) {
+                return Some(target);
             }
             if let Some(todo) = format_codex_todo_list_summary(val) {
                 return Some(todo);
@@ -14133,27 +14155,25 @@ Idle: 2
     #[test]
     fn item_to_view_formats_codex_tool_calls_todo_list_plan_and_reasoning() {
         let mut days = HashSet::new();
-        let mk_record = |id: &str, item: Item| ItemRecord {
-            seq: 1,
+        let mk_record = |item: Item| ItemRecord {
+            session_id: "s1".to_string(),
+            thread_id: "th1".to_string(),
             turn_id: "t1".to_string(),
             position: 0,
             created_at: "2026-12-08T01:00:00Z".to_string(),
+            updated_at: "2026-12-08T01:00:00Z".to_string(),
             item,
-            raw: json!({ "id": id }),
         };
 
         let todo = item_to_view(
-            &mk_record(
-                "todo-1",
-                Item::Other(json!({
-                    "id": "todo-1",
-                    "type": "todo_list",
-                    "items": [
-                        { "text": "Inspect providers", "completed": true },
-                        { "text": "Wire WorkingCard", "completed": false }
-                    ]
-                })),
-            ),
+            &mk_record(Item::Other(json!({
+                "id": "todo-1",
+                "type": "todo_list",
+                "items": [
+                    { "text": "Inspect providers", "completed": true },
+                    { "text": "Wire WorkingCard", "completed": false }
+                ]
+            }))),
             None,
             &mut days,
         )
@@ -14162,14 +14182,11 @@ Idle: 2
         assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
 
         let plan = item_to_view(
-            &mk_record(
-                "plan-1",
-                Item::Other(json!({
-                    "id": "plan-1",
-                    "type": "plan",
-                    "steps": [{ "text": "Parse CodexJsonl" }, { "text": "Update GPUI" }]
-                })),
-            ),
+            &mk_record(Item::Other(json!({
+                "id": "plan-1",
+                "type": "plan",
+                "steps": [{ "text": "Parse CodexJsonl" }, { "text": "Update GPUI" }]
+            }))),
             None,
             &mut days,
         )
@@ -14178,14 +14195,11 @@ Idle: 2
         assert_eq!(plan.body, "Parse CodexJsonl · Update GPUI");
 
         let reasoning = item_to_view(
-            &mk_record(
-                "reason-1",
-                Item::Other(json!({
-                    "id": "reason-1",
-                    "type": "reasoning",
-                    "summary": "Comparing Codex item schemas"
-                })),
-            ),
+            &mk_record(Item::Other(json!({
+                "id": "reason-1",
+                "type": "reasoning",
+                "summary": "Comparing Codex item schemas"
+            }))),
             None,
             &mut days,
         )
@@ -14194,29 +14208,30 @@ Idle: 2
         assert_eq!(reasoning.body, "Comparing Codex item schemas");
 
         let file_change = item_to_view(
-            &mk_record(
-                "fc-1",
-                Item::ToolCall(ToolCallItemFields {
-                    id: Some("fc-1".to_string()),
-                    status: ItemStatus::Completed,
-                    tool_name: "file_change".to_string(),
-                    tool_kind: ToolKind::Unknown,
-                    title: None,
-                    command: None,
-                    path: None,
-                    query: None,
-                    url: None,
-                    input: Some(json!({
-                        "changes": [
-                            { "path": "src/drivers.rs", "kind": "update" },
-                            { "path": "src/thread_pane.rs", "kind": "update" }
-                        ]
-                    })),
-                    output: None,
-                    exit_code: None,
-                    duration_ms: Some(120),
-                }),
-            ),
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "fc-1".to_string(),
+                status: ItemStatus::Completed,
+                tool_name: "file_change".to_string(),
+                tool_kind: ToolKind::Unknown,
+                title: None,
+                input: None,
+                output: None,
+                error: None,
+                duration_ms: Some(120),
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: None,
+                tool: None,
+                action: None,
+                changes: Some(vec![
+                    json!({ "path": "src/drivers.rs", "kind": "update" }),
+                    json!({ "path": "src/thread_pane.rs", "kind": "update" }),
+                ]),
+            }))),
             None,
             &mut days,
         )
@@ -14226,29 +14241,32 @@ Idle: 2
         assert_eq!(file_change.meta.as_deref(), Some("120ms"));
 
         let mcp = item_to_view(
-            &mk_record(
-                "mcp-1",
-                Item::ToolCall(ToolCallItemFields {
-                    id: Some("mcp-1".to_string()),
-                    status: ItemStatus::InProgress,
-                    tool_name: "mcp_tool_call".to_string(),
-                    tool_kind: ToolKind::Unknown,
-                    title: None,
-                    command: None,
-                    path: None,
-                    query: None,
-                    url: None,
-                    input: Some(json!({ "server": "docs", "tool": "search_docs" })),
-                    output: None,
-                    exit_code: None,
-                    duration_ms: None,
-                }),
-            ),
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "mcp-1".to_string(),
+                status: ItemStatus::InProgress,
+                tool_name: "mcp_tool_call".to_string(),
+                tool_kind: ToolKind::Unknown,
+                title: None,
+                input: None,
+                output: None,
+                error: None,
+                duration_ms: None,
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: Some("docs".to_string()),
+                tool: Some("search_docs".to_string()),
+                action: None,
+                changes: None,
+            }))),
             None,
             &mut days,
         )
         .expect("mcp tool view");
-        assert_eq!(mcp.badge, "MCP 도구");
+        assert_eq!(mcp.badge, "search_docs");
         assert_eq!(mcp.body, "docs/search_docs");
         assert_eq!(mcp.meta.as_deref(), Some("실행 중"));
     }
