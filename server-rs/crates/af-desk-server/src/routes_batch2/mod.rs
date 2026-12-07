@@ -640,6 +640,15 @@ impl Batch2State {
         }
     }
 
+    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+        let now = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return std::collections::HashSet::new();
+        };
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions.keys().cloned().collect()
+    }
+
     pub fn revoke_device(&self, device_id: &str) -> bool {
         self.revoke_device_with_persist(device_id, || Ok::<(), std::convert::Infallible>(()))
             .unwrap_or(false)

@@ -2085,7 +2085,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if method != "session/update" {
             return;
         }
-        if params.get("sessionId").and_then(Value::as_str) != self.session_id.as_deref() {
+        if !self.matches_active_session(params) {
             return;
         }
         let Some(update) = params.get("update") else {
@@ -2666,6 +2666,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
 enum SessionOpenMode {
     New,
     Resumed,
+    Loaded,
     FellBackToNew,
 }
 
@@ -2678,7 +2679,14 @@ struct OpenedSession {
 
 impl OpenedSession {
     const fn is_resumed(&self) -> bool {
-        matches!(self.mode, SessionOpenMode::Resumed)
+        matches!(
+            self.mode,
+            SessionOpenMode::Resumed | SessionOpenMode::Loaded
+        )
+    }
+
+    const fn is_loaded_history(&self) -> bool {
+        matches!(self.mode, SessionOpenMode::Loaded)
     }
 }
 
@@ -2728,7 +2736,7 @@ async fn resume_session<W, R, F>(
     state: &mut TurnState<F>,
     params: Value,
     caps: AgentCapabilities,
-) -> Result<Value, AcpFailure>
+) -> Result<(Value, SessionOpenMode), AcpFailure>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -2737,13 +2745,17 @@ where
     if caps.can_resume {
         match conn.request("session/resume", params.clone(), state).await {
             Err(failure) if failure.is_method_not_found() && caps.can_load => {
-                return load_session_history(conn, state, params).await;
+                return load_session_history(conn, state, params)
+                    .await
+                    .map(|setup| (setup, SessionOpenMode::Loaded));
             }
-            other => return other,
+            other => return other.map(|setup| (setup, SessionOpenMode::Resumed)),
         }
     }
     if caps.can_load {
-        return load_session_history(conn, state, params).await;
+        return load_session_history(conn, state, params)
+            .await
+            .map(|setup| (setup, SessionOpenMode::Loaded));
     }
     Err(AcpFailure::Rpc {
         code: JSONRPC_METHOD_NOT_FOUND,
@@ -2785,7 +2797,7 @@ where
             );
             state.session_id = Some(resume_id.to_string());
             match resume_session(conn, state, params, caps).await {
-                Ok(setup) => {
+                Ok((setup, mode)) => {
                     let session_id = setup
                         .get("sessionId")
                         .and_then(Value::as_str)
@@ -2795,7 +2807,7 @@ where
                     state.session_id = Some(session_id.clone());
                     return Ok(OpenedSession {
                         session_id,
-                        mode: SessionOpenMode::Resumed,
+                        mode,
                         setup,
                         prompt: plan.prompt.clone(),
                     });
@@ -3264,7 +3276,12 @@ where
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.is_resumed();
     state.sync_setup(&opened.setup);
-    conn.drain_buffered_notifications(state).await?;
+    if opened.is_loaded_history() {
+        let guard = LoadingHistoryGuard::enter(state);
+        conn.drain_buffered_notifications(guard.state).await?;
+    } else {
+        conn.drain_buffered_notifications(state).await?;
+    }
     apply_model_selection(conn, state, &opened, plan).await?;
     conn.drain_buffered_notifications(state).await?;
     ensure_active_model_not_placeholder(state)?;
@@ -8434,5 +8451,185 @@ done
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sessionless_update_notification_is_ignored_before_session_id_is_set() {
+        let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(
+            false,
+        )));
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            noop_progress,
+        );
+        state.evidence_sink = Some(Arc::clone(&evidence));
+        assert!(state.session_id.is_none());
+
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "premature" }
+                }
+            }),
+        );
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": Value::Null,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "premature-tc",
+                    "title": "Hidden tool",
+                    "kind": "read"
+                }
+            }),
+        );
+
+        let ev = evidence.lock().expect("ev").clone();
+        assert!(state.text_bytes.is_empty());
+        assert!(state.tool_events.is_empty());
+        assert_eq!(ev.output_text_bytes, 0);
+        assert_eq!(ev.tool_use_count, 0);
+        assert!(ev.is_side_effect_free());
+    }
+
+    #[tokio::test]
+    async fn session_load_trailing_unflagged_replay_after_ok_is_suppressed_by_drain() {
+        let mut load_plan = plan(ToolProfile::WriteWorker);
+        load_plan.resume_session_id = Some("hist-load-trailing".to_string());
+        let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let frames = match method {
+                    "initialize" => vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "loadSession": true }
+                        }
+                    })],
+                    "session/load" => vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "hist-load-trailing" }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "trailing-hist-tc",
+                                    "title": "Prior tool",
+                                    "kind": "read"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "trailing replay" }
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "usage": { "inputTokens": 4096, "outputTokens": 512 }
+                                }
+                            }
+                        }),
+                    ],
+                    "session/prompt" => vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "live-tc-1",
+                                    "title": "Read file",
+                                    "kind": "read"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-trailing",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "fresh reply" }
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    ],
+                    _ => vec![json!({ "jsonrpc": "2.0", "id": id, "result": {} })],
+                };
+                let mut batch = String::new();
+                for frame in frames {
+                    batch.push_str(&format!("{frame}\n"));
+                }
+                if agent_write.write_all(batch.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut state = TurnState::new(
+            load_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            noop_progress,
+        );
+        state.evidence_sink = Some(Arc::clone(&evidence));
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+        let outcome = drive_turn(&mut conn, &mut state, &load_plan, "/tmp/work").await;
+        drop(conn);
+        let _ = agent_task.await;
+        let ev = evidence.lock().expect("ev").clone();
+
+        assert_eq!(outcome.expect("turn ok"), "end_turn");
+        assert!(!state.loading_history);
+        assert!(state.resumed_session);
+        assert_eq!(ev.tool_use_count, 1);
+        assert_eq!(ev.output_text_bytes, "fresh reply".len() as u64);
+        assert_eq!(ev.usage.input_tokens, 0);
+        assert_eq!(ev.usage.output_tokens, 0);
+        let output = state.finish("end_turn").expect("output");
+        assert_eq!(output.parsed.text, "fresh reply");
+        assert_eq!(output.parsed.tool_events.len(), 1);
     }
 }

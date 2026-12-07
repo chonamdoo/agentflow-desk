@@ -600,6 +600,15 @@ impl ServerState {
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),
             )));
+            if config.host_mode == HostMode::Normal {
+                crate::routes_batch3::mobile_parity::spawn_push_dispatcher(
+                    Arc::clone(notify_db),
+                    Arc::clone(&batch2_state),
+                    Arc::clone(&batch4_state),
+                    Arc::clone(&batch3_state.mobile_parity),
+                    shutdown_tx.subscribe(),
+                );
+            }
             if config.host_mode == HostMode::Normal
                 && let Some(dir) = &data_dir
             {
@@ -1033,6 +1042,17 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_test_vault(&self, vault: Arc<crate::vault::ServerVault>) {
         self.state.batch3_state.set_vault(Some(vault));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_mobile_push_config_override(
+        &self,
+        cfg: Option<crate::routes_batch3::mobile_parity::PushConfig>,
+    ) {
+        self.state
+            .batch3_state
+            .mobile_parity
+            .set_push_config_override(cfg);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3560,6 +3580,7 @@ async fn dispatch_authenticated(
             port: state.auth.port,
             csp_host: csp_host_ref,
             skip_csp,
+            bearer_token,
             raw_query: parts.uri.query(),
             body: &body_bytes,
         };

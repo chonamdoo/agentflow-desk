@@ -41,15 +41,15 @@ use desk_protocol::{
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
     ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome, StartSessionRequest,
-    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
-    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
-    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
+    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
+    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UpsertBotBindingRequest,
+    UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse,
+    UsageLimitsResponse, UsageProjectSummary, UsageReportQuery, UsageReportResponse,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse, VoiceInventoryResponse,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
     classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
     format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
@@ -205,6 +205,18 @@ pub enum BackendMsg {
         bot_id: Option<String>,
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
+    SlashCommandsLoaded {
+        scope_key: String,
+        commands: Vec<SlashCommand>,
+    },
+    SideChatStarted {
+        parent_session_id: String,
+        result: Result<String, String>,
+    },
+    SessionCompacted {
+        session_id: String,
+        result: Result<(), String>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -1728,6 +1740,120 @@ impl BackendController {
         self.runtime.spawn(async move {
             if let Err(err) = client.stop_session(&session_id).await {
                 let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+            }
+        });
+    }
+
+    pub fn compact_session(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.compact_session(&session_id).await {
+                Ok(()) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionCompacted { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn start_side_chat(&self, session_id: String, question: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SideChatStarted {
+                parent_session_id: session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let req = StartSideChatRequest {
+                question,
+                turn_id: None,
+            };
+            let result = match client.start_side_chat(&session_id, &req).await {
+                Ok(res) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(res.session_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SideChatStarted {
+                    parent_session_id: session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_slash_commands(&self, scope_key: String, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client.list_session_slash_commands(&session_id).await {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_project_slash_commands(
+        &self,
+        scope_key: String,
+        project_id: String,
+        provider: String,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client
+                .list_project_slash_commands(&project_id, &provider)
+                .await
+            {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_global_slash_commands(&self, scope_key: String, provider: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client.list_global_slash_commands(provider.as_deref()).await {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
             }
         });
     }
@@ -6895,6 +7021,57 @@ impl BackendController {
         });
     }
 
+    pub fn summarize_room_chain(&self, room_id: String, stop_active: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .summarize_room_chain(&room_id, stop_active, None, None)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::RoomActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn delete_room_queue_item(&self, room_id: String, queue_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.delete_room_queue_item(&room_id, &queue_id).await {
+                Ok(_) => {
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::RoomActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
     /// Fetches network status, paired devices, Tailscale status, and VPN probe.
     pub fn refresh_network_status(&self) {
         let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -10556,6 +10733,7 @@ mod tests {
             base_branch: None,
             runner_id: None,
             root_thread_id: None,
+            forked_from: None,
             archived_at: None,
             af_run: None,
             created_at: "2026-11-26T20:00:00Z".to_string(),

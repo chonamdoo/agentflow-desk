@@ -241,9 +241,10 @@ pub use ops_studios::{
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
     FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
-    GithubConnectionStatus, GithubIssueRecord, GithubPrRecord, IncidentActionResponse,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectAutomationSettings, ProjectVisionResponse,
-    RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
+    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
+    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
+    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
+    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
     StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
     UpsertGithubIssueRequest,
 };
@@ -276,9 +277,10 @@ pub use resilience::{
 pub use rooms::{
     AdvanceRoomRequest, CommitRoomCardRequest, CreateRoomRequest, RoomActionKind,
     RoomActionProposalOption, RoomActionProposalOptionWithClaims, RoomCardCommitResult,
-    RoomCardEvidenceState, RoomCardTriangulateResult, RoomDetail, RoomMemberRef, RoomMessage,
-    RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomReplyTarget, RoomSendMode,
-    RoomSummary, SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
+    RoomCardEvidenceState, RoomCardTriangulateResult, RoomChainSummaryResponse, RoomDetail,
+    RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus,
+    RoomQueueItem, RoomReplyTarget, RoomSendMode, RoomSummary, SendRoomMessageRequest,
+    UpdateRoomRequest, merge_room_messages_page,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,
@@ -343,11 +345,12 @@ pub use types::{
     AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState,
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
-    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse,
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, IngressKind,
-    ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo,
-    ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
-    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, SnapshotFeatures,
+    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo,
+    HealthResponse, HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+    IngressKind, ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto,
+    ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus,
+    RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, SlashCommand,
+    SlashCommandKind, Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse,
     WsClientMessage, WsServerMessage,
 };
 pub use usage::{

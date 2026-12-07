@@ -62,6 +62,9 @@ pub async fn try_handle_batch1(
     {
         return snapshot::handle(trimmed, ctx).await;
     }
+    if trimmed == "/commands" {
+        return Some(projects::handle_global_commands(ctx).await);
+    }
     if trimmed == "/projects" || trimmed.starts_with("/projects/") {
         return projects::handle(trimmed, ctx).await;
     }

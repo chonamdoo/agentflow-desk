@@ -49,6 +49,7 @@ export const CapabilityId = z.enum([
   "qa.ios_simulator_input",
   "oncall.repro",
   "af.gc_run",
+  "providers.agy_read_only",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

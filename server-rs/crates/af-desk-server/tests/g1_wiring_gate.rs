@@ -702,7 +702,7 @@ async fn g1_gate_disable_to_fail_mutation_proofs() {
     let cap_call = ClientHttpCall {
         client: "web".to_string(),
         method: "POST".to_string(),
-        path: "/api/bots/templates/{param}/preview".to_string(),
+        path: "/api/bots/backups/restore".to_string(),
         source_file: "app/apps/web/src/api/bots.ts".to_string(),
         line: 1,
     };
@@ -715,20 +715,20 @@ async fn g1_gate_disable_to_fail_mutation_proofs() {
     guarded_files.insert(
         "app/apps/web/src/api/bots.ts".to_string(),
         r#"
-export function previewTemplate(id: string) {
-    return fetch(`/api/bots/templates/${id}/preview`, { method: "POST" });
+export function restoreBotBackup() {
+    return fetch(`/api/bots/backups/restore`, { method: "POST" });
 }
 "#
         .to_string(),
     );
     guarded_files.insert(
-        "app/apps/web/src/components/Templates.tsx".to_string(),
+        "app/apps/web/src/components/Backups.tsx".to_string(),
         r#"
-import { previewTemplate } from "../api/bots";
+import { restoreBotBackup } from "../api/bots";
 
-export function Templates({ caps }: Props) {
-    const ok = capabilityState(caps, "bots.templates").state === "available";
-    return <div>{ok && <button onClick={() => previewTemplate("x")} />}</div>;
+export function Backups({ caps }: Props) {
+    const ok = capabilityState(caps, "bots.backup_restore").state === "available";
+    return <div>{ok && <button onClick={() => restoreBotBackup()} />}</div>;
 }
 "#
         .to_string(),
@@ -743,12 +743,12 @@ export function Templates({ caps }: Props) {
 
     let mut unguarded_files = guarded_files.clone();
     unguarded_files.insert(
-        "app/apps/web/src/components/Templates.tsx".to_string(),
+        "app/apps/web/src/components/Backups.tsx".to_string(),
         r#"
-import { previewTemplate } from "../api/bots";
+import { restoreBotBackup } from "../api/bots";
 
-export function Templates() {
-    return <button onClick={() => previewTemplate("x")} />;
+export function Backups() {
+    return <button onClick={() => restoreBotBackup()} />;
 }
 "#
         .to_string(),
@@ -759,7 +759,7 @@ export function Templates() {
         classify_probe_result(&cap_call, &cap_resp, &snapshot_caps, &|c, cid| {
             endpoint_guarded(&unguarded_inv, c, cid)
         }),
-        Some("unguarded_capability:bots.templates".to_string())
+        Some("unguarded_capability:bots.backup_restore".to_string())
     );
 
     let mut stale_pending = BTreeMap::new();
