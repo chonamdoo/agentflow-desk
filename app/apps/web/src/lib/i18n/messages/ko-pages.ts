@@ -560,6 +560,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "저장소를 읽기 전용으로 점검하고 작업 요약과 수락 기준을 작성해 주세요.",
   "bots.pack.coding_coordinator.starter2":
     "열린 PR과 CI 상태를 확인하고 검증 완료된 작업만 정리해 주세요.",
+  "bots.pack.codebase_gardener.title": "코드 정원사",
+  "bots.pack.codebase_gardener.summary":
+    "최근 커밋과 반복 실수를 읽기 전용으로 점검해 4단계 승격 후보를 1회 최대 3건 보고합니다. 대화창 Markdown·Mermaid 요약과 자체 완결 HTML 리포트를 제공하며, 고른 1건만 승인 후 코딩 작업으로 맡깁니다.",
+  "bots.pack.codebase_gardener.starter1":
+    "최근 커밋 100건에서 반복된 실수와 얕은 모듈 후보 최대 3건을 인라인 요약과 오프라인 HTML 리포트로 정리해 주세요.",
+  "bots.pack.codebase_gardener.starter2":
+    "지난 점검 리포트에서 고른 1건의 경계 설계를 확정한 뒤 승인 가능한 코딩 위임 초안을 준비해 주세요.",
   "bots.pack.tinkerbot.title": "도구 명세 도우미 봇",
   "bots.pack.tinkerbot.summary":
     "선언형 HTTP 도구 명세 초안을 작성합니다. 생성된 결과물은 사람이 직접 검수해 승인하기 전까지 실행되지 않는 비활성 상태로 유지됩니다.",

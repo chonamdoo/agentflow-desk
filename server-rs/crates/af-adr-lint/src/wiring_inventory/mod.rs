@@ -1,12 +1,20 @@
+pub mod cap_guards;
 pub mod rust_extract;
 #[cfg(test)]
 mod tests;
+mod web_cap_guards;
 pub mod web_extract;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use cap_guards::{
+    CapabilityGuardAudit, CapabilityGuardBinding, ClientGuardInventory, EntryPointCall,
+    EntryPointGuardReport, GuardViolationReason, UnavailableUiBehavior,
+    analyze_sources_guard_inventory, capability_enum_variant, collect_repo_guard_inventory,
+    verify_unavailable_ui_guards,
+};
 pub use rust_extract::extract_rust_calls;
 pub use web_extract::extract_web_calls;
 
@@ -20,30 +28,18 @@ pub struct ClientHttpCall {
 }
 
 pub fn collect_rust_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
+    let files = collect_repo_sources(
+        repo_root,
+        &[
+            "experiments/desk-gpui/crates/desk-protocol/src",
+            "experiments/desk-gpui/crates/desk-gpui/src",
+        ],
+        &["rs"],
+        is_skipped_rust_path,
+    )?;
     let mut calls = Vec::new();
-    let mut rust_files = Vec::new();
-    for rel_root in [
-        "experiments/desk-gpui/crates/desk-protocol/src",
-        "experiments/desk-gpui/crates/desk-gpui/src",
-    ] {
-        let dir = repo_root.join(rel_root);
-        let meta = fs::symlink_metadata(&dir)
-            .map_err(|err| format!("missing scan root {rel_root}: {err}"))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!("scan root {rel_root} is not a real directory"));
-        }
-        collect_files_with_ext(&dir, &["rs"], &mut rust_files)?;
-    }
-    rust_files.sort();
-    for abs_path in rust_files {
-        let rel = repo_relative(repo_root, &abs_path);
-        if is_skipped_rust_path(&rel) {
-            continue;
-        }
-        let src =
-            fs::read_to_string(&abs_path).map_err(|err| format!("failed to read {rel}: {err}"))?;
-        let extracted = extract_rust_calls(&src, &rel)?;
-        calls.extend(extracted);
+    for (rel, src) in files {
+        calls.extend(extract_rust_calls(&src, &rel)?);
     }
     Ok(dedup_calls(calls))
 }
@@ -69,28 +65,45 @@ pub fn is_skipped_web_path(rel: &str) -> bool {
 }
 
 pub fn collect_web_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
+    let files = collect_repo_sources(
+        repo_root,
+        &["app/apps/web/src"],
+        &["ts", "tsx"],
+        is_skipped_web_path,
+    )?;
     let mut calls = Vec::new();
-    let mut web_files = Vec::new();
-    let rel_root = "app/apps/web/src";
-    let dir = repo_root.join(rel_root);
-    let meta =
-        fs::symlink_metadata(&dir).map_err(|err| format!("missing scan root {rel_root}: {err}"))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(format!("scan root {rel_root} is not a real directory"));
-    }
-    collect_files_with_ext(&dir, &["ts", "tsx"], &mut web_files)?;
-    web_files.sort();
-    for abs_path in web_files {
-        let rel = repo_relative(repo_root, &abs_path);
-        if is_skipped_web_path(&rel) {
-            continue;
-        }
-        let src =
-            fs::read_to_string(&abs_path).map_err(|err| format!("failed to read {rel}: {err}"))?;
-        let extracted = extract_web_calls(&src, &rel)?;
-        calls.extend(extracted);
+    for (rel, src) in files {
+        calls.extend(extract_web_calls(&src, &rel)?);
     }
     Ok(dedup_calls(calls))
+}
+
+pub(crate) fn collect_repo_sources(
+    repo_root: &Path,
+    roots: &[&str],
+    exts: &[&str],
+    skip: fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut files = BTreeMap::new();
+    for rel_root in roots {
+        let dir = repo_root.join(rel_root);
+        let meta = fs::symlink_metadata(&dir)
+            .map_err(|err| format!("missing scan root {rel_root}: {err}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("scan root {rel_root} is not a real directory"));
+        }
+        let mut paths = Vec::new();
+        collect_files_with_ext(&dir, exts, &mut paths)?;
+        for abs in paths {
+            let rel = repo_relative(repo_root, &abs);
+            if !skip(&rel) {
+                let text = fs::read_to_string(&abs)
+                    .map_err(|err| format!("failed to read {rel}: {err}"))?;
+                files.insert(rel, text);
+            }
+        }
+    }
+    Ok(files)
 }
 
 pub fn collect_all_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {

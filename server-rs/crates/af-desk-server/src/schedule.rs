@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
@@ -12,7 +12,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, BotTurnOutcome, bot_agy_read_only_violation,
@@ -1661,6 +1661,39 @@ pub struct DueRoutineSlot {
     pub routine_id: String,
     pub prompt: String,
     pub slot_ms: i64,
+    pub overlap_policy: String,
+    pub workflow_id: Option<String>,
+    pub trigger_source: String,
+}
+
+fn routine_queue_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
+}
+
+fn normalize_overlap_policy(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("queue") => "queue",
+        Some("run_anyway" | "allow") => "run_anyway",
+        _ => "skip",
+    }
+}
+
+fn extract_workflow_id(meta: &Value) -> Option<String> {
+    meta.get("workflowId")
+        .or_else(|| meta.get("workflow_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_routine_critical(routine: &Value, meta: &Value) -> bool {
+    routine
+        .get("critical")
+        .and_then(Value::as_bool)
+        .or_else(|| meta.get("critical").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
@@ -1731,6 +1764,40 @@ pub fn collect_due_routine_slots(
         };
         let cursor_key = (bot_id.to_string(), routine_id.to_string());
         let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let schedule_mode = resolve_schedule_mode(&meta);
+        let overlap_policy =
+            normalize_overlap_policy(meta.get("overlapPolicy").and_then(Value::as_str)).to_string();
+        let workflow_id = extract_workflow_id(&meta);
+        let critical = extract_routine_critical(&routine, &meta);
+        let quiet_hours = normalize_quiet_hours(meta.get("quietHours")).ok().flatten();
+        let default_offset =
+            resolve_timezone_offset(meta.get("timezone").and_then(Value::as_str), 0);
+        if schedule_mode == "first_chat" {
+            if !db.has_pending_first_chat_trigger(bot_id, routine_id)? {
+                continue;
+            }
+            if !critical
+                && quiet_hours
+                    .as_ref()
+                    .is_some_and(|qh| slot_in_quiet_hours(now_ms, qh, default_offset))
+            {
+                continue;
+            }
+            if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
+                continue;
+            }
+            let prompt = resolve_routine_prompt(routine_id, &meta);
+            due.push(DueRoutineSlot {
+                bot_id: bot_id.to_string(),
+                routine_id: routine_id.to_string(),
+                prompt,
+                slot_ms: now_ms,
+                overlap_policy,
+                workflow_id,
+                trigger_source: "first_chat".to_string(),
+            });
+            continue;
+        }
         let since_ms = state
             .last_dispatched_slot_ms
             .get(&cursor_key)
@@ -1762,7 +1829,21 @@ pub fn collect_due_routine_slots(
                 .insert(cursor_key, latest_window_slot);
             continue;
         }
-        if db.has_active_bot_routine_run(bot_id, routine_id)? {
+        let due_slots: Vec<i64> = if !critical && let Some(ref qh) = quiet_hours {
+            due_slots
+                .into_iter()
+                .filter(|&slot_ms| !slot_in_quiet_hours(slot_ms, qh, default_offset))
+                .collect()
+        } else {
+            due_slots
+        };
+        if due_slots.is_empty() {
+            state
+                .last_dispatched_slot_ms
+                .insert(cursor_key, latest_window_slot);
+            continue;
+        }
+        if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
             state
                 .last_dispatched_slot_ms
                 .insert(cursor_key, latest_window_slot);
@@ -1775,6 +1856,9 @@ pub fn collect_due_routine_slots(
                 routine_id: routine_id.to_string(),
                 prompt: prompt.clone(),
                 slot_ms,
+                overlap_policy: overlap_policy.clone(),
+                workflow_id: workflow_id.clone(),
+                trigger_source: "schedule".to_string(),
             });
             state
                 .last_dispatched_slot_ms
@@ -1801,16 +1885,26 @@ pub fn run_scheduler_tick_sync(
     state: &mut RoutineSchedulerState,
     now_ms: i64,
 ) -> Result<usize, DbError> {
+    let (estop, _) = db.get_estop()?;
+    if estop {
+        state.last_tick_ms = now_ms;
+        return Ok(0);
+    }
+    let mut started = db.promote_ready_queued_routine_runs()?.len();
     let due_slots = collect_due_routine_slots(db, state, now_ms)?;
-    let mut started = 0usize;
     for slot in due_slots {
-        if db.has_active_bot_routine_run(&slot.bot_id, &slot.routine_id)? {
+        if slot.overlap_policy == "skip"
+            && db.has_active_bot_routine_run(&slot.bot_id, &slot.routine_id)?
+        {
             continue;
         }
         let run_input = json!({
             "domain": "custom",
             "routineId": slot.routine_id,
             "prompt": slot.prompt,
+            "overlapPolicy": slot.overlap_policy,
+            "workflowId": slot.workflow_id,
+            "triggerSource": slot.trigger_source,
         });
         if db.create_bot_run(&slot.bot_id, &run_input).is_ok() {
             started += 1;
@@ -2283,6 +2377,15 @@ pub fn evaluate_bot_routine_dry_run_at(
         }
     };
 
+    let mut workflow_id = extract_workflow_id(&meta);
+    if let Some(raw_wf) = meta.get("workflowId").or_else(|| meta.get("workflow_id"))
+        && !raw_wf.is_null()
+        && !raw_wf.is_string()
+    {
+        push_unique_code(&mut errors, "invalid_workflow_id");
+        workflow_id = None;
+    }
+
     if af_desk_db::validation::validate_schedule_payload_dates(&meta).is_err()
         && !errors.iter().any(|e| e == "invalid_quiet_hours")
     {
@@ -2293,6 +2396,7 @@ pub fn evaluate_bot_routine_dry_run_at(
         push_unique_code(&mut warnings, "manual_schedule_only");
     }
 
+    let critical = extract_routine_critical(&routine, &meta);
     let mut valid = errors.is_empty();
     let next_scheduled_slot_ms = if valid && !matches!(schedule_mode.as_str(), "off" | "first_chat")
     {
@@ -2316,7 +2420,8 @@ pub fn evaluate_bot_routine_dry_run_at(
         valid = false;
     }
 
-    if quiet_hours_valid
+    if !critical
+        && quiet_hours_valid
         && let Some(slot_ms) = next_scheduled_slot_ms
         && slot_in_quiet_hours(slot_ms, &quiet_hours, offset)
     {
@@ -2357,7 +2462,8 @@ pub fn evaluate_bot_routine_dry_run_at(
         .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
     let prompt_preview = af_desk_db::validation::truncate_preview_ellipsis(&prompt, 240);
     let schedule_summary = format_schedule_summary(&meta);
-    let would_execute = valid && !estop_active && !bot_archived && !paused && !active_run_exists;
+    let blocked_by_overlap = active_run_exists && overlap_policy == "skip";
+    let would_execute = valid && !estop_active && !bot_archived && !paused && !blocked_by_overlap;
     let state = if !valid {
         "FAILED"
     } else if estop_active {
@@ -2372,7 +2478,7 @@ pub fn evaluate_bot_routine_dry_run_at(
         estop_active,
         bot_archived,
         paused,
-        active_run_exists,
+        active_run_exists: blocked_by_overlap,
         schedule_summary: &schedule_summary,
         next_run_label: next_run_label.as_deref(),
         errors: &errors,
@@ -2407,6 +2513,8 @@ pub fn evaluate_bot_routine_dry_run_at(
             "missedPolicy": missed_policy,
             "overlapPolicy": overlap_policy,
             "quietHours": quiet_hours,
+            "critical": critical,
+            "workflowId": workflow_id,
             "deepDrill": deep_drill,
             "promptPreview": prompt_preview,
             "warnings": warnings,
@@ -2460,64 +2568,103 @@ pub(crate) async fn dispatch_bot_routine_run_inner(
     prompt_override: Option<String>,
     gate: Option<BeforeDeliveryGate>,
 ) -> Result<Value, DbError> {
+    dispatch_bot_routine_run_with_source(
+        runtime,
+        bot_id,
+        routine_id,
+        prompt_override,
+        gate,
+        "manual",
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_bot_routine_run_with_source(
+    runtime: BotChatRuntime,
+    bot_id: String,
+    routine_id: String,
+    prompt_override: Option<String>,
+    gate: Option<BeforeDeliveryGate>,
+    trigger_source: &str,
+) -> Result<Value, DbError> {
     let db_ref = Arc::clone(&runtime.db);
     let bid_req = bot_id.clone();
     let rid_req = routine_id.clone();
-    let (run, bid, resolved_rid, prompt, deep_drill) = run_db(&db_ref, move |db| {
-        let (estop, _) = db.get_estop()?;
-        if estop {
-            return Err(DbError::Forbidden {
-                code: "estop_active",
-                message: "Desk emergency stop is active".to_string(),
-            });
-        }
-        let bot = db.get_bot(&bid_req)?;
-        let bid = bot
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(&bid_req)
-            .to_string();
-        let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
-        let resolved_rid = routine["routineId"]
-            .as_str()
-            .unwrap_or(&rid_req)
-            .to_string();
-        if db.has_active_bot_routine_run(&bid, &resolved_rid)? {
-            return Err(DbError::Conflict {
-                code: "routine_run_active",
-                message: format!("Routine {resolved_rid} already has an active run"),
-            });
-        }
-        let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
-        let deep_drill = routine
-            .get("deepDrill")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
-                    explicit
-                } else {
-                    meta.get("executionMode")
-                        .and_then(Value::as_str)
-                        .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"))
-                }
-            });
-        let prompt = prompt_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
-        let run = db.create_bot_run(
-            &bid,
-            &json!({
-                "domain": "custom",
-                "routineId": resolved_rid,
-                "prompt": prompt,
-            }),
-        )?;
-        Ok((run, bid, resolved_rid, prompt, deep_drill))
-    })
-    .await?;
+    let source_owned = trigger_source.to_string();
+    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id) =
+        run_db(&db_ref, move |db| {
+            let (estop, _) = db.get_estop()?;
+            if estop {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: "Desk emergency stop is active".to_string(),
+                });
+            }
+            let bot = db.get_bot(&bid_req)?;
+            let bid = bot
+                .get("botId")
+                .and_then(Value::as_str)
+                .unwrap_or(&bid_req)
+                .to_string();
+            let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
+            let resolved_rid = routine["routineId"]
+                .as_str()
+                .unwrap_or(&rid_req)
+                .to_string();
+            let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+            let overlap_policy =
+                normalize_overlap_policy(meta.get("overlapPolicy").and_then(Value::as_str));
+            if overlap_policy == "skip" && db.has_active_bot_routine_run(&bid, &resolved_rid)? {
+                return Err(DbError::Conflict {
+                    code: "routine_run_active",
+                    message: format!("Routine {resolved_rid} already has an active run"),
+                });
+            }
+            let workflow_id = extract_workflow_id(&meta);
+            let deep_drill = routine
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    if let Some(explicit) = meta.get("deepDrill").and_then(Value::as_bool) {
+                        explicit
+                    } else {
+                        meta.get("executionMode")
+                            .and_then(Value::as_str)
+                            .is_some_and(|mode| mode.eq_ignore_ascii_case("rewrite_and_execute"))
+                    }
+                });
+            let prompt = prompt_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
+            let run = db.create_bot_run(
+                &bid,
+                &json!({
+                    "domain": "custom",
+                    "routineId": resolved_rid,
+                    "prompt": prompt,
+                    "overlapPolicy": overlap_policy,
+                    "workflowId": workflow_id,
+                    "triggerSource": source_owned,
+                }),
+            )?;
+            let wf_run_id = run
+                .get("workflowRunId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            Ok((
+                run,
+                bid,
+                resolved_rid,
+                prompt,
+                deep_drill,
+                workflow_id,
+                wf_run_id,
+            ))
+        })
+        .await?;
 
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 
@@ -2526,19 +2673,36 @@ pub(crate) async fn dispatch_bot_routine_run_inner(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let initially_queued = run.get("state").and_then(Value::as_str) == Some("QUEUED");
     if !run_id.is_empty() {
-        tokio::spawn(execute_dispatched_routine_run(
+        tokio::spawn(execute_dispatched_routine_run(DispatchedRoutineRun {
             runtime,
-            bid,
-            resolved_rid,
+            bot_id: bid,
+            routine_id: resolved_rid,
             run_id,
             prompt,
             deep_drill,
+            workflow_id,
+            workflow_run_id,
+            initially_queued,
             gate,
-        ));
+        }));
     }
 
     Ok(run)
+}
+
+struct DispatchedRoutineRun {
+    runtime: BotChatRuntime,
+    bot_id: String,
+    routine_id: String,
+    run_id: String,
+    prompt: String,
+    deep_drill: bool,
+    workflow_id: Option<String>,
+    workflow_run_id: Option<String>,
+    initially_queued: bool,
+    gate: Option<BeforeDeliveryGate>,
 }
 
 async fn finish_routine_run(
@@ -2554,17 +2718,140 @@ async fn finish_routine_run(
     })
     .await;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    routine_queue_notify().notify_waiters();
 }
 
-async fn execute_dispatched_routine_run(
-    runtime: BotChatRuntime,
-    bot_id: String,
-    routine_id: String,
-    run_id: String,
-    prompt: String,
-    deep_drill: bool,
-    gate: Option<BeforeDeliveryGate>,
-) {
+enum QueuedPromotionStep {
+    Promoted,
+    Waiting,
+    NotQueued,
+    Cancel(&'static str, String),
+}
+
+async fn wait_for_queued_routine_promotion(
+    spec: &DispatchedRoutineRun,
+) -> Result<bool, (&'static str, String)> {
+    loop {
+        if let Some(ref g) = spec.gate
+            && let Err(reason) = g.revalidate().await
+        {
+            return Err(("CANCELLED", format!("power_gate_deferred:{reason}")));
+        }
+        let notified = routine_queue_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let db = Arc::clone(&spec.runtime.db);
+        let bid = spec.bot_id.clone();
+        let rid = spec.routine_id.clone();
+        let run_id = spec.run_id.clone();
+        let step = run_db(&db, move |d| {
+            let promoted = d.try_promote_queued_bot_run(&bid, &rid, &run_id)?;
+            if promoted {
+                return Ok(QueuedPromotionStep::Promoted);
+            }
+            let cur_state = d.get_bot_run_state(&run_id)?;
+            if cur_state.as_deref() != Some("QUEUED") {
+                return Ok(QueuedPromotionStep::NotQueued);
+            }
+            let bot = d.get_bot(&bid)?;
+            let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
+            if bot_state == "estopped" {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "ESTOPPED",
+                    "bot_estopped".to_string(),
+                ));
+            }
+            if bot_state == "archived" {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "bot_archived".to_string(),
+                ));
+            }
+            let Ok(routine) = find_owned_bot_routine(d, &bid, &rid) else {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "routine_deleted".to_string(),
+                ));
+            };
+            let paused = routine
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || routine
+                    .get("watchDisabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || routine.get("state").and_then(Value::as_str) == Some("paused");
+            if paused {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "routine_paused".to_string(),
+                ));
+            }
+            Ok(QueuedPromotionStep::Waiting)
+        })
+        .await;
+        match step {
+            Ok(QueuedPromotionStep::Promoted) => {
+                sync_db_events_and_notify(&spec.runtime.db, &spec.runtime.realtime).await;
+                return Ok(true);
+            }
+            Ok(QueuedPromotionStep::Waiting) => {}
+            Ok(QueuedPromotionStep::NotQueued) => {
+                return Ok(false);
+            }
+            Ok(QueuedPromotionStep::Cancel(terminal, reason)) => {
+                return Err((terminal, reason));
+            }
+            Err(err) => {
+                let terminal = if matches!(
+                    err,
+                    DbError::Forbidden {
+                        code: "estop_active",
+                        ..
+                    }
+                ) {
+                    "ESTOPPED"
+                } else {
+                    "FAILED"
+                };
+                return Err((terminal, err.to_string()));
+            }
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+        }
+    }
+}
+
+async fn execute_dispatched_routine_run(spec: DispatchedRoutineRun) {
+    if spec.initially_queued {
+        match wait_for_queued_routine_promotion(&spec).await {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(spec.gate);
+                return;
+            }
+            Err((terminal, reason)) => {
+                drop(spec.gate);
+                finish_routine_run(&spec.runtime, &spec.run_id, terminal, Some(reason)).await;
+                return;
+            }
+        }
+    }
+    let DispatchedRoutineRun {
+        runtime,
+        bot_id,
+        routine_id,
+        run_id,
+        prompt,
+        deep_drill,
+        workflow_id,
+        workflow_run_id,
+        initially_queued: _,
+        gate,
+    } = spec;
     if let Some(ref g) = gate
         && let Err(reason) = g.revalidate().await
     {
@@ -2583,6 +2870,8 @@ async fn execute_dispatched_routine_run(
         "content": prompt,
         "clientMessageId": format!("routine:{routine_id}:{run_id}"),
         "deepDrill": deep_drill,
+        "workflowId": workflow_id,
+        "workflowRunId": workflow_run_id,
     });
     let prepared = run_db(&runtime.db, move |db| {
         if bot_agy_read_only_violation(
@@ -2668,6 +2957,7 @@ pub(crate) async fn run_routine_scheduler_tick(
     if !power.check_full_wake() {
         return;
     }
+    routine_queue_notify().notify_waiters();
     let initial_epoch = power.current_epoch();
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);
@@ -2709,12 +2999,13 @@ pub(crate) async fn run_routine_scheduler_tick(
             realtime: Arc::clone(&runtime.realtime),
             data_dir: runtime.data_dir.clone(),
         };
-        if dispatch_bot_routine_run_inner(
+        if dispatch_bot_routine_run_with_source(
             rt,
             slot.bot_id,
             slot.routine_id,
             Some(slot.prompt),
             Some(BeforeDeliveryGate::new(Arc::clone(power_gate), lease)),
+            &slot.trigger_source,
         )
         .await
         .is_ok()
@@ -2737,25 +3028,57 @@ pub fn spawn_routine_scheduler(
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     power_gate: Arc<PowerGate>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut event_rx = realtime.subscribe();
     let runtime = BotChatRuntime {
         db,
         state,
         realtime,
         data_dir,
     };
-    let rx = shutdown_rx.clone();
-    let sched_state = RoutineSchedulerState::new(now_millis());
-    crate::power_gate::spawn_interval_loop(
-        Duration::from_secs(SCHEDULER_TICK_SECS),
-        (runtime, sched_state, power_gate, rx),
-        shutdown_rx,
-        |(rt, mut st, pg, rx)| async move {
-            run_routine_scheduler_tick(&rt, &pg, &mut st, now_millis(), &rx).await;
-            (rt, st, pg, rx)
-        },
-    );
+    tokio::spawn(async move {
+        let mut sched_state = RoutineSchedulerState::new(now_millis());
+        let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis(), &shutdown_rx).await;
+                }
+                ev_res = event_rx.recv(), if events_open => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    match ev_res {
+                        Ok(ev) => {
+                            if ev.event_type == "bot.chat.message" {
+                                run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis(), &shutdown_rx).await;
+                            } else if matches!(ev.event_type.as_str(), "bot.run.completed" | "bot.run.failed" | "bot.run.cancelled") {
+                                routine_queue_notify().notify_waiters();
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis(), &shutdown_rx).await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            events_open = false;
+                        }
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4012,6 +4335,350 @@ mod tests {
             cursor_state.last_dispatched_slot_ms.is_empty(),
             "interrupted dispatch loop must not mark undispatched slots as dispatched"
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn scheduler_enforces_quiet_hours_overlap_policy_first_chat_and_workflow_id() {
+        use std::fs;
+
+        use af_desk_db::DeskDb;
+
+        use super::{
+            RoutineSchedulerState, collect_due_routine_slots, evaluate_bot_routine_dry_run_at,
+            run_scheduler_tick_sync,
+        };
+
+        let dir = std::env::temp_dir().join(format!("sched-g27-unit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "G27 Unit Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "quiet-normal",
+                "title": "Quiet Normal",
+                "scheduleMode": "daily",
+                "timeOfDay": "23:00",
+                "timezone": "Asia/Seoul",
+                "quietHours": { "start": "22:00", "end": "07:00" },
+                "critical": false,
+                "paused": false
+            }),
+        )
+        .expect("create quiet normal");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "quiet-critical",
+                "title": "Quiet Critical",
+                "scheduleMode": "daily",
+                "timeOfDay": "23:00",
+                "timezone": "Asia/Seoul",
+                "quietHours": { "start": "22:00", "end": "07:00" },
+                "critical": true,
+                "paused": false
+            }),
+        )
+        .expect("create quiet critical");
+
+        let dry_crit = evaluate_bot_routine_dry_run_at(
+            &db,
+            &bot_id,
+            "quiet-critical",
+            None,
+            540,
+            ts_ms("2026-12-06T22:30:00+09:00"),
+        )
+        .expect("dry run critical");
+        assert!(
+            !dry_crit["dryRun"]["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|w| w == "next_slot_in_quiet_hours"),
+            "critical routine must bypass quiet hours warning"
+        );
+
+        let before_quiet = ts_ms("2026-12-06T22:59:00+09:00");
+        let at_quiet_slot = ts_ms("2026-12-06T23:00:30+09:00");
+        let mut q_state = RoutineSchedulerState::new(before_quiet);
+        let due_quiet = collect_due_routine_slots(&db, &mut q_state, at_quiet_slot).expect("due");
+        assert_eq!(due_quiet.len(), 1);
+        assert_eq!(due_quiet[0].routine_id, format!("{bot_id}:quiet-critical"));
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "fc-unit",
+                "title": "First Chat Unit",
+                "scheduleMode": "first_chat",
+                "workflowId": "wf-fc-1",
+                "paused": false
+            }),
+        )
+        .expect("create first_chat");
+
+        let mut fc_state = RoutineSchedulerState::new(at_quiet_slot);
+        assert!(
+            collect_due_routine_slots(&db, &mut fc_state, at_quiet_slot + 1_000)
+                .expect("before chat")
+                .is_empty()
+        );
+
+        db.upsert_bot_chat_turn_with_initial_content(
+            &bot_id,
+            &json!({ "conversationId": "conv-fc", "content": "hi" }),
+            Some("ok"),
+        )
+        .expect("user chat");
+        let started_fc = run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 2_000)
+            .expect("first_chat tick");
+        assert_eq!(started_fc, 1);
+        let wf_runs = db.list_workflow_runs(Some(&bot_id)).expect("wf runs");
+        assert!(wf_runs.iter().any(|w| w["workflowId"] == "wf-fc-1"));
+
+        let mut fresh_state = RoutineSchedulerState::new(at_quiet_slot + 3_000);
+        assert!(
+            collect_due_routine_slots(&db, &mut fresh_state, at_quiet_slot + 4_000)
+                .expect("fresh state must not re-fire first_chat")
+                .is_empty()
+        );
+
+        db.patch_bot_routine(
+            &bot_id,
+            "fc-unit",
+            &json!({ "scheduleMode": "daily", "timeOfDay": "09:00" }),
+        )
+        .expect("switch first_chat to daily");
+        db.patch_bot_routine(&bot_id, "fc-unit", &json!({ "scheduleMode": "first_chat" }))
+            .expect("re-arm first_chat");
+        db.upsert_bot_chat_turn_with_initial_content(
+            &bot_id,
+            &json!({ "conversationId": "conv-fc-rearm", "content": "hi again" }),
+            Some("ok"),
+        )
+        .expect("second user chat after re-arm");
+        db.set_estop(true).expect("estop on");
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 5_000).expect("estop tick"),
+            0
+        );
+        db.set_estop(false).expect("estop off");
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 6_000)
+                .expect("same scheduler state must fire re-armed first_chat after estop recovery"),
+            1
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 7_000)
+                .expect("re-armed first_chat must not fire twice"),
+            0
+        );
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "ov-queue",
+                "title": "Overlap Queue",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "overlapPolicy": "queue",
+                "workflowId": "wf-ov-q",
+                "paused": false
+            }),
+        )
+        .expect("create ov-queue");
+
+        let m0 = ts_ms("2026-12-07T08:00:00Z");
+        let mut ov_state = RoutineSchedulerState::new(m0 - 5_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut ov_state, m0 + 5_000).expect("ov tick 1"),
+            1
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut ov_state, m0 + 65_000).expect("ov tick 2 queued"),
+            1
+        );
+        let ov_runs = db.list_bot_runs(&bot_id).expect("list ov runs");
+        let queued_run = ov_runs
+            .iter()
+            .find(|r| r["routineId"] == format!("{bot_id}:ov-queue") && r["state"] == "QUEUED")
+            .expect("queued run created");
+        let running_run = ov_runs
+            .iter()
+            .find(|r| r["routineId"] == format!("{bot_id}:ov-queue") && r["state"] == "RUNNING")
+            .expect("running run exists");
+        let dry_q = evaluate_bot_routine_dry_run_at(&db, &bot_id, "ov-queue", None, 0, m0 + 70_000)
+            .expect("dry run queue");
+        assert_eq!(dry_q["dryRun"]["wouldExecute"], true);
+        assert_eq!(dry_q["dryRun"]["workflowId"], "wf-ov-q");
+
+        db.finish_bot_run(running_run["runId"].as_str().expect("runId"), "DONE", None)
+            .expect("finish running");
+        run_scheduler_tick_sync(&db, &mut ov_state, m0 + 80_000).expect("promote tick");
+        assert_eq!(
+            db.get_bot_run_state(queued_run["runId"].as_str().expect("q runId"))
+                .expect("state")
+                .as_deref(),
+            Some("RUNNING")
+        );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn queued_routine_cancels_and_releases_awake_hold_when_paused_or_archived() {
+        use std::fs;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use af_desk_db::DeskDb;
+
+        use super::{BotChatRuntime, DispatchedRoutineRun, execute_dispatched_routine_run};
+        use crate::event_hub::Batch4State;
+        use crate::power_gate::{
+            BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
+        };
+        use crate::routes_batch3::Batch3State;
+
+        let dir = std::env::temp_dir().join(format!("sched-q-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Queue Cancel Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-pause-cancel",
+                "title": "Pause Cancel",
+                "scheduleMode": "interval",
+                "intervalMinutes": 5,
+                "overlapPolicy": "queue",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let rid = format!("{bot_id}:rt-pause-cancel");
+        let r1 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+            )
+            .expect("run 1");
+        let r2 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+            )
+            .expect("run 2 queued");
+        assert_eq!(r1["state"], "RUNNING");
+        assert_eq!(r2["state"], "QUEUED");
+        let r2_id = r2["runId"].as_str().expect("r2 id").to_string();
+
+        let fake = FakePowerStateProvider::new(false, true, 1);
+        let power_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&fake) as Arc<dyn PowerStateProvider>
+        ));
+        let lease = power_gate.power().begin_run("queued-pause").expect("lease");
+        assert_eq!(fake.stats().active_holds, 1);
+
+        db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": true }))
+            .expect("pause routine");
+
+        execute_dispatched_routine_run(DispatchedRoutineRun {
+            runtime: BotChatRuntime {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: dir.clone(),
+            },
+            bot_id: bot_id.clone(),
+            routine_id: rid.clone(),
+            run_id: r2_id.clone(),
+            prompt: "queued".to_string(),
+            deep_drill: false,
+            workflow_id: None,
+            workflow_run_id: None,
+            initially_queued: true,
+            gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
+        })
+        .await;
+
+        assert_eq!(
+            db.get_bot_run_state(&r2_id).expect("r2 state").as_deref(),
+            Some("CANCELLED")
+        );
+        assert_eq!(fake.stats().active_holds, 0);
+
+        db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": false }))
+            .expect("resume routine");
+        let r3 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+            )
+            .expect("run 3 queued");
+        assert_eq!(r3["state"], "QUEUED");
+        let r3_id = r3["runId"].as_str().expect("r3 id").to_string();
+
+        let lease2 = power_gate
+            .power()
+            .begin_run("queued-archive")
+            .expect("lease2");
+        assert_eq!(fake.stats().active_holds, 1);
+        db.archive_bot(&bot_id).expect("archive bot");
+
+        let wait_fut = execute_dispatched_routine_run(DispatchedRoutineRun {
+            runtime: BotChatRuntime {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: dir.clone(),
+            },
+            bot_id: bot_id.clone(),
+            routine_id: rid,
+            run_id: r3_id.clone(),
+            prompt: "queued".to_string(),
+            deep_drill: false,
+            workflow_id: None,
+            workflow_run_id: None,
+            initially_queued: true,
+            gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease2)),
+        });
+        tokio::time::timeout(Duration::from_secs(2), wait_fut)
+            .await
+            .expect("archived bot queued run must cancel immediately");
+
+        assert_eq!(
+            db.get_bot_run_state(&r3_id).expect("r3 state").as_deref(),
+            Some("CANCELLED")
+        );
+        assert_eq!(fake.stats().active_holds, 0);
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

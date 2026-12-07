@@ -681,7 +681,9 @@ fn run_hostctl_action(
         HostctlAction::AdoptCommit => args.push("adopt-commit".to_string()),
     }
 
-    let output = std::process::Command::new("sudo")
+    let mut cmd = std::process::Command::new("sudo");
+    crate::vault::scrub_std_command_env(&mut cmd);
+    let output = cmd
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1312,7 +1314,9 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
             return runner(HostctlAction::AdoptCommit);
         }
         let resolved_bin = resolve_hostctl_bin(hostctl_bin_owned.as_deref());
-        let output = std::process::Command::new("sudo")
+        let mut cmd = std::process::Command::new("sudo");
+        crate::vault::scrub_std_command_env(&mut cmd);
+        let output = cmd
             .args(["-n", &resolved_bin, "adopt-commit"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

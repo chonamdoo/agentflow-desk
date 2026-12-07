@@ -60,6 +60,8 @@ final class Adr0005AlignmentTests: XCTestCase {
             XCTAssertFalse(text.contains("확신"), "Forbidden overconfidence word leaked: \(text)")
             XCTAssertFalse(text.contains("정답"), "Forbidden overconfidence word leaked: \(text)")
         }
+        XCTAssertEqual(UserFacingCopy.botRoleLabelKo("codebase-gardener"), "코드 정원사")
+        XCTAssertEqual(UserFacingCopy.botRoleLabelKo("codebase_gardener"), "코드 정원사")
     }
 
     @MainActor

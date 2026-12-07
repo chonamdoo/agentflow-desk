@@ -249,7 +249,7 @@ export function ProjectSourcePicker({
       : /^((https:\/\/|git@)github\.com[:/].+\/.+|[\w.-]+\/[\w.-]+)$/.test(url.trim());
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       <div className="grid grid-cols-2 gap-3.5">
         {(
           [
@@ -327,9 +327,11 @@ export function ProjectSourcePicker({
         />
       )}
       {valid && (
-        <div className="card flex items-start gap-2.5 p-3.5">
+        <div className="card flex min-w-0 items-start gap-2.5 p-3.5">
           <Info className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <p className="t-2xs ink3 leading-relaxed">{t("addProject.info")}</p>
+          <p className="t-2xs ink3 min-w-0 flex-1 break-words leading-relaxed">
+            {t("addProject.info")}
+          </p>
         </div>
       )}
       {remediation ? (
@@ -337,21 +339,25 @@ export function ProjectSourcePicker({
           role="alert"
           data-testid="project-add-remediation-alert"
           data-remediation-code={remediation.code}
-          className="card space-y-2.5 p-3.5 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_28%,transparent)]"
+          className="card min-w-0 space-y-2.5 overflow-hidden p-3.5 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_28%,transparent)]"
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex min-w-0 items-start gap-2.5">
             <TriangleAlert
               className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
               aria-hidden="true"
             />
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="t-ui font-semibold text-foreground">{remediation.title}</div>
-              <p className="t-2xs ink3 leading-relaxed">{remediation.description}</p>
+              <div className="t-ui break-words font-semibold text-foreground">
+                {remediation.title}
+              </div>
+              <p className="t-2xs ink3 break-words leading-relaxed">{remediation.description}</p>
             </div>
           </div>
           {remediation.command ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
-              <code className="font-mono text-xs text-foreground">{remediation.command}</code>
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
+              <code className="min-w-0 break-all font-mono text-xs text-foreground">
+                {remediation.command}
+              </code>
               <Button
                 type="button"
                 size="xs"
@@ -370,27 +376,27 @@ export function ProjectSourcePicker({
             </div>
           ) : null}
           {(remediation.lockPath || remediation.envHint) && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 t-2xs ink3">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 t-2xs ink3">
               {remediation.lockPath ? (
-                <span>
+                <span className="min-w-0 max-w-full break-all">
                   Lock: <code className="font-mono break-all">{remediation.lockPath}</code>
                 </span>
               ) : null}
               {remediation.envHint ? (
-                <span>
-                  Env: <code className="font-mono">{remediation.envHint}</code>
+                <span className="min-w-0 max-w-full break-all">
+                  Env: <code className="font-mono break-all">{remediation.envHint}</code>
                 </span>
               ) : null}
             </div>
           )}
           <details
             data-testid="project-add-remediation-details"
-            className="t-2xs text-muted-foreground"
+            className="min-w-0 t-2xs text-muted-foreground"
           >
             <summary className="cursor-pointer select-none">
               {lang === "ko" ? "상세 오류 보기" : "Details"}
             </summary>
-            <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono">
+            <pre className="mt-1 max-h-24 max-w-full overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono">
               {remediation.rawMessage}
             </pre>
           </details>
