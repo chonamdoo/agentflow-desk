@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -28,6 +29,9 @@ const TOOLS_SCHEMA_JSON: &str = r#"{"tools":[
 {"name":"bridge_pr_merge","description":"Merge an OPEN PR via gh only when headRefOid matches approved_head_sha.","inputSchema":{"type":"object","properties":{"pr":{"type":["string","integer"]},"approved_head_sha":{"type":"string"},"repo":{"type":"string"},"repo_path":{"type":"string"},"approval_ref":{"type":"string"}},"required":["pr","approved_head_sha"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}
 ]}"#;
 
+static TOOL_DEFINITIONS_VALUE: OnceLock<Value> = OnceLock::new();
+static TOOL_DEFINITIONS_JSON: OnceLock<String> = OnceLock::new();
+
 pub struct LeaderBridgeState {
     config: LeaderBridgeConfig,
 }
@@ -36,8 +40,24 @@ impl LeaderBridgeState {
     pub fn new(config: LeaderBridgeConfig) -> Self {
         Self { config }
     }
+
+    fn tool_definitions_ref() -> &'static Value {
+        TOOL_DEFINITIONS_VALUE.get_or_init(|| {
+            serde_json::from_str(TOOLS_SCHEMA_JSON).unwrap_or_else(|_| json!({ "tools": [] }))
+        })
+    }
+
     pub fn tool_definitions() -> Value {
-        serde_json::from_str(TOOLS_SCHEMA_JSON).unwrap_or_else(|_| json!({ "tools": [] }))
+        Self::tool_definitions_ref().clone()
+    }
+
+    pub(crate) fn tool_definitions_json() -> &'static str {
+        TOOL_DEFINITIONS_JSON
+            .get_or_init(|| {
+                serde_json::to_string(Self::tool_definitions_ref())
+                    .unwrap_or_else(|_| "{\"tools\":[]}".to_string())
+            })
+            .as_str()
     }
 
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value, BridgeError> {
