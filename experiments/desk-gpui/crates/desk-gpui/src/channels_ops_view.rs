@@ -302,6 +302,8 @@ fn render_tickets_notice_well(
     let (danger_fg, _, danger_border) = danger_pill_colors(palette);
     let mut box_el = well_surface(palette)
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(space::S3U))
         .flex()
         .flex_col()
@@ -352,7 +354,16 @@ fn is_tickets_unavailable_error(err: &desk_protocol::DeskError) -> bool {
         desk_protocol::DeskError::HttpStatus {
             status: 503,
             message,
-        } => message.contains("capability_unavailable"),
+        } => serde_json::from_str::<serde_json::Value>(message)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_str())
+                    .map(|code| code == "capability_unavailable")
+            })
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -567,6 +578,11 @@ impl ChannelsOpsView {
         cx.notify();
     }
 
+    pub fn set_tickets_load_state(&mut self, state: TicketsLoadState, cx: &mut Context<Self>) {
+        self.tickets_state = state;
+        cx.notify();
+    }
+
     fn current_client(&self) -> Result<DeskClient, String> {
         let slot = self
             .client_slot
@@ -639,6 +655,7 @@ impl ChannelsOpsView {
                             payload.ingress,
                             cx,
                         );
+                        view.set_tickets_load_state(payload.tickets_state.clone(), cx);
                         apply_post_snapshot_fields(
                             &view.pairings,
                             &mut view.tickets_state,
@@ -1997,7 +2014,7 @@ impl ChannelsOpsView {
                             title: "ActionTicket 목록을 불러오지 못했습니다.",
                             pill_icon: "!",
                             pill_label: "오류",
-                            tone: StatusTone::Needs,
+                            tone: StatusTone::Failed,
                             detail: err,
                             is_error: true,
                         },
@@ -3224,6 +3241,9 @@ mod tests {
                     "/api/channels/status" => status_resp,
                     _ => ("404 Not Found", "{}".to_string()),
                 };
+                if status_line.is_empty() {
+                    return;
+                }
                 let raw = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -3520,6 +3540,144 @@ mod tests {
         assert_eq!(
             tickets_queue_heading(state.tickets.len(), &state.tickets_state),
             "ActionTicket 대기열 (1)"
+        );
+    }
+
+    #[test]
+    fn reload_treats_generic_503_without_capability_code_as_failure() {
+        let non_cap_503 = serde_json::json!({
+            "error": {
+                "code": "upstream_busy",
+                "message": "temporary overload capability_unavailable_unrelated"
+            }
+        })
+        .to_string();
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("503 Service Unavailable", non_cap_503),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(
+            state
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("503"))
+        );
+        assert!(!is_tickets_unavailable_error(
+            &desk_protocol::DeskError::HttpStatus {
+                status: 503,
+                message: "service unavailable".to_string(),
+            }
+        ));
+    }
+
+    #[test]
+    fn reload_preserves_pairings_and_surfaces_transport_error_on_tickets() {
+        let outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("", String::new()),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(outcome);
+        assert_eq!(state.pairings.len(), 1);
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn reload_clears_stale_tickets_when_transitioning_from_loaded_to_unavailable_or_failed() {
+        let loaded_outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "tickets": [{
+                        "actionId": "act-stale-1",
+                        "recordId": "pair-active-1",
+                        "provider": "telegram",
+                        "channelId": "chat-1",
+                        "project": "proj-1",
+                        "run": "run-1",
+                        "actionKey": "approve_step",
+                        "op": "approve"
+                    }]
+                })
+                .to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        let mut state = TestOpsState::new();
+        state.apply(loaded_outcome);
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.selected_ticket_id.as_deref(), Some("act-stale-1"));
+
+        let unavail_outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            ("501 Not Implemented", "{}".to_string()),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        state.apply(unavail_outcome);
+        assert!(state.tickets.is_empty());
+        assert!(state.selected_ticket_id.is_none());
+        assert!(matches!(
+            state.tickets_state,
+            TicketsLoadState::Unavailable(_)
+        ));
+        assert!(state.error_message.is_none());
+
+        state.apply(run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "tickets": [{
+                        "actionId": "act-stale-2",
+                        "recordId": "pair-active-1",
+                        "provider": "telegram",
+                        "channelId": "chat-1",
+                        "project": "proj-1",
+                        "run": "run-1",
+                        "actionKey": "approve_step",
+                        "op": "approve"
+                    }]
+                })
+                .to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        ));
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.selected_ticket_id.as_deref(), Some("act-stale-2"));
+
+        let failed_outcome = run_channels_reload_case(
+            ("200 OK", sample_pairings_json()),
+            (
+                "500 Internal Server Error",
+                "{\"error\":\"down\"}".to_string(),
+            ),
+            ("200 OK", sample_ingress_json()),
+            ("200 OK", sample_ingress_json()),
+        );
+        state.apply(failed_outcome);
+        assert!(state.tickets.is_empty());
+        assert!(state.selected_ticket_id.is_none());
+        assert!(matches!(state.tickets_state, TicketsLoadState::Failed(_)));
+        assert!(
+            state
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("500"))
         );
     }
 }

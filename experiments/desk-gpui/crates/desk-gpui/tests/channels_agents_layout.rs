@@ -34,17 +34,17 @@ use desk_protocol::{
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div,
-    point, px, size,
+    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
+    px, size,
 };
 
 use crate::agent_config_pane::{
     AgentConfigPane, AgentConfigProjectRef, AgentConfigSessionRef, AgentConfigSnapshotData,
     AgentConfigTab,
 };
-use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView};
+use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks, ConnectionsTab};
-use crate::theme::{ThemeMode, ThemePalette};
+use crate::theme::{ThemeMode, ThemePalette, space};
 
 const SIDEBAR_WIDTH_PX: f32 = 250.0;
 const VIEWPORT_SPECS: [(&str, f32, f32); 3] = [
@@ -263,7 +263,9 @@ fn verify_bounds_no_clipping(
     let outer_w = f32::from(outer.size.width);
     let outer_h = f32::from(outer.size.height);
     if outer_w <= 0.0 || outer_h <= 0.0 {
-        failures.push(format!("{label}: zero outer dimensions ({outer_w}x{outer_h})"));
+        failures.push(format!(
+            "{label}: zero outer dimensions ({outer_w}x{outer_h})"
+        ));
         return;
     }
     if f32::from(outer.right()) > pane_w + 0.5 || f32::from(outer.left()) < -0.5 {
@@ -322,7 +324,12 @@ fn audit_agent_config_registry(count: usize) -> desk_protocol::ProviderRegistry 
     };
     let mut items = Vec::new();
     if count >= 3 {
-        items.push(make("claude", "Claude", Some("claude"), ".claude/CLAUDE.md"));
+        items.push(make(
+            "claude",
+            "Claude",
+            Some("claude"),
+            ".claude/CLAUDE.md",
+        ));
         items.push(make("codex", "Codex", Some("codex"), ".codex/AGENTS.md"));
         items.push(make("agy", "Antigravity", None, ".gemini/GEMINI.md"));
     }
@@ -370,6 +377,33 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         let mut v = ChannelsOpsView::new(cx);
         let (pairings, pending, tickets, ingress) = sample_channel_ops();
         v.set_snapshot_data(pairings, pending, tickets, Some(ingress), cx);
+        v
+    });
+
+    let ops_unavailable_view: Entity<ChannelsOpsView> = cx.new(|cx| {
+        let mut v = ChannelsOpsView::new(cx);
+        let (pairings, pending, _, ingress) = sample_channel_ops();
+        v.set_snapshot_data(pairings, pending, Vec::new(), Some(ingress), cx);
+        v.set_tickets_load_state(
+            TicketsLoadState::Unavailable(
+                "HTTP 501: This feature is not supported on this platform.".to_string(),
+            ),
+            cx,
+        );
+        v
+    });
+
+    let ops_failed_view: Entity<ChannelsOpsView> = cx.new(|cx| {
+        let mut v = ChannelsOpsView::new(cx);
+        let (pairings, pending, _, ingress) = sample_channel_ops();
+        v.set_snapshot_data(pairings, pending, Vec::new(), Some(ingress), cx);
+        v.set_tickets_load_state(
+            TicketsLoadState::Failed(
+                "http error 500: {\"error\":{\"code\":\"internal_error\",\"message\":\"upstream_timeout_without_spaces_0123456789abcdef0123456789abcdef0123456789abcdef\",\"requestId\":\"req-very-long-unspaced-trace-identifier-0001\"}}"
+                    .to_string(),
+            ),
+            cx,
+        );
         v
     });
 
@@ -462,6 +496,28 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 });
                 let (outer, children) = measure_element_children(window, cx, center_w, win_h, body);
                 let label = format!("channels_ops[{vp_name}][{theme_name}][{:?}]", tab);
+                verify_bounds_no_clipping(&label, center_w, outer, &children, &mut failures);
+                measured_count += 1;
+            }
+
+            for (notice_tag, notice_view) in [
+                ("tickets-unavailable", &ops_unavailable_view),
+                ("tickets-failed", &ops_failed_view),
+            ] {
+                let body = notice_view.update(cx, |view, cx| {
+                    view.theme_mode = mode;
+                    view.active_tab = ChannelsOpsTab::Tickets;
+                    div()
+                        .w_full()
+                        .px(px(space::S6U))
+                        .py(px(space::legacy::PX22))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(view.render_tab_contents(palette, window, cx))
+                });
+                let (outer, children) = measure_element_children(window, cx, center_w, win_h, body);
+                let label = format!("channels_ops[{vp_name}][{theme_name}][{notice_tag}]");
                 verify_bounds_no_clipping(&label, center_w, outer, &children, &mut failures);
                 measured_count += 1;
             }
