@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { TurnKind } from "../agent-events";
+import { WireTurnKind } from "../agent-events";
 import { SessionChecks } from "../checks";
 import {
   AutonomyLevel,
@@ -231,12 +231,20 @@ export type Thread = z.infer<typeof Thread>;
 export const TurnStatus = z.enum(["running", "completed", "failed", "interrupted"]);
 export type TurnStatus = z.infer<typeof TurnStatus>;
 
+const RUNNING_TURN_STATUS_ALIASES = new Set(["starting", "queued"]);
+
+export const WireTurnStatus = z.preprocess(
+  (value) =>
+    typeof value === "string" && RUNNING_TURN_STATUS_ALIASES.has(value) ? "running" : value,
+  TurnStatus,
+);
+
 /** Turn projection (§6 `turns`). */
 export const Turn = z.object({
   id: Id,
   threadId: Id,
   sessionId: Id,
-  status: TurnStatus,
+  status: WireTurnStatus,
   startedAt: Timestamp,
   rowId: z.int().positive().optional(),
   completedAt: Timestamp.nullable(),
@@ -248,7 +256,7 @@ export const Turn = z.object({
    */
   forkPoint: z.string().nullable().optional(),
   /** What the turn was for (`kind` on its `turn.started`). Absent or null: `work`. */
-  kind: TurnKind.nullable().optional(),
+  kind: WireTurnKind.nullable().optional(),
 });
 export type Turn = z.infer<typeof Turn>;
 
