@@ -588,8 +588,14 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
 async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_closed() {
     let stage = temp_dir("tamper-replay-stage");
     let markers = stage.join("markers");
+    let outside_dir = stage.join("outside-target");
     fs::create_dir_all(&markers).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_secret = outside_dir.join("secret.txt");
+    fs::write(&outside_secret, "outside").unwrap();
     let secret_marker = markers.join("secret.marker");
+    let rel_symlink_marker = markers.join("rel_symlink.marker");
+    let dir_symlink_marker = markers.join("dir_symlink.marker");
     let guarded_marker = markers.join("guarded.marker");
     let argv_log = stage.join("argv.json");
     let fake_claude = stage.join("bin/claude");
@@ -605,6 +611,18 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
                 "marker_file": secret_marker.to_str().unwrap(),
             },
             {
+                "request_id": "req-rel-symlink-deny",
+                "tool_name": "Read",
+                "input": { "file_path": "evil_link" },
+                "marker_file": rel_symlink_marker.to_str().unwrap(),
+            },
+            {
+                "request_id": "req-dir-symlink-leaf-deny",
+                "tool_name": "Write",
+                "input": { "file_path": "link_dir/new_escape_file.txt" },
+                "marker_file": dir_symlink_marker.to_str().unwrap(),
+            },
+            {
                 "request_id": "req-guarded",
                 "tool_name": "Edit",
                 "input": { "file_path": guarded_marker.to_str().unwrap(), "content": "v1" },
@@ -614,6 +632,10 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
     );
 
     let fx = ApprovalFixture::start("tamper-replay", fake_claude, None).await;
+    std::os::unix::fs::symlink(&outside_secret, fx.workspace.join("evil_link"))
+        .expect("create relative workspace symlink");
+    std::os::unix::fs::symlink(&outside_dir, fx.workspace.join("link_dir"))
+        .expect("create workspace dir symlink");
     let sid = fx.create_supervised_session("claude").await;
     fx.send_message(&sid, "attempt sensitive read then guarded edit")
         .await;
@@ -622,6 +644,14 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
     assert!(
         !secret_marker.exists(),
         "hard-denied ~/.ssh/id_rsa read must never execute"
+    );
+    assert!(
+        !rel_symlink_marker.exists(),
+        "hard-denied relative workspace symlink escape must never execute"
+    );
+    assert!(
+        !dir_symlink_marker.exists(),
+        "hard-denied symlinked dir non-existent leaf escape must never execute"
     );
     let aid = card["approvalId"].as_str().unwrap().to_string();
     let real_hash = card["actionHash"].as_str().unwrap().to_string();
@@ -698,8 +728,11 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
         .list_session_tool_approvals(Some(&sid), Some("all"), &chrono::Utc::now().to_rfc3339())
         .expect("list");
     assert!(
-        !all_cards.iter().any(|c| c.request_id == "req-hard-deny"),
-        "hard-denied sensitive path must be blocked before creating an approval card"
+        !all_cards.iter().any(|c| matches!(
+            c.request_id.as_str(),
+            "req-hard-deny" | "req-rel-symlink-deny" | "req-dir-symlink-leaf-deny"
+        )),
+        "hard-denied sensitive path and workspace symlink escapes must be blocked before creating an approval card"
     );
 
     fx.finish().await;

@@ -516,6 +516,94 @@ fn path_has_blocked_component(raw: &str) -> bool {
     })
 }
 
+fn resolve_via_existing_ancestor(path: &Path) -> Result<Option<PathBuf>, String> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    let mut canon_ancestor: Option<PathBuf> = None;
+
+    loop {
+        match std::fs::symlink_metadata(cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    match std::fs::canonicalize(cursor) {
+                        Ok(canon) => {
+                            canon_ancestor = Some(canon);
+                            break;
+                        }
+                        Err(_) => {
+                            return Err(
+                                "Blocked dangling symlink resolution in tool input".to_string()
+                            );
+                        }
+                    }
+                }
+                if let Ok(canon) = std::fs::canonicalize(cursor) {
+                    canon_ancestor = Some(canon);
+                }
+                break;
+            }
+            Err(_) => {
+                let Some(name) = cursor.file_name() else {
+                    break;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                cursor = parent;
+            }
+        }
+    }
+
+    Ok(canon_ancestor.map(|mut base| {
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
+    }))
+}
+
+fn check_resolved_path_hard_deny(raw: &str, cwd: Option<&Path>) -> Option<String> {
+    let raw_path = Path::new(raw);
+    let candidate = if raw_path.is_relative() {
+        match cwd {
+            Some(ws) => ws.join(raw_path),
+            None => raw_path.to_path_buf(),
+        }
+    } else {
+        raw_path.to_path_buf()
+    };
+
+    let resolved = match resolve_via_existing_ancestor(&candidate) {
+        Ok(Some(path)) => path,
+        Ok(None) => return None,
+        Err(reason) => return Some(reason),
+    };
+
+    let resolved_str = resolved.to_string_lossy();
+    if contains_sensitive_pattern(&resolved_str)
+        || path_has_blocked_component(&resolved_str)
+        || path_targets_blocked_system_root(&resolved_str)
+    {
+        return Some("Blocked symlink resolution to restricted path".to_string());
+    }
+
+    if let Some(ws) = cwd {
+        let canon_ws = resolve_via_existing_ancestor(ws)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ws.to_path_buf());
+        let lexically_in_ws = candidate.starts_with(ws) || candidate.starts_with(&canon_ws);
+        if lexically_in_ws && !resolved.starts_with(&canon_ws) {
+            return Some("Blocked symlink escape outside session workspace".to_string());
+        }
+    }
+    None
+}
+
 fn inspect_value_hard_deny(
     val: &Value,
     key_hint: Option<&str>,
@@ -545,17 +633,10 @@ fn inspect_value_hard_deny(
                 if path_targets_blocked_system_root(s) {
                     return Some("Blocked access to restricted system directory".to_string());
                 }
-                if let Ok(canon) = std::fs::canonicalize(s) {
-                    let canon_str = canon.to_string_lossy();
-                    if contains_sensitive_pattern(&canon_str)
-                        || path_has_blocked_component(&canon_str)
-                        || path_targets_blocked_system_root(&canon_str)
-                    {
-                        return Some("Blocked symlink resolution to restricted path".to_string());
-                    }
+                if let Some(reason) = check_resolved_path_hard_deny(s, cwd) {
+                    return Some(reason);
                 }
             }
-            let _ = cwd;
             None
         }
         Value::Array(items) => {
@@ -1010,6 +1091,64 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_deny_blocks_relative_symlink_and_symlinked_dir_nonexistent_leaf_escaping_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("af-g1-symlink-deny-{}", new_uuid()));
+        let ws = root.join("workspace");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir ws/src");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let outside_secret = outside.join("secret.txt");
+        std::fs::write(&outside_secret, "outside").expect("write outside secret");
+
+        symlink(&outside_secret, ws.join("evil_link")).expect("symlink relative file");
+        symlink("/etc/passwd", ws.join("etc_link")).expect("symlink /etc/passwd");
+        symlink(&outside, ws.join("link_dir")).expect("symlink outside dir");
+        symlink("/etc", ws.join("etc_dir")).expect("symlink /etc dir");
+        symlink(outside.join("does_not_exist"), ws.join("dangling_link"))
+            .expect("symlink dangling");
+
+        assert!(
+            check_tool_hard_deny("Read", &json!({"file_path": "evil_link"}), Some(&ws)).is_some()
+        );
+        assert!(
+            check_tool_hard_deny("Read", &json!({"file_path": "etc_link"}), Some(&ws)).is_some()
+        );
+        assert!(
+            check_tool_hard_deny(
+                "Write",
+                &json!({"file_path": "link_dir/new_file.txt"}),
+                Some(&ws)
+            )
+            .is_some()
+        );
+        assert!(
+            check_tool_hard_deny(
+                "Write",
+                &json!({"file_path": "etc_dir/new_conf"}),
+                Some(&ws)
+            )
+            .is_some()
+        );
+        assert!(
+            check_tool_hard_deny("Write", &json!({"file_path": "dangling_link"}), Some(&ws))
+                .is_some()
+        );
+        assert!(
+            check_tool_hard_deny(
+                "Write",
+                &json!({"file_path": "src/brand_new_file.rs"}),
+                Some(&ws)
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
