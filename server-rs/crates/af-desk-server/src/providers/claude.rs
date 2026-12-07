@@ -20,9 +20,10 @@ use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
     IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor,
+    ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec,
+    TurnTransport, UsageMode,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
@@ -964,8 +965,12 @@ fn append_claude_mcp_attachment(
     append_claude_allowed_tools(args, &mcp_tools);
 }
 
-impl TurnLauncher for ClaudeAdapter {
-    fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
+impl ClaudeAdapter {
+    pub fn try_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        let isolation_plan =
+            crate::providers::claude_isolation::validate_and_build_claude_session_isolation(
+                request,
+            )?;
         let mut args = Vec::new();
         let clean_resume = request
             .resume_token
@@ -998,6 +1003,10 @@ impl TurnLauncher for ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
+        if let Some(plan) = isolation_plan {
+            args.push("--settings".to_string());
+            args.push(plan.settings_json);
+        }
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1160,7 +1169,7 @@ impl TurnLauncher for ClaudeAdapter {
             }
         }
 
-        TurnTransport::OneShotCli {
+        Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
                 args,
                 env: request.account_env.env.clone(),
@@ -1168,7 +1177,14 @@ impl TurnLauncher for ClaudeAdapter {
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
-        }
+        })
+    }
+}
+
+impl TurnLauncher for ClaudeAdapter {
+    fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
+        self.try_launch(request)
+            .unwrap_or_else(|err| panic!("claude isolation check failed closed: {err}"))
     }
 }
 
