@@ -113,6 +113,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/voice/voices", "voice.speech"),
     ("POST", "/api/utility/speech-summary", "voice.speech"),
     ("GET", "/api/voice/local", "voice.local_stt"),
+    ("GET", "/api/bots/templates", "bots.templates"),
+    ("GET", "/api/bots/role-packs", "bots.templates"),
+    ("POST", "/api/bots/packs/preview", "bots.templates"),
+    (
+        "POST",
+        "/api/bots/packs/install-approvals",
+        "bots.templates",
+    ),
+    ("POST", "/api/bots/packs/commit", "bots.templates"),
+    ("POST", "/api/bots/draft", "bots.templates"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -122,25 +132,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "github.pr_merge",
         "not_built",
     ),
-    (
-        "POST",
-        "/api/bots/packs/preview",
-        "bots.templates",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/packs/install-approvals",
-        "bots.templates",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/packs/commit",
-        "bots.templates",
-        "not_built",
-    ),
-    ("POST", "/api/bots/draft", "bots.templates", "not_built"),
     (
         "POST",
         "/api/bots/backups/restore",
@@ -235,12 +226,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/sessions//review",
         "sessions.review",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/templates//preview",
-        "bots.templates",
         "not_built",
     ),
     (
@@ -580,8 +565,8 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
     for (method, path) in [
         ("HEAD", "/api/bots/library"),
         ("HEAD", "/api/prs/pr-1"),
-        ("PUT", "/api/bots/packs"),
-        ("DELETE", "/api/bots/packs/p-1"),
+        ("PUT", "/api/bots/b-1/workflows/w-1"),
+        ("DELETE", "/api/bots/b-1/workflows/w-1"),
         ("PATCH", "/api/bots/b-1/workflows/w-1"),
     ] {
         let row = rows()
@@ -790,8 +775,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
         ),
         (
             "POST",
-            "/api/bots/packs/preview",
-            "bots.templates",
+            "/api/bots/backups/restore",
+            "bots.backup_restore",
             "not_built",
         ),
         ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
