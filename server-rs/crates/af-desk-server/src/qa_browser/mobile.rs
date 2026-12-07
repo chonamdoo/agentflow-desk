@@ -1421,7 +1421,20 @@ async fn ios_tap(id: &str, x: f64, y: f64) -> QaResult<()> {
     let scale = ios_booted_device_scale(id).await?;
     let sx = format_point(x / scale);
     let sy = format_point(y / scale);
-    axe_tool(&["tap", "-x", &sx, "-y", &sy, "--udid", id], None).await
+    match axe_tool_capture(&["tap", "-x", &sx, "-y", &sy, "--udid", id], None).await {
+        Ok(()) => Ok(()),
+        Err(AxeExecError::Failed(detail)) if is_remote_automation_timeout(&detail) => {
+            axe_tool(
+                &[
+                    "touch", "-x", &sx, "-y", &sy, "--down", "--up", "--udid", id,
+                ],
+                None,
+            )
+            .await
+        }
+        Err(AxeExecError::Failed(_)) => Err(QaError::browser("iOS simulator input command failed")),
+        Err(AxeExecError::Qa(err)) => Err(err),
+    }
 }
 
 async fn swipe(id: &str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -> QaResult<()> {
@@ -1758,14 +1771,33 @@ async fn ios_booted_device_scale(udid: &str) -> QaResult<f64> {
     Ok(scale)
 }
 
+enum AxeExecError {
+    Qa(QaError),
+    Failed(String),
+}
+
+fn is_remote_automation_timeout(detail: &str) -> bool {
+    detail
+        .to_ascii_lowercase()
+        .contains("remote automation session")
+}
+
 async fn axe_tool(args: &[&str], stdin_bytes: Option<&[u8]>) -> QaResult<()> {
+    match axe_tool_capture(args, stdin_bytes).await {
+        Ok(()) => Ok(()),
+        Err(AxeExecError::Failed(_)) => Err(QaError::browser("iOS simulator input command failed")),
+        Err(AxeExecError::Qa(err)) => Err(err),
+    }
+}
+
+async fn axe_tool_capture(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(), AxeExecError> {
     let executable = tool_path("axe");
     if !executable.is_file() {
-        return Err(QaError::unavailable(
+        return Err(AxeExecError::Qa(QaError::unavailable(
             Capability::QaIosSimulatorInput,
             Reason::MissingDependency,
             IOS_INPUT_TOOLING_MISSING_REASON,
-        ));
+        )));
     }
     let mut cmd = Command::new(executable);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
@@ -1780,29 +1812,36 @@ async fn axe_tool(args: &[&str], stdin_bytes: Option<&[u8]>) -> QaResult<()> {
     }
     let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            QaError::unavailable(
+            AxeExecError::Qa(QaError::unavailable(
                 Capability::QaIosSimulatorInput,
                 Reason::MissingDependency,
                 IOS_INPUT_TOOLING_MISSING_REASON,
-            )
+            ))
         } else {
-            QaError::browser("Could not run iOS simulator input command")
+            AxeExecError::Qa(QaError::browser(
+                "Could not run iOS simulator input command",
+            ))
         }
     })?;
     if let Some(bytes) = stdin_bytes
         && let Some(mut stdin) = child.stdin.take()
     {
-        stdin
-            .write_all(bytes)
-            .await
-            .map_err(|_| QaError::browser("Could not write iOS simulator text input"))?;
+        stdin.write_all(bytes).await.map_err(|_| {
+            AxeExecError::Qa(QaError::browser("Could not write iOS simulator text input"))
+        })?;
     }
     let output = tokio::time::timeout(AXE_COMMAND_TIMEOUT, child.wait_with_output())
         .await
-        .map_err(|_| QaError::timeout("iOS simulator input command timed out"))?
-        .map_err(|_| QaError::browser("Could not collect iOS simulator input output"))?;
+        .map_err(|_| AxeExecError::Qa(QaError::timeout("iOS simulator input command timed out")))?
+        .map_err(|_| {
+            AxeExecError::Qa(QaError::browser(
+                "Could not collect iOS simulator input output",
+            ))
+        })?;
     if !output.status.success() {
-        return Err(QaError::browser("iOS simulator input command failed"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(AxeExecError::Failed(format!("{stderr}\n{stdout}")));
     }
     Ok(())
 }
