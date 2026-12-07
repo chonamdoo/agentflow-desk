@@ -158,17 +158,20 @@ use desk_protocol::qa_browser::{
     QaBrowserConsoleEntry, QaBrowserDiagnostics, QaBrowserSessionSummary,
     QaBrowserSessionsResponse, QaMobileDevice, QaMobileDevicesResponse,
 };
+use desk_protocol::types::{
+    SessionFileListResponse, SessionGitStatusFile, SessionGitStatusResponse,
+};
 use desk_protocol::{
     AbortTarget, AccountAuthState, AccountQuotaSnapshot, ActiveComputerSessionDto,
-    AutoFailoverScopes, ComputerHelperSigning, ComputerStatusDto, FailoverModelRef,
-    HostCompatibility, HostDeploymentKind, McpCatalogEntry, McpMarketplaceCatalogResponse,
-    McpMarketplaceCategory, McpMarketplaceHostCompat, McpMarketplaceHostKind,
-    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTransport,
-    McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation, ProviderAccount,
-    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus, ProviderInfo,
-    QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, RoomDetail, RoomMemberRef,
-    RoomMessage, RoomProgressEvent, RoomSummary, ScheduleCalendarResponse, ScheduleOccurrenceItem,
-    ScheduleRoutineItem, ScheduleUpcomingItem, SessionWorkItem,
+    AutoFailoverScopes, ComputerHelperSigning, ComputerStatusDto, DiffChange, DiffFile, DiffResult,
+    DiffScope, DiffTurn, FailoverModelRef, HostCompatibility, HostDeploymentKind, McpCatalogEntry,
+    McpMarketplaceCatalogResponse, McpMarketplaceCategory, McpMarketplaceHostCompat,
+    McpMarketplaceHostKind, McpMarketplaceInstallView, McpMarketplaceRiskTier,
+    McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation,
+    ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus,
+    ProviderInfo, QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, RoomDetail,
+    RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, ScheduleCalendarResponse,
+    ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem, SessionWorkItem,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
@@ -484,6 +487,153 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             is_default: true,
         }],
     }]
+}
+
+type DiffReloadLog = Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>>;
+
+fn measure_diff_workbench_git_sync_and_turns(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let diff_probe = new_probe();
+    let wb_probe: crate::ui_components::ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    let reloads: DiffReloadLog = Arc::new(Mutex::new(Vec::new()));
+    let reloads_cap = Arc::clone(&reloads);
+    let diff_pane = cx.new(|cx| {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let mut pane = DiffPane::new(
+            cx,
+            DiffScopeChoice::Uncommitted,
+            rt,
+            DiffPaneCallbacks {
+                on_reload: Arc::new(move |scope, turn_id| {
+                    if let Ok(mut guard) = reloads_cap.lock() {
+                        guard.push((scope, turn_id));
+                    }
+                }),
+                on_refresh_all: Arc::new(|_, _| {}),
+                on_read_file: Arc::new(|_, _| {}),
+                on_browser_request: Arc::new(|_, _| {}),
+            },
+        );
+        pane.theme_mode = ThemeMode::Dark;
+        pane.layout_probe = Some(Arc::clone(&diff_probe));
+        pane.workbench_git.update(cx, |wb, _| {
+            wb.layout_probe = Some(Rc::clone(&wb_probe));
+        });
+        pane.begin_session_load("sess-g36-g37");
+        pane.set_tab(InspectorTab::Workbench, cx);
+        pane.set_inspector_context(true, Some("proj-1"), cx);
+        pane
+    });
+
+    let _ = prepaint_entity_in_window(diff_pane.clone(), DIFF_W, 640.0, window, cx);
+    let initial_hdr_h = wb_probe
+        .borrow()
+        .iter()
+        .find(|(tag, _)| tag == "wb-git-hdr[0]")
+        .map(|(_, b)| px_f(b.size.height))
+        .unwrap_or(0.0);
+
+    wb_probe.borrow_mut().clear();
+    diff_pane.update(cx, |pane, cx| {
+        pane.apply_git_status(SessionGitStatusResponse {
+            branch: Some(
+                "agy/very-long-branch-name-to-verify-workbench-git-sync-wraps".to_string(),
+            ),
+            base_branch: Some("main".to_string()),
+            ahead: 3,
+            behind: 2,
+            files: vec![SessionGitStatusFile {
+                path: "src/lib.rs".to_string(),
+                status: "M ".to_string(),
+            }],
+        });
+        cx.notify();
+    });
+    let _ = prepaint_entity_in_window(diff_pane.clone(), DIFF_W, 640.0, window, cx);
+    let synced_hdr_h = wb_probe
+        .borrow()
+        .iter()
+        .find(|(tag, _)| tag == "wb-git-hdr[0]")
+        .map(|(_, b)| px_f(b.size.height))
+        .unwrap_or(0.0);
+    if synced_hdr_h <= initial_hdr_h + 6.0 {
+        failures.push(format!(
+            "diff_pane sync_workbench_git did not refresh WorkbenchGitPane header after apply_git_status (initial_h={initial_hdr_h:.1}, synced_h={synced_hdr_h:.1})"
+        ));
+    }
+
+    diff_pane.update(cx, |pane, cx| {
+        pane.set_tab(InspectorTab::Changes, cx);
+        let list: SessionFileListResponse = serde_json::from_value(serde_json::json!({
+            "root": "/repo",
+            "entries": [{"path": "src/lib.rs", "kind": "file", "sizeBytes": 120}]
+        }))
+        .unwrap();
+        pane.apply_file_list(list);
+        pane.apply_result(
+            "sess-g36-g37".to_string(),
+            DiffResult {
+                scope: DiffScope::Uncommitted,
+                files: vec![DiffFile {
+                    path: "src/lib.rs".to_string(),
+                    previous_path: None,
+                    change: DiffChange::Modify,
+                    additions: 2,
+                    deletions: 1,
+                    binary: false,
+                    patch: "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n".to_string(),
+                }],
+                turns: vec![
+                    DiffTurn {
+                        id: "turn-1".to_string(),
+                        index: 1,
+                        label: "1턴".to_string(),
+                        at: "2026-12-07T00:00:00Z".to_string(),
+                    },
+                    DiffTurn {
+                        id: "turn-2".to_string(),
+                        index: 2,
+                        label: "2턴".to_string(),
+                        at: "2026-12-07T00:01:00Z".to_string(),
+                    },
+                ],
+                against: None,
+            },
+        );
+        pane.switch_scope(DiffScopeChoice::Turn, Some("turn-2".to_string()), cx);
+    });
+    let _ = prepaint_entity_in_window(diff_pane.clone(), DIFF_W, 640.0, window, cx);
+    let pmap = diff_probe.lock().expect("probe").clone();
+    let pill0 = pmap
+        .get("diff-turn-bar-pill-0")
+        .copied()
+        .unwrap_or_default();
+    let pill_last = pmap
+        .get("diff-turn-bar-pill-last")
+        .copied()
+        .unwrap_or_default();
+    if px_f(pill0.size.width) <= 0.0 || px_f(pill_last.size.width) <= 0.0 {
+        failures.push("diff_pane turns selector bar pills were not rendered".to_string());
+    }
+    if px_f(pill_last.origin.x) <= px_f(pill0.origin.x) {
+        failures.push(format!(
+            "diff_pane turns selector bar should render 2 distinct turn pills (p0={pill0:?}, plast={pill_last:?})"
+        ));
+    }
+    let recorded_reloads = reloads.lock().expect("reloads").clone();
+    if recorded_reloads.last() != Some(&(DiffScopeChoice::Turn, Some("turn-2".to_string()))) {
+        failures.push(format!(
+            "diff_pane switch_scope did not fire Turn reload: {recorded_reloads:?}"
+        ));
+    }
 }
 
 fn measure_qa_browser_and_diff(
@@ -6441,6 +6591,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     }
     measure_turn_diff(window, cx, &mut failures);
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
+        return failures;
+    }
+    measure_diff_workbench_git_sync_and_turns(window, cx, &mut failures);
+    if std::env::args().skip(1).any(|arg| arg == "diff_workbench") {
         return failures;
     }
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
