@@ -20,7 +20,7 @@ Usage:
                            [--tag <afdesk-vm>] [--rule-name <afdesk-deny-all-ingress>]
                            [--priority <100>] [--include-ipv6] [--dry-run]
   firewall-zero-ingress.sh --check [--project <gcp-project>] [--network <default>]
-                           [--tag <afdesk-vm>] [--firewall-json <file>] [--json]
+                           [--tag <afdesk-vm>] [--include-ipv6] [--firewall-json <file>] [--json]
 EOF
   exit 2
 }
@@ -95,11 +95,12 @@ trap cleanup EXIT
 
 audit_firewall_json() {
   local json_file="$1"
-  python3 - "$json_file" "$NETWORK" "$NETWORK_TAG" "$JSON_OUT" <<'PY'
+  python3 - "$json_file" "$NETWORK" "$NETWORK_TAG" "$INCLUDE_IPV6" "$JSON_OUT" <<'PY'
 import json
 import sys
 
-path, network, tag, json_out_raw = sys.argv[1:5]
+path, network, tag, include_ipv6_raw, json_out_raw = sys.argv[1:6]
+include_ipv6 = include_ipv6_raw == "1"
 json_out = json_out_raw == "1"
 
 with open(path, "r", encoding="utf-8") as fh:
@@ -120,15 +121,19 @@ enabled_ingress = [
     and r.get("disabled") is not True
 ]
 
-deny_rules = []
+deny_v4_rules = []
+deny_v6_rules = []
 for r in enabled_ingress:
     if tag not in (r.get("targetTags") or []):
         continue
     denied = r.get("denied") or []
     sources = r.get("sourceRanges") or []
-    has_all = any(d.get("IPProtocol") == "all" for d in denied)
-    if has_all and "0.0.0.0/0" in sources:
-        deny_rules.append(r)
+    if not any(d.get("IPProtocol") == "all" for d in denied):
+        continue
+    if "0.0.0.0/0" in sources:
+        deny_v4_rules.append(r)
+    if "::/0" in sources:
+        deny_v6_rules.append(r)
 
 explicit_tag_allows = [
     r.get("name", "<unnamed>")
@@ -136,27 +141,33 @@ explicit_tag_allows = [
     if r.get("allowed") and tag in (r.get("targetTags") or [])
 ]
 
-min_deny_priority = min((int(r.get("priority", 1000)) for r in deny_rules), default=None)
+min_deny_v4_priority = min((int(r.get("priority", 1000)) for r in deny_v4_rules), default=None)
+min_deny_v6_priority = min((int(r.get("priority", 1000)) for r in deny_v6_rules), default=None)
 unshadowed_wide_allows = []
 shadowed_wide_allows = []
 
 for r in enabled_ingress:
     if not r.get("allowed"):
         continue
-    t_tags = r.get("targetTags") or []
-    t_sas = r.get("targetServiceAccounts") or []
-    if t_tags or t_sas:
+    if (r.get("targetTags") or []) or (r.get("targetServiceAccounts") or []):
         continue
     prio = int(r.get("priority", 1000))
     name = r.get("name", "<unnamed>")
-    if min_deny_priority is None or prio <= min_deny_priority:
-        unshadowed_wide_allows.append(f"{name}@priority={prio}")
-    else:
+    sources = r.get("sourceRanges") or []
+    has_v6 = any(":" in str(s) for s in sources)
+    has_v4 = not sources or any(":" not in str(s) for s in sources)
+    blocked_v4 = (not has_v4) or (min_deny_v4_priority is not None and prio > min_deny_v4_priority)
+    blocked_v6 = (not has_v6) or (not include_ipv6) or (min_deny_v6_priority is not None and prio > min_deny_v6_priority)
+    if blocked_v4 and blocked_v6:
         shadowed_wide_allows.append(f"{name}@priority={prio}")
+    else:
+        unshadowed_wide_allows.append(f"{name}@priority={prio}")
 
 errors = []
-if min_deny_priority is None:
+if min_deny_v4_priority is None:
     errors.append(f"missing enabled DENY INGRESS all 0.0.0.0/0 rule targeting tag '{tag}'")
+if include_ipv6 and min_deny_v6_priority is None:
+    errors.append(f"missing enabled DENY INGRESS all ::/0 rule targeting tag '{tag}'")
 if explicit_tag_allows:
     errors.append(f"enabled ALLOW INGRESS rules target tag '{tag}': {', '.join(explicit_tag_allows)}")
 if unshadowed_wide_allows:
@@ -170,8 +181,11 @@ report = {
     "ok": ok,
     "network": network,
     "tag": tag,
-    "denyRuleCount": len(deny_rules),
-    "minDenyPriority": min_deny_priority,
+    "includeIpv6": include_ipv6,
+    "denyRuleCount": len(deny_v4_rules),
+    "denyV6RuleCount": len(deny_v6_rules),
+    "minDenyPriority": min_deny_v4_priority,
+    "minDenyV6Priority": min_deny_v6_priority,
     "explicitTagAllowRules": explicit_tag_allows,
     "unshadowedWideAllowRules": unshadowed_wide_allows,
     "shadowedWideAllowRules": shadowed_wide_allows,
@@ -184,7 +198,7 @@ else:
     if ok:
         print(
             f"OK: zero public ingress enforced on tag={tag} network={network} "
-            f"(denyPriority={min_deny_priority}, shadowedWide={len(shadowed_wide_allows)})"
+            f"(denyPriority={min_deny_v4_priority}, denyV6Priority={min_deny_v6_priority}, shadowedWide={len(shadowed_wide_allows)})"
         )
     else:
         for err in errors:

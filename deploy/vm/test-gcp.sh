@@ -426,6 +426,52 @@ else
   fail "firewall-zero-ingress.sh --check disable-to-fail: unshadowed priority-50 wide allow"
 fi
 
+cat > "$TMP_DIR/fw-good-v6.json" <<'EOF'
+[
+  {
+    "name": "afdesk-deny-all-ingress",
+    "network": "https://www.googleapis.com/compute/v1/projects/p/global/networks/default",
+    "direction": "INGRESS",
+    "priority": 100,
+    "denied": [{"IPProtocol": "all"}],
+    "sourceRanges": ["0.0.0.0/0"],
+    "targetTags": ["afdesk-vm"],
+    "disabled": false
+  },
+  {
+    "name": "afdesk-deny-all-ingress-v6",
+    "network": "https://www.googleapis.com/compute/v1/projects/p/global/networks/default",
+    "direction": "INGRESS",
+    "priority": 100,
+    "denied": [{"IPProtocol": "all"}],
+    "sourceRanges": ["::/0"],
+    "targetTags": ["afdesk-vm"],
+    "disabled": false
+  },
+  {
+    "name": "default-allow-ssh",
+    "network": "https://www.googleapis.com/compute/v1/projects/p/global/networks/default",
+    "direction": "INGRESS",
+    "priority": 65534,
+    "allowed": [{"IPProtocol": "tcp", "ports": ["22"]}],
+    "sourceRanges": ["0.0.0.0/0"],
+    "disabled": false
+  }
+]
+EOF
+
+if bash "$GCP_DIR/firewall-zero-ingress.sh" --check --include-ipv6 --firewall-json "$TMP_DIR/fw-good-v6.json" >/dev/null; then
+  pass "firewall-zero-ingress.sh --check --include-ipv6: accepts both 0.0.0.0/0 and ::/0 deny rules"
+else
+  fail "firewall-zero-ingress.sh --check --include-ipv6: accepts both 0.0.0.0/0 and ::/0 deny rules"
+fi
+
+if ! bash "$GCP_DIR/firewall-zero-ingress.sh" --check --include-ipv6 --firewall-json "$TMP_DIR/fw-good.json" >/dev/null 2>&1; then
+  pass "firewall-zero-ingress.sh --check --include-ipv6 disable-to-fail: missing ::/0 deny -> exit 1"
+else
+  fail "firewall-zero-ingress.sh --check --include-ipv6 disable-to-fail: missing ::/0 deny"
+fi
+
 MOCK_BIN="$TMP_DIR/bin"
 MOCK_LOG="$TMP_DIR/gcloud-calls.log"
 mkdir -p "$MOCK_BIN"
@@ -514,6 +560,53 @@ if grep -q 'compute snapshots describe afdesk-data-daily-20261207' "$MOCK_LOG" &
   pass "mocked gcloud: restore-volume.sh executes full same-instance-rollback sequence"
 else
   fail "mocked gcloud: restore-volume.sh"
+fi
+
+MOCK_BIN_EXISTING="$TMP_DIR/bin-existing"
+mkdir -p "$MOCK_BIN_EXISTING"
+cat > "$MOCK_BIN_EXISTING/gcloud" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *"compute resource-policies describe afdesk-data-daily-7d "*)
+    printf '{"name":"afdesk-data-daily-7d","snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":7,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"dailySchedule":{"daysInCycle":1}}}}\n'
+    ;;
+  *"compute resource-policies describe afdesk-data-weekly-4w "*)
+    printf '{"name":"afdesk-data-weekly-4w","snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":28,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"weeklySchedule":{"dayOfWeeks":[{"day":"SUNDAY"}]}}}}\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$MOCK_BIN_EXISTING/gcloud"
+
+if env PATH="$MOCK_BIN_EXISTING:$PATH" bash "$GCP_DIR/snapshot-schedule.sh" --project test-proj >/dev/null; then
+  pass "mocked gcloud: snapshot-schedule.sh accepts matching existing daily(7d)/weekly(28d) policies"
+else
+  fail "mocked gcloud: snapshot-schedule.sh accepts matching existing policies"
+fi
+
+MOCK_BIN_DRIFT="$TMP_DIR/bin-drift"
+mkdir -p "$MOCK_BIN_DRIFT"
+cat > "$MOCK_BIN_DRIFT/gcloud" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *"compute resource-policies describe afdesk-data-daily-7d "*)
+    printf '{"name":"afdesk-data-daily-7d","snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":3,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"dailySchedule":{"daysInCycle":1}}}}\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$MOCK_BIN_DRIFT/gcloud"
+
+if ! env PATH="$MOCK_BIN_DRIFT:$PATH" bash "$GCP_DIR/snapshot-schedule.sh" --project test-proj >/dev/null 2>&1; then
+  pass "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention (3d != 7d)"
+else
+  fail "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention"
 fi
 
 echo "Summary: passed=$PASS_COUNT failed=$FAIL_COUNT"

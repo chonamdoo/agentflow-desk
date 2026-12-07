@@ -161,12 +161,55 @@ if ! command -v gcloud >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! gcloud compute resource-policies describe "$DAILY_POLICY" --project="$PROJECT" --region="$REGION" >/dev/null 2>&1; then
-  "${DAILY_ARGS[@]}"
-fi
-if ! gcloud compute resource-policies describe "$WEEKLY_POLICY" --project="$PROJECT" --region="$REGION" >/dev/null 2>&1; then
-  "${WEEKLY_ARGS[@]}"
-fi
+verify_existing_policy() {
+  local policy_json="$1"
+  local policy_name="$2"
+  local expected_days="$3"
+  local expected_tier="$4"
+  python3 - "$policy_json" "$policy_name" "$expected_days" "$expected_tier" <<'PY'
+import json, sys
+
+raw, name, exp_days_raw, exp_tier = sys.argv[1:5]
+exp_days = int(exp_days_raw)
+doc = json.loads(raw)
+ssp = doc.get("snapshotSchedulePolicy") or {}
+ret = ssp.get("retentionPolicy") or {}
+sched = ssp.get("schedule") or {}
+
+actual_days = ret.get("maxRetentionDays")
+on_del = ret.get("onSourceDiskDelete")
+errors = []
+if actual_days != exp_days:
+    errors.append(f"maxRetentionDays={actual_days} != expected {exp_days}")
+if on_del != "KEEP_AUTO_SNAPSHOTS":
+    errors.append(f"onSourceDiskDelete={on_del} != KEEP_AUTO_SNAPSHOTS")
+if exp_tier == "daily" and not sched.get("dailySchedule"):
+    errors.append("missing dailySchedule")
+if exp_tier == "weekly" and not sched.get("weeklySchedule"):
+    errors.append("missing weeklySchedule")
+
+if errors:
+    print(f"FAIL: existing resource policy '{name}' drifted: {'; '.join(errors)}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+ensure_policy() {
+  local policy_name="$1"
+  local expected_days="$2"
+  local expected_tier="$3"
+  shift 3
+  local existing_json
+  existing_json=$(gcloud compute resource-policies describe "$policy_name" --project="$PROJECT" --region="$REGION" --format=json 2>/dev/null || true)
+  if [ -z "$existing_json" ]; then
+    "$@"
+  else
+    verify_existing_policy "$existing_json" "$policy_name" "$expected_days" "$expected_tier"
+  fi
+}
+
+ensure_policy "$DAILY_POLICY" 7 daily "${DAILY_ARGS[@]}"
+ensure_policy "$WEEKLY_POLICY" 28 weekly "${WEEKLY_ARGS[@]}"
 "${ATTACH_ARGS[@]}"
 
 echo "Attached snapshot schedules (${DAILY_POLICY}, ${WEEKLY_POLICY}) to /data disk ${DISK_NAME} in ${ZONE}"
