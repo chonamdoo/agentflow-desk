@@ -2074,6 +2074,7 @@ mod tests {
                     routing_tools: false,
                     auto_fallback: delegation,
                     af_coding_delegation: delegation,
+                    read_only: delegation,
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
