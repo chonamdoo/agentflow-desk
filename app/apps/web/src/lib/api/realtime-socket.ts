@@ -1,5 +1,4 @@
 import { type UiClientMessage, UiServerMessage } from "@codeden/contracts";
-import type { TranscriptWatchMessage } from "./client";
 
 export type ConnectionState = "connecting" | "open" | "closed";
 
@@ -35,20 +34,9 @@ interface Subscription {
   listener: (msg: UiServerMessage) => void;
 }
 
-interface Watch {
-  seq: number;
-  listeners: Set<(msg: TranscriptWatchMessage) => void>;
-}
-
-/**
- * The UI WebSocket (`/ws`, §6). One socket carries the global domain stream (`subscribe`,
- * agent events off) and per-session transcript watches (`watch_session`). It reconnects with
- * backoff and resumes from the highest seq seen on every stream.
- */
 export class RealtimeSocket {
   private ws: WebSocket | undefined;
   private subscription: Subscription | undefined;
-  private readonly watches = new Map<string, Watch>();
   private readonly stateListeners = new Set<(s: ConnectionState) => void>();
   private state: ConnectionState = "closed";
   private delay = 500;
@@ -68,33 +56,6 @@ export class RealtimeSocket {
       if (this.subscription !== sub) return;
       this.subscription = undefined;
       this.send({ type: "unsubscribe" });
-      this.closeIfIdle();
-    };
-  }
-
-  watch(
-    sessionId: string,
-    fromSeq: number,
-    listener: (msg: TranscriptWatchMessage) => void,
-  ): () => void {
-    let watch = this.watches.get(sessionId);
-    if (!watch) {
-      watch = { seq: fromSeq, listeners: new Set() };
-      this.watches.set(sessionId, watch);
-      this.ensureOpen();
-      this.send({ type: "watch_session", sessionId, fromSeq });
-    } else if (fromSeq < watch.seq) {
-      // A fresh snapshot older than the live watch: replay from there for this listener too.
-      watch.seq = fromSeq;
-      this.send({ type: "watch_session", sessionId, fromSeq });
-    }
-    watch.listeners.add(listener);
-    const current = watch;
-    return () => {
-      current.listeners.delete(listener);
-      if (current.listeners.size > 0 || this.watches.get(sessionId) !== current) return;
-      this.watches.delete(sessionId);
-      this.send({ type: "unwatch_session", sessionId });
       this.closeIfIdle();
     };
   }
@@ -124,9 +85,6 @@ export class RealtimeSocket {
     ws.onopen = () => {
       this.delay = 500;
       this.sendSubscribe();
-      for (const [sessionId, w] of this.watches) {
-        this.send({ type: "watch_session", sessionId, fromSeq: w.seq });
-      }
     };
     ws.onmessage = (event) => this.onMessage(event.data);
     ws.onclose = (event) => {
@@ -137,7 +95,7 @@ export class RealtimeSocket {
         this.options.onAuthRevoked?.(event.reason || "session_revoked");
         return;
       }
-      if (!this.subscription && this.watches.size === 0) return;
+      if (!this.subscription) return;
       this.timer = setTimeout(() => this.connect(), this.delay);
       this.delay = Math.min(this.delay * 2, 10_000);
     };
@@ -162,14 +120,6 @@ export class RealtimeSocket {
         if (sub) for (const e of msg.events) sub.seq = Math.max(sub.seq, e.seq);
         break;
       }
-      case "transcript":
-      case "transcript_resync": {
-        const watch = this.watches.get(msg.sessionId);
-        if (!watch) return;
-        watch.seq = Math.max(watch.seq, msg.seq);
-        for (const l of watch.listeners) l(msg);
-        return;
-      }
       default:
         break;
     }
@@ -187,7 +137,7 @@ export class RealtimeSocket {
   }
 
   private closeIfIdle(): void {
-    if (this.subscription || this.watches.size > 0) return;
+    if (this.subscription) return;
     const ws = this.ws;
     this.ws = undefined;
     if (this.timer) clearTimeout(this.timer);

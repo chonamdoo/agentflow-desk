@@ -1,11 +1,12 @@
-import type { SessionSnapshot, TranscriptMessage } from "@codeden/contracts";
+import type { SessionSnapshot, UiServerMessage } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
 import { createAppRouter } from "@/router";
 import { useLayoutStore } from "@/stores/layout";
 import "./focused-deeplink-setup";
@@ -150,16 +151,17 @@ describe("card-linked subagent deep-links under live events", () => {
       },
     };
     let currentSnapshot = cardLinkedSnapshot;
-    const watchListeners: Array<(msg: TranscriptMessage) => void> = [];
+    const liveListeners: Array<(msg: UiServerMessage) => void> = [];
     const client = Object.assign(base, {
-      getSnapshot: vi.fn(async () => ({ ...baseSnapshot, sessions: [session] })),
+      getSnapshot: vi.fn(async () => ({ ...baseSnapshot, seq: 10, sessions: [session] })),
       getSessionSnapshot: vi.fn<typeof base.getSessionSnapshot>(async () => currentSnapshot),
-      watchSession: vi.fn((_sessionId, _seq, onMessage) => {
-        watchListeners.push(onMessage);
+      subscribe: vi.fn((_fromSeq, onMessage) => {
+        liveListeners.push(onMessage);
         return () => {};
       }),
     });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(client, queryClient);
     const router = createAppRouter(
       createMemoryHistory({ initialEntries: ["/sessions/s-card-deep?item=c2-msg-2"] }),
     );
@@ -188,6 +190,7 @@ describe("card-linked subagent deep-links under live events", () => {
     const focusedRequests = () =>
       client.getSessionSnapshot.mock.calls.filter(([, query]) => query?.item === "c2-msg-2");
     expect(focusedRequests()).toHaveLength(1);
+    await waitFor(() => expect(liveListeners.length).toBeGreaterThan(0));
     currentSnapshot = {
       ...cardLinkedSnapshot,
       seq: 11,
@@ -202,17 +205,31 @@ describe("card-linked subagent deep-links under live events", () => {
       },
     };
     await act(async () => {
-      for (const listener of watchListeners) {
+      for (const listener of liveListeners) {
         listener({
-          type: "transcript",
-          sessionId: "s-card-deep",
-          seq: 11,
-          threads: [lateThread],
-          turns: [],
-          items: [],
+          type: "events",
+          events: [
+            {
+              seq: 11,
+              sessionId: "s-card-deep",
+              type: "agent.thread.started",
+              payload: {
+                type: "thread.started",
+                thread: {
+                  id: lateThread.id,
+                  parentThreadId: lateThread.parentThreadId ?? undefined,
+                  parentItemId: lateThread.parentItemId ?? undefined,
+                  title: lateThread.title ?? undefined,
+                  agentType: lateThread.agentType ?? undefined,
+                },
+              },
+              ts: "2026-11-21T00:20:05.000Z",
+            },
+          ],
         });
       }
     });
+    stopRealtime();
 
     expect(await screen.findByText("Focused older child message updated")).toBeTruthy();
     expect(screen.queryByText("Focused older child message")).toBeNull();

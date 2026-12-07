@@ -36,7 +36,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/bots/import/*/preview"),
             route(Verb::Post, "/api/bots/draft"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsActionTickets,

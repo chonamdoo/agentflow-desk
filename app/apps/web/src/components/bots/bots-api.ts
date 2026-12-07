@@ -15,7 +15,6 @@ import type {
   RoomActionKind,
   RoomReplyTarget,
   ScenarioPackV1,
-  WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
@@ -574,10 +573,11 @@ export function toPackInstallPreview(
   raw: InstallIntentPreview,
   fallbackName: string,
 ): PackInstallPreview {
-  const blockers = raw.findings
+  const findings = Array.isArray(raw.findings) ? raw.findings : [];
+  const blockers = findings
     .filter((f) => f.severity === "blocker")
     .map((f) => `${f.code}: ${f.locator}`);
-  const warnings = raw.findings
+  const warnings = findings
     .filter((f) => f.severity !== "blocker")
     .map((f) => `${f.code}: ${f.locator}`);
   return {
@@ -590,11 +590,11 @@ export function toPackInstallPreview(
     routinesPaused: true,
     scriptsInert: true,
     enabledCapabilities: [],
-    skillsCount: raw.pack?.skills.length ?? 0,
+    skillsCount: Array.isArray(raw.pack?.skills) ? raw.pack.skills.length : 0,
     blockers,
     lossReport: {
-      droppedFields: raw.lossReport.droppedKeys,
-      droppedMultiAgentTopology: raw.lossReport.droppedMultiAgentTopology,
+      droppedFields: raw.lossReport?.droppedKeys ?? [],
+      droppedMultiAgentTopology: raw.lossReport?.droppedMultiAgentTopology ?? false,
       warnings,
     },
   };
@@ -715,32 +715,16 @@ export async function fetchBotScopedData(
 ): Promise<{
   readonly detail: BotDetailPayload | null;
   readonly library: BotLibraryEntry[] | null;
-  readonly worktreeSnapshot: WorktreeCockpitSnapshot | null;
 }> {
   const encodedId = encodeURIComponent(botId);
-  const [detail, libraryRes, worktreesRes] = await Promise.all([
+  const [detail, libraryRes] = await Promise.all([
     fetchJsonOptional<BotDetailPayload>(`/api/bots/${encodedId}`, signal),
     fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
-    fetchJsonOptional<{ worktrees?: WorktreeSummaryRow[] }>(
-      `/api/bots/${encodedId}/worktrees`,
-      signal,
-    ),
   ]);
-
-  let worktreeSnapshot: WorktreeCockpitSnapshot | null = null;
-  const firstWorktree = Array.isArray(worktreesRes?.worktrees) ? worktreesRes.worktrees[0] : null;
-  if (firstWorktree && !signal?.aborted) {
-    const cockpitRes = await fetchJsonOptional<{ snapshot?: WorktreeCockpitSnapshot }>(
-      `/api/bots/${encodedId}/worktrees/${encodeURIComponent(firstWorktree.worktreeId)}/cockpit`,
-      signal,
-    );
-    worktreeSnapshot = cockpitRes?.snapshot ?? null;
-  }
 
   return {
     detail: detail && typeof detail.bot?.botId === "string" ? detail : null,
     library: Array.isArray(libraryRes?.entries) ? libraryRes.entries : null,
-    worktreeSnapshot,
   };
 }
 
