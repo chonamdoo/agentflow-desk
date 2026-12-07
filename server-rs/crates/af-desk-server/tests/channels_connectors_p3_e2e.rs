@@ -231,11 +231,18 @@ async fn spawn_mock_upstream() -> MockUpstream {
                     ),
                     ("POST", "/api/chat.postMessage") => {
                         sent.fetch_add(1, Ordering::SeqCst);
-                        (
-                            "200 OK",
-                            json!({ "ok": true, "ts": "1733600000.000100", "channel": "C_ALLOWED" })
-                                .to_string(),
-                        )
+                        if body.contains("C_FAIL_500") {
+                            (
+                                "500 Internal Server Error",
+                                json!({ "ok": false, "error": "upstream_boom" }).to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                json!({ "ok": true, "ts": "1733600000.000100", "channel": "C_ALLOWED" })
+                                    .to_string(),
+                            )
+                        }
                     }
                     ("POST", "/oauth/token") => {
                         if body.contains("code=authcode-123") && body.contains("code_verifier=") {
@@ -424,6 +431,10 @@ async fn g07_connectors_crud_envelope_iso_timestamps_vault_modes_and_delete_clea
     for bad_url in [
         "http://127.0.0.1:9999/api",
         "http://169.254.169.254/latest/meta-data/",
+        "https://desk.tailnet.ts.net/api",
+        "https://[::1]/api",
+        "https://[::ffff:127.0.0.1]/api",
+        "http://public.example.com/api",
     ] {
         let (st_ssrf, _, err) = http_req(
             srv1.port(),
@@ -901,6 +912,16 @@ async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_ga
     assert_eq!(estop_err["error"]["code"], "estop_active");
     assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
 
+    let (st_estop_bind, _, estop_bind_err) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-allow-send/bindings/slack-send",
+        Some(json!({ "mode": "read_only", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_estop_bind, StatusCode::CONFLICT);
+    assert_eq!(estop_bind_err["error"]["code"], "estop_active");
+
     let (st_estop_off, _, _) = http_req(
         srv.port(),
         Method::POST,
@@ -964,6 +985,91 @@ async fn g08_outbound_send_request_and_send_execute_approval_tamper_and_estop_ga
     .expect("read statuses");
     assert_eq!(statuses["outbound"], "executed");
     assert_eq!(statuses["bot"], "consumed");
+
+    let fail_preview = json!({
+        "connectorId": "slack-send",
+        "kind": "slack",
+        "accountLabel": "AcmeOps",
+        "recipientsOrTarget": ["C_FAIL_500"],
+        "bodyPreview": "This fails upstream and must not replay.",
+        "attachmentCount": 0,
+        "attachmentSha256s": []
+    });
+    let (st_f_req, _, f_req) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-request",
+        Some(json!({
+            "botId": "bot-allow-send",
+            "runId": "run-send-fail-1",
+            "preview": fail_preview
+        })),
+    )
+    .await;
+    assert_eq!(st_f_req, StatusCode::CREATED);
+    let fail_aid = f_req["approvalId"].as_str().expect("fail aid").to_string();
+    let fail_epoch = f_req["policyEpoch"].as_i64().expect("fail epoch");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&fail_aid],
+        )?;
+        Ok(())
+    })
+    .expect("approve fail send");
+
+    let (st_f_exec, _, f_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": fail_aid,
+            "botId": "bot-allow-send",
+            "runId": "run-send-fail-1",
+            "policyEpoch": fail_epoch,
+            "preview": fail_preview
+        })),
+    )
+    .await;
+    assert_eq!(st_f_exec, StatusCode::BAD_GATEWAY, "f_err={f_err}");
+    assert_eq!(f_err["error"]["code"], "delivery_failed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 2);
+
+    let (st_f_retry, _, f_retry_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-send/send-execute",
+        Some(json!({
+            "approvalId": fail_aid,
+            "botId": "bot-allow-send",
+            "runId": "run-send-fail-1",
+            "policyEpoch": fail_epoch,
+            "preview": fail_preview
+        })),
+    )
+    .await;
+    assert_eq!(st_f_retry, StatusCode::CONFLICT, "retry={f_retry_err}");
+    assert_eq!(f_retry_err["error"]["code"], "approval_already_consumed");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 2);
+
+    let (void_st, bot_st): (String, String) = db
+        .with_conn(|conn| {
+            let o: String = conn.query_row(
+                "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                [&fail_aid],
+                |r| r.get(0),
+            )?;
+            let b: String = conn.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                [&fail_aid],
+                |r| r.get(0),
+            )?;
+            Ok((o, b))
+        })
+        .expect("read void status");
+    assert_eq!(void_st, "void");
+    assert_eq!(bot_st, "consumed");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1271,22 +1377,6 @@ async fn g07_g08_negative_rejection_codes_fail_closed() {
         Some(json!({
             "approvalId": aid_imap,
             "botId": "bot-neg-send",
-            "runId": "run-wrong",
-            "policyEpoch": epoch_imap,
-            "preview": imap_preview
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(err["error"]["code"], "approval_scope_mismatch");
-
-    let (st, _, err) = http_req(
-        srv.port(),
-        Method::POST,
-        "/api/connectors/imap-neg/send-execute",
-        Some(json!({
-            "approvalId": aid_imap,
-            "botId": "bot-neg-send",
             "runId": "run-imap-1",
             "policyEpoch": epoch_imap,
             "preview": imap_preview
@@ -1296,10 +1386,81 @@ async fn g07_g08_negative_rejection_codes_fail_closed() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"]["code"], "outbound_send_unsupported");
 
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-neg-send",
+            "kind": "slack",
+            "label": "Slack Neg",
+            "secrets": { "botToken": "xoxb-neg-123" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-neg-send/bindings/slack-neg-send",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let slack_neg_preview = json!({
+        "connectorId": "slack-neg-send",
+        "kind": "slack",
+        "accountLabel": "Slack Neg",
+        "recipientsOrTarget": ["C1"],
+        "bodyPreview": "hello",
+        "attachmentCount": 0,
+        "attachmentSha256s": []
+    });
+    let (st, _, req_slack) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-neg-send/send-request",
+        Some(json!({
+            "botId": "bot-neg-send",
+            "runId": "run-slack-1",
+            "preview": slack_neg_preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid_slack = req_slack["approvalId"].as_str().expect("aid").to_string();
+    let epoch_slack = req_slack["policyEpoch"].as_i64().expect("epoch");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_slack],
+        )?;
+        Ok(())
+    })
+    .expect("approve slack");
+
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-neg-send/send-execute",
+        Some(json!({
+            "approvalId": aid_slack,
+            "botId": "bot-neg-send",
+            "runId": "run-wrong",
+            "policyEpoch": epoch_slack,
+            "preview": slack_neg_preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "approval_scope_mismatch");
+
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE bot_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
-            [&aid_imap],
+            [&aid_slack],
         )?;
         Ok(())
     })
@@ -1307,18 +1468,77 @@ async fn g07_g08_negative_rejection_codes_fail_closed() {
     let (st, _, err) = http_req(
         srv.port(),
         Method::POST,
-        "/api/connectors/imap-neg/send-execute",
+        "/api/connectors/slack-neg-send/send-execute",
         Some(json!({
-            "approvalId": aid_imap,
+            "approvalId": aid_slack,
             "botId": "bot-neg-send",
-            "runId": "run-imap-1",
-            "policyEpoch": epoch_imap,
-            "preview": imap_preview
+            "runId": "run-slack-1",
+            "policyEpoch": epoch_slack,
+            "preview": slack_neg_preview
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(err["error"]["code"], "approval_expired");
+
+    for bad_preview in [
+        json!({
+            "connectorId": "slack-neg-send",
+            "kind": "slack",
+            "accountLabel": "Ops",
+            "recipientsOrTarget": ["alice@example.test\r\nBcc: evil@example.test"],
+            "bodyPreview": "hi",
+            "attachmentCount": 0,
+            "attachmentSha256s": []
+        }),
+        json!({
+            "connectorId": "slack-neg-send",
+            "kind": "slack",
+            "accountLabel": "Ops",
+            "recipientsOrTarget": ["alice@example.test"],
+            "subject": "Quarterly\r\nBcc: evil@example.test",
+            "bodyPreview": "hi",
+            "attachmentCount": 0,
+            "attachmentSha256s": []
+        }),
+    ] {
+        let (st, _, err) = http_req(
+            srv.port(),
+            Method::POST,
+            "/api/connectors/slack-neg-send/send-request",
+            Some(json!({
+                "botId": "bot-neg-send",
+                "runId": "run-crlf-1",
+                "preview": bad_preview
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "err={err}");
+        assert_eq!(err["error"]["code"], "invalid_send_preview");
+    }
+
+    let (st, _, _) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-crlf-hdr",
+            "kind": "slack",
+            "label": "Slack CRLF",
+            "secrets": { "botToken": "xoxb-evil\r\nX-Injected: yes" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-crlf-hdr/test",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "crlf test err={err}");
+    assert_eq!(err["error"]["code"], "invalid_header_value");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

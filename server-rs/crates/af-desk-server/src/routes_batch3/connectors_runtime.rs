@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
-    ConnectorRuntimePatch, ConnectorRuntimeRecord, CreateOutboundSendApprovalInput,
-    OutboundSendPreviewData, compute_outbound_send_payload_sha256, default_transport_mode_for_kind,
-    is_valid_connector_id, millis_to_iso_utc,
+    ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
+    CreateOutboundSendApprovalInput, OutboundSendPreviewData, compute_outbound_send_payload_sha256,
+    default_transport_mode_for_kind, is_valid_connector_id, millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -339,8 +339,16 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
 fn validate_host_string_ssrf(host: &str) -> Result<(), String> {
-    let trimmed = host.trim().trim_end_matches('.');
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if trimmed.is_empty() {
         return Err("Host must be non-empty".to_string());
     }
@@ -355,8 +363,57 @@ fn validate_host_string_ssrf(host: &str) -> Result<(), String> {
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower == "ts.net"
+        || lower.ends_with(".ts.net")
     {
-        return Err("Blocked local hostname".to_string());
+        return Err("Blocked local or tailnet hostname".to_string());
+    }
+    Ok(())
+}
+
+pub fn validate_connector_endpoint_url(raw: &str, ctx: &Batch3Context<'_>) -> Result<(), String> {
+    if has_crlf_or_nul(raw) {
+        return Err("URL must not contain CR, LF, or NUL characters".to_string());
+    }
+    validate_ssrf_remote_image_url(raw)?;
+    let parsed = Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "URL missing port".to_string())?;
+    validate_host_string_ssrf(host)?;
+    if parsed.scheme() != "https" {
+        #[cfg(any(test, feature = "test-support"))]
+        let allowed_test_http = parsed.scheme() == "http"
+            && ctx
+                .state
+                .connector_egress_override(&format!("{host}:{port}"))
+                .is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let allowed_test_http = {
+            let _ = (ctx, port);
+            false
+        };
+        if !allowed_test_http {
+            return Err("Only https URLs are allowed for connector endpoints".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn check_opt_connector_urls(
+    body: &Value,
+    keys: &[&str],
+    ctx: &Batch3Context<'_>,
+) -> Result<(), String> {
+    for key in keys {
+        if let Some(url_str) = body.get(*key).and_then(Value::as_str)
+            && !url_str.trim().is_empty()
+        {
+            validate_connector_endpoint_url(url_str, ctx)?;
+        }
     }
     Ok(())
 }
@@ -434,6 +491,28 @@ async fn safe_connector_http_request(
     body: Option<&str>,
     ctx: &Batch3Context<'_>,
 ) -> Result<ConnectorHttpResponse, ConnectorHttpFailure> {
+    if has_crlf_or_nul(method) || has_crlf_or_nul(url_str) {
+        return Err(ConnectorHttpFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_header_value",
+            message: "HTTP method and URL must not contain CR, LF, or NUL characters".to_string(),
+        });
+    }
+    for (k, v) in headers {
+        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+            return Err(ConnectorHttpFailure {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_header_value",
+                message: "HTTP header names and values must not contain CR, LF, or NUL characters"
+                    .to_string(),
+            });
+        }
+    }
+    validate_connector_endpoint_url(url_str, ctx).map_err(|msg| ConnectorHttpFailure {
+        status: StatusCode::FORBIDDEN,
+        code: "ssrf_blocked",
+        message: msg,
+    })?;
     let checked_url = url_str.to_string();
     tokio::task::spawn_blocking(move || validate_ssrf_remote_image_url(&checked_url))
         .await
@@ -1024,7 +1103,9 @@ pub async fn handle_connector_test(
                 }
             }
         }
-        Err(fail) if fail.status == StatusCode::FORBIDDEN => {
+        Err(fail)
+            if fail.status == StatusCode::FORBIDDEN || fail.status == StatusCode::BAD_REQUEST =>
+        {
             let cid_err = rec.id.clone();
             let patch = ConnectorRuntimePatch {
                 state: Some("error".to_string()),
@@ -1270,7 +1351,7 @@ pub async fn handle_connector_oauth_start(
         })
         .unwrap_or(default_token_url)
         .to_string();
-    if let Err(msg) = validate_ssrf_remote_image_url(&token_endpoint) {
+    if let Err(msg) = validate_connector_endpoint_url(&token_endpoint, ctx) {
         return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
     }
     let auth_base = body
@@ -1287,7 +1368,7 @@ pub async fn handle_connector_oauth_start(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(default_auth_url);
-    if let Err(msg) = validate_ssrf_remote_image_url(auth_base) {
+    if let Err(msg) = validate_connector_endpoint_url(auth_base, ctx) {
         return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
     }
 
@@ -2074,6 +2155,9 @@ fn parse_preview_input(
     if recipients_or_target.is_empty() {
         return Err("recipientsOrTarget must be a non-empty array of strings".to_string());
     }
+    if recipients_or_target.iter().any(|r| has_crlf_or_nul(r)) {
+        return Err("recipientsOrTarget must not contain CR, LF, or NUL characters".to_string());
+    }
     let body_preview = val
         .get("bodyPreview")
         .and_then(Value::as_str)
@@ -2084,6 +2168,9 @@ fn parse_preview_input(
         .get("subject")
         .and_then(Value::as_str)
         .map(str::to_string);
+    if subject.as_deref().is_some_and(has_crlf_or_nul) {
+        return Err("subject must not contain CR, LF, or NUL characters".to_string());
+    }
     let attachment_sha256s = val
         .get("attachmentSha256s")
         .and_then(Value::as_array)
@@ -2478,70 +2565,6 @@ pub async fn handle_connector_send_execute(
         );
     }
 
-    let aid_lookup = approval_id.clone();
-    let approval = match run_db(ctx.db, move |db| {
-        db.load_outbound_send_approval(&aid_lookup)
-    })
-    .await
-    {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            return ctx.err(
-                StatusCode::NOT_FOUND,
-                "approval_not_found",
-                "Outbound send approval not found",
-            );
-        }
-        Err(err) => return db_error_response(err, &b1),
-    };
-
-    if approval.send_status != "pending" || approval.bot_approval_status == "consumed" {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "approval_already_consumed",
-            "Outbound send approval has already been executed or closed",
-        );
-    }
-    if approval.bot_approval_status != "approved" {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "approval_not_approved",
-            "Outbound send requires explicit owner approval before execution",
-        );
-    }
-    if now_millis() > approval.expires_at {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "approval_expired",
-            "Outbound send approval has expired",
-        );
-    }
-    if approval.connector_id != connector_id
-        || approval.bot_id != bot_id
-        || approval.run_id != run_id
-    {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "approval_scope_mismatch",
-            "Approval does not match connectorId, botId, or runId",
-        );
-    }
-    if approval.policy_epoch != policy_epoch {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "policy_epoch_mismatch",
-            "Approval policyEpoch is stale",
-        );
-    }
-    let computed_sha = compute_outbound_send_payload_sha256(&preview);
-    if computed_sha != approval.payload_sha256 {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "payload_hash_mismatch",
-            "Outbound payload digest does not match approved preview",
-        );
-    }
-
     let vault = resolve_vault(ctx);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
         return ctx.err(
@@ -2558,6 +2581,26 @@ pub async fn handle_connector_send_execute(
         }
     };
 
+    let effect_id = format!("eff_{}", new_uuid());
+    let computed_sha = compute_outbound_send_payload_sha256(&preview);
+    let claim_input = ClaimOutboundSendInput {
+        approval_id: approval_id.clone(),
+        connector_id: rec.id.clone(),
+        bot_id,
+        run_id,
+        policy_epoch,
+        payload_sha256: computed_sha,
+        effect_id: effect_id.clone(),
+    };
+    let claimed_sha = match run_db(ctx.db, move |db| {
+        db.claim_outbound_send_approval(&claim_input)
+    })
+    .await
+    {
+        Ok(sha) => sha,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
     let resp = match safe_connector_http_request(
         spec.method,
         &spec.url,
@@ -2570,27 +2613,29 @@ pub async fn handle_connector_send_execute(
         Ok(r) => r,
         Err(fail) => {
             let redacted = af_redact::redact_sensitive_text(&fail.message);
-            record_connector_error(ctx, &rec.id, false, &redacted, "connector.send_failed").await;
+            let aid_void = approval_id.clone();
+            let cid_void = rec.id.clone();
+            let err_void = redacted.clone();
+            let _ = run_db(ctx.db, move |db| {
+                db.void_failed_outbound_send(&aid_void, &cid_void, &err_void)
+            })
+            .await;
             return ctx.err(fail.status, fail.code, &redacted);
         }
     };
     let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
     if let Err(err_msg) = provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
         let redacted = af_redact::redact_sensitive_text(&err_msg);
-        let cid_err = rec.id.clone();
-        let patch = ConnectorRuntimePatch {
-            last_error: Some(Some(redacted.clone())),
-            event_kind: Some("connector.send_failed"),
-            ..Default::default()
-        };
+        let aid_void = approval_id.clone();
+        let cid_void = rec.id.clone();
+        let err_void = redacted.clone();
         let _ = run_db(ctx.db, move |db| {
-            db.update_connector_runtime(&cid_err, &patch)
+            db.void_failed_outbound_send(&aid_void, &cid_void, &err_void)
         })
         .await;
         return ctx.err(StatusCode::BAD_GATEWAY, "delivery_failed", &redacted);
     }
 
-    let effect_id = format!("eff_{}", new_uuid());
     let delivered_at = millis_to_iso_utc(now_millis());
     let ext_id = extract_external_message_id(&parsed_body);
     let aid_mark = approval_id.clone();
@@ -2598,7 +2643,7 @@ pub async fn handle_connector_send_execute(
     let eff_mark = effect_id.clone();
     let del_mark = delivered_at.clone();
     if let Err(err) = run_db(ctx.db, move |db| {
-        db.mark_outbound_send_executed(&aid_mark, &cid_mark, &eff_mark, &del_mark)
+        db.finalize_outbound_send_success(&aid_mark, &cid_mark, &eff_mark, &del_mark)
     })
     .await
     {
@@ -2614,7 +2659,7 @@ pub async fn handle_connector_send_execute(
             "effectId": effect_id,
             "deliveredAt": delivered_at,
             "externalMessageId": ext_id,
-            "payloadSha256": approval.payload_sha256,
+            "payloadSha256": claimed_sha,
         }),
         ctx.csp_host,
         ctx.skip_csp,

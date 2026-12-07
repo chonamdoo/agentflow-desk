@@ -13,12 +13,12 @@ use serde_json::{Value, json};
 
 use crate::auth::IngressMode;
 use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
-    self, build_connector_gate_state, delete_connector_secrets, hydrate_connector_status,
-    oauth_configured_providers, parse_persistence_mode, require_connector_gate_open, resolve_vault,
-    store_connector_secrets,
+    self, build_connector_gate_state, check_opt_connector_urls, delete_connector_secrets,
+    hydrate_connector_status, oauth_configured_providers, parse_persistence_mode,
+    require_connector_gate_open, resolve_vault, store_connector_secrets,
 };
-use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::json_response_opts;
 
 const PAIRING_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -471,11 +471,11 @@ async fn upsert_connector_with_vault(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
-    if let Err(msg) = check_opt_ssrf_url(&body, CONNECTOR_SSRF_KEYS) {
+    if let Err(msg) = check_opt_connector_urls(&body, CONNECTOR_SSRF_KEYS, ctx) {
         return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
     }
     if let Some(cfg) = body.get("config")
-        && let Err(msg) = check_opt_ssrf_url(cfg, CONNECTOR_SSRF_KEYS)
+        && let Err(msg) = check_opt_connector_urls(cfg, CONNECTOR_SSRF_KEYS, ctx)
     {
         return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
     }
@@ -646,6 +646,9 @@ async fn handle_connectors(
             });
         }
         if segs.len() == 3 && segs[1] == "bindings" && *method == Method::PUT {
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
@@ -692,7 +695,7 @@ async fn handle_connectors(
             };
             let owner_only = explicit_owner_only.or(allowlist_owner_only).unwrap_or(true);
             let res = run_db(ctx.db, move |db| {
-                db.upsert_bot_channel_binding(&bid, &cid, &mode, owner_only, &allowlist)
+                db.upsert_bot_channel_binding_rich(&bid, &cid, &mode, owner_only, &allowlist)
             })
             .await;
             return Some(match res {
@@ -707,6 +710,9 @@ async fn handle_connectors(
             });
         }
         if segs.len() == 3 && segs[1] == "bindings" && *method == Method::DELETE {
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let bid = segs[0].to_string();
             let cid = segs[2].to_string();
             let res = run_db(ctx.db, move |db| db.delete_bot_channel_binding(&bid, &cid)).await;

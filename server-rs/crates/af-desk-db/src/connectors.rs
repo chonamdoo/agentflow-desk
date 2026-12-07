@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::channel_pairings::ct_eq_hex_64;
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
@@ -180,6 +181,17 @@ pub struct CreateOutboundSendApprovalInput {
     pub action_class: String,
     pub preview: OutboundSendPreviewData,
     pub ttl_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimOutboundSendInput {
+    pub approval_id: String,
+    pub connector_id: String,
+    pub bot_id: String,
+    pub run_id: String,
+    pub policy_epoch: i64,
+    pub payload_sha256: String,
+    pub effect_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -767,6 +779,31 @@ impl DeskDb {
         })
     }
 
+    pub fn upsert_bot_channel_binding_rich(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+        mode: &str,
+        owner_only: bool,
+        allowlist: &Value,
+    ) -> Result<Value, DbError> {
+        let base =
+            self.upsert_bot_channel_binding(bot_id, connector_id, mode, owner_only, allowlist)?;
+        let canonical_bot_id = base
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        let bindings = self.list_bot_channel_bindings(&canonical_bot_id)?;
+        if let Some(found) = bindings
+            .into_iter()
+            .find(|b| b.get("connectorId").and_then(Value::as_str) == Some(connector_id))
+        {
+            return Ok(found);
+        }
+        Ok(base)
+    }
+
     pub fn list_mcp_connector_summaries(&self) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -1023,7 +1060,125 @@ impl DeskDb {
         })
     }
 
-    pub fn mark_outbound_send_executed(
+    pub fn claim_outbound_send_approval(
+        &self,
+        input: &ClaimOutboundSendInput,
+    ) -> Result<String, DbError> {
+        struct ClaimApprovalRow {
+            connector_id: String,
+            payload_sha256: String,
+            send_status: String,
+            bot_id: String,
+            run_id: String,
+            policy_epoch: i64,
+            bot_status: String,
+            expires_at: i64,
+        }
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let row = tx
+                    .query_row(
+                        "SELECT o.connector_id, o.payload_sha256, o.status, \
+                                b.bot_id, b.run_id, b.policy_epoch, b.status, b.expires_at \
+                         FROM outbound_send_approvals o \
+                         JOIN bot_approvals b ON b.approval_id = o.approval_id \
+                         WHERE o.approval_id = ?1",
+                        [&input.approval_id],
+                        |r| {
+                            Ok(ClaimApprovalRow {
+                                connector_id: r.get(0)?,
+                                payload_sha256: r.get(1)?,
+                                send_status: r.get(2)?,
+                                bot_id: r.get(3)?,
+                                run_id: r.get(4)?,
+                                policy_epoch: r.get(5)?,
+                                bot_status: r.get(6)?,
+                                expires_at: r.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(rec) = row else {
+                    return Err(DbError::NotFound {
+                        code: "approval_not_found",
+                        message: "Outbound send approval not found".to_string(),
+                    });
+                };
+
+                if rec.send_status != "pending" || rec.bot_status == "consumed" {
+                    return Err(DbError::Conflict {
+                        code: "approval_already_consumed",
+                        message: "Outbound send approval has already been executed or closed"
+                            .to_string(),
+                    });
+                }
+                if rec.bot_status != "approved" {
+                    return Err(DbError::Forbidden {
+                        code: "approval_not_approved",
+                        message: "Outbound send requires explicit owner approval before execution"
+                            .to_string(),
+                    });
+                }
+                if now > rec.expires_at {
+                    return Err(DbError::Conflict {
+                        code: "approval_expired",
+                        message: "Outbound send approval has expired".to_string(),
+                    });
+                }
+                if rec.connector_id != input.connector_id
+                    || rec.bot_id != input.bot_id
+                    || rec.run_id != input.run_id
+                {
+                    return Err(DbError::Conflict {
+                        code: "approval_scope_mismatch",
+                        message: "Approval does not match connectorId, botId, or runId".to_string(),
+                    });
+                }
+                if rec.policy_epoch != input.policy_epoch {
+                    return Err(DbError::Conflict {
+                        code: "policy_epoch_mismatch",
+                        message: "Approval policyEpoch is stale".to_string(),
+                    });
+                }
+                if !ct_eq_hex_64(&rec.payload_sha256, &input.payload_sha256) {
+                    return Err(DbError::Conflict {
+                        code: "payload_hash_mismatch",
+                        message: "Outbound payload digest does not match approved preview"
+                            .to_string(),
+                    });
+                }
+
+                let updated_bot = tx.execute(
+                    "UPDATE bot_approvals \
+                     SET status = 'consumed', consumed_at = ?2 \
+                     WHERE approval_id = ?1 AND status = 'approved'",
+                    params![input.approval_id, now],
+                )?;
+                if updated_bot == 0 {
+                    return Err(DbError::Conflict {
+                        code: "approval_already_consumed",
+                        message: "Outbound send approval was already consumed".to_string(),
+                    });
+                }
+                let updated_send = tx.execute(
+                    "UPDATE outbound_send_approvals \
+                     SET status = 'executed', effect_id = ?2, executed_at = ?3 \
+                     WHERE approval_id = ?1 AND connector_id = ?4 AND status = 'pending'",
+                    params![input.approval_id, input.effect_id, now, input.connector_id],
+                )?;
+                if updated_send == 0 {
+                    return Err(DbError::Conflict {
+                        code: "approval_already_consumed",
+                        message: "Outbound send approval is no longer pending".to_string(),
+                    });
+                }
+                Ok(rec.payload_sha256)
+            })
+        })
+    }
+
+    pub fn finalize_outbound_send_success(
         &self,
         approval_id: &str,
         connector_id: &str,
@@ -1033,30 +1188,6 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let updated_send = tx.execute(
-                    "UPDATE outbound_send_approvals \
-                     SET status = 'executed', effect_id = ?2, executed_at = ?3 \
-                     WHERE approval_id = ?1 AND connector_id = ?4 AND status = 'pending'",
-                    params![approval_id, effect_id, now, connector_id],
-                )?;
-                if updated_send == 0 {
-                    return Err(DbError::Conflict {
-                        code: "approval_already_consumed",
-                        message: "Outbound send approval is no longer pending".to_string(),
-                    });
-                }
-                let updated_bot = tx.execute(
-                    "UPDATE bot_approvals \
-                     SET status = 'consumed', consumed_at = ?2 \
-                     WHERE approval_id = ?1 AND status = 'approved'",
-                    params![approval_id, now],
-                )?;
-                if updated_bot == 0 {
-                    return Err(DbError::Forbidden {
-                        code: "approval_not_approved",
-                        message: "Bot approval must be approved before execution".to_string(),
-                    });
-                }
                 tx.execute(
                     "UPDATE external_connectors \
                      SET last_outbound_at = ?2, last_error = NULL, updated_at = ?3 \
@@ -1071,6 +1202,41 @@ impl DeskDb {
                         "approvalId": approval_id,
                         "connectorId": connector_id,
                         "effectId": effect_id,
+                    }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn void_failed_outbound_send(
+        &self,
+        approval_id: &str,
+        connector_id: &str,
+        error_msg: &str,
+    ) -> Result<(), DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE outbound_send_approvals \
+                     SET status = 'void' \
+                     WHERE approval_id = ?1 AND connector_id = ?2 AND status = 'executed'",
+                    params![approval_id, connector_id],
+                )?;
+                tx.execute(
+                    "UPDATE external_connectors \
+                     SET last_error = ?2, updated_at = ?3 \
+                     WHERE id = ?1",
+                    params![connector_id, error_msg, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "connector.send_failed",
+                    &json!({
+                        "approvalId": approval_id,
+                        "connectorId": connector_id,
                     }),
                 )?;
                 Ok(())

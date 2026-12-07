@@ -1033,6 +1033,12 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if !is_read && matches_path_prefix(path, "/api/channels/pairings") {
         return true;
     }
+    if !is_read
+        && (matches_path_prefix(path, "/api/connectors")
+            || matches_path_prefix(path, "/api/channels/connectors"))
+    {
+        return true;
+    }
     if scope == "mobile:readonly"
         && !is_read
         && !matches!(
@@ -1790,6 +1796,45 @@ mod cds_denied_path_tests {
                 is_cds_denied_path(&method, path, "qa:node"),
                 "expected {method} {path} denied for qa:node"
             );
+        }
+    }
+
+    #[test]
+    fn connectors_mutations_are_denied_for_mobile_sessions() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(!is_cds_denied_path(&Method::GET, "/api/connectors", scope));
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/connectors/bots/bot-1/bindings",
+                scope
+            ));
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/channels/connectors",
+                scope
+            ));
+            for (method, path) in [
+                (Method::POST, "/api/connectors"),
+                (Method::DELETE, "/api/connectors/slack-1"),
+                (Method::POST, "/api/connectors/slack-1/test"),
+                (Method::POST, "/api/connectors/slack-1/sync"),
+                (Method::POST, "/api/connectors/gmail-1/oauth/start"),
+                (Method::POST, "/api/connectors/gmail-1/oauth/complete"),
+                (Method::POST, "/api/connectors/slack-1/send-request"),
+                (Method::POST, "/api/connectors/slack-1/send-execute"),
+                (Method::PUT, "/api/connectors/bots/bot-1/bindings/slack-1"),
+                (
+                    Method::DELETE,
+                    "/api/connectors/bots/bot-1/bindings/slack-1",
+                ),
+                (Method::PUT, "/api/channels/connectors/slack"),
+                (Method::DELETE, "/api/channels/connectors/slack"),
+            ] {
+                assert!(
+                    is_cds_denied_path(&method, path, scope),
+                    "expected {method} {path} denied for {scope}"
+                );
+            }
         }
     }
 }
