@@ -50,6 +50,7 @@ fn gallery_runtime() -> Arc<Runtime> {
 fn expected_budget_set() -> Vec<String> {
     vec![
         DAILY_BUDGET_LABEL_KO.to_string(),
+        "오늘 사용 $12.50 / $25.00".to_string(),
         DAILY_BUDGET_SAVE_BUTTON_KO.to_string(),
         DAILY_BUDGET_HELPER_KO.to_string(),
     ]
@@ -74,14 +75,20 @@ fn budget_set(fx: &mut FixtureCx) -> GalleryView {
             "protectedPaths": ["secrets/**"],
             "intakeBatchLimit": 3
         })),
+        Some(12.5),
     )
 }
 
 fn budget_missing(fx: &mut FixtureCx) -> GalleryView {
-    pane_view(fx, "manual", None)
+    pane_view(fx, "manual", None, None)
 }
 
-fn pane_view(fx: &mut FixtureCx, mode: &'static str, limits: Option<Value>) -> GalleryView {
+fn pane_view(
+    fx: &mut FixtureCx,
+    mode: &'static str,
+    limits: Option<Value>,
+    spend_today: Option<f64>,
+) -> GalleryView {
     let theme = fx.theme;
     let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
     let pane = fx.app.new(|cx| {
@@ -95,13 +102,17 @@ fn pane_view(fx: &mut FixtureCx, mode: &'static str, limits: Option<Value>) -> G
             cx,
         );
         pane.sync_snapshot_autonomy(Some(mode), limits, cx);
+        let mut loop_data = json!({ "mode": mode });
+        if let Some(spend) = spend_today {
+            loop_data["spendToday"] = json!(spend);
+        }
         pane.seed_fixtures(
             Some(FactoryProjectState {
                 project_id: "proj-demo".to_string(),
                 loop_state: Some(FactoryLoopRecord {
                     project_id: "proj-demo".to_string(),
                     state: "idle".to_string(),
-                    loop_data: json!({ "mode": mode }),
+                    loop_data,
                     updated_at: "2026-12-06T00:00:00Z".to_string(),
                 }),
                 ..FactoryProjectState::default()

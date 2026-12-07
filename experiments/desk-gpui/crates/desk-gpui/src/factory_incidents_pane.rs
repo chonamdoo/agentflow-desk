@@ -111,6 +111,7 @@ pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static
 }
 
 pub const DAILY_BUDGET_LABEL_KO: &str = "일일 예산 (USD)";
+pub const DAILY_SPEND_TODAY_PREFIX_KO: &str = "오늘 사용";
 pub const DAILY_BUDGET_HELPER_KO: &str = "하루 동안 공장이 새 작업을 시작할 수 있는 비용 한도예요. 넘으면 새 작업만 멈추고, 다음 자정에 풀려요.";
 pub const DAILY_BUDGET_SAVE_BUTTON_KO: &str = "예산 저장";
 pub const DAILY_BUDGET_GATE_HINT_KO: &str = "공장 모드를 켜려면 일일 예산을 먼저 저장해 주세요.";
@@ -151,6 +152,20 @@ pub fn format_daily_budget_input(budget_usd: Option<f64>) -> String {
         Some(value) => value.to_string(),
         None => String::new(),
     }
+}
+
+pub fn format_daily_spend_summary_ko(
+    spend_today_usd: Option<f64>,
+    daily_budget_usd: Option<f64>,
+) -> Option<String> {
+    let spend = spend_today_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| if v == 0.0 { 0.0 } else { v })?;
+    let budget = daily_budget_usd.filter(|&v| is_valid_daily_budget_usd(v));
+    Some(match budget {
+        Some(limit) => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2} / ${limit:.2}"),
+        None => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2}"),
+    })
 }
 
 pub const fn is_factory_autonomy_mode(mode: FactoryAutonomyMode) -> bool {
@@ -1494,6 +1509,35 @@ impl FactoryIncidentsPane {
         saved_daily_budget_usd(self.effective_factory_limits())
     }
 
+    pub fn active_loop_record(&self) -> Option<&FactoryLoopRecord> {
+        self.factory_state.as_ref().and_then(|s| {
+            s.loop_state
+                .as_ref()
+                .filter(|l| l.project_id == s.project_id)
+        })
+    }
+
+    pub fn spend_today_usd(&self) -> Option<f64> {
+        self.active_loop_record()
+            .and_then(FactoryLoopRecord::spend_today_usd)
+    }
+
+    pub fn spend_today_summary_ko(&self) -> Option<String> {
+        format_daily_spend_summary_ko(self.spend_today_usd(), self.saved_daily_budget_usd())
+    }
+
+    pub fn is_daily_budget_exceeded(&self) -> bool {
+        let paused_for_budget = self
+            .active_loop_record()
+            .and_then(FactoryLoopRecord::paused_reason)
+            == Some("daily_budget");
+        let spend_exceeded = match (self.spend_today_usd(), self.saved_daily_budget_usd()) {
+            (Some(spend), Some(limit)) => spend >= limit,
+            _ => false,
+        };
+        paused_for_budget || spend_exceeded
+    }
+
     fn effective_factory_limits(&self) -> Option<&Value> {
         if self.has_snapshot_limits || self.factory_limits.is_some() {
             return self.factory_limits.as_ref();
@@ -2689,6 +2733,46 @@ impl FactoryIncidentsPane {
         self.probe_children("fi-autonomy-chips", autonomy_chips)
     }
 
+    pub(crate) fn render_daily_budget_header(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let spend_summary = self.spend_today_summary_ko();
+        let over_budget = self.is_daily_budget_exceeded();
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(DAILY_BUDGET_LABEL_KO),
+            )
+            .when_some(spend_summary, |d, summary| {
+                d.child(
+                    div()
+                        .id("fi-spend-today-readout")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if over_budget {
+                            palette.needs
+                        } else {
+                            palette.fg2
+                        }))
+                        .child(summary),
+                )
+            })
+    }
+
     pub(crate) fn render_daily_budget_section(
         &self,
         window: &mut Window,
@@ -2750,15 +2834,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_col()
             .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child(DAILY_BUDGET_LABEL_KO),
-            )
+            .child(self.render_daily_budget_header(palette))
             .child(self.probe_children("fi-daily-budget-row", input_row))
             .child(
                 div()
@@ -3085,11 +3161,7 @@ impl FactoryIncidentsPane {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(self.render_tab_intro(palette));
-        let loop_record = self.factory_state.as_ref().and_then(|s| {
-            s.loop_state
-                .as_ref()
-                .filter(|l| l.project_id == s.project_id)
-        });
+        let loop_record = self.active_loop_record();
         let (loop_label, loop_tone) =
             factory_loop_state_badge(loop_record.map(|l| l.state.as_str()));
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
@@ -5779,5 +5851,46 @@ mod tests {
             "proj-a"
         ));
         assert!(!super::should_apply_admit_response(3, 3, None, "proj-a"));
+    }
+
+    #[test]
+    fn format_daily_spend_summary_ko_formats_budget_and_rejects_invalid_inputs() {
+        assert_eq!(super::format_daily_spend_summary_ko(None, Some(25.0)), None);
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.01), Some(25.0)),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(f64::NAN), Some(25.0)),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(f64::INFINITY), Some(25.0)),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(0.0), None).as_deref(),
+            Some("오늘 사용 $0.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.0), Some(25.0)).as_deref(),
+            Some("오늘 사용 $0.00 / $25.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.0), None).as_deref(),
+            Some("오늘 사용 $0.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(12.5), Some(25.0)).as_deref(),
+            Some("오늘 사용 $12.50 / $25.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(22.5), Some(20.0)).as_deref(),
+            Some("오늘 사용 $22.50 / $20.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(7.25), Some(0.0)).as_deref(),
+            Some("오늘 사용 $7.25")
+        );
     }
 }
