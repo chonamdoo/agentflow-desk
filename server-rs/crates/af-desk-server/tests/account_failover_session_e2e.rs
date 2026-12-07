@@ -267,6 +267,23 @@ impl ChildFixture {
             .expect("events")
     }
 
+    async fn wait_for_event<F>(&self, desc: &str, pred: F) -> Vec<af_desk_db::EventRecord>
+    where
+        F: Fn(&af_desk_db::EventRecord) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let evs = self.events();
+                if evs.iter().any(&pred) {
+                    return evs;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for event ({desc}): {:?}", self.events()))
+    }
+
     fn install_fake_clis(&self, all_lim: &Path, auth: &Path) {
         let logs = self.sub("cli-logs");
         let (l, lim, a) = (logs.display(), all_lim.display(), auth.display());
@@ -893,4 +910,355 @@ async fn session_switch_account_rejects_active_turn_and_backup_cancel_preserves_
         )
         .await;
     assert_eq!(ok_sw_st, StatusCode::OK, "{ok_sw_body}");
+}
+
+#[tokio::test]
+async fn session_model_downgrade_default_off_and_unverified_scope_fail_closed() {
+    let fx = ChildFixture::start("sess-g4-off", &[]).await;
+    let logs = fx.sub("cli-logs");
+    let bin = fx.sub("bin");
+    let claude_mode_flag = fx.sub("claude-account-wide");
+    let l = logs.display();
+    let cm = claude_mode_flag.display();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '%s' \"$*\" | tr '\\n' ' ' >> \"{l}/claude-calls.log\"\nprintf '\\n' >> \"{l}/claude-calls.log\"\nif [ -f \"{cm}\" ]; then\n  printf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"five_hour\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\nelse\n  printf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"seven_day_opus\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\nfi\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\nexit 0\n"
+        ),
+    );
+    write_exec(
+        &bin.join("codex"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '%s' \"$*\" | tr '\\n' ' ' >> \"{l}/codex-calls.log\"\nprintf '\\n' >> \"{l}/codex-calls.log\"\nprintf '%s\\n' '{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"limit_id\":\"codex\",\"primary\":{{\"used_percent\":100.0,\"window_minutes\":300,\"resets_at\":4070908800}}}}}}}}'\n>&2 echo \"HTTP 429 Too Many Requests · resets 2099-01-01T00:00:00Z\"\nexit 1\n"
+        ),
+    );
+    let agy_fail_flag = fx.sub("agy-fail");
+    let agy_body = concat!(
+        "#!/bin/sh\nset -eu\n",
+        "while IFS= read -r line; do\n",
+        "  rid=$(printf '%s' \"$line\" | sed -n 's/^{\"jsonrpc\":\"2.0\",\"id\":\\([0-9]*\\),.*/\\1/p')\n",
+        "  case \"$line\" in\n",
+        "    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$rid\" ;;\n",
+        "    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"agy-s\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]},\"models\":{\"currentModelId\":\"claude-opus-5-5-high\",\"availableModels\":[{\"modelId\":\"claude-opus-5-5-high\"}]},\"configOptions\":[]}}\\n' \"$rid\" ;;\n",
+        "    *'\"method\":\"session/set_mode\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"modeId\":\"plan\"}}\\n' \"$rid\" ;;\n",
+        "    *'\"method\":\"session/set_model\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$rid\" ;;\n",
+        "    *'\"method\":\"session/set_config_option\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[]}}\\n' \"$rid\" ;;\n",
+        "    *'\"method\":\"session/prompt\"'*) printf '%s\\n' 'prompt' >> \"__LOGS__/agy-calls.log\"; if [ -f \"__AGY_FAIL__\" ]; then printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"RESOURCE_EXHAUSTED: You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}\\n' \"$rid\"; else printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"agy-ok\"}}}}\\n' \"$rid\"; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$rid\"; fi ;;\n",
+        "    *'\"method\":\"session/close\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$rid\"; exit 0 ;;\n",
+        "  esac\ndone\n"
+    )
+    .replace("__LOGS__", &l.to_string())
+    .replace("__AGY_FAIL__", &agy_fail_flag.display().to_string());
+    write_exec(&bin.join("agy"), &agy_body);
+
+    fx.create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    fx.create_account("acc-x1", "codex", "codex-1", false).await;
+    fx.create_account("acc-a1", "agy", "agy-1", false).await;
+    let pid = fx.create_project().await;
+
+    let (_, settings_init) = fx.api(Method::GET, "/api/settings", None).await;
+    for p in ["claude", "codex", "agy"] {
+        assert_eq!(
+            settings_init["providers"]["accountFailover"][p]["autoDowngradeModelOnLimit"],
+            false
+        );
+        assert_eq!(
+            settings_init["providers"]["accountFailover"][p]["fallbackModels"],
+            json!([])
+        );
+    }
+
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": {
+                    "fallbackModels": ["claude-sonnet-4-5"]
+                }
+            }
+        }
+    }))
+    .await;
+
+    let (st_c, out_c) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "model": "claude-opus-4-6",
+                "purpose": "g4 off test"
+            })),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{out_c}");
+    let sid_c = out_c["sessionId"].as_str().unwrap().to_string();
+    let res_off = fx.send_session_and_wait(&sid_c, "hit opus limit").await;
+    assert_eq!(
+        res_off["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{res_off}"
+    );
+    assert_eq!(res_off["session"]["model"], "claude-opus-4-6");
+    assert_eq!(fx.log_hits("claude-calls.log"), 1);
+    fx.wait_for_event("g4-off-telemetry", |ev| {
+        ev.event_type == "provider.model_telemetry"
+            && ev.session_id.as_deref() == Some(sid_c.as_str())
+            && ev.payload["modelRequested"] == "claude-opus-4-6"
+            && ev.payload["modelObserved"].is_null()
+            && ev.payload["downgraded"] == false
+    })
+    .await;
+
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": {
+                    "autoDowngradeModelOnLimit": true,
+                    "fallbackModels": ["claude-sonnet-4-5"]
+                },
+                "codex": {
+                    "autoDowngradeModelOnLimit": true,
+                    "fallbackModels": ["gpt-5.3-codex"]
+                },
+                "agy": {
+                    "autoDowngradeModelOnLimit": true,
+                    "fallbackModels": ["gemini-4-neon-high"]
+                }
+            }
+        }
+    }))
+    .await;
+
+    fs::write(&claude_mode_flag, b"1").unwrap();
+    let res_acct_wide = fx.send_session_and_wait(&sid_c, "hit 5h limit").await;
+    assert_eq!(
+        res_acct_wide["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(fx.log_hits("claude-calls.log"), 2);
+
+    let (st_x, out_x) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "codex",
+                "accountId": "acc-x1",
+                "model": "gpt-5.4",
+                "purpose": "codex fail closed"
+            })),
+        )
+        .await;
+    assert_eq!(st_x, StatusCode::CREATED, "{out_x}");
+    let sid_x = out_x["sessionId"].as_str().unwrap().to_string();
+    let res_x = fx.send_session_and_wait(&sid_x, "codex limit").await;
+    assert_eq!(
+        res_x["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(fx.log_hits("codex-calls.log"), 1);
+
+    let (st_a, out_a) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "agy",
+                "accountId": "acc-a1",
+                "model": "claude-opus-5-5-high",
+                "purpose": "agy unobserved and fail closed"
+            })),
+        )
+        .await;
+    assert_eq!(st_a, StatusCode::CREATED, "{out_a}");
+    let sid_a = out_a["sessionId"].as_str().unwrap().to_string();
+    let res_a_ok = fx.send_session_and_wait(&sid_a, "normal agy turn").await;
+    assert_eq!(res_a_ok["session"]["status"], "idle", "{res_a_ok}");
+    fx.wait_for_event("agy-unobserved-telemetry", |ev| {
+        ev.event_type == "provider.model_telemetry"
+            && ev.session_id.as_deref() == Some(sid_a.as_str())
+            && ev.payload["status"] == "completed"
+            && ev.payload["modelRequested"] == "claude-opus-5-5-high"
+            && ev.payload["modelObserved"].is_null()
+    })
+    .await;
+
+    fs::write(&agy_fail_flag, b"1").unwrap();
+    let res_a_fail = fx.send_session_and_wait(&sid_a, "agy limit").await;
+    assert_eq!(
+        res_a_fail["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(fx.log_hits("agy-calls.log"), 2);
+}
+
+#[tokio::test]
+async fn session_model_downgrade_opt_in_on_downgrades_reseeds_preserves_session_model_and_records_requested_vs_observed()
+ {
+    let fx = ChildFixture::start("sess-g4-on", &[]).await;
+    let logs = fx.sub("cli-logs");
+    let bin = fx.sub("bin");
+    let limit_opus = fx.sub("limit-opus");
+    let emit_side_effect = fx.sub("emit-side-effect");
+    let l = logs.display();
+    let lo = limit_opus.display();
+    let se = emit_side_effect.display();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nargs=$(printf '%s' \"$*\" | tr '\\n' ' ')\nmodel=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--model\" ]; then model=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s|%s\\n' \"$model\" \"$args\" >> \"{l}/claude-models.log\"\nif [ \"$model\" = \"claude-opus-4-6\" ] && [ -f \"{lo}\" ]; then\n  if [ -f \"{se}\" ]; then\n    printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_se\",\"model\":\"claude-opus-4-6\",\"content\":[{{\"type\":\"text\",\"text\":\"partial\"}}]}}}}'\n  fi\n  printf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"seven_day_opus\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\n  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n  exit 0\nfi\nprintf '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_1\",\"model\":\"%s\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}},\"content\":[{{\"type\":\"text\",\"text\":\"ok-%s\"}}]}}}}\\n' \"$model\" \"$model\"\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}\\n' \"$model\" \"$model\"\n"
+        ),
+    );
+
+    fx.create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    let pid = fx.create_project().await;
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "model": "claude-opus-4-6",
+                "purpose": "g4 downgrade e2e"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    let sid = out["sessionId"].as_str().unwrap().to_string();
+
+    let t1 = fx.send_session_and_wait(&sid, "remember beta-secret").await;
+    assert_eq!(t1["session"]["status"], "idle", "{t1}");
+    assert_eq!(t1["session"]["resumeToken"], "s-claude-opus-4-6");
+
+    fx.patch_settings(json!({
+        "providers": {
+            "accountFailover": {
+                "claude": {
+                    "autoSwitchOnLimit": false,
+                    "autoDowngradeModelOnLimit": true,
+                    "fallbackModels": ["claude-opus-4-5", "claude-sonnet-4-5"]
+                }
+            }
+        }
+    }))
+    .await;
+    fs::write(&limit_opus, b"1").unwrap();
+
+    let t2 = fx
+        .send_session_and_wait(&sid, "continue with downgrade")
+        .await;
+    assert_eq!(t2["session"]["status"], "idle", "{t2}");
+    assert_eq!(t2["session"]["model"], "claude-opus-4-6");
+    assert_eq!(t2["session"]["resumeToken"], "s-claude-sonnet-4-5");
+
+    let call_lines = fs::read_to_string(logs.join("claude-models.log")).unwrap();
+    let lines: Vec<&str> = call_lines.lines().collect();
+    assert_eq!(lines.len(), 3, "{call_lines}");
+    assert!(lines[1].starts_with("claude-opus-4-6|"), "{call_lines}");
+    assert!(lines[2].starts_with("claude-sonnet-4-5|"), "{call_lines}");
+    assert!(!lines[2].contains("--resume"), "{call_lines}");
+    assert!(lines[2].contains("remember beta-secret"), "{call_lines}");
+
+    let events = fx
+        .wait_for_event("g4-downgrade-failover", |ev| {
+            ev.event_type == "provider.failover"
+                && ev.session_id.as_deref() == Some(sid.as_str())
+                && ev.payload["reason"] == "model_usage_limit_reached"
+                && ev.payload["from"]["model"] == "claude-opus-4-6"
+                && ev.payload["to"]["model"] == "claude-sonnet-4-5"
+                && ev.payload["modelRequested"] == "claude-opus-4-6"
+                && ev.payload["modelObserved"] == "claude-sonnet-4-5"
+                && ev.payload["downgraded"] == true
+        })
+        .await;
+    assert!(events.iter().any(|ev| {
+        ev.event_type == "provider.model_telemetry"
+            && ev.session_id.as_deref() == Some(sid.as_str())
+            && ev.payload["status"] == "completed"
+            && ev.payload["modelRequested"] == "claude-opus-4-6"
+            && ev.payload["modelExecuted"] == "claude-sonnet-4-5"
+            && ev.payload["modelObserved"] == "claude-sonnet-4-5"
+            && ev.payload["downgraded"] == true
+    }));
+
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    let windows = db.usage_limits().unwrap().windows;
+    assert!(
+        windows
+            .iter()
+            .any(|w| w.window_id == "weekly-opus" && w.status == "limited")
+    );
+    assert!(!windows.iter().any(|w| w.window_id == "account"));
+
+    fs::write(&emit_side_effect, b"1").unwrap();
+    let t3 = fx.send_session_and_wait(&sid, "side effect blocks").await;
+    assert_eq!(
+        t3["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(fx.log_hits("claude-models.log"), 4);
+
+    let fx_boff = ChildFixture::start("sess-g4-boff", &[("AFDESK_B_OFF", "1")]).await;
+    let bin_b = fx_boff.sub("bin");
+    let logs_b = fx_boff.sub("cli-logs");
+    write_exec(
+        &bin_b.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '%s' \"$*\" | tr '\\n' ' ' >> \"{}/claude-boff.log\"\nprintf '\\n' >> \"{}/claude-boff.log\"\nprintf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"seven_day_opus\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\nexit 0\n",
+            logs_b.display(),
+            logs_b.display()
+        ),
+    );
+    fx_boff
+        .create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    fx_boff
+        .patch_settings(json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "autoDowngradeModelOnLimit": true,
+                        "fallbackModels": ["claude-sonnet-4-5"]
+                    }
+                }
+            }
+        }))
+        .await;
+    let pid_b = fx_boff.create_project().await;
+    let (st_b, out_b) = fx_boff
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid_b,
+                "role": "agent",
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "model": "claude-opus-4-6",
+                "purpose": "g4 class b off"
+            })),
+        )
+        .await;
+    assert_eq!(st_b, StatusCode::CREATED, "{out_b}");
+    let sid_b = out_b["sessionId"].as_str().unwrap().to_string();
+    let res_b = fx_boff
+        .send_session_and_wait(&sid_b, "blocked by b off")
+        .await;
+    assert_eq!(
+        res_b["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(fx_boff.log_hits("claude-boff.log"), 1);
 }

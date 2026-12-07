@@ -18,12 +18,18 @@ pub use af_protocol::settings::{
 pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
 pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
+pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
+pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccountFailoverPolicy {
     pub auto_switch_on_limit: bool,
     pub backup_account_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_downgrade_model_on_limit: bool,
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +54,34 @@ impl AccountFailoverSettingsData {
         self.policy_for(provider)
             .is_some_and(|policy| policy.auto_switch_on_limit)
     }
+
+    pub fn is_auto_downgrade_model_enabled(&self, provider: &str) -> bool {
+        self.policy_for(provider)
+            .is_some_and(|policy| policy.auto_downgrade_model_on_limit)
+    }
+}
+
+fn is_valid_fallback_model_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn dedup_trimmed_fallback_models(values: &[Value]) -> Vec<String> {
+    let mut out = Vec::with_capacity(values.len().min(ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS));
+    for model in values
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| is_valid_fallback_model_id(s))
+    {
+        if !out.iter().any(|existing| existing == model) {
+            out.push(model.to_string());
+            if out.len() >= ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn dedup_trimmed_backup_ids(values: &[Value]) -> Vec<String> {
@@ -83,6 +117,15 @@ fn read_single_provider_account_failover(
             .and_then(|obj| obj.get("backupAccountIds"))
             .and_then(Value::as_array)
             .map(|arr| dedup_trimmed_backup_ids(arr))
+            .unwrap_or_default(),
+        auto_downgrade_model_on_limit: entry
+            .and_then(|obj| obj.get("autoDowngradeModelOnLimit"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        fallback_models: entry
+            .and_then(|obj| obj.get("fallbackModels"))
+            .and_then(Value::as_array)
+            .map(|arr| dedup_trimmed_fallback_models(arr))
             .unwrap_or_default(),
     }
 }
@@ -146,10 +189,15 @@ pub(crate) fn validate_account_failover_patch(patch: &Value) -> Result<(), DbErr
         let obj = val.as_object().ok_or_else(|| {
             invalid_account_failover(format!("accountFailover.{p} must be object"))
         })?;
-        if let Some(k) = obj
-            .keys()
-            .find(|k| !matches!(k.as_str(), "autoSwitchOnLimit" | "backupAccountIds"))
-        {
+        if let Some(k) = obj.keys().find(|k| {
+            !matches!(
+                k.as_str(),
+                "autoSwitchOnLimit"
+                    | "backupAccountIds"
+                    | "autoDowngradeModelOnLimit"
+                    | "fallbackModels"
+            )
+        }) {
             return Err(invalid_account_failover(format!("Unknown field '{k}'")));
         }
         if obj
@@ -158,6 +206,14 @@ pub(crate) fn validate_account_failover_patch(patch: &Value) -> Result<(), DbErr
         {
             return Err(invalid_account_failover(format!(
                 "{p}.autoSwitchOnLimit must be bool"
+            )));
+        }
+        if obj
+            .get("autoDowngradeModelOnLimit")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(invalid_account_failover(format!(
+                "{p}.autoDowngradeModelOnLimit must be bool"
             )));
         }
         if let Some(backups) = obj.get("backupAccountIds") {
@@ -171,6 +227,22 @@ pub(crate) fn validate_account_failover_patch(patch: &Value) -> Result<(), DbErr
             {
                 return Err(invalid_account_failover(format!(
                     "{p}.backupAccountIds must have <= {ACCOUNT_FAILOVER_MAX_BACKUPS} non-empty strings"
+                )));
+            }
+        }
+        if let Some(models) = obj.get("fallbackModels") {
+            let arr = models.as_array().ok_or_else(|| {
+                invalid_account_failover(format!("{p}.fallbackModels must be array"))
+            })?;
+            if arr.len() > ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS
+                || arr.iter().any(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .is_none_or(|s| !is_valid_fallback_model_id(s))
+                })
+            {
+                return Err(invalid_account_failover(format!(
+                    "{p}.fallbackModels must have <= {ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS} valid model IDs"
                 )));
             }
         }
@@ -2326,6 +2398,11 @@ mod tests {
             r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-x1"]}}}}"#,
             r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-arch"]}}}}"#,
             r#"{"providers":{"accountFailover":{"claude":{"unknownField":true}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"autoDowngradeModelOnLimit":"yes"}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":"claude-sonnet-4-5"}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":[""]}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":["bad model"]}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"fallbackModels":["bad\nmodel"]}}}}"#,
         ] {
             let v: Value = serde_json::from_str(raw).unwrap();
             assert!(matches!(
@@ -2336,6 +2413,55 @@ mod tests {
                 })
             ));
         }
+        let too_many_models = json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "fallbackModels": (0..=ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS)
+                            .map(|i| format!("claude-model-{i}"))
+                            .collect::<Vec<_>>()
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            db.patch_settings_json(&dir, &too_many_models),
+            Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            })
+        ));
+        assert!(
+            ACCOUNT_FAILOVER_PROVIDERS
+                .iter()
+                .all(|p| !after.is_auto_downgrade_model_enabled(p))
+        );
+        let model_patched = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "providers": {
+                        "accountFailover": {
+                            "claude": {
+                                "autoDowngradeModelOnLimit": true,
+                                "fallbackModels": [" claude-sonnet-4-5 ", "claude-haiku-4-5", "claude-sonnet-4-5"]
+                            }
+                        }
+                    }
+                }),
+            )
+            .expect("valid model downgrade patch");
+        let model_cfg = read_account_failover_settings(&model_patched);
+        assert!(model_cfg.is_auto_downgrade_model_enabled("claude"));
+        assert!(!model_cfg.is_auto_downgrade_model_enabled("codex"));
+        assert!(!model_cfg.is_auto_downgrade_model_enabled("agy"));
+        assert_eq!(
+            model_cfg.claude.fallback_models,
+            vec![
+                "claude-sonnet-4-5".to_string(),
+                "claude-haiku-4-5".to_string()
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

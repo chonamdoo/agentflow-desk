@@ -4618,6 +4618,11 @@ struct LimitReachedFailoverMeta {
     attempted_account_ids: Vec<String>,
     recommended_backup_id: Option<String>,
     recommended_backup_label: Option<String>,
+    model_requested: Option<String>,
+    model_observed: Option<String>,
+    attempted_models: Vec<String>,
+    all_fallback_models_limited: bool,
+    limit_scope: Option<String>,
 }
 
 impl SessionTurn<'_> {
@@ -4651,12 +4656,54 @@ impl SessionTurn<'_> {
                     "recommendedBackupAccountLabel",
                     json!(meta.recommended_backup_label),
                 ),
+                ("modelRequested", json!(meta.model_requested)),
+                ("modelObserved", json!(meta.model_observed)),
+                ("attemptedModels", json!(meta.attempted_models)),
+                (
+                    "allFallbackModelsLimited",
+                    json!(meta.all_fallback_models_limited),
+                ),
+                ("limitScope", json!(meta.limit_scope)),
             ] {
                 obj.insert(k.to_string(), v);
             }
         }
         payload
     }
+
+    fn model_telemetry_payload(&self, p: ModelTelemetryParams<'_>) -> Value {
+        crate::account_failover::build_model_telemetry_payload(
+            &crate::account_failover::TurnModelTelemetryInput {
+                session_id: &self.session.id,
+                turn_id: self.turn_id,
+                thread_id: self.thread_id,
+                project_id: self.session.project_id.as_deref(),
+                provider: p.provider,
+                account_id: p.account_id,
+                status: p.status,
+                error_code: p.error_code,
+                model_requested: p.model_requested,
+                model_executed: p.model_executed,
+                model_observed: p.model_observed,
+                downgraded: p.downgraded,
+                limit_scope: p.limit_scope,
+                attempted_models: p.attempted_models,
+            },
+        )
+    }
+}
+
+struct ModelTelemetryParams<'a> {
+    provider: &'a str,
+    account_id: Option<&'a str>,
+    status: &'a str,
+    error_code: Option<&'a str>,
+    model_requested: Option<&'a str>,
+    model_executed: Option<&'a str>,
+    model_observed: Option<&'a str>,
+    downgraded: bool,
+    limit_scope: Option<&'a crate::account_failover::RateLimitScope>,
+    attempted_models: &'a [String],
 }
 
 #[cfg(test)]
@@ -5607,6 +5654,34 @@ pub(crate) async fn persist_usage_snapshot(
     }
 }
 
+fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn classify_usage_snapshot_limit_scope(
+    provider: &str,
+    model_requested: Option<&str>,
+    usage: Option<&CliUsageSnapshot>,
+) -> crate::account_failover::RateLimitScope {
+    let model_observed = usage.and_then(|u| u.model.as_deref());
+    let pairs: Vec<(&str, &str)> = usage
+        .map(|u| {
+            u.rate_limits
+                .iter()
+                .map(|w| (w.window_id.as_str(), w.status.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::account_failover::classify_usage_limit_scope(
+        provider,
+        model_requested,
+        model_observed,
+        &pairs,
+    )
+}
+
 struct SessionTurnUsageMeta<'a> {
     resolved_account_id: Option<&'a str>,
     thread_id: &'a str,
@@ -5614,6 +5689,7 @@ struct SessionTurnUsageMeta<'a> {
     parsed_resume_token: Option<&'a str>,
     prefix_sha256: Option<&'a str>,
     started_at: Option<i64>,
+    executed_model: Option<&'a str>,
 }
 
 async fn persist_session_turn_usage(
@@ -5647,6 +5723,7 @@ async fn persist_session_turn_usage(
         })
         .map(ToString::to_string);
     let prefix_sha256 = meta.prefix_sha256.map(ToString::to_string);
+    let executed_model_override = normalize_optional_model(meta.executed_model);
     let target = match attr {
         Some(a) => UsagePersistenceTarget {
             session_id: session.id.clone(),
@@ -5655,7 +5732,7 @@ async fn persist_session_turn_usage(
             project_id: a.project_id,
             provider: a.provider,
             account_id: Some(meta.resolved_account_id.map_or(a.account_id, str::to_owned)),
-            model: Some(a.model),
+            model: executed_model_override.or(Some(a.model)),
             role: a.role,
             source: a.source,
             automation_id: a.automation_id,
@@ -5674,7 +5751,7 @@ async fn persist_session_turn_usage(
                 .resolved_account_id
                 .map(str::to_owned)
                 .or_else(|| session.account_id.clone()),
-            model: session.model.clone(),
+            model: executed_model_override.or_else(|| session.model.clone()),
             role: session.role.clone(),
             source: "user".to_string(),
             automation_id: None,
@@ -6089,6 +6166,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             session.account_id.as_deref(),
             session.model.clone(),
         );
+        let model_requested = normalize_optional_model(effective_session_model.as_deref());
+        let mut model_executed = model_requested.clone();
+        let mut attempted_models: Vec<String> = model_requested.iter().cloned().collect();
         let mut extra_readable_dirs: Vec<PathBuf> =
             crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
                 .into_iter()
@@ -6311,6 +6391,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cwd: Some(cli.cwd.as_path()),
             })
         {
+            model_executed = None;
             let retry_launched = retry_base.with_trace(&trace);
             let (retry_transport, retry_claude_fallback) =
                 crate::providers::claude::ClaudeAutoFallbackSession::prepare(
@@ -6405,6 +6486,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cwd: Some(cli.cwd.as_path()),
             })
         {
+            model_executed = Some(fallback_model.clone());
+            if !attempted_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&fallback_model))
+            {
+                attempted_models.push(fallback_model.clone());
+            }
             let fallback_launched = fallback_base.with_trace(&trace);
             active_transport = fallback_launched;
             let (fb_acp_cancel_tx, fb_acp_cancel_rx) = oneshot::channel::<()>();
@@ -6531,6 +6619,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     parsed_resume_token: None,
                     prefix_sha256: prefix_sha256.as_deref(),
                     started_at: Some(turn_started_at_ms),
+                    executed_model: model_executed.as_deref(),
                 },
                 last_usage.as_ref(),
             )
@@ -6548,11 +6637,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             crate::account_failover::FailoverEndpointMeta,
             Option<String>,
         )> = None;
+        let mut model_downgrade_origin: Option<(
+            crate::account_failover::FailoverEndpointMeta,
+            Option<String>,
+        )> = None;
+        let mut model_downgrade_clear_stale_resume = false;
         let mut limit_failover_terminal: Option<(
             LimitReachedFailoverMeta,
             Option<String>,
             Option<String>,
         )> = None;
+        let mut terminal_limit_scope: Option<crate::account_failover::RateLimitScope> = None;
         let mut limit_usage_persisted = false;
         if let Err(ref first_err) = outcome
             && first_err.code == "usage_limit_reached"
@@ -6562,6 +6657,15 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .as_deref()
                 .cloned()
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+            let first_limit_scope = classify_usage_snapshot_limit_scope(
+                provider.id(),
+                model_executed.as_deref(),
+                first_fallback.as_ref(),
+            );
+            let first_zero_side_effects = evidence_sink
+                .lock()
+                .ok()
+                .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
             let meta = SessionTurnUsageMeta {
                 resolved_account_id: resolved_account_id.as_deref(),
                 thread_id: &thread_id,
@@ -6569,6 +6673,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 parsed_resume_token: None,
                 prefix_sha256: prefix_sha256.as_deref(),
                 started_at: Some(turn_started_at_ms),
+                executed_model: model_executed.as_deref(),
             };
             persist_session_turn_usage(&db, &session, meta, first_fallback.as_ref()).await;
             limit_usage_persisted = true;
@@ -6593,7 +6698,56 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 permission,
                 heartbeat_interval,
                 cancel_timeout,
-                effective_model: effective_session_model.as_deref(),
+                effective_model: model_executed.as_deref(),
+                first_limit_scope: &first_limit_scope,
+                first_zero_side_effects,
+            };
+            let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
+                let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
+                let (pr, att, inv) = (
+                    prompt.clone(),
+                    attachments.clone(),
+                    trace.invocation_id.clone(),
+                );
+                let (db_c, st_c, rt_c, sess_c) = (
+                    Arc::clone(&db),
+                    Arc::clone(&state),
+                    Arc::clone(&realtime),
+                    sess.clone(),
+                );
+                async move {
+                    release_active_turn_slot(&st_c, &s_id, &t_id);
+                    let cancelled_turn = SessionTurn {
+                        session: &sess_c,
+                        thread_id: &th_id,
+                        turn_id: &t_id,
+                        prompt: &pr,
+                        attachments: &att,
+                        invocation_id: &inv,
+                        emit_native_provider_limit: true,
+                    };
+                    let lock = st_c.session_lock(&s_id);
+                    let _guard = lock.lock().await;
+                    persist_interrupted_files(&db_c, &rt_c, &cancelled_turn, cancelled_files).await;
+                }
+            };
+            let mut apply_switched = |switched: SwitchedSessionFailover| {
+                files = switched.files;
+                limit_usage_persisted = false;
+                anchor_floor_position = switched.handoff_floor_position;
+                anchor_seen_turn_ids = vec![turn_id.clone()];
+                prefix_sha256 =
+                    compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
+                turn_context_delivery = switched.prepared.turn_context_delivery;
+                loaded_receipt = switched.prepared.loaded_receipt;
+                persist_loaded_receipt = switched.prepared.persist_loaded_receipt;
+                work_items_delivery = switched.work_items_delivery;
+                evidence_sink = switched.evidence_sink;
+                turn_started_at_ms = switched.started_ms;
+                (
+                    Ok(switched.output),
+                    (switched.origin, switched.origin_reset),
+                )
             };
             match run_session_account_failover(
                 fo_ctx,
@@ -6605,54 +6759,84 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .await
             {
                 SessionFailoverResult::Cancelled(backup_files) => {
-                    release_active_turn_slot(&state, &session.id, &turn_id);
                     drop(slot_guard);
-                    let cancelled_turn = SessionTurn {
-                        session: &session,
-                        thread_id: &thread_id,
-                        turn_id: &turn_id,
-                        prompt: &prompt,
-                        attachments: &attachments,
-                        invocation_id: &trace.invocation_id,
-                        emit_native_provider_limit: true,
-                    };
-                    let lock = state.session_lock(&session.id);
-                    let _guard = lock.lock().await;
-                    persist_interrupted_files(
-                        &db,
-                        &realtime,
-                        &cancelled_turn,
-                        backup_files.or(files),
-                    )
-                    .await;
+                    cancel_failover_turn(backup_files.or(files), &session).await;
                     return;
                 }
                 SessionFailoverResult::SwitchedSucceeded(switched) => {
-                    outcome = Ok(switched.output);
-                    files = switched.files;
-                    failover_origin = Some((switched.origin, switched.origin_reset));
-                    limit_usage_persisted = false;
-                    anchor_floor_position = switched.handoff_floor_position;
-                    anchor_seen_turn_ids = vec![turn_id.clone()];
-                    prefix_sha256 =
-                        compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
-                    turn_context_delivery = switched.prepared.turn_context_delivery;
-                    loaded_receipt = switched.prepared.loaded_receipt;
-                    persist_loaded_receipt = switched.prepared.persist_loaded_receipt;
-                    work_items_delivery = switched.work_items_delivery;
-                    evidence_sink = switched.evidence_sink;
-                    turn_started_at_ms = switched.started_ms;
+                    let (sw_out, sw_orig) = apply_switched(*switched);
+                    outcome = sw_out;
+                    failover_origin = Some(sw_orig);
                 }
                 SessionFailoverResult::TerminalLimit {
                     last_err,
-                    meta,
+                    mut meta,
                     message_override,
                     reset_override,
+                    last_scope,
+                    last_zero_side_effects,
                 } => {
                     if let Some(err) = last_err {
                         outcome = Err(err);
                     }
-                    limit_failover_terminal = Some((meta, message_override, reset_override));
+                    match run_session_model_downgrade(
+                        fo_ctx,
+                        &session,
+                        resolved_account_id.as_deref(),
+                        (last_scope, last_zero_side_effects, reset_override.clone()),
+                        &mut attempted_models,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        SessionModelDowngradeResult::Cancelled(dg_files) => {
+                            drop(slot_guard);
+                            cancel_failover_turn(dg_files.or(files), &session).await;
+                            return;
+                        }
+                        SessionModelDowngradeResult::DowngradedSucceeded(
+                            switched,
+                            exec_model,
+                            reseeded,
+                        ) => {
+                            model_executed = Some(exec_model);
+                            model_downgrade_clear_stale_resume = reseeded;
+                            limit_failover_terminal = None;
+                            let (sw_out, sw_orig) = apply_switched(*switched);
+                            outcome = sw_out;
+                            model_downgrade_origin = Some(sw_orig);
+                        }
+                        SessionModelDowngradeResult::TerminalLimit {
+                            last_err: dg_last_err,
+                            all_fallback_models_limited,
+                            reset_override: dg_reset_override,
+                            final_scope,
+                            last_executed_model,
+                        } => {
+                            model_executed = last_executed_model.or(model_executed);
+                            if let Some(err) = dg_last_err {
+                                outcome = Err(err);
+                            }
+                            meta.all_fallback_models_limited = all_fallback_models_limited;
+                            meta.limit_scope = Some(final_scope.as_telemetry_str().to_string());
+                            terminal_limit_scope = Some(final_scope);
+                            limit_failover_terminal = Some((
+                                *meta,
+                                message_override,
+                                dg_reset_override.or(reset_override),
+                            ));
+                        }
+                        SessionModelDowngradeResult::TerminalOtherError {
+                            err,
+                            files: dg_files,
+                            last_executed_model,
+                        } => {
+                            model_executed = last_executed_model.or(model_executed);
+                            outcome = Err(err);
+                            files = dg_files;
+                            limit_usage_persisted = false;
+                        }
+                    }
                 }
                 SessionFailoverResult::TerminalOtherError {
                     err,
@@ -6692,6 +6876,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     parsed_resume_token: resume_tok,
                     prefix_sha256: prefix_sha256.as_deref(),
                     started_at: Some(turn_started_at_ms),
+                    executed_model: model_executed.as_deref(),
                 },
                 fallback.as_ref(),
             )
@@ -6755,6 +6940,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         parsed_resume_token: output.parsed.resume_token.as_deref(),
                         prefix_sha256: prefix_sha256.as_deref(),
                         started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
                     },
                     output.usage.as_ref(),
                 )
@@ -6830,11 +7016,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     )
                     .await;
                 } else {
-                    let anchor_token = output
-                        .parsed
-                        .resume_token
-                        .clone()
-                        .or_else(|| session.resume_token.clone());
+                    let anchor_token = output.parsed.resume_token.clone().or_else(|| {
+                        (!model_downgrade_clear_stale_resume)
+                            .then(|| session.resume_token.clone())
+                            .flatten()
+                    });
+                    let observed_for_telemetry = output
+                        .usage
+                        .as_ref()
+                        .and_then(|u| normalize_optional_model(u.model.as_deref()));
+                    let clear_stale_resume =
+                        model_downgrade_clear_stale_resume && output.parsed.resume_token.is_none();
                     let (committed, identity_matches) = complete_turn_and_notify(
                         &db,
                         &realtime,
@@ -6845,50 +7037,90 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     )
                     .await;
                     if committed && identity_matches {
-                        let sid_done = session.id.clone();
-                        let prov_done = provider.id().to_string();
-                        let acct_done = resolved_account_id.clone();
-                        let model_done = effective_session_model.clone();
-                        let proj_done = session.project_id.clone();
-                        let origin_done = failover_origin.take();
-                        let emitted_failover = run_db(&db, move |d| {
-                            crate::account_failover::clear_account_rate_limit(
-                                d,
-                                &prov_done,
-                                acct_done.as_deref(),
-                            );
-                            let Some((origin_meta, origin_reset)) = origin_done else {
-                                return Ok(false);
-                            };
-                            let accounts = d.list_provider_accounts().unwrap_or_default();
-                            let to_meta = crate::account_failover::FailoverEndpointMeta {
-                                provider: prov_done,
-                                account_id: acct_done.clone(),
-                                account_label: crate::account_failover::lookup_account_label(
-                                    &accounts,
-                                    acct_done.as_deref(),
-                                ),
-                                model: model_done,
-                            };
-                            let payload = crate::account_failover::build_failover_event_payload(
-                                &crate::account_failover::FailoverEventInput {
-                                    scope: "session",
-                                    reason: "usage_limit_reached",
-                                    from: &origin_meta,
-                                    to: Some(&to_meta),
-                                    resets_at: origin_reset.as_deref(),
-                                    target_id: &sid_done,
-                                    project_id: proj_done.as_deref(),
-                                },
-                            );
-                            d.append_event(Some(&sid_done), "provider.failover", &payload)?;
-                            Ok(true)
+                        let d_args = (
+                            session.id.clone(),
+                            provider.id().to_string(),
+                            resolved_account_id.clone(),
+                            model_executed.clone(),
+                            observed_for_telemetry.clone(),
+                            attempted_models.clone(),
+                            session.project_id.clone(),
+                            model_requested.clone(),
+                        );
+                        let (origin_done, downgrade_done) =
+                            (failover_origin.take(), model_downgrade_origin.take());
+                        let downgraded = downgrade_done.is_some();
+                        let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                            provider: provider.id(),
+                            account_id: resolved_account_id.as_deref(),
+                            status: "completed",
+                            error_code: None,
+                            model_requested: model_requested.as_deref(),
+                            model_executed: model_executed.as_deref(),
+                            model_observed: observed_for_telemetry.as_deref(),
+                            downgraded,
+                            limit_scope: None,
+                            attempted_models: &attempted_models,
+                        });
+                        let _ = run_db(&db, move |d| {
+                            use crate::account_failover::*;
+                            let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
+                            if clear_stale_resume {
+                                let _ = d.clear_session_resume_token(&sid)?;
+                            }
+                            if !downgraded {
+                                clear_account_rate_limit(d, &prov, acct.as_deref());
+                            }
+                            if downgrade_done.is_some() || origin_done.is_some() {
+                                let accounts = d.list_provider_accounts().unwrap_or_default();
+                                let acct_label = lookup_account_label(&accounts, acct.as_deref());
+                                let payload = if let Some((dg_meta, dg_reset)) = downgrade_done {
+                                    build_model_downgrade_event_payload(&ModelDowngradeEventInput {
+                                        provider: &prov,
+                                        account_id: acct.as_deref(),
+                                        account_label: acct_label.as_deref(),
+                                        model_requested: dg_meta.model.as_deref(),
+                                        model_executed: exec_m.as_deref().unwrap_or("default"),
+                                        model_observed: obs_m.as_deref(),
+                                        attempted_models: &att_m,
+                                        resets_at: dg_reset.as_deref(),
+                                        target_id: &sid,
+                                        project_id: proj.as_deref(),
+                                    })
+                                } else {
+                                    let (origin_meta, origin_reset) = origin_done.expect("origin");
+                                    let to_meta = FailoverEndpointMeta {
+                                        provider: prov.clone(),
+                                        account_id: acct.clone(),
+                                        account_label: acct_label,
+                                        model: exec_m.clone(),
+                                    };
+                                    let mut p = build_failover_event_payload(&FailoverEventInput {
+                                        scope: "session",
+                                        reason: "usage_limit_reached",
+                                        from: &origin_meta,
+                                        to: Some(&to_meta),
+                                        resets_at: origin_reset.as_deref(),
+                                        target_id: &sid,
+                                        project_id: proj.as_deref(),
+                                    });
+                                    attach_model_telemetry_to_failover_payload(
+                                        &mut p,
+                                        req_m.as_deref(),
+                                        exec_m.as_deref(),
+                                        obs_m.as_deref(),
+                                        false,
+                                        &att_m,
+                                    );
+                                    p
+                                };
+                                d.append_event(Some(&sid), "provider.failover", &payload)?;
+                            }
+                            d.append_event(Some(&sid), "provider.model_telemetry", &telemetry)?;
+                            Ok(())
                         })
-                        .await
-                        .unwrap_or(false);
-                        if emitted_failover {
-                            sync_db_events_and_notify(&db, &realtime).await;
-                        }
+                        .await;
+                        sync_db_events_and_notify(&db, &realtime).await;
                         if let Some(tok) = anchor_token {
                             let sid_anchor = session.id.clone();
                             let resolved_acct = resolved_account_id.clone();
@@ -6921,6 +7153,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .as_deref()
                     .cloned()
                     .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                let observed_for_telemetry = fallback
+                    .as_ref()
+                    .and_then(|u| normalize_optional_model(u.model.as_deref()));
                 if !limit_usage_persisted {
                     let meta = SessionTurnUsageMeta {
                         resolved_account_id: resolved_account_id.as_deref(),
@@ -6929,6 +7164,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         parsed_resume_token: None,
                         prefix_sha256: prefix_sha256.as_deref(),
                         started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
                     };
                     persist_session_turn_usage(&db, &session, meta, fallback.as_ref()).await;
                 }
@@ -6939,7 +7175,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     fallback.as_ref(),
                 )
                 .await;
-                if let Some((meta, msg_override, reset_override)) = limit_failover_terminal {
+                if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
+                    meta.model_requested = model_requested.clone();
+                    meta.model_observed = observed_for_telemetry.clone();
+                    meta.attempted_models = attempted_models.clone();
                     let extra = FailTurnNotifyExtra {
                         resets_at: reset_override.as_deref().or(error.resets_at.as_deref()),
                         file_evidence: files,
@@ -6966,12 +7205,32 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     )
                     .await;
                 }
+                let sid_err = session.id.clone();
+                let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                    provider: provider.id(),
+                    account_id: resolved_account_id.as_deref(),
+                    status: "failed",
+                    error_code: Some(error.code),
+                    model_requested: model_requested.as_deref(),
+                    model_executed: model_executed.as_deref(),
+                    model_observed: observed_for_telemetry.as_deref(),
+                    downgraded: attempted_models.len() > 1 && model_executed != model_requested,
+                    limit_scope: terminal_limit_scope.as_ref(),
+                    attempted_models: &attempted_models,
+                });
+                let _ = run_db(&db, move |d| {
+                    d.append_event(Some(&sid_err), "provider.model_telemetry", &telemetry)?;
+                    Ok(())
+                })
+                .await;
+                sync_db_events_and_notify(&db, &realtime).await;
             }
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }
 
+#[derive(Clone, Copy)]
 struct SessionFailoverContext<'a> {
     db: &'a Arc<DeskDb>,
     state: &'a Arc<Batch3State>,
@@ -6990,6 +7249,8 @@ struct SessionFailoverContext<'a> {
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
     effective_model: Option<&'a str>,
+    first_limit_scope: &'a crate::account_failover::RateLimitScope,
+    first_zero_side_effects: bool,
 }
 
 struct SwitchedSessionFailover {
@@ -7009,9 +7270,11 @@ enum SessionFailoverResult {
     SwitchedSucceeded(Box<SwitchedSessionFailover>),
     TerminalLimit {
         last_err: Option<CliTurnError>,
-        meta: LimitReachedFailoverMeta,
+        meta: Box<LimitReachedFailoverMeta>,
         message_override: Option<String>,
         reset_override: Option<String>,
+        last_scope: crate::account_failover::RateLimitScope,
+        last_zero_side_effects: bool,
     },
     TerminalOtherError {
         err: CliTurnError,
@@ -7019,26 +7282,323 @@ enum SessionFailoverResult {
     },
 }
 
-impl SessionFailoverResult {
-    fn terminal_limit_stopped(
+enum SessionModelDowngradeResult {
+    Cancelled(Option<Value>),
+    DowngradedSucceeded(Box<SwitchedSessionFailover>, String, bool),
+    TerminalLimit {
         last_err: Option<CliTurnError>,
-        account_id: Option<String>,
-        account_label: Option<String>,
-        attempted_account_ids: Vec<String>,
+        all_fallback_models_limited: bool,
         reset_override: Option<String>,
-    ) -> Self {
-        Self::TerminalLimit {
-            last_err,
-            meta: LimitReachedFailoverMeta {
-                account_id,
-                account_label,
-                all_backups_limited: false,
-                attempted_account_ids,
-                ..Default::default()
-            },
-            message_override: None,
-            reset_override,
+        final_scope: crate::account_failover::RateLimitScope,
+        last_executed_model: Option<String>,
+    },
+    TerminalOtherError {
+        err: CliTurnError,
+        files: Option<Value>,
+        last_executed_model: Option<String>,
+    },
+}
+
+struct FailoverAttemptRateLimit {
+    err: CliTurnError,
+    zero_side_effects: bool,
+    snapshot: Option<CliUsageSnapshot>,
+    prefix_sha256: Option<String>,
+    started_ms: i64,
+    resolved_account_id: Option<String>,
+}
+
+async fn record_failover_attempt_rate_limit(
+    ctx: &SessionFailoverContext<'_>,
+    session: &SessionRecord,
+    resolved_account_id: Option<&str>,
+    executed_model: Option<&str>,
+    rl: FailoverAttemptRateLimit,
+    record_scoped_window: bool,
+) -> (
+    crate::account_failover::RateLimitScope,
+    bool,
+    Option<String>,
+    CliTurnError,
+) {
+    let meta = SessionTurnUsageMeta {
+        resolved_account_id,
+        thread_id: ctx.thread_id,
+        turn_id: ctx.turn_id,
+        parsed_resume_token: None,
+        prefix_sha256: rl.prefix_sha256.as_deref(),
+        started_at: Some(rl.started_ms),
+        executed_model,
+    };
+    persist_session_turn_usage(ctx.db, session, meta, rl.snapshot.as_ref()).await;
+    let scope = classify_usage_snapshot_limit_scope(
+        ctx.provider.id(),
+        executed_model,
+        rl.snapshot.as_ref(),
+    );
+    let reset =
+        crate::account_failover::extract_reset_hint(rl.err.resets_at.as_deref(), &rl.err.message);
+    if record_scoped_window {
+        let (sid, prov, acct, rst, sc) = (
+            session.id.clone(),
+            ctx.provider.id().to_string(),
+            resolved_account_id.map(str::to_string),
+            reset.clone(),
+            scope.clone(),
+        );
+        let _ = run_db(ctx.db, move |d| {
+            crate::account_failover::record_rate_limit_for_scope(
+                d,
+                &prov,
+                acct.as_deref(),
+                &sc,
+                rst.as_deref(),
+                Some(&sid),
+            );
+            Ok(())
+        })
+        .await;
+    }
+    (scope, rl.zero_side_effects, reset, rl.err)
+}
+
+enum FailoverAttemptOutcome {
+    Cancelled(Option<Value>),
+    Succeeded(Box<SwitchedSessionFailover>, Option<String>),
+    RateLimited(Box<FailoverAttemptRateLimit>),
+    OtherError {
+        err: CliTurnError,
+        files: Option<Value>,
+    },
+}
+
+async fn execute_session_failover_attempt(
+    ctx: &SessionFailoverContext<'_>,
+    session: &SessionRecord,
+    account_id_override: Option<&str>,
+    attempt_model: Option<&str>,
+    reseed_context: bool,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> FailoverAttemptOutcome {
+    let (account_env, account_env_remove, next_resolved_id) =
+        match resolve_session_account_isolation_for_state(
+            ctx.state,
+            ctx.db,
+            ctx.data_dir,
+            ctx.provider.id(),
+            account_id_override,
+            None,
+        )
+        .await
+        {
+            Ok(triple) => triple,
+            Err(err) => return FailoverAttemptOutcome::OtherError { err, files: None },
+        };
+
+    let mut attempt_session = session.clone();
+    attempt_session.resume_token = None;
+    let prepared = prepare_session_turn_context(
+        ctx.db,
+        ctx.data_dir,
+        &attempt_session,
+        ctx.preferred_cwd,
+        ctx.prompt,
+    )
+    .await;
+    let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
+    let (work_items_block, backup_work_items_delivery) =
+        crate::work_items::build_open_work_items_block(
+            ctx.db,
+            &attempt_session,
+            is_compacted_turn(&attempt_session, ctx.prompt),
+            reseed_context,
+        )
+        .await;
+    let effective_prompt = crate::work_items::prepend_open_work_items_block(
+        &prepared.effective_prompt,
+        work_items_block.as_deref(),
+    );
+    let (handoff_context, handoff_floor_position) =
+        resolve_handoff_context_for_session(ctx.db, &attempt_session, ctx.turn_id, reseed_context)
+            .await
+            .unwrap_or((None, 0));
+    let runtime_account_env = AccountRuntimeEnv {
+        env: account_env,
+        env_remove: account_env_remove,
+    };
+    let mcp = if should_attach_session_work_items_mcp(&attempt_session, ctx.permission) {
+        crate::work_items::maybe_prepare_session_work_items_mcp(
+            ctx.db,
+            ctx.data_dir,
+            ctx.state.local_mcp_endpoint(),
+            &attempt_session.id,
+            attempt_session.project_id.as_deref(),
+            ctx.provider,
+        )
+        .await
+    } else {
+        None
+    };
+    let transport = match ctx.provider.try_launch(&TurnRequest {
+        prompt: &effective_prompt,
+        resume_token: None,
+        model: attempt_model,
+        effort: attempt_session.effort.as_deref(),
+        instructions: &prepared.instructions,
+        handoff_context: handoff_context.as_deref(),
+        permission: ctx.permission,
+        isolation: IsolationScope::Session,
+        account_env: &runtime_account_env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
+        attachments: ctx.attachments,
+        extra_readable_dirs: ctx.extra_readable_dirs,
+        cwd: Some(ctx.cli.cwd.as_path()),
+    }) {
+        Ok(t) => t.with_trace(ctx.trace),
+        Err(err) => {
+            if let Some(m) = mcp {
+                m.close().await;
+            }
+            return FailoverAttemptOutcome::OtherError {
+                err: CliTurnError::new(err.code(), err.message()),
+                files: None,
+            };
         }
+    };
+
+    let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+    let file_sink = FileEvidenceSink::default();
+    let backup_evidence_sink: TurnExecutionEvidenceSink =
+        Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::default()));
+    let (acp_tx, acp_rx) = oneshot::channel::<()>();
+    let mut acp_tx = Some(acp_tx);
+    let started_ms = chrono::Utc::now().timestamp_millis();
+    let _lease = if ctx.permission.is_workspace_writable() {
+        use crate::workspace_isolation::{
+            DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT, LeaseAcquireOutcome::*,
+            acquire_workspace_write_lease_cancellable,
+        };
+        match acquire_workspace_write_lease_cancellable(
+            &ctx.cli.cwd,
+            Some(cancel_rx),
+            DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+            || {},
+        )
+        .await
+        {
+            Acquired(l) => Some(l),
+            outcome => {
+                if let Some(m) = mcp {
+                    m.close().await;
+                }
+                return match outcome {
+                    Cancelled => FailoverAttemptOutcome::Cancelled(None),
+                    _ => FailoverAttemptOutcome::OtherError {
+                        err: CliTurnError::new(
+                            "workspace_lease_timeout",
+                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                        ),
+                        files: None,
+                    },
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let maybe_out = {
+        let handles = TurnHandles {
+            provider_label: ctx.provider.id(),
+            heartbeat_interval: ctx.heartbeat_interval,
+            usage_sink: Some(Arc::clone(&usage_sink)),
+            file_sink: Some(Arc::clone(&file_sink)),
+            activity_sink: None,
+            cancel_rx: Some(acp_rx),
+        };
+        let mut fut = std::pin::pin!(run_turn_with_evidence(
+            ctx.cli,
+            &transport,
+            handles,
+            Some(Arc::clone(&backup_evidence_sink)),
+            |_| {}
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => {
+                if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
+                let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
+                None
+            }
+            res = &mut fut => Some(res),
+        }
+    };
+    drop(_lease);
+    if let Some(m) = mcp {
+        m.close().await;
+    }
+    let backup_files =
+        std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
+    let Some(attempt_out) = maybe_out else {
+        let backup_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+        let meta = SessionTurnUsageMeta {
+            resolved_account_id: next_resolved_id.as_deref(),
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            parsed_resume_token: None,
+            prefix_sha256: backup_prefix_sha256.as_deref(),
+            started_at: Some(started_ms),
+            executed_model: attempt_model,
+        };
+        persist_session_turn_usage(ctx.db, &attempt_session, meta, backup_usage.as_ref()).await;
+        handle_non_success_compaction_boundary(
+            ctx.db,
+            ctx.data_dir,
+            &attempt_session.id,
+            backup_usage.as_ref(),
+        )
+        .await;
+        return FailoverAttemptOutcome::Cancelled(backup_files);
+    };
+    match attempt_out {
+        Ok(output) => FailoverAttemptOutcome::Succeeded(
+            Box::new(SwitchedSessionFailover {
+                output,
+                files: backup_files,
+                origin: Default::default(),
+                origin_reset: None,
+                handoff_floor_position,
+                prepared,
+                work_items_delivery: backup_work_items_delivery,
+                evidence_sink: backup_evidence_sink,
+                started_ms,
+            }),
+            next_resolved_id,
+        ),
+        Err(err) if err.code == "usage_limit_reached" => {
+            let zero_side_effects = backup_evidence_sink
+                .lock()
+                .ok()
+                .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+            let fb = err
+                .usage
+                .as_deref()
+                .cloned()
+                .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+            FailoverAttemptOutcome::RateLimited(Box::new(FailoverAttemptRateLimit {
+                err,
+                zero_side_effects,
+                snapshot: fb,
+                prefix_sha256: backup_prefix_sha256,
+                started_ms,
+                resolved_account_id: next_resolved_id,
+            }))
+        }
+        Err(err) => FailoverAttemptOutcome::OtherError {
+            err,
+            files: backup_files,
+        },
     }
 }
 
@@ -7056,6 +7616,13 @@ async fn run_session_account_failover(
     )> = None;
     let mut current_reset = first_resets_at.map(str::to_string);
     let mut last_limit_err: Option<CliTurnError> = None;
+    let (mut current_scope, mut current_zero_side_effects) =
+        (ctx.first_limit_scope.clone(), ctx.first_zero_side_effects);
+    let mut term_acct = resolved_account_id
+        .clone()
+        .or_else(|| session.account_id.clone());
+    let (mut term_label, mut all_backups_limited, mut message_override, mut recommended) =
+        (None, false, None, None);
 
     for _ in 0..=af_desk_db::ACCOUNT_FAILOVER_MAX_BACKUPS {
         let failed_acct = resolved_account_id
@@ -7067,32 +7634,31 @@ async fn run_session_account_failover(
         if !attempted.iter().any(|a| a == &attempt_key) {
             attempted.push(attempt_key);
         }
-        let prov_str = ctx.provider.id().to_string();
-        let sid = session.id.clone();
-        let acct_for_db = failed_acct.clone();
-        let reset_for_db = current_reset.clone();
-        let dir_for_db = ctx.data_dir.to_path_buf();
-        let attempted_for_db = attempted.clone();
+        let a = (
+            ctx.data_dir.to_path_buf(),
+            ctx.provider.id().to_string(),
+            failed_acct.clone(),
+            current_reset.clone(),
+            session.id.clone(),
+            attempted.clone(),
+            current_scope.clone(),
+        );
         let Ok(plan) = run_db(ctx.db, move |d| {
-            Ok(crate::account_failover::plan_session_failover_on_db(
-                d,
-                &dir_for_db,
-                &prov_str,
-                acct_for_db.as_deref(),
-                reset_for_db.as_deref(),
-                &sid,
-                &attempted_for_db,
-            ))
+            let inp = crate::account_failover::SessionFailoverPlanInput {
+                data_dir: &a.0,
+                provider: &a.1,
+                failed_account_id: a.2.as_deref(),
+                resets_at: a.3.as_deref(),
+                session_id: &a.4,
+                attempted: &a.5,
+                scope: &a.6,
+            };
+            Ok(crate::account_failover::plan_session_failover_on_db_with_scope(d, &inp))
         })
         .await
         else {
-            return SessionFailoverResult::terminal_limit_stopped(
-                last_limit_err,
-                failed_acct,
-                None,
-                attempted,
-                current_reset,
-            );
+            term_acct = failed_acct;
+            break;
         };
 
         let current_label = plan.current_label.clone();
@@ -7102,38 +7668,20 @@ async fn run_session_account_failover(
                 attempted_account_ids,
                 earliest_resets_at,
             } => {
-                let effective_reset = earliest_resets_at.or(current_reset);
-                let msg = crate::account_failover::format_all_backups_limited_message(
-                    ctx.provider.id(),
-                    effective_reset.as_deref(),
-                );
-                return SessionFailoverResult::TerminalLimit {
-                    last_err: last_limit_err,
-                    meta: LimitReachedFailoverMeta {
-                        account_id: failed_acct,
-                        account_label: current_label,
-                        all_backups_limited: true,
-                        attempted_account_ids,
-                        ..Default::default()
-                    },
-                    message_override: Some(msg),
-                    reset_override: effective_reset,
-                };
+                current_reset = earliest_resets_at.or(current_reset);
+                message_override =
+                    Some(crate::account_failover::format_all_backups_limited_message(
+                        ctx.provider.id(),
+                        current_reset.as_deref(),
+                    ));
+                (term_acct, term_label, all_backups_limited, attempted) =
+                    (failed_acct, current_label, true, attempted_account_ids);
+                break;
             }
             _ => {
-                return SessionFailoverResult::TerminalLimit {
-                    last_err: last_limit_err,
-                    meta: LimitReachedFailoverMeta {
-                        account_id: failed_acct,
-                        account_label: current_label,
-                        all_backups_limited: false,
-                        attempted_account_ids: attempted,
-                        recommended_backup_id: plan.recommended.as_ref().map(|r| r.id.clone()),
-                        recommended_backup_label: plan.recommended.and_then(|r| r.label),
-                    },
-                    message_override: None,
-                    reset_override: current_reset,
-                };
+                (term_acct, term_label, recommended) =
+                    (failed_acct, current_label, plan.recommended);
+                break;
             }
         };
 
@@ -7163,13 +7711,8 @@ async fn run_session_account_failover(
             .await
         };
         let Ok((updated_session, _)) = switch_res else {
-            return SessionFailoverResult::terminal_limit_stopped(
-                last_limit_err,
-                failed_acct,
-                current_label,
-                attempted,
-                current_reset,
-            );
+            (term_acct, term_label) = (failed_acct, current_label);
+            break;
         };
         *session = updated_session;
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -7183,238 +7726,208 @@ async fn run_session_account_failover(
             Some(ctx.trace),
         );
 
-        let (account_env, account_env_remove, next_resolved_id) =
-            match resolve_session_account_isolation_for_state(
-                ctx.state,
-                ctx.db,
-                ctx.data_dir,
-                ctx.provider.id(),
-                session.account_id.as_deref(),
-                None,
-            )
-            .await
-            {
-                Ok(triple) => triple,
-                Err(err) => return SessionFailoverResult::TerminalOtherError { err, files: None },
-            };
-        *resolved_account_id = next_resolved_id;
-
-        let prepared = prepare_session_turn_context(
-            ctx.db,
-            ctx.data_dir,
+        match execute_session_failover_attempt(
+            &ctx,
             session,
-            ctx.preferred_cwd,
-            ctx.prompt,
+            session.account_id.as_deref(),
+            ctx.effective_model,
+            true,
+            cancel_rx,
         )
-        .await;
-        let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
-        let (work_items_block, backup_work_items_delivery) =
-            crate::work_items::build_open_work_items_block(
-                ctx.db,
-                session,
-                is_compacted_turn(session, ctx.prompt),
-                true,
-            )
-            .await;
-        let effective_prompt = crate::work_items::prepend_open_work_items_block(
-            &prepared.effective_prompt,
-            work_items_block.as_deref(),
-        );
-        let (handoff_context, handoff_floor_position) =
-            resolve_handoff_context_for_session(ctx.db, session, ctx.turn_id, true)
-                .await
-                .unwrap_or((None, 0));
-        let runtime_account_env = AccountRuntimeEnv {
-            env: account_env,
-            env_remove: account_env_remove,
-        };
-        let mcp = if should_attach_session_work_items_mcp(session, ctx.permission) {
-            crate::work_items::maybe_prepare_session_work_items_mcp(
-                ctx.db,
-                ctx.data_dir,
-                ctx.state.local_mcp_endpoint(),
-                &session.id,
-                session.project_id.as_deref(),
-                ctx.provider,
-            )
-            .await
-        } else {
-            None
-        };
-        let transport = match ctx.provider.try_launch(&TurnRequest {
-            prompt: &effective_prompt,
-            resume_token: None,
-            model: ctx.effective_model,
-            effort: session.effort.as_deref(),
-            instructions: &prepared.instructions,
-            handoff_context: handoff_context.as_deref(),
-            permission: ctx.permission,
-            isolation: IsolationScope::Session,
-            account_env: &runtime_account_env,
-            routing: None,
-            readonly_mcp: None,
-            session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
-            attachments: ctx.attachments,
-            extra_readable_dirs: ctx.extra_readable_dirs,
-            cwd: Some(ctx.cli.cwd.as_path()),
-        }) {
-            Ok(t) => t.with_trace(ctx.trace),
-            Err(err) => {
-                if let Some(m) = mcp {
-                    m.close().await;
-                }
-                return SessionFailoverResult::TerminalOtherError {
-                    err: CliTurnError::new(err.code(), err.message()),
-                    files: None,
-                };
+        .await
+        {
+            FailoverAttemptOutcome::Cancelled(backup_files) => {
+                return SessionFailoverResult::Cancelled(backup_files);
             }
+            FailoverAttemptOutcome::Succeeded(mut s, next_acct) => {
+                *resolved_account_id = next_acct;
+                (s.origin, s.origin_reset) = origin.expect("origin recorded before switch");
+                return SessionFailoverResult::SwitchedSucceeded(s);
+            }
+            FailoverAttemptOutcome::RateLimited(mut rl) => {
+                *resolved_account_id = rl.resolved_account_id.take();
+                term_acct = resolved_account_id
+                    .clone()
+                    .or_else(|| session.account_id.clone());
+                let (scope, zse, reset, limit_err) = record_failover_attempt_rate_limit(
+                    &ctx,
+                    session,
+                    resolved_account_id.as_deref(),
+                    ctx.effective_model,
+                    *rl,
+                    false,
+                )
+                .await;
+                (current_scope, current_zero_side_effects, current_reset) = (scope, zse, reset);
+                last_limit_err = Some(limit_err);
+            }
+            FailoverAttemptOutcome::OtherError { err, files } => {
+                return SessionFailoverResult::TerminalOtherError { err, files };
+            }
+        }
+    }
+
+    SessionFailoverResult::TerminalLimit {
+        last_err: last_limit_err,
+        meta: Box::new(LimitReachedFailoverMeta {
+            account_id: term_acct,
+            account_label: term_label,
+            all_backups_limited,
+            attempted_account_ids: attempted,
+            recommended_backup_id: recommended.as_ref().map(|r| r.id.clone()),
+            recommended_backup_label: recommended.and_then(|r| r.label),
+            ..Default::default()
+        }),
+        message_override,
+        reset_override: current_reset,
+        last_scope: current_scope,
+        last_zero_side_effects: current_zero_side_effects,
+    }
+}
+
+async fn run_session_model_downgrade(
+    ctx: SessionFailoverContext<'_>,
+    session: &SessionRecord,
+    resolved_account_id: Option<&str>,
+    init: (
+        crate::account_failover::RateLimitScope,
+        bool,
+        Option<String>,
+    ),
+    attempted_models: &mut Vec<String>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> SessionModelDowngradeResult {
+    use crate::account_failover::{
+        FailoverEndpointMeta, ModelDowngradeOutcome, ModelDowngradePlanInput, RateLimitScope,
+        plan_model_downgrade_on_db,
+    };
+    use SessionModelDowngradeResult::*;
+    let (mut current_scope, mut current_zero_side_effects, mut current_reset) = init;
+    let (mut last_limit_err, mut last_executed_model) = (None, None);
+    let (mut all_fallback_models_limited, mut origin_pair) = (false, None);
+    let active_acct = resolved_account_id.or(session.account_id.as_deref());
+    let reseeded_from_resume_token = session.resume_token.is_some();
+
+    for _ in 0..=af_desk_db::settings::ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS {
+        let (dir, prov, acct, req_m, att, sc) = (
+            ctx.data_dir.to_path_buf(),
+            ctx.provider.id().to_string(),
+            active_acct.map(str::to_string),
+            ctx.effective_model.map(str::to_string),
+            attempted_models.clone(),
+            current_scope.clone(),
+        );
+        let Ok(plan) = run_db(ctx.db, move |d| {
+            let i = ModelDowngradePlanInput {
+                data_dir: &dir,
+                provider: &prov,
+                account_id: acct.as_deref(),
+                model_requested: req_m.as_deref(),
+                attempted_models: &att,
+                scope: &sc,
+                zero_side_effects: current_zero_side_effects,
+            };
+            Ok(plan_model_downgrade_on_db(d, &i))
+        })
+        .await
+        else {
+            break;
         };
 
-        let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-        let file_sink = FileEvidenceSink::default();
-        let backup_evidence_sink: TurnExecutionEvidenceSink =
-            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::default()));
-        let (acp_tx, acp_rx) = oneshot::channel::<()>();
-        let mut acp_tx = Some(acp_tx);
-        let started_ms = chrono::Utc::now().timestamp_millis();
-        let _lease = if ctx.permission.is_workspace_writable() {
-            match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
-                &ctx.cli.cwd,
-                Some(cancel_rx),
-                crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                || {},
-            )
-            .await
-            {
-                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(l) => Some(l),
-                crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-                    if let Some(m) = mcp {
-                        m.close().await;
+        let candidate_model = match plan.outcome {
+            ModelDowngradeOutcome::Selected(model) => model,
+            ModelDowngradeOutcome::AllFallbackModelsLimited {
+                attempted_models: all_att,
+                earliest_resets_at,
+            } => {
+                for m in all_att {
+                    if !attempted_models.iter().any(|a| a.eq_ignore_ascii_case(&m)) {
+                        attempted_models.push(m);
                     }
-                    return SessionFailoverResult::Cancelled(None);
                 }
-                crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-                    if let Some(m) = mcp {
-                        m.close().await;
-                    }
-                    return SessionFailoverResult::TerminalOtherError {
-                        err: CliTurnError::new(
-                            "workspace_lease_timeout",
-                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
-                        ),
-                        files: None,
-                    };
-                }
+                all_fallback_models_limited = true;
+                current_reset = earliest_resets_at.or(current_reset);
+                break;
             }
-        } else {
-            None
+            _ => break,
         };
-        let maybe_out = {
-            let handles = TurnHandles {
-                provider_label: ctx.provider.id(),
-                heartbeat_interval: ctx.heartbeat_interval,
-                usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: Some(Arc::clone(&file_sink)),
-                activity_sink: None,
-                cancel_rx: Some(acp_rx),
-            };
-            let mut fut = std::pin::pin!(run_turn_with_evidence(
-                ctx.cli,
-                &transport,
-                handles,
-                Some(Arc::clone(&backup_evidence_sink)),
-                |_| {}
-            ));
-            tokio::select! {
-                biased;
-                _ = &mut *cancel_rx => {
-                    if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
-                    let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
-                    None
-                }
-                res = &mut fut => Some(res),
-            }
-        };
-        drop(_lease);
-        if let Some(m) = mcp {
-            m.close().await;
+
+        origin_pair.get_or_insert_with(|| (plan.account_label.clone(), current_reset.clone()));
+        if !attempted_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&candidate_model))
+        {
+            attempted_models.push(candidate_model.clone());
         }
-        let backup_files =
-            std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
-        let Some(attempt_out) = maybe_out else {
-            let backup_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-            let meta = SessionTurnUsageMeta {
-                resolved_account_id: resolved_account_id.as_deref(),
-                thread_id: ctx.thread_id,
-                turn_id: ctx.turn_id,
-                parsed_resume_token: None,
-                prefix_sha256: backup_prefix_sha256.as_deref(),
-                started_at: Some(started_ms),
-            };
-            persist_session_turn_usage(ctx.db, session, meta, backup_usage.as_ref()).await;
-            handle_non_success_compaction_boundary(
-                ctx.db,
-                ctx.data_dir,
-                &session.id,
-                backup_usage.as_ref(),
-            )
-            .await;
-            return SessionFailoverResult::Cancelled(backup_files);
-        };
-        match attempt_out {
-            Ok(output) => {
-                let (origin_meta, origin_reset) = origin.expect("origin recorded before switch");
-                return SessionFailoverResult::SwitchedSucceeded(Box::new(
-                    SwitchedSessionFailover {
-                        output,
-                        files: backup_files,
-                        origin: origin_meta,
-                        origin_reset,
-                        handoff_floor_position,
-                        prepared,
-                        work_items_delivery: backup_work_items_delivery,
-                        evidence_sink: backup_evidence_sink,
-                        started_ms,
-                    },
-                ));
-            }
-            Err(err) if err.code == "usage_limit_reached" => {
-                let fb = err
-                    .usage
-                    .as_deref()
-                    .cloned()
-                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-                let meta = SessionTurnUsageMeta {
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    thread_id: ctx.thread_id,
-                    turn_id: ctx.turn_id,
-                    parsed_resume_token: None,
-                    prefix_sha256: backup_prefix_sha256.as_deref(),
-                    started_at: Some(started_ms),
+        last_executed_model = Some(candidate_model.clone());
+        let msg = format!("모델 한도 도달로 {candidate_model} 모델로 전환 중…");
+        emit_turn_progress(
+            ctx.realtime,
+            &session.id,
+            ctx.turn_id,
+            &msg,
+            Some("running"),
+            CliProgressSignal::PHASE_START,
+            Some(ctx.trace),
+        );
+
+        match execute_session_failover_attempt(
+            &ctx,
+            session,
+            session.account_id.as_deref(),
+            Some(&candidate_model),
+            reseeded_from_resume_token,
+            cancel_rx,
+        )
+        .await
+        {
+            FailoverAttemptOutcome::Cancelled(files) => return Cancelled(files),
+            FailoverAttemptOutcome::Succeeded(mut s, _) => {
+                let (account_label, origin_reset) = origin_pair.unwrap_or((None, None));
+                s.origin = FailoverEndpointMeta {
+                    provider: ctx.provider.id().to_string(),
+                    account_id: active_acct.map(str::to_string),
+                    account_label,
+                    model: ctx.effective_model.map(str::to_string),
                 };
-                persist_session_turn_usage(ctx.db, session, meta, fb.as_ref()).await;
-                current_reset = crate::account_failover::extract_reset_hint(
-                    err.resets_at.as_deref(),
-                    &err.message,
-                );
-                last_limit_err = Some(err);
+                s.origin_reset = origin_reset;
+                return DowngradedSucceeded(s, candidate_model, reseeded_from_resume_token);
             }
-            Err(err) => {
-                return SessionFailoverResult::TerminalOtherError {
+            FailoverAttemptOutcome::RateLimited(mut rl) => {
+                let attempt_acct = rl.resolved_account_id.take();
+                let eff_acct = attempt_acct.as_deref().or(active_acct);
+                let (scope, zse, reset, limit_err) = record_failover_attempt_rate_limit(
+                    &ctx,
+                    session,
+                    eff_acct,
+                    Some(&candidate_model),
+                    *rl,
+                    true,
+                )
+                .await;
+                (current_scope, current_zero_side_effects, current_reset) = (scope, zse, reset);
+                last_limit_err = Some(limit_err);
+                if matches!(current_scope, RateLimitScope::AccountWide) {
+                    break;
+                }
+            }
+            FailoverAttemptOutcome::OtherError { err, files } => {
+                return TerminalOtherError {
                     err,
-                    files: backup_files,
+                    files,
+                    last_executed_model,
                 };
             }
         }
     }
 
-    SessionFailoverResult::terminal_limit_stopped(
-        last_limit_err,
-        resolved_account_id.clone(),
-        None,
-        attempted,
-        current_reset,
-    )
+    TerminalLimit {
+        last_err: last_limit_err,
+        all_fallback_models_limited,
+        reset_override: current_reset,
+        final_scope: current_scope,
+        last_executed_model,
+    }
 }
 
 async fn reset_session_skill_receipts_async(
@@ -12772,6 +13285,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_secs(1),
                 cancel_timeout: std::time::Duration::from_secs(1),
                 effective_model: None,
+                first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
+                first_zero_side_effects: true,
             },
             &mut session,
             &mut resolved_account_id,
@@ -13497,6 +14012,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_secs(1),
                 cancel_timeout: std::time::Duration::from_secs(1),
                 effective_model: None,
+                first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
+                first_zero_side_effects: true,
             },
             &mut session,
             &mut resolved_account_id,
