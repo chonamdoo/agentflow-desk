@@ -37,9 +37,9 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
     if (!botId.trim()) return;
     try {
       const res = await fetchBotChannelBindings(botId.trim());
-      setBindings(res.bindings);
-    } catch {
-      // ignore unavailable
+      setBindings(Array.isArray(res?.bindings) ? res.bindings : []);
+    } catch (err) {
+      console.warn("Failed to load bot channel bindings", err);
     }
   }, [botId]);
 
