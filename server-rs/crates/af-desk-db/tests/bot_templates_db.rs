@@ -123,10 +123,31 @@ fn bot_templates_db_intent_approval_commit_and_fail_closed_guards() {
         }
     ));
 
+    let bots_before = db
+        .list_bots()
+        .expect("list bots before pack mismatch")
+        .len();
+    let mut wrong_pack = commit_in.clone();
+    wrong_pack.pack_sha256 = "1".repeat(64);
+    let pack_mismatch_err = db
+        .commit_owner_install_pack(&wrong_pack)
+        .expect_err("substituted pack_sha256 must fail closed");
+    assert!(matches!(
+        pack_mismatch_err,
+        DbError::Conflict {
+            code: "pack_sha256_mismatch",
+            ..
+        }
+    ));
+    let bots_after_mismatch = db.list_bots().expect("list bots after pack mismatch").len();
+    assert_eq!(bots_after_mismatch, bots_before);
+
     let committed = db
         .commit_owner_install_pack(&commit_in)
-        .expect("commit pack");
+        .expect("matching commit must succeed after unconsumed mismatch rejection");
     assert_eq!(committed["status"], "committed");
+    let bots_after_commit = db.list_bots().expect("list bots after commit").len();
+    assert_eq!(bots_after_commit, bots_before + 1);
     let bot_id = committed["botId"].as_str().expect("botId");
     let bot = db.get_bot(bot_id).expect("get provisioned bot");
     assert_eq!(bot["autonomyLevel"], 0);
@@ -143,6 +164,52 @@ fn bot_templates_db_intent_approval_commit_and_fail_closed_guards() {
             ..
         }
     ));
+
+    let missing_pack_intent = db
+        .upsert_p45_install_intent(&UpsertInstallIntentInput {
+            format: "bot_md".to_string(),
+            bundle_sha256: "2".repeat(64),
+            preview_sha256: "3".repeat(64),
+            pack_sha256: None,
+            pack_json: None,
+            loss_report_json: "{}".to_string(),
+            findings_json: "[]".to_string(),
+            has_blockers: false,
+        })
+        .expect("upsert intent without pack_sha256");
+    let missing_appr = db
+        .create_owner_install_approval(&missing_pack_intent.intent_id, &"3".repeat(64), Some(1))
+        .expect("create approval for missing pack intent");
+    let missing_aid = missing_appr["approval"]["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    db.approve_owner_install_approval(&missing_aid, "desktop_owner:local-human")
+        .expect("approve missing pack intent");
+    let missing_err = db
+        .commit_owner_install_pack(&CommitPackInstallInput {
+            intent_id: missing_pack_intent.intent_id,
+            preview_sha256: "3".repeat(64),
+            approval_id: missing_aid,
+            policy_epoch: 1,
+            bundle_sha256: "2".repeat(64),
+            pack_sha256: "4".repeat(64),
+            display_name: "누락 봇".to_string(),
+            slug: "missing-pack".to_string(),
+            role: "test".to_string(),
+            instructions_md: "# test".to_string(),
+            origin_template_id: None,
+        })
+        .expect_err("missing stored pack_sha256 must fail closed");
+    assert!(matches!(
+        missing_err,
+        DbError::Conflict {
+            code: "pack_sha256_mismatch",
+            ..
+        }
+    ));
+    let bots_final = db.list_bots().expect("list bots final").len();
+    assert_eq!(bots_final, bots_before + 1);
 
     let _ = fs::remove_dir_all(dir);
 }

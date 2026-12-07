@@ -2600,3 +2600,161 @@ fn retry_rebuild_and_rereview_semantics_across_stages() {
         Err(Rejected::TerminalState { .. })
     ));
 }
+
+#[test]
+fn spec_approval_lifecycle_blocks_build_until_approved_and_supports_changes_requested_retry() {
+    let queued = admit_issue(
+        "item-spec-1",
+        sample_issue(101, "alice", 1000),
+        true,
+        WorkType::Feature,
+        Some("req-spec-1".to_string()),
+    )
+    .expect("queued");
+
+    let mut limits = limits_with_budget(25.0);
+    limits.spec_approval = true;
+    let lp = active_loop();
+
+    assert_eq!(
+        plan(&queued, &lp, &limits, &Observations::default()),
+        vec![Effect::RequestSpec {
+            item_id: "item-spec-1".to_string(),
+        }]
+    );
+
+    let pending = next(
+        &queued,
+        ItemEvent::SpecRequested {
+            requested_at: "2026-12-07T10:00:00Z".to_string(),
+        },
+    )
+    .expect("spec requested");
+    assert_eq!(pending.stage(), ItemStage::Building);
+    assert!(pending.is_spec_pending());
+    assert!(pending.is_spec_blocking_build());
+    assert!(!pending.has_unconfirmed_build_run());
+
+    let pending_effects = plan(&pending, &lp, &limits, &Observations::default());
+    assert_eq!(
+        pending_effects,
+        vec![Effect::RaiseInbox {
+            item_id: "item-spec-1".to_string(),
+            kind: InboxKind::SpecApproval,
+            priority: InboxPriority::Normal,
+        }]
+    );
+
+    let changes = next(
+        &pending,
+        ItemEvent::SpecDecided {
+            decision: af_factory_core::SpecDecision::ChangesRequested,
+            by: "alice".to_string(),
+            feedback: Some("split PR into smaller commits".to_string()),
+            decided_at: "2026-12-07T10:05:00Z".to_string(),
+        },
+    )
+    .expect("changes requested");
+    assert_eq!(changes.stage(), ItemStage::Building);
+    assert!(changes.is_spec_changes_requested());
+    assert!(changes.is_spec_blocking_build());
+    assert_eq!(changes.spec_approval.as_ref().map(|s| s.rounds), Some(1));
+    assert_eq!(
+        changes
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.feedback.as_deref()),
+        Some("split PR into smaller commits")
+    );
+
+    let changes_effects = plan(
+        &changes,
+        &lp,
+        &limits,
+        &Observations {
+            open_inbox: Some(InboxKind::SpecApproval),
+            ..Observations::default()
+        },
+    );
+    assert_eq!(
+        changes_effects,
+        vec![Effect::ResolveInbox {
+            item_id: "item-spec-1".to_string(),
+        }]
+    );
+
+    assert_eq!(
+        next(
+            &changes,
+            ItemEvent::SpecDecided {
+                decision: af_factory_core::SpecDecision::Approve,
+                by: "alice".to_string(),
+                feedback: None,
+                decided_at: "2026-12-07T10:06:00Z".to_string(),
+            }
+        ),
+        Err(Rejected::SpecNotPending)
+    );
+
+    let retried = next(
+        &changes,
+        ItemEvent::Retry {
+            new_request_id: "req-spec-2".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("retry from changes_requested");
+    assert_eq!(retried.stage(), ItemStage::Queued);
+    assert_eq!(
+        plan(&retried, &lp, &limits, &Observations::default()),
+        vec![Effect::RequestSpec {
+            item_id: "item-spec-1".to_string(),
+        }]
+    );
+
+    let pending_r2 = next(
+        &retried,
+        ItemEvent::SpecRequested {
+            requested_at: "2026-12-07T10:10:00Z".to_string(),
+        },
+    )
+    .expect("second spec request");
+    assert_eq!(pending_r2.spec_approval.as_ref().map(|s| s.rounds), Some(1));
+
+    let approved = next(
+        &pending_r2,
+        ItemEvent::SpecDecided {
+            decision: af_factory_core::SpecDecision::Approve,
+            by: "alice".to_string(),
+            feedback: None,
+            decided_at: "2026-12-07T10:12:00Z".to_string(),
+        },
+    )
+    .expect("approved");
+    assert!(approved.is_spec_approved());
+    assert!(!approved.is_spec_blocking_build());
+
+    let approved_effects = plan(
+        &approved,
+        &lp,
+        &limits,
+        &Observations {
+            open_inbox: Some(InboxKind::SpecApproval),
+            ..Observations::default()
+        },
+    );
+    assert_eq!(
+        approved_effects,
+        vec![
+            Effect::ResolveInbox {
+                item_id: "item-spec-1".to_string(),
+            },
+            Effect::AfStart {
+                item_id: "item-spec-1".to_string(),
+                origin: "issue:101".to_string(),
+                request_id: "req-spec-2".to_string(),
+                title: "Fix issue #101".to_string(),
+            },
+        ]
+    );
+}

@@ -109,6 +109,7 @@ fn insert_intent_row(
 struct StoredIntentRow {
     bundle_sha: String,
     preview_sha: String,
+    pack_sha: Option<String>,
     pack_json: Option<String>,
     has_blockers: i64,
     state: String,
@@ -349,16 +350,17 @@ impl DeskDb {
 
                 let intent_row: Option<StoredIntentRow> = tx
                     .query_row(
-                        "SELECT bundle_sha256, preview_sha256, pack_json, has_blockers, state, expires_at \
+                        "SELECT bundle_sha256, preview_sha256, pack_sha256, pack_json, has_blockers, state, expires_at \
                          FROM p45_install_intents WHERE intent_id = ?1",
                         params![tid],
                         |r| Ok(StoredIntentRow {
                             bundle_sha: r.get(0)?,
                             preview_sha: r.get(1)?,
-                            pack_json: r.get(2)?,
-                            has_blockers: r.get(3)?,
-                            state: r.get(4)?,
-                            expires_at: r.get(5)?,
+                            pack_sha: r.get(2)?,
+                            pack_json: r.get(3)?,
+                            has_blockers: r.get(4)?,
+                            state: r.get(5)?,
+                            expires_at: r.get(6)?,
                         }),
                     )
                     .ok();
@@ -376,6 +378,24 @@ impl DeskDb {
                 }
                 if !ct_eq_hex_64(&intent.preview_sha, &prev_sha) || !ct_eq_hex_64(&intent.bundle_sha, &bdl_sha) {
                     return Err(conflict("bundle_tampered", "Submitted bundle files do not match previewed digest"));
+                }
+                let Some(stored_pack_sha) = intent
+                    .pack_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .filter(|s| is_lower_hex_64(s))
+                else {
+                    return Err(conflict(
+                        "pack_sha256_mismatch",
+                        "Stored install intent is missing a valid packSha256 digest",
+                    ));
+                };
+                if !ct_eq_hex_64(&stored_pack_sha, &pack_sha) {
+                    return Err(conflict(
+                        "pack_sha256_mismatch",
+                        "Submitted packSha256 does not match previewed pack digest",
+                    ));
                 }
                 let consumed = tx.execute(
                     "UPDATE owner_install_approvals SET status = 'consumed', consumed_at = ?1 \

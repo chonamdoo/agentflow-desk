@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::checks::is_transient_start_code;
 use crate::state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, PrRef,
-    RejectedReason, StageData, Timestamp, TrustKind, VerifySubstage, WorkType,
+    RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
+    VerifySubstage, WorkType,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,6 +100,13 @@ impl BoardRunCheck {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecDecision {
+    Approve,
+    ChangesRequested,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemEvent {
@@ -176,6 +184,16 @@ pub enum ItemEvent {
         next_request_id: String,
     },
     Resume,
+    SpecRequested {
+        requested_at: String,
+    },
+    SpecDecided {
+        decision: SpecDecision,
+        by: String,
+        #[serde(default)]
+        feedback: Option<String>,
+        decided_at: String,
+    },
 }
 
 impl ItemEvent {
@@ -206,6 +224,8 @@ impl ItemEvent {
             Self::Dismiss => "dismiss",
             Self::KillSwitchAborted { .. } => "kill_switch_aborted",
             Self::Resume => "resume",
+            Self::SpecRequested { .. } => "spec_requested",
+            Self::SpecDecided { .. } => "spec_decided",
         }
     }
 }
@@ -245,6 +265,8 @@ pub enum Rejected {
         run: String,
     },
     UnconfirmedBuildRun,
+    SpecNotPending,
+    SpecApprovalRequired,
 }
 
 impl fmt::Display for Rejected {
@@ -291,6 +313,10 @@ impl fmt::Display for Rejected {
                     f,
                     "cannot retry unconfirmed build until board observation confirms no live run"
                 )
+            }
+            Self::SpecNotPending => write!(f, "item has no spec waiting for approval"),
+            Self::SpecApprovalRequired => {
+                write!(f, "spec approval is required before starting a build")
             }
         }
     }
@@ -386,6 +412,13 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             handle_kill_switch_aborted(state, &next_request_id)
         }
         ItemEvent::Resume => handle_resume(state),
+        ItemEvent::SpecRequested { requested_at } => handle_spec_requested(state, &requested_at),
+        ItemEvent::SpecDecided {
+            decision,
+            by,
+            feedback,
+            decided_at,
+        } => handle_spec_decided(state, decision, &by, feedback, &decided_at),
     }
 }
 
@@ -456,6 +489,9 @@ fn handle_start_initiated(state: &ItemState) -> Result<ItemState, Rejected> {
     };
     if *resume_required {
         return Err(Rejected::ResumeRequired);
+    }
+    if state.is_spec_blocking_build() {
+        return Err(Rejected::SpecApprovalRequired);
     }
     let mut next_state = state.clone();
     next_state.data = StageData::Building {
@@ -1140,13 +1176,15 @@ fn handle_retry(
                     run: run.to_string(),
                 });
             }
-            if !board_check.confirmed_no_live_run() {
-                return Err(Rejected::UnconfirmedBuildRun);
+            if !state.is_spec_changes_requested() {
+                if !board_check.confirmed_no_live_run() {
+                    return Err(Rejected::UnconfirmedBuildRun);
+                }
+                return Err(Rejected::InvalidTransition {
+                    stage: state.stage(),
+                    event: "retry",
+                });
             }
-            return Err(Rejected::InvalidTransition {
-                stage: state.stage(),
-                event: "retry",
-            });
         }
         _ => {
             return Err(Rejected::InvalidTransition {
@@ -1305,5 +1343,93 @@ fn handle_resume(state: &ItemState) -> Result<ItemState, Rejected> {
         request_id: request_id.clone(),
         resume_required: false,
     };
+    Ok(next_state)
+}
+
+fn handle_spec_requested(state: &ItemState, requested_at: &str) -> Result<ItemState, Rejected> {
+    let at = require_non_empty(requested_at, "requested_at")?;
+    let request_id = match &state.data {
+        StageData::Queued {
+            request_id,
+            resume_required,
+        } => {
+            if *resume_required {
+                return Err(Rejected::ResumeRequired);
+            }
+            if state.is_spec_approved() {
+                return Err(Rejected::InvalidTransition {
+                    stage: state.stage(),
+                    event: "spec_requested",
+                });
+            }
+            request_id.clone()
+        }
+        StageData::Building {
+            request_id,
+            run: None,
+        } if state.is_spec_changes_requested() => request_id.clone(),
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "spec_requested",
+            });
+        }
+    };
+    let prev_rounds = state.spec_approval.as_ref().map_or(0, |s| s.rounds);
+    let prev_feedback = state
+        .spec_approval
+        .as_ref()
+        .and_then(|s| s.feedback.clone());
+    let mut next_state = state.clone();
+    next_state.spec_approval = Some(SpecApprovalRecord {
+        state: SpecApprovalState::Pending,
+        requested_at: Some(at),
+        decided_at: None,
+        by: None,
+        feedback: prev_feedback,
+        rounds: prev_rounds,
+    });
+    next_state.data = StageData::Building {
+        request_id,
+        run: None,
+    };
+    Ok(next_state)
+}
+
+fn handle_spec_decided(
+    state: &ItemState,
+    decision: SpecDecision,
+    by: &str,
+    feedback: Option<String>,
+    decided_at: &str,
+) -> Result<ItemState, Rejected> {
+    if !state.is_spec_pending() {
+        return Err(Rejected::SpecNotPending);
+    }
+    let actor = require_non_empty(by, "by")?;
+    let at = require_non_empty(decided_at, "decided_at")?;
+    let prev = state
+        .spec_approval
+        .clone()
+        .ok_or(Rejected::SpecNotPending)?;
+    let clean_feedback = feedback
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (next_spec_state, next_rounds) = match decision {
+        SpecDecision::Approve => (SpecApprovalState::Approved, prev.rounds),
+        SpecDecision::ChangesRequested => (
+            SpecApprovalState::ChangesRequested,
+            prev.rounds.saturating_add(1),
+        ),
+    };
+    let mut next_state = state.clone();
+    next_state.spec_approval = Some(SpecApprovalRecord {
+        state: next_spec_state,
+        requested_at: prev.requested_at,
+        decided_at: Some(at),
+        by: Some(actor),
+        feedback: clean_feedback.or(prev.feedback),
+        rounds: next_rounds,
+    });
     Ok(next_state)
 }
