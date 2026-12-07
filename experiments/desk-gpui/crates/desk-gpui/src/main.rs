@@ -105,9 +105,9 @@ use crate::backend::{
     resolve_connection_sync,
 };
 use crate::banners::{
-    REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
-    render_host_mode_banner, render_remote_attach_card, render_remote_local_only_badge,
-    render_vm_runtime_notice,
+    REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
+    render_disconnect_banner, render_host_mode_banner, render_remote_attach_card,
+    render_remote_local_only_badge, render_surface_capability_banner, render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
 use crate::bot_import_views::AddBotImportHandlers;
@@ -1953,6 +1953,7 @@ pub struct DeskApp {
     archived_project_ids: HashSet<String>,
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
+    capabilities: Option<desk_protocol::Capabilities>,
     ensured_orchestrator: bool,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
@@ -3750,9 +3751,13 @@ impl DeskApp {
                     on_search: Arc::new(move |request_gen, query, append| {
                         backend_search.search_transcripts(request_gen, query, append);
                     }),
-                    on_jump: Arc::new(move |session_id, _thread_id, _anchor_item_id| {
+                    on_jump: Arc::new(move |session_id, thread_id, anchor_item_id| {
                         let _ = search_jump_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
-                        let _ = search_jump_tx.try_send(BackendMsg::SelectSession(session_id));
+                        let _ = search_jump_tx.try_send(BackendMsg::JumpToSearchHit {
+                            session_id,
+                            thread_id,
+                            anchor_item_id,
+                        });
                     }),
                     on_close: Arc::new(move || {
                         let _ = search_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
@@ -3965,6 +3970,7 @@ impl DeskApp {
             archived_project_ids: HashSet::new(),
             active_project_id: None,
             orchestrator_session_id: None,
+            capabilities: None,
             ensured_orchestrator: false,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
@@ -6215,6 +6221,20 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::JumpToSearchHit {
+                session_id,
+                thread_id,
+                anchor_item_id,
+            } => {
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.request_jump_to_item(session_id.clone(), thread_id, anchor_item_id);
+                });
+                let _ = self
+                    .backend
+                    .ui_tx
+                    .try_send(BackendMsg::SelectSession(session_id));
+                cx.notify();
+            }
             BackendMsg::SelectSession(sid) => {
                 self.new_task_draft_mode = false;
                 *self.draft_project_slot.lock().expect("draft_project") = None;
@@ -6883,6 +6903,7 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = payload.status;
                             pane.session_archived = effective_archived;
+                            pane.set_item_thread_ids(payload.item_thread_ids);
                             pane.set_items(session_id.clone(), payload.items);
                             pane.sync_last_user_prompt(payload.last_user_prompt);
                             pane.apply_ordered_work_items(
@@ -10973,6 +10994,10 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(resolve_orchestrator_session_id);
+        self.capabilities = state
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.capabilities.clone());
         let runner_connected = state
             .snapshot
             .as_ref()
@@ -15698,6 +15723,14 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
+        let unavailable_caps = collect_unavailable_capabilities(
+            self.capabilities.as_ref(),
+            surface_capabilities_for_mode(self.center_mode, self.project_tab),
+        );
+        if let Some(cap_banner) = render_surface_capability_banner(palette, &unavailable_caps) {
+            workspace_col = workspace_col.child(cap_banner);
+        }
+
         if let Some(err) = self.server_error.clone() {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
@@ -16092,6 +16125,36 @@ impl Render for DeskApp {
         }
 
         root
+    }
+}
+
+pub fn surface_capabilities_for_mode(
+    mode: CenterMode,
+    project_tab: ProjectTab,
+) -> &'static [desk_protocol::CapabilityId] {
+    use desk_protocol::CapabilityId as C;
+    match mode {
+        CenterMode::HealthStudio => &[C::OncallRepro],
+        CenterMode::Automations => &[
+            C::AutomationsImport,
+            C::AutomationsStarter,
+            C::AutomationsTemplates,
+            C::AutomationsUpcoming,
+            C::AutomationsPowerGate,
+        ],
+        CenterMode::Connections => &[C::ChannelsDelivery, C::ConnectorsRuntime],
+        CenterMode::FactoryIncidents => &[C::FactorySetType, C::FactoryFollowUps],
+        CenterMode::Bots => &[
+            C::BotsBrowser,
+            C::BotsComputerControl,
+            C::BotsTemplates,
+            C::BotsWorkflowDefinitions,
+        ],
+        CenterMode::AgentConfig => &[C::AgentConfigDiff],
+        CenterMode::Project if project_tab == ProjectTab::Qa => {
+            &[C::QaHeadlessBrowser, C::QaMobileTooling]
+        }
+        _ => &[],
     }
 }
 
@@ -19866,5 +19929,72 @@ mod tests {
         assert_eq!(nav_from_home.last_workspace_mode, CenterMode::Project);
         assert_eq!(nav_from_home.project_tab, ProjectTab::TasksPr);
         assert_eq!(nav_from_home.active_project_id.as_deref(), Some("proj-2"));
+    }
+
+    #[test]
+    fn surface_capabilities_read_snapshot_and_report_unavailable_honestly_g28_g69() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            CapabilityId::OncallRepro.id().to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        items.insert(
+            CapabilityId::AgentConfigDiff.id().to_string(),
+            CapabilityState::Available,
+        );
+        items.insert(
+            CapabilityId::AutomationsImport.id().to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            },
+        );
+        let caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items,
+        };
+
+        let hs_missing = collect_unavailable_capabilities(
+            Some(&caps),
+            surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat),
+        );
+        assert_eq!(hs_missing.len(), 1);
+        assert_eq!(hs_missing[0].id, CapabilityId::OncallRepro);
+        assert_eq!(hs_missing[0].reason_ko, "비활성화됨");
+        assert!(
+            render_surface_capability_banner(ThemePalette::for_mode(ThemeMode::Dark), &hs_missing)
+                .is_some()
+        );
+
+        let ac_missing = collect_unavailable_capabilities(
+            Some(&caps),
+            surface_capabilities_for_mode(CenterMode::AgentConfig, ProjectTab::Chat),
+        );
+        assert!(ac_missing.is_empty());
+        assert!(
+            render_surface_capability_banner(ThemePalette::for_mode(ThemeMode::Dark), &ac_missing)
+                .is_none()
+        );
+
+        let auto_missing = collect_unavailable_capabilities(
+            Some(&caps),
+            surface_capabilities_for_mode(CenterMode::Automations, ProjectTab::Chat),
+        );
+        assert_eq!(auto_missing.len(), 1);
+        assert_eq!(auto_missing[0].id, CapabilityId::AutomationsImport);
+        assert_eq!(auto_missing[0].reason_ko, "미지원 기능");
+
+        assert!(
+            collect_unavailable_capabilities(
+                None,
+                surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat)
+            )
+            .is_empty()
+        );
     }
 }
