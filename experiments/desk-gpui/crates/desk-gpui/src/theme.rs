@@ -293,6 +293,18 @@ pub mod thread_layout {
     pub const SLASH_FALLBACK_ANCHOR_Y_PX: f32 = 420.0;
 }
 
+pub mod modal_layout {
+    pub const LIMIT_SWITCH_MAX_WIDTH_PX: f32 = 480.0;
+}
+
+pub mod workspace_empty {
+    pub const CARD_MAX_WIDTH_PX: f32 = 380.0;
+    pub const BRAND_TILE_SIZE_PX: f32 = 56.0;
+    pub const BRAND_MARK_ICON_PX: f32 = 28.0;
+    pub const BUTTON_ICON_PX: f32 = 13.5;
+    pub const SHORTCUTS_MAX_WIDTH_PX: f32 = 270.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
