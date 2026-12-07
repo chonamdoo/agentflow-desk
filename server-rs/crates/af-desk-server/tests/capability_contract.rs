@@ -113,6 +113,11 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/voice/voices", "voice.speech"),
     ("POST", "/api/utility/speech-summary", "voice.speech"),
     ("GET", "/api/voice/local", "voice.local_stt"),
+    ("GET", "/api/github/connection", "github.sync"),
+    ("POST", "/api/projects/p-1/github/sync", "github.sync"),
+    ("GET", "/api/sessions/s-1/github", "github.sync"),
+    ("GET", "/api/prs/pr-1", "github.sync"),
+    ("POST", "/api/prs/pr-1/merge", "github.pr_merge"),
     ("GET", "/api/bots/templates", "bots.templates"),
     ("GET", "/api/bots/role-packs", "bots.templates"),
     ("POST", "/api/bots/packs/preview", "bots.templates"),
@@ -126,12 +131,6 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
-    (
-        "POST",
-        "/api/prs/pr-1/merge",
-        "github.pr_merge",
-        "not_built",
-    ),
     (
         "POST",
         "/api/bots/backups/restore",
@@ -151,14 +150,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "not_built",
     ),
     ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
-    ("GET", "/api/github/connection", "github.sync", "not_built"),
-    (
-        "POST",
-        "/api/projects/p-1/github/sync",
-        "github.sync",
-        "not_built",
-    ),
-    ("GET", "/api/prs/pr-1", "github.sync", "not_built"),
     (
         "POST",
         "/api/sessions/s-1/restore",
@@ -189,21 +180,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "bots.library_index",
         "not_built",
     ),
-    ("POST", "/api/prs/merge", "github.pr_merge", "not_built"),
-    ("POST", "/api/prs//merge", "github.pr_merge", "not_built"),
-    ("GET", "/api/prs/", "github.sync", "not_built"),
-    (
-        "POST",
-        "/api/projects//github/sync",
-        "github.sync",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/projects/a/b/github/sync",
-        "github.sync",
-        "not_built",
-    ),
     (
         "POST",
         "/api/projects//automations/starter",
@@ -214,12 +190,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/projects/a/b/automations/starter",
         "automations.starter",
-        "not_built",
-    ),
-    (
-        "GET",
-        "/api/sessions/a/b/github",
-        "github.sync",
         "not_built",
     ),
     (
@@ -564,7 +534,6 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
 
     for (method, path) in [
         ("HEAD", "/api/bots/library"),
-        ("HEAD", "/api/prs/pr-1"),
         ("PUT", "/api/bots/b-1/workflows/w-1"),
         ("DELETE", "/api/bots/b-1/workflows/w-1"),
         ("PATCH", "/api/bots/b-1/workflows/w-1"),
@@ -769,8 +738,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/prs/pr-1/merge",
-            "github.pr_merge",
+            "/api/sessions/s-1/restore",
+            "sessions.checkpoints",
             "not_built",
         ),
         (
