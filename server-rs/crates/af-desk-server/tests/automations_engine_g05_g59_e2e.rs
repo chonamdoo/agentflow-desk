@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::write::AutomationRunSpec;
 use af_desk_db::write_sessions::TurnEffortPatch;
 use af_desk_server::automation_engine::{
-    AutomationRuntime, AutomationSchedulerState, build_automation_list_response,
-    dispatch_automation_event, run_automation_scheduler_tick,
+    AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
+    run_automation_scheduler_tick,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
@@ -21,6 +21,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -80,21 +81,15 @@ async fn send_req(
     (status, parsed)
 }
 
-async fn start_test_server(
-    label: &str,
-) -> (
-    PathBuf,
-    u16,
-    Arc<ServerState>,
-    tokio::task::JoinHandle<()>,
-    String,
-) {
-    let root = unique_temp_dir(label);
+#[tokio::test]
+async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
+    let root = unique_temp_dir("full");
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&data_dir).expect("data dir");
     fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
+
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let cfg = Config {
@@ -105,13 +100,13 @@ async fn start_test_server(
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
-        instance_id: format!("inst-{label}"),
+        instance_id: "inst-auto".to_string(),
         legacy_upstream: None,
         shadow_log: None,
         allowed_origins: Vec::new(),
         resume_cmd: None,
         lock_home: lock_dir,
-        data_dir: Some(data_dir),
+        data_dir: Some(data_dir.clone()),
         web_dir: None,
         migrations_dir: None,
     };
@@ -125,6 +120,7 @@ async fn start_test_server(
     let srv_task = tokio::spawn(async move {
         let _ = serve_with_signals(listener, srv_state, signals).await;
     });
+
     let (st, proj) = send_req(
         port,
         "POST",
@@ -134,74 +130,78 @@ async fn start_test_server(
     .await;
     assert_eq!(st, StatusCode::CREATED, "{proj}");
     let pid = proj["project"]["id"].as_str().expect("pid").to_string();
-    (root, port, state, srv_task, pid)
-}
 
-#[tokio::test]
-async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
-    let (root, port, state, srv_task, pid) = start_test_server("g05-full").await;
+    let bundle = json!({
+        "automations": [
+            {
+                "name": "Imported Daily Check",
+                "description": "Check repo health",
+                "enabled": true,
+                "trigger": { "type": "cron", "cron": "* * * * *" },
+                "action": { "type": "prompt", "prompt": "Summarize git status" },
+                "target": { "projectId": pid }
+            },
+            {
+                "name": "Imported Issue Triage",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "github.issue.opened" },
+                "action": { "type": "prompt", "prompt": "Triage opened issue" },
+                "target": { "projectId": pid }
+            }
+        ]
+    });
 
-    let (st, bad_cron) = send_req(
+    let (st, preview) = send_req(
         port,
         "POST",
-        "/api/automations",
-        Some(&json!({
-            "name": "Bad Cron",
-            "trigger": { "type": "cron", "cron": "not a cron" }
-        })),
+        "/api/automations/import/preview",
+        Some(&bundle),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_cron}");
-    assert_eq!(bad_cron["error"]["code"], "invalid_request");
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["count"], 2);
 
-    let (st, cron_auto) = send_req(
+    let (st, list_before) = send_req(port, "GET", "/api/automations", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_before.as_array().map(Vec::len), Some(0));
+
+    let (st, bad_import) = send_req(
         port,
         "POST",
-        "/api/automations",
-        Some(&json!({
-            "name": "Imported Daily Check",
-            "description": "Check repo health",
-            "enabled": true,
-            "trigger": { "type": "cron", "cron": "* * * * *" },
-            "action": { "type": "prompt", "prompt": "Summarize git status" },
-            "target": { "projectId": pid }
-        })),
+        "/api/automations/import",
+        Some(&json!({ "automations": [{ "name": "Bad Cron", "trigger": { "type": "cron", "cron": "not a cron" } }] })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{cron_auto}");
-    let cron_auto_id = cron_auto["id"].as_str().expect("cron id").to_string();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_import}");
+    assert_eq!(bad_import["error"]["code"], "invalid_request");
 
-    let (st, event_auto) = send_req(
+    let (st, bad_link) = send_req(
         port,
         "POST",
-        "/api/automations",
-        Some(&json!({
-            "name": "Imported Issue Triage",
-            "enabled": true,
-            "trigger": { "type": "event", "event": "github.issue.opened" },
-            "action": { "type": "prompt", "prompt": "Triage opened issue" },
-            "target": { "projectId": pid }
-        })),
+        "/api/automations/import/link",
+        Some(&json!({ "url": "http://127.0.0.1/bundle.json" })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{event_auto}");
-    let event_auto_id = event_auto["id"].as_str().expect("event id").to_string();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_link}");
+    assert_eq!(bad_link["error"]["code"], "invalid_request");
 
-    let db = state.db.as_ref().expect("db");
-    let (active_count, list_items) =
-        build_automation_list_response(db).expect("list response builder");
-    assert_eq!(active_count, 2);
-    assert_eq!(list_items.len(), 2);
-    assert_eq!(list_items[0]["automation"]["source"], "database");
-    assert_eq!(list_items[0]["automation"]["trigger"]["type"], "cron");
-    assert_eq!(
-        list_items[0]["automation"]["trigger"]["expression"],
-        "* * * * *"
-    );
-    assert_eq!(
-        list_items[0]["automation"]["action"]["type"],
-        "start_session"
-    );
+    let (st, imported) = send_req(port, "POST", "/api/automations/import", Some(&bundle)).await;
+    assert_eq!(st, StatusCode::CREATED, "{imported}");
+    assert_eq!(imported["ok"], true);
+    assert_eq!(imported["count"], 2);
+    let imported_arr = imported["imported"].as_array().expect("imported array");
+    assert_eq!(imported_arr.len(), 2);
+    assert_eq!(imported_arr[0]["source"], "imported");
+    let cron_auto_id = imported_arr[0]["id"].as_str().expect("cron id").to_string();
+    let event_auto_id = imported_arr[1]["id"]
+        .as_str()
+        .expect("event id")
+        .to_string();
+
+    let (st, reload) = send_req(port, "POST", "/api/automations/reload", Some(&json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{reload}");
+    assert_eq!(reload["activeCount"], 2);
 
     let (st, manual_run) = send_req(
         port,
@@ -221,6 +221,7 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
     let manual_sid = manual_run["sessionId"].as_str().expect("sid").to_string();
     assert_eq!(manual_run["run"]["sessionId"], manual_sid);
 
+    let db = state.db.as_ref().expect("db");
     let created_sess = db.get_session(&manual_sid).expect("session in db");
     assert_eq!(created_sess.project_id.as_deref(), Some(pid.as_str()));
     let items = db.list_items(&manual_sid).expect("session items");
@@ -263,7 +264,7 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
         db: Arc::clone(db),
         state: Arc::clone(&state.batch3_state),
         realtime: Arc::clone(&state.batch4_state),
-        data_dir: state.data_dir.clone().expect("data_dir"),
+        data_dir: data_dir.clone(),
     };
     let awake_provider = FakePowerStateProvider::new(false, true, 1);
     let awake_gate =
@@ -328,15 +329,16 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
 
     let cron_runs =
         run_automation_scheduler_tick(&runtime, &awake_gate, &mut sched, base_ms + 120_000).await;
-    assert_eq!(cron_runs.len(), 1);
+    assert_eq!(cron_runs.len(), 1, "resumed cron must fire once");
     assert_eq!(cron_runs[0].automation_id, cron_auto_id);
     assert_eq!(cron_runs[0].triggered_by, "cron");
+    assert!(cron_runs[0].session_id.is_some());
 
     let mut dup_sched = AutomationSchedulerState::new(base_ms + 60_000);
     let dup_runs =
         run_automation_scheduler_tick(&runtime, &awake_gate, &mut dup_sched, base_ms + 120_000)
             .await;
-    assert!(dup_runs.is_empty());
+    assert!(dup_runs.is_empty(), "same cron minute must deduplicate");
 
     let (st, _) = send_req(
         port,
@@ -351,13 +353,14 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
     assert_eq!(skipped_runs.len(), 1);
     assert_eq!(skipped_runs[0].status, "skipped");
     assert_eq!(skipped_runs[0].skip_reason.as_deref(), Some("skip_next"));
+    assert!(skipped_runs[0].session_id.is_none());
 
     let dark_provider = FakePowerStateProvider::new(true, true, 2);
     let dark_gate =
         PowerGate::from_provider(Arc::clone(&dark_provider) as Arc<dyn PowerStateProvider>);
     let gated_runs =
         run_automation_scheduler_tick(&runtime, &dark_gate, &mut sched, base_ms + 240_000).await;
-    assert!(gated_runs.is_empty());
+    assert!(gated_runs.is_empty(), "dark wake must gate cron dispatch");
 
     let (st, ev_resp) = send_req(
         port,
@@ -373,15 +376,17 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
     assert_eq!(st, StatusCode::OK, "{ev_resp}");
     assert_eq!(ev_resp["count"], 1);
     assert_eq!(ev_resp["runs"][0]["automationId"], event_auto_id);
+    assert_eq!(ev_resp["runs"][0]["triggeredBy"], "event");
     let ev_sid = ev_resp["runs"][0]["sessionId"]
         .as_str()
-        .expect("ev_sid")
+        .expect("event session id")
         .to_string();
-    assert!(db.is_automation_run_session(&ev_sid).expect("owned"));
+    assert!(db.get_session(&ev_sid).is_ok());
+    assert!(db.is_automation_run_session(&ev_sid).expect("owned check"));
 
     let ev_run_id = ev_resp["runs"][0]["id"]
         .as_str()
-        .expect("ev_run_id")
+        .expect("event run id")
         .to_string();
     state.batch4_state.publish_event(
         999_001,
@@ -401,7 +406,10 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert!(completed);
+    assert!(
+        completed,
+        "watcher must transition run on agent.turn.completed"
+    );
 
     let (st, fail_run) = send_req(
         port,
@@ -438,7 +446,7 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert!(failed);
+    assert!(failed, "watcher must transition run on agent.turn.failed");
 
     for internal_ev in ["session.created", "session.updated", "agent.turn.completed"] {
         let (st, _) = send_req(
@@ -456,7 +464,10 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let rec = dispatch_automation_event(&runtime, internal_ev, Some(&pid), &json!({})).await;
-        assert!(rec.is_empty());
+        assert!(
+            rec.is_empty(),
+            "{internal_ev} must not recursively dispatch"
+        );
     }
 
     let (st, untargeted) = send_req(
@@ -496,8 +507,261 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
     let _ = fs::remove_dir_all(&root);
 }
 
+async fn start_test_server(
+    label: &str,
+) -> (
+    PathBuf,
+    u16,
+    Arc<ServerState>,
+    tokio::task::JoinHandle<()>,
+    String,
+) {
+    let root = unique_temp_dir(label);
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TOKEN.to_string(),
+        version: "0.7.10-auto".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: format!("inst-{label}"),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: None,
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+    let (st, proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "name": "RegProj", "path": repo_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+    (root, port, state, srv_task, pid)
+}
+
 #[tokio::test]
-async fn g05_manual_overlap_conflict_and_cancel_stops_session_turn_regression() {
+async fn g05_g59_markdown_preview_selective_off_import_and_reload_regression() {
+    let (root, port, state, srv_task, pid) = start_test_server("md-import").await;
+    let files = json!([
+        {
+            "name": "valid1.md",
+            "content": "---\nname: Daily Audit\ndescription: Check repo\ntrigger:\n  type: cron\n  expression: 0 9 * * *\nautonomy: full\n---\nRun security audit.\n"
+        },
+        {
+            "name": "valid2.md",
+            "content": "---\nname: Manual Helper\ntrigger:\n  type: manual\n---\nHelp now.\n"
+        },
+        {
+            "name": "bad.md",
+            "content": "---\nname: Broken Cron\ntrigger:\n  type: cron\n  expression: not-a-cron\n---\nBroken body.\n"
+        }
+    ]);
+
+    let (st, preview) = send_req(
+        port,
+        "POST",
+        "/api/automations/import/preview",
+        Some(&json!({ "files": files })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    let items = preview["items"].as_array().expect("items");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["fileName"], "valid1.md");
+    assert!(items[0]["error"].is_null());
+    assert_eq!(items[0]["fullPermissions"], true);
+    assert_eq!(items[0]["automation"]["trigger"]["type"], "cron");
+    assert_eq!(items[0]["automation"]["trigger"]["expression"], "0 9 * * *");
+    assert_eq!(items[0]["automation"]["action"]["type"], "start_session");
+    assert_eq!(items[0]["automation"]["workKey"], "automation:valid1");
+    assert!(items[2]["automation"].is_null());
+    assert!(items[2]["error"].is_string());
+
+    let (st, before) = send_req(port, "GET", "/api/automations", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(before.as_array().map(Vec::len), Some(0));
+
+    let (st, imported) = send_req(
+        port,
+        "POST",
+        "/api/automations/import",
+        Some(&json!({
+            "source": { "files": files },
+            "projectId": pid,
+            "select": ["valid1.md", "bad.md"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{imported}");
+    let created = imported["created"].as_array().expect("created");
+    let failed = imported["failed"].as_array().expect("failed");
+    assert_eq!(created.len(), 1);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["fileName"], "bad.md");
+    assert_eq!(created[0]["automation"]["enabled"], false);
+    assert_eq!(created[0]["automation"]["source"], "database");
+    assert_eq!(created[0]["automation"]["createdBy"], "import");
+    assert_eq!(created[0]["automation"]["target"]["type"], "project");
+    assert_eq!(created[0]["automation"]["target"]["projectId"], pid);
+
+    let (st, reload) = send_req(port, "POST", "/api/automations/reload", Some(&json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{reload}");
+    assert_eq!(reload["activeCount"], 0);
+    let list = reload["automations"].as_array().expect("automations");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["automation"]["enabled"], false);
+    assert_eq!(list[0]["readOnly"], false);
+    assert_eq!(reload["errors"].as_array().map(Vec::len), Some(0));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_g59_url_only_link_import_preview_and_ssrf_guard_regression() {
+    let (root, port, state, srv_task, _pid) = start_test_server("link-preview").await;
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("mock bind");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = mock_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/daily.md" => {
+                        let body = "---\nname: Daily Link Audit\ntrigger:\n  type: manual\n---\nInspect repo daily.\n";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/bundle.json" => {
+                        let body = r#"{"automations":[{"name":"Remote JSON Auto","trigger":{"type":"manual"},"action":{"type":"start_session","prompt":"Run remote json"}}]}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/page.html" => {
+                        let body = "<html><body>not markdown</body></html>";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/redirect-private" => "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/secret.md\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/redirect-http" => "HTTP/1.1 302 Found\r\nLocation: http://public-auto.example/downgrade.md\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    state
+        .batch2_state
+        .set_test_remote_image_connect_override("public-auto.example:443", Some(mock_addr));
+
+    let (st, md_res) = send_req(
+        port,
+        "POST",
+        "/api/automations/import/link",
+        Some(&json!({ "url": "https://public-auto.example/daily.md" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{md_res}");
+    assert_eq!(md_res["source"]["files"][0]["name"], "daily.md");
+    assert_eq!(md_res["items"][0]["automation"]["name"], "Daily Link Audit");
+    assert!(md_res["items"][0]["error"].is_null());
+
+    let (st, json_res) = send_req(
+        port,
+        "POST",
+        "/api/automations/import/link",
+        Some(&json!({ "url": "https://public-auto.example/bundle.json" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{json_res}");
+    assert_eq!(
+        json_res["items"][0]["automation"]["name"],
+        "Remote JSON Auto"
+    );
+
+    let (st, list_after) = send_req(port, "GET", "/api/automations", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_after.as_array().map(Vec::len), Some(0));
+
+    for (unsafe_url, expected_status) in [
+        (
+            "http://public-auto.example/daily.md",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("https://127.0.0.1/daily.md", StatusCode::FORBIDDEN),
+        (
+            "https://169.254.169.254/latest/meta-data",
+            StatusCode::FORBIDDEN,
+        ),
+        ("https://localhost/daily.md", StatusCode::FORBIDDEN),
+        (
+            "https://user:pass@public-auto.example/daily.md",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "https://public-auto.example/redirect-private",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "https://public-auto.example/redirect-http",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "https://public-auto.example/page.html",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (st, err_body) = send_req(
+            port,
+            "POST",
+            "/api/automations/import/link",
+            Some(&json!({ "url": unsafe_url })),
+        )
+        .await;
+        assert_eq!(st, expected_status, "{unsafe_url}: {err_body}");
+    }
+
+    mock_task.abort();
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regression() {
     let (root, port, state, srv_task, pid) = start_test_server("conflict-cancel").await;
     let (st, auto) = send_req(
         port,
@@ -568,12 +832,17 @@ async fn g05_manual_overlap_conflict_and_cancel_stops_session_turn_regression() 
     assert_eq!(conflict["status"], "conflict");
     assert_eq!(conflict["existing"][0]["id"], run1.id);
     assert_eq!(conflict["existing"][0]["sessionId"], sess1.id);
-    assert_eq!(db.list_scheduled_runs(50).expect("runs").len(), 1);
+    assert_eq!(
+        db.list_scheduled_runs(50).expect("runs").len(),
+        1,
+        "conflict must not create a 2nd run"
+    );
     assert_eq!(
         db.list_sessions(Some(&pid), None, None, false)
             .expect("sessions")
             .len(),
-        1
+        1,
+        "conflict must not create a 2nd session"
     );
 
     let (st, skipped) = send_req(
@@ -601,7 +870,10 @@ async fn g05_manual_overlap_conflict_and_cancel_stops_session_turn_regression() 
     .await;
     assert_eq!(st, StatusCode::OK, "{cancelled}");
     assert_eq!(cancelled["status"], "cancelled");
-    assert!(cancel_rx.try_recv().is_ok());
+    assert!(
+        cancel_rx.try_recv().is_ok(),
+        "cancelling automation run must fire active turn cancellation"
+    );
 
     let (st, snap) = send_req(
         port,
@@ -616,6 +888,30 @@ async fn g05_manual_overlap_conflict_and_cancel_stops_session_turn_regression() 
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["status"], "interrupted");
     assert!(turns[0]["completedAt"].is_string());
+
+    let (st, run2) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{auto_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{run2}");
+    assert_eq!(run2["status"], "started");
+    let run2_id = run2["run"]["id"].as_str().expect("run2_id").to_string();
+    let sid2 = run2["sessionId"].as_str().expect("sid2").to_string();
+    let (st, cancelled2) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/runs/{run2_id}/cancel"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cancelled2}");
+    let (st, snap2) = send_req(port, "GET", &format!("/api/sessions/{sid2}/snapshot"), None).await;
+    assert_eq!(st, StatusCode::OK, "{snap2}");
+    assert_ne!(snap2["session"]["status"], "running");
+    assert_ne!(snap2["turns"][0]["status"], "running");
 
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
