@@ -58,6 +58,13 @@ test("pin a project, reorder by drag, and keep the order after a reload", async 
   const { id: alpha } = await addProject(page, "order-alpha");
   const { id: beta } = await addProject(page, "order-beta");
   const { id: gamma } = await addProject(page, "order-gamma");
+  await api(page, "POST", "/sessions", {
+    projectId: beta,
+    role: "agent",
+    provider: "claude",
+    purpose: "Order child task",
+    workKey: `task:e2e-order-child-${Date.now()}`,
+  });
   await page.goto(new URL("/", server.url).href);
 
   const sidebar = page.locator("aside").first();
@@ -74,23 +81,25 @@ test("pin a project, reorder by drag, and keep the order after a reload", async 
   await test.step("pin order-gamma from its row menu", async () => {
     await head(gamma).hover();
     await sidebar.getByRole("button", { name: "order-gamma actions" }).click();
-    await page.getByRole("menuitem", { name: "Pin", exact: true }).click();
+    await page.getByRole("menuitem", { name: "고정", exact: true }).click();
     await expect(pinned).toBeVisible();
     await expect.poll(() => ours(pinned)).toEqual([gamma]);
     await expect.poll(() => ours(projects)).toEqual([alpha, beta]);
   });
 
   await test.step("drag order-beta above order-alpha", async () => {
-    await dragRow(page, head(beta), head(alpha));
+    await head(beta).hover();
+    await dragRow(page, sidebar.getByRole("button", { name: "Reorder order-beta" }), head(alpha));
     await expect.poll(() => ours(projects)).toEqual([beta, alpha]);
   });
 
   await test.step("a click still expands a project after dragging", async () => {
-    const toggle = head(beta).getByRole("button", { name: "order-beta", exact: true });
-    await toggle.click();
+    const toggle = head(beta).getByTestId(`sidebar-project-toggle-${beta}`);
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
   });
 
   await test.step("the order and the pin survive a reload", async () => {

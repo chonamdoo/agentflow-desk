@@ -2461,6 +2461,7 @@ mod tests {
                 port: 0,
                 csp_host: None,
                 skip_csp: true,
+                bearer_token: None,
                 raw_query: None,
                 body: &payload,
             };
@@ -2513,6 +2514,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: empty_body,
         };
@@ -2576,6 +2578,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: empty_body,
         };
@@ -2664,6 +2667,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body,
         };

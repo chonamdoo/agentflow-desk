@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -228,6 +229,51 @@ fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbE
     Ok(format!("{base_slug}-{}", &new_uuid()[..8]))
 }
 
+pub fn strip_remote_url_credentials(url: &str) -> String {
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = url.strip_prefix(scheme)
+            && let Some((authority, tail)) = rest.split_once('/')
+            && let Some((_, host)) = authority.rsplit_once('@')
+        {
+            return format!("{scheme}{host}/{tail}");
+        }
+    }
+    if let Some(rest) = url.strip_prefix("ssh://")
+        && let Some((authority, tail)) = rest.split_once('/')
+        && let Some((userinfo, host)) = authority.rsplit_once('@')
+        && let Some((user, _pass)) = userinfo.split_once(':')
+    {
+        return format!("ssh://{user}@{host}/{tail}");
+    }
+    url.to_string()
+}
+
+pub fn sanitize_project_github_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let next = match v {
+                    Value::String(s)
+                        if matches!(k.as_str(), "remoteUrl" | "remote_url" | "url") =>
+                    {
+                        let stripped = strip_remote_url_credentials(s.trim());
+                        Value::String(redact_sensitive_text_untruncated(&stripped))
+                    }
+                    _ => sanitize_project_github_value(v),
+                };
+                out.insert(k.clone(), next);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(sanitize_project_github_value).collect())
+        }
+        Value::String(s) => Value::String(redact_sensitive_text_untruncated(s)),
+        other => other.clone(),
+    }
+}
+
 fn parse_optional_bool_field(
     obj: &Value,
     field: &str,
@@ -348,7 +394,8 @@ impl DeskDb {
                 let github_json = input
                     .get("github")
                     .filter(|v| !v.is_null())
-                    .map(serde_json::to_string)
+                    .map(sanitize_project_github_value)
+                    .map(|v| serde_json::to_string(&v))
                     .transpose()?;
                 tx.execute(
                     "INSERT INTO projects (
