@@ -151,6 +151,8 @@ fn extract_safe_skill_zip(
     ctx: &Batch3Context<'_>,
     zip_bytes: &[u8],
 ) -> Result<ExtractedZipSkill, Box<Response<Full<Bytes>>>> {
+    let fail400 = |c, m: &str| Err(err_box(ctx, StatusCode::BAD_REQUEST, c, m));
+    let fail422 = |c, m: &str| Err(err_box(ctx, StatusCode::UNPROCESSABLE_ENTITY, c, m));
     if zip_bytes.len() > MAX_ZIP_DECODED_BYTES {
         return Err(err_box(
             ctx,
@@ -181,12 +183,10 @@ fn extract_safe_skill_zip(
         ));
     }
     if usize::from(total_entries) > MAX_ZIP_ENTRIES {
-        return Err(err_box(
-            ctx,
-            StatusCode::UNPROCESSABLE_ENTITY,
+        return fail422(
             "zip_too_many_files",
-            format!("Skill ZIP cannot exceed {MAX_ZIP_ENTRIES} entries"),
-        ));
+            &format!("Skill ZIP cannot exceed {MAX_ZIP_ENTRIES} entries"),
+        );
     }
 
     let cd_start = usize::try_from(cd_offset).unwrap_or(usize::MAX);
@@ -231,52 +231,39 @@ fn extract_safe_skill_zip(
         cursor = next_cursor;
 
         let Ok(entry_name) = std::str::from_utf8(name_bytes) else {
-            return Err(err_box(
-                ctx,
-                StatusCode::BAD_REQUEST,
-                "invalid_zip_path",
-                "ZIP entry filename must be UTF-8",
-            ));
+            return fail400("invalid_zip_path", "ZIP entry filename must be UTF-8");
         };
 
         let unix_mode = (ext_attr >> 16) & 0o170000;
         if unix_mode == 0o120000 {
-            return Err(err_box(
-                ctx,
-                StatusCode::UNPROCESSABLE_ENTITY,
+            return fail422(
                 "symlink_rejected",
-                format!("Symlink entry '{entry_name}' is forbidden in skill ZIP"),
-            ));
+                &format!("Symlink entry '{entry_name}' forbidden"),
+            );
         }
 
         if should_skip_zip_noise(entry_name) {
             continue;
         }
         if !is_safe_zip_rel_path(entry_name) {
-            return Err(err_box(
-                ctx,
-                StatusCode::UNPROCESSABLE_ENTITY,
+            return fail422(
                 "zip_slip_blocked",
-                format!("Unsafe path '{entry_name}' in skill ZIP"),
-            ));
+                &format!("Unsafe path '{entry_name}' in skill ZIP"),
+            );
         }
         if (flags & 0x0001) != 0 {
-            return Err(err_box(
-                ctx,
-                StatusCode::BAD_REQUEST,
+            return fail400(
                 "encrypted_zip_unsupported",
                 "Encrypted ZIP entries are not supported",
-            ));
+            );
         }
         if uncomp_size > MAX_ZIP_UNCOMPRESSED_BYTES
             || total_uncompressed.saturating_add(uncomp_size) > MAX_ZIP_UNCOMPRESSED_BYTES
         {
-            return Err(err_box(
-                ctx,
-                StatusCode::UNPROCESSABLE_ENTITY,
+            return fail422(
                 "zip_bomb_blocked",
                 "Skill ZIP exceeds 4 MiB uncompressed limit",
-            ));
+            );
         }
 
         if local_offset + 30 > cd_start
@@ -332,31 +319,25 @@ fn extract_safe_skill_zip(
         };
 
         if decompressed.len() != uncomp_size {
-            return Err(err_box(
-                ctx,
-                StatusCode::UNPROCESSABLE_ENTITY,
+            return fail422(
                 "zip_bomb_blocked",
-                format!("Uncompressed size mismatch for '{entry_name}'"),
-            ));
+                &format!("Uncompressed size mismatch for '{entry_name}'"),
+            );
         }
         if crc32(&decompressed) != expected_crc {
-            return Err(err_box(
-                ctx,
-                StatusCode::BAD_REQUEST,
+            return fail400(
                 "corrupt_zip",
-                format!("CRC-32 mismatch for '{entry_name}'"),
-            ));
+                &format!("CRC-32 mismatch for '{entry_name}'"),
+            );
         }
         total_uncompressed = total_uncompressed.saturating_add(decompressed.len());
 
         let lower = entry_name.to_ascii_lowercase();
         if !seen_paths.insert(lower) {
-            return Err(err_box(
-                ctx,
-                StatusCode::BAD_REQUEST,
+            return fail400(
                 "duplicate_zip_entry",
-                format!("Duplicate entry '{entry_name}' in skill ZIP"),
-            ));
+                &format!("Duplicate entry '{entry_name}' in skill ZIP"),
+            );
         }
         raw_files.push(ImportBotSkillFile {
             rel_path: entry_name.to_string(),
@@ -365,12 +346,7 @@ fn extract_safe_skill_zip(
     }
 
     if raw_files.is_empty() {
-        return Err(err_box(
-            ctx,
-            StatusCode::BAD_REQUEST,
-            "empty_zip",
-            "Skill ZIP contains no files",
-        ));
+        return fail400("empty_zip", "Skill ZIP contains no files");
     }
 
     let has_root_skill_md = raw_files.iter().any(|f| f.rel_path == "SKILL.md");
@@ -411,12 +387,7 @@ fn extract_safe_skill_zip(
         }
     }
 
-    Err(err_box(
-        ctx,
-        StatusCode::BAD_REQUEST,
-        "missing_skill_md",
-        "Skill ZIP must contain SKILL.md",
-    ))
+    fail400("missing_skill_md", "Skill ZIP must contain SKILL.md")
 }
 
 struct ParsedSkillMeta {
@@ -433,32 +404,21 @@ fn extract_skill_metadata(
     skill_md_bytes: &[u8],
     fallback_slug: &str,
 ) -> Result<ParsedSkillMeta, Box<Response<Full<Bytes>>>> {
+    let fail400 = |c, m: &str| Err(err_box(ctx, StatusCode::BAD_REQUEST, c, m));
     if skill_md_bytes.len() > MAX_SKILL_MD_BYTES
         || skill_md_bytes.starts_with(&[0xef, 0xbb, 0xbf])
         || skill_md_bytes.contains(&0)
     {
-        return Err(err_box(
-            ctx,
-            StatusCode::BAD_REQUEST,
+        return fail400(
             "invalid_skill_markdown",
             "SKILL.md must be plain UTF-8 within 32 KiB without BOM or NUL bytes",
-        ));
+        );
     }
     let Ok(text) = std::str::from_utf8(skill_md_bytes) else {
-        return Err(err_box(
-            ctx,
-            StatusCode::BAD_REQUEST,
-            "invalid_skill_markdown",
-            "SKILL.md must be valid UTF-8",
-        ));
+        return fail400("invalid_skill_markdown", "SKILL.md must be valid UTF-8");
     };
     if text.trim().is_empty() {
-        return Err(err_box(
-            ctx,
-            StatusCode::BAD_REQUEST,
-            "invalid_skill_markdown",
-            "SKILL.md must not be empty",
-        ));
+        return fail400("invalid_skill_markdown", "SKILL.md must not be empty");
     }
     if let SecretVerdict::Sensitive { reason } | SecretVerdict::Indeterminate { reason } =
         inspect_text_for_persistence(text)
@@ -603,26 +563,17 @@ async fn handle_import_skill_zip(bot_id: String, ctx: &Batch3Context<'_>) -> Res
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let bad_req = |c, m| api_err(ctx, StatusCode::BAD_REQUEST, c, m);
     let Some(zip_b64) = body
         .get("zipBase64")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return api_err(
-            ctx,
-            StatusCode::BAD_REQUEST,
-            "missing_zip_base64",
-            "zipBase64 is required",
-        );
+        return bad_req("missing_zip_base64", "zipBase64 is required");
     };
     let Some(zip_bytes) = decode_b64_compact(zip_b64) else {
-        return api_err(
-            ctx,
-            StatusCode::BAD_REQUEST,
-            "invalid_zip_base64",
-            "Invalid base64 payload in zipBase64",
-        );
+        return bad_req("invalid_zip_base64", "Invalid base64 payload in zipBase64");
     };
     let extracted = match extract_safe_skill_zip(ctx, &zip_bytes) {
         Ok(v) => v,
@@ -641,7 +592,7 @@ async fn handle_import_skill_zip(bot_id: String, ctx: &Batch3Context<'_>) -> Res
     let fallback_slug = extracted
         .wrapper_slug
         .clone()
-        .or_else(|| file_stem.clone())
+        .or(file_stem)
         .unwrap_or_else(|| "imported-skill".to_string());
 
     let Some(skill_md_bytes) = extracted
@@ -650,12 +601,7 @@ async fn handle_import_skill_zip(bot_id: String, ctx: &Batch3Context<'_>) -> Res
         .find(|f| f.rel_path == "SKILL.md")
         .map(|f| f.bytes.as_slice())
     else {
-        return api_err(
-            ctx,
-            StatusCode::BAD_REQUEST,
-            "missing_skill_md",
-            "Skill ZIP must contain SKILL.md",
-        );
+        return bad_req("missing_skill_md", "Skill ZIP must contain SKILL.md");
     };
     let meta = match extract_skill_metadata(ctx, skill_md_bytes, &fallback_slug) {
         Ok(m) => m,
