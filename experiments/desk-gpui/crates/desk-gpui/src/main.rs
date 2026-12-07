@@ -12754,154 +12754,20 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let has_projects = !self.projects.is_empty();
-        let subtitle = workspace_empty_subtitle(has_projects);
-
-        let mut actions_row = div()
-            .mt(px(space::S1U))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .id("empty-workspace-add-project-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX7))
-                    .px(px(space::S3_5U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| {
-                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
-                    }))
-                    .child(icon_svg(
-                        IconName::Folder,
-                        13.5,
-                        Hsla::from(rgb(palette.fg2)),
-                    ))
-                    .child("프로젝트 추가"),
-            );
-
-        if has_projects {
-            actions_row = actions_row.child(
-                div()
-                    .id("empty-workspace-new-task-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(space::legacy::PX7))
-                    .px(px(space::S3_5U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.begin_new_project_task(None, Some(window), cx);
-                    }))
-                    .child(icon_svg(IconName::Plus, 13.5, Hsla::from(rgb(palette.fg2))))
-                    .child("새 작업 만들기"),
-            );
-        }
-
-        let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
-        let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
-        let shortcuts = div()
-            .mt(px(space::S3U))
-            .w_full()
-            .max_w(px(270.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .child(render_shortcut_hint_row(
-                "새 작업 만들기",
-                &[primary_mod, "N"],
-                palette,
-            ))
-            .child(render_shortcut_hint_row(
-                "이전 프로젝트 선택",
-                &[primary_mod, shift_mod, "↑"],
-                palette,
-            ))
-            .child(render_shortcut_hint_row(
-                "다음 프로젝트 선택",
-                &[primary_mod, shift_mod, "↓"],
-                palette,
-            ));
-
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(space::S6U))
-            .bg(rgb(palette.bg))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(380.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(space::S4U))
-                    .child(
-                        div()
-                            .size(px(56.0))
-                            .rounded(px(radius::XL))
-                            .bg(rgb(palette.surface_elevated))
-                            .border_1()
-                            .border_color(rgba(palette.border_subtle))
-                            .shadow(palette.lift_2())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_svg(
-                                IconName::BrandMark,
-                                28.0,
-                                Hsla::from(rgb(palette.fg)),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(space::S1_5U))
-                            .child(
-                                div()
-                                    .text_size(px(26.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("AgentFlow"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T13))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(actions_row)
-                    .child(shortcuts),
-            )
+        let ui_tx = self.backend.ui_tx.clone();
+        let app = cx.entity();
+        render_workspace_empty_surface(
+            has_projects,
+            palette,
+            Some(Arc::new(move |_, _| {
+                let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
+            })),
+            Some(Arc::new(move |window, cx| {
+                app.update(cx, |this, cx| {
+                    this.begin_new_project_task(None, Some(window), cx);
+                });
+            })),
+        )
     }
 
     fn render_project_body(
@@ -15514,6 +15380,170 @@ pub(crate) fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
     } else {
         "시작하려면 프로젝트를 추가하세요."
     }
+}
+
+pub(crate) fn render_workspace_empty_surface(
+    has_projects: bool,
+    palette: &'static ThemePalette,
+    on_add_project: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
+    on_new_task: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
+) -> gpui::Div {
+    let subtitle = workspace_empty_subtitle(has_projects);
+
+    let mut actions_row = div()
+        .mt(px(space::S1U))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(space::S2_5U))
+        .child(
+            div()
+                .id("empty-workspace-add-project-btn")
+                .flex()
+                .items_center()
+                .gap(px(space::legacy::PX7))
+                .px(px(space::S3_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &on_add_project {
+                        cb(window, cx);
+                    }
+                })
+                .child(icon_svg(
+                    IconName::Folder,
+                    crate::theme::workspace_empty::BUTTON_ICON_PX,
+                    Hsla::from(rgb(palette.fg2)),
+                ))
+                .child("프로젝트 추가"),
+        );
+
+    if has_projects {
+        actions_row = actions_row.child(
+            div()
+                .id("empty-workspace-new-task-btn")
+                .flex()
+                .items_center()
+                .gap(px(space::legacy::PX7))
+                .px(px(space::S3_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if let Some(cb) = &on_new_task {
+                        cb(window, cx);
+                    }
+                })
+                .child(icon_svg(
+                    IconName::Plus,
+                    crate::theme::workspace_empty::BUTTON_ICON_PX,
+                    Hsla::from(rgb(palette.fg2)),
+                ))
+                .child("새 작업 만들기"),
+        );
+    }
+
+    let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
+    let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
+    let shortcuts = div()
+        .mt(px(space::S3U))
+        .w_full()
+        .max_w(px(crate::theme::workspace_empty::SHORTCUTS_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(render_shortcut_hint_row(
+            "새 작업 만들기",
+            &[primary_mod, "N"],
+            palette,
+        ))
+        .child(render_shortcut_hint_row(
+            "이전 프로젝트 선택",
+            &[primary_mod, shift_mod, "↑"],
+            palette,
+        ))
+        .child(render_shortcut_hint_row(
+            "다음 프로젝트 선택",
+            &[primary_mod, shift_mod, "↓"],
+            palette,
+        ));
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(space::S6U))
+        .bg(rgb(palette.bg))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(crate::theme::workspace_empty::CARD_MAX_WIDTH_PX))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S4U))
+                .child(
+                    div()
+                        .size(px(crate::theme::workspace_empty::BRAND_TILE_SIZE_PX))
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.surface_elevated))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .shadow(palette.lift_2())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::BrandMark,
+                            crate::theme::workspace_empty::BRAND_MARK_ICON_PX,
+                            Hsla::from(rgb(palette.fg)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .text_size(px(space::legacy::PX26))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("AgentFlow"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T13))
+                                .text_color(rgb(palette.fg3))
+                                .child(subtitle),
+                        ),
+                )
+                .child(actions_row)
+                .child(shortcuts),
+        )
 }
 
 fn render_shortcut_hint_row(

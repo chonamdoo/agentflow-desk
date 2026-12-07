@@ -22,6 +22,8 @@ pub mod global_search_modal;
 pub mod health_studio;
 pub mod icons;
 pub mod inbox_pane;
+pub mod limit_switch_modal;
+pub mod main_workspace;
 pub mod mcp_install_modal;
 pub mod mcp_marketplace;
 pub mod media_preview;
