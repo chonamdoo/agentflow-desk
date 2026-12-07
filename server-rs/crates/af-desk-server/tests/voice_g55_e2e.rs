@@ -188,9 +188,11 @@ impl VoiceFixture {
     }
 }
 
+type MockRoutes = Arc<Mutex<HashMap<String, (u16, String, Vec<u8>)>>>;
+
 struct MockHttpServer {
     port: u16,
-    routes: Arc<Mutex<HashMap<String, (u16, String, Vec<u8>)>>>,
+    routes: MockRoutes,
     seen_headers: Arc<Mutex<Vec<String>>>,
     stop_tx: tokio::sync::oneshot::Sender<()>,
 }
@@ -201,8 +203,7 @@ impl MockHttpServer {
             .await
             .expect("bind mock server");
         let port = listener.local_addr().expect("addr").port();
-        let routes: Arc<Mutex<HashMap<String, (u16, String, Vec<u8>)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let routes: MockRoutes = Arc::new(Mutex::new(HashMap::new()));
         let seen_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let routes_ref = Arc::clone(&routes);
         let headers_ref = Arc::clone(&seen_headers);
@@ -758,14 +759,15 @@ async fn g55_tts_voices_speech_summary_and_cloud_vault_isolation_e2e() {
     let el_stt: Value = serde_json::from_slice(&el_stt_body).expect("el stt");
     assert_eq!(el_stt["text"], json!("cloud transcript"));
     assert_eq!(el_stt["engine"], json!("elevenlabs"));
-    let seen = mock.seen_headers.lock().unwrap();
-    assert!(
-        seen.iter().any(|h| h
-            .to_ascii_lowercase()
-            .contains("xi-api-key: el-secret-token-for-test")),
-        "expected xi-api-key header via curl stdin config"
-    );
-    drop(seen);
+    {
+        let seen = mock.seen_headers.lock().unwrap();
+        assert!(
+            seen.iter().any(|h| h
+                .to_ascii_lowercase()
+                .contains("xi-api-key: el-secret-token-for-test")),
+            "expected xi-api-key header via curl stdin config"
+        );
+    }
 
     mock.shutdown();
     f.shutdown().await;
