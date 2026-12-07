@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
+use super::sanitizer::has_unsafe_origin_chars;
+
 pub const BOT_BROWSER_READ_CAPABILITY: &str = "browser.read";
 pub const BOT_BROWSER_INTERACT_CAPABILITY: &str = "browser.interact";
 pub const MAX_ALLOWED_ORIGINS: usize = 32;
-
+pub const MAX_ALLOWED_ORIGIN_LEN: usize = 256;
 pub const BOT_BROWSER_READ_TOOLS: [&str; 5] = [
     "browser_open",
     "browser_snapshot",
@@ -15,9 +17,7 @@ pub const BOT_BROWSER_READ_TOOLS: [&str; 5] = [
     "browser_extract",
     "browser_close",
 ];
-
 pub const BOT_BROWSER_INTERACT_TOOLS: [&str; 2] = ["browser_click", "browser_type"];
-
 pub const BOT_BROWSER_ALL_TOOLS: [&str; 7] = [
     "browser_open",
     "browser_snapshot",
@@ -27,7 +27,6 @@ pub const BOT_BROWSER_ALL_TOOLS: [&str; 7] = [
     "browser_click",
     "browser_type",
 ];
-
 pub const FORBIDDEN_CREDENTIAL_TOOLS: [&str; 2] = ["credential_fill", "vault_fill"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +87,7 @@ impl BrowserTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BotBrowserCapabilityConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -172,14 +171,11 @@ pub fn evaluate_tool_request(
     has_interact_cap: bool,
 ) -> Result<BrowserToolDecision, PolicyError> {
     let tool = BrowserTool::parse(tool_name)?;
-    if has_interact_cap && !has_read_cap {
+    if !has_read_cap {
         return Err(PolicyError::ReadCapabilityRequired);
     }
     if !config.enabled {
         return Err(PolicyError::BrowserCapabilityDisabled);
-    }
-    if !has_read_cap {
-        return Err(PolicyError::ReadCapabilityRequired);
     }
     if tool.is_interact() && (!config.allow_interact || !has_interact_cap) {
         return Err(PolicyError::InteractCapabilityRequired);
@@ -207,7 +203,7 @@ pub fn normalize_allowed_origins(origins: &[String]) -> Result<Vec<String>, Poli
         let invalid = || PolicyError::InvalidAllowedOrigin {
             origin: raw.clone(),
         };
-        if trimmed.is_empty() || trimmed.contains('*') {
+        if trimmed.is_empty() || trimmed.len() > MAX_ALLOWED_ORIGIN_LEN || trimmed.contains('*') {
             return Err(invalid());
         }
         let validated = validate_ssrf_url(trimmed).map_err(|_| invalid())?;
@@ -226,53 +222,34 @@ pub fn normalize_allowed_origins(origins: &[String]) -> Result<Vec<String>, Poli
 }
 
 pub fn validate_ssrf_url(raw: &str) -> Result<ValidatedBrowserUrl, PolicyError> {
-    if raw.is_empty()
-        || raw
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '<' | '>' | '\\'))
-    {
-        return Err(PolicyError::InvalidUrl {
-            reason: "empty_or_unsafe_characters",
-        });
+    let invalid = |reason| PolicyError::InvalidUrl { reason };
+    if raw.is_empty() || has_unsafe_origin_chars(raw) {
+        return Err(invalid("empty_or_unsafe_characters"));
     }
-    let (scheme, rest) = raw.split_once("://").ok_or(PolicyError::InvalidUrl {
-        reason: "expected_http_or_https_scheme",
-    })?;
+    let (scheme, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| invalid("expected_http_or_https_scheme"))?;
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return Err(PolicyError::InvalidUrl {
-            reason: "unsupported_scheme",
-        });
+        return Err(invalid("unsupported_scheme"));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
-        return Err(PolicyError::InvalidUrl {
-            reason: "invalid_authority_or_userinfo",
-        });
+        return Err(invalid("invalid_authority_or_userinfo"));
     }
-    let parsed = Url::parse(raw).map_err(|_| PolicyError::InvalidUrl {
-        reason: "url_parse_failed",
-    })?;
+    let parsed = Url::parse(raw).map_err(|_| invalid("url_parse_failed"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(PolicyError::InvalidUrl {
-            reason: "userinfo_forbidden",
-        });
+        return Err(invalid("userinfo_forbidden"));
     }
     let host_str = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or(PolicyError::InvalidUrl {
-            reason: "missing_host",
-        })?
+        .ok_or_else(|| invalid("missing_host"))?
         .to_string();
     match parsed.host() {
         Some(Host::Domain(domain)) => check_allowed_hostname(domain)?,
         Some(Host::Ipv4(ip)) => check_ssrf_ip(IpAddr::V4(ip))?,
         Some(Host::Ipv6(ip)) => check_ssrf_ip(IpAddr::V6(ip))?,
-        None => {
-            return Err(PolicyError::InvalidUrl {
-                reason: "missing_host",
-            });
-        }
+        None => return Err(invalid("missing_host")),
     }
     let origin = match parsed.port() {
         Some(port) => format!("{}://{host_str}:{port}", parsed.scheme()),
@@ -290,8 +267,7 @@ pub fn validate_bot_navigation_url(
     allowed_origins: &[String],
 ) -> Result<ValidatedBrowserUrl, PolicyError> {
     let validated = validate_ssrf_url(raw)?;
-    let normalized = normalize_allowed_origins(allowed_origins)?;
-    if !normalized.contains(&validated.origin) {
+    if !normalize_allowed_origins(allowed_origins)?.contains(&validated.origin) {
         return Err(PolicyError::OriginNotAllowed {
             origin: validated.origin,
         });
@@ -306,12 +282,25 @@ pub fn check_allowed_hostname(host: &str) -> Result<(), PolicyError> {
             reason: "empty_host",
         });
     }
-    if matches!(
-        normalized.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
-    ) {
+    const BLOCKED_HOSTS: [&str; 11] = [
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata",
+        "instance-data",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.com",
+        "metadata.tencentyun.com",
+        "metadata.aliyuncs.com",
+    ];
+    const BLOCKED_SUFFIXES: [&str; 5] = [".localhost", ".local", ".internal", ".ts.net", ".arpa"];
+    if BLOCKED_HOSTS.contains(&normalized.as_str())
+        || BLOCKED_SUFFIXES.iter().any(|s| normalized.ends_with(s))
+    {
         return Err(PolicyError::BlockedSsrf {
-            reason: "cloud_metadata_hostname",
+            reason: "blocked_local_or_metadata_hostname",
         });
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
@@ -328,12 +317,21 @@ pub fn check_ssrf_ip(ip: IpAddr) -> Result<(), PolicyError> {
 }
 
 fn check_ssrf_ipv4(ip: Ipv4Addr) -> Result<(), PolicyError> {
-    if ip.is_link_local()
+    let o = ip.octets();
+    let blocked = ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_multicast()
         || ip.is_broadcast()
-        || ip.octets() == [100, 100, 100, 200]
-    {
+        || o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+    if blocked {
         return Err(PolicyError::BlockedSsrf {
             reason: "blocked_ipv4_address",
         });
@@ -345,20 +343,21 @@ fn check_ssrf_ipv6(ip: Ipv6Addr) -> Result<(), PolicyError> {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return check_ssrf_ipv4(mapped);
     }
-    let segs = ip.segments();
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && (segs[7] == 0 || segs[7] == 1)) {
-        return check_ssrf_ipv4(Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        ));
-    }
-    if ip.is_unspecified()
-        || ip.is_unicast_link_local()
+    let s = ip.segments();
+    let blocked = ip.is_loopback()
+        || ip.is_unspecified()
         || ip.is_multicast()
-        || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-    {
+        || s[0..6] == [0, 0, 0, 0, 0, 0]
+        || (s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0])
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+        || s[0] == 0x2002
+        || (s[0] == 0x2001 && s[1] == 0x0000)
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && s[1] == 0x0db8);
+    if blocked {
         return Err(PolicyError::BlockedSsrf {
             reason: "blocked_ipv6_address",
         });
@@ -373,8 +372,7 @@ mod tests {
     #[test]
     fn browser_tool_as_str_and_allowlist_match() {
         for raw in BOT_BROWSER_ALL_TOOLS {
-            let parsed = BrowserTool::parse(raw).expect("allowlisted");
-            assert_eq!(parsed.as_str(), raw);
+            assert_eq!(BrowserTool::parse(raw).expect("allowlisted").as_str(), raw);
         }
     }
 }

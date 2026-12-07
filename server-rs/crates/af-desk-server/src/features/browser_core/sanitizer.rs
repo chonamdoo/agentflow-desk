@@ -46,43 +46,28 @@ pub struct WrappedUntrustedWeb {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UntrustedWebMetadata {
-    pub untrusted: bool,
-    pub taint: u8,
-    pub origin: String,
-    pub nonce: String,
-}
-
-impl WrappedUntrustedWeb {
-    pub fn metadata(&self) -> UntrustedWebMetadata {
-        UntrustedWebMetadata {
-            untrusted: self.untrusted,
-            taint: self.taint,
-            origin: self.origin.clone(),
-            nonce: self.nonce.clone(),
-        }
-    }
-}
-
 pub fn generate_nonce_hex_128() -> Result<String, SanitizeError> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|_| SanitizeError::CsprngUnavailable)?;
-    let mut out = String::with_capacity(NONCE_HEX_LEN);
-    for byte in raw {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    Ok(out)
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn canonicalize_http_origin(raw: &str) -> Result<String, SanitizeError> {
+    if raw.is_empty() {
+        return Err(SanitizeError::EmptyOrigin);
+    }
     if has_unsafe_origin_chars(raw) {
         return Err(SanitizeError::UnsafeOriginCharacters);
     }
-    if raw.is_empty() {
-        return Err(SanitizeError::EmptyOrigin);
+    let (scheme_raw, rest) = raw
+        .split_once("://")
+        .ok_or(SanitizeError::InvalidOriginUrl)?;
+    if !(scheme_raw.eq_ignore_ascii_case("http") || scheme_raw.eq_ignore_ascii_case("https")) {
+        return Err(SanitizeError::UnsupportedOriginScheme);
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(SanitizeError::OriginUserinfoForbidden);
     }
     let parsed = Url::parse(raw).map_err(|_| SanitizeError::InvalidOriginUrl)?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -106,7 +91,7 @@ pub fn canonicalize_http_origin(raw: &str) -> Result<String, SanitizeError> {
     Ok(origin)
 }
 
-fn has_unsafe_origin_chars(value: &str) -> bool {
+pub(crate) fn has_unsafe_origin_chars(value: &str) -> bool {
     value.contains("<<<")
         || value.contains(">>>")
         || value.chars().any(|ch| {
@@ -117,14 +102,21 @@ fn has_unsafe_origin_chars(value: &str) -> bool {
         })
 }
 
-fn is_stripped_ascii_control(ch: char) -> bool {
-    matches!(ch as u32, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F)
+pub(crate) fn is_stripped_control_or_format(ch: char) -> bool {
+    (ch.is_control() && ch != '\n' && ch != '\t') || is_invisible_unicode_format(ch)
 }
 
-fn is_invisible_unicode_format(ch: char) -> bool {
+pub(crate) fn is_invisible_unicode_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
     )
 }
 
@@ -140,10 +132,11 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
 }
 
 pub fn canonicalize_untrusted_text(raw: &str, max_bytes: usize) -> (String, bool) {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let cleaned: String = normalized
+    let cleaned: String = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .chars()
-        .filter(|&ch| !is_stripped_ascii_control(ch) && !is_invisible_unicode_format(ch))
+        .filter(|&ch| !is_stripped_control_or_format(ch))
         .collect();
     let (sliced, truncated) = truncate_utf8_bytes(&cleaned, max_bytes);
     (sliced.to_string(), truncated)
@@ -212,64 +205,47 @@ pub fn wrap_untrusted_web_content_with_limit(
 }
 
 fn run_sanitize_pass(input: &str) -> (String, bool) {
-    let mut changed = false;
-    let mut after_angles = String::with_capacity(input.len());
-    let mut idx = 0usize;
+    let (mut changed, mut out, mut idx) = (false, String::with_capacity(input.len()), 0usize);
     while idx < input.len() {
         if input[idx..].starts_with("<<<") {
-            after_angles.push_str("‹‹‹");
+            out.push_str("‹‹‹");
             idx += 3;
             changed = true;
         } else if input[idx..].starts_with(">>>") {
-            after_angles.push_str("›››");
+            out.push_str("›››");
             idx += 3;
             changed = true;
         } else {
             let ch = input[idx..].chars().next().unwrap_or_default();
             match ch {
                 '<' => {
-                    after_angles.push_str("&lt;");
+                    out.push_str("&lt;");
                     changed = true;
                 }
                 '>' => {
-                    after_angles.push_str("&gt;");
+                    out.push_str("&gt;");
                     changed = true;
                 }
-                _ => after_angles.push(ch),
+                _ => out.push(ch),
             }
             idx += ch.len_utf8();
         }
     }
-    let mut current = after_angles;
     for (keyword, replacement) in MARKER_REPLACEMENTS {
-        let (next, marker_changed) =
-            replace_whitespace_collapsed_ci(&current, keyword, replacement);
-        if marker_changed {
-            changed = true;
-            current = next;
+        let mut next = String::with_capacity(out.len());
+        let mut pos = 0usize;
+        while pos < out.len() {
+            if let Some(end_idx) = match_whitespace_collapsed_ci_at(&out, pos, keyword) {
+                next.push_str(replacement);
+                changed = true;
+                pos = end_idx;
+            } else {
+                let ch = out[pos..].chars().next().unwrap_or_default();
+                next.push(ch);
+                pos += ch.len_utf8();
+            }
         }
-    }
-    (current, changed)
-}
-
-fn replace_whitespace_collapsed_ci(
-    input: &str,
-    keyword: &str,
-    replacement: &str,
-) -> (String, bool) {
-    let mut out = String::with_capacity(input.len());
-    let mut changed = false;
-    let mut idx = 0usize;
-    while idx < input.len() {
-        if let Some(end_idx) = match_whitespace_collapsed_ci_at(input, idx, keyword) {
-            out.push_str(replacement);
-            changed = true;
-            idx = end_idx;
-        } else {
-            let ch = input[idx..].chars().next().unwrap_or_default();
-            out.push(ch);
-            idx += ch.len_utf8();
-        }
+        out = next;
     }
     (out, changed)
 }
@@ -279,7 +255,7 @@ fn match_whitespace_collapsed_ci_at(input: &str, start: usize, keyword: &str) ->
     for (kw_idx, kw_ch) in keyword.chars().enumerate() {
         if kw_idx > 0 {
             while let Some(next_ch) = input[pos..].chars().next() {
-                if next_ch.is_ascii_whitespace() {
+                if next_ch.is_whitespace() {
                     pos += next_ch.len_utf8();
                 } else {
                     break;
@@ -327,15 +303,13 @@ fn verify_wrapped_roundtrip(
         .find(">>>")
         .ok_or(SanitizeError::InvariantFailed("missing_header_close"))?;
     let header = &rest[..header_end];
-    let parsed_nonce = header
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("nonce="))
-        .unwrap_or("");
-    let parsed_origin = header
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("origin="))
-        .unwrap_or("");
-    if parsed_nonce != expected_nonce || parsed_origin != expected_origin {
+    let has_tok = |prefix: &str, val: &str| {
+        header
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix(prefix))
+            == Some(val)
+    };
+    if !has_tok("nonce=", expected_nonce) || !has_tok("origin=", expected_origin) {
         return Err(SanitizeError::InvariantFailed("header_mismatch"));
     }
     let after_header = &rest[header_end + 3..];
@@ -359,7 +333,7 @@ mod tests {
     #[test]
     fn verify_body_invariants_rejects_raw_angles_and_markers() {
         assert!(verify_body_invariants("<tag>").is_err());
-        assert!(verify_body_invariants("a f _ u n t r u s t e d _ w e b").is_err());
+        assert!(verify_body_invariants("a\u{00A0}f _ u n t r u s t e d _ w e b").is_err());
         assert!(verify_body_invariants("safe &lt;tag&gt; text").is_ok());
     }
 }

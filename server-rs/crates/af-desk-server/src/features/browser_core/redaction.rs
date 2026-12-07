@@ -54,6 +54,8 @@ pub enum RedactionError {
     InvalidBoxDimensions,
     #[error("invalid_rgba_buffer_length")]
     InvalidRgbaBuffer,
+    #[error("no_pixels_redacted")]
+    NoPixelsRedacted,
 }
 
 impl RedactionError {
@@ -63,8 +65,16 @@ impl RedactionError {
             Self::InvalidDpr => "invalid_redaction_dpr",
             Self::InvalidBoxDimensions => "invalid_redaction_box_dimensions",
             Self::InvalidRgbaBuffer => "invalid_rgba_buffer_length",
+            Self::NoPixelsRedacted => "no_pixels_redacted",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HtmlInputSignals {
+    pub has_password: bool,
+    pub has_otp: bool,
+    pub has_credit_card: bool,
 }
 
 pub fn is_sensitive_field(field: &SensitiveInputField) -> bool {
@@ -77,12 +87,12 @@ pub fn is_sensitive_field(field: &SensitiveInputField) -> bool {
 }
 
 pub fn is_sensitive_autocomplete(raw: &str) -> bool {
-    raw.split_whitespace().any(|token| {
-        let lower = token.trim().to_ascii_lowercase();
-        lower == "one-time-code"
-            || lower == "current-password"
-            || lower == "new-password"
-            || lower.starts_with("cc-")
+    raw.split_whitespace().any(|tok| {
+        let lower = tok.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "one-time-code" | "current-password" | "new-password"
+        ) || lower.starts_with("cc-")
     })
 }
 
@@ -91,63 +101,143 @@ pub fn has_active_sensitive_fields(fields: &[SensitiveInputField]) -> bool {
 }
 
 pub fn has_sensitive_inputs_in_html(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    while let Some(start) = rest.find("<input") {
-        let after = &rest[start + 6..];
-        let Some(end) = after.find('>') else {
-            break;
-        };
-        let tag = &after[..end];
-        if tag.contains("type=\"password\"")
-            || tag.contains("type='password'")
-            || tag.contains("type=password")
-            || contains_sensitive_autocomplete_attr(tag)
-        {
-            return true;
-        }
-        rest = &after[end + 1..];
-    }
-    false
+    let s = scan_html_input_signals(html);
+    s.has_password || s.has_otp || s.has_credit_card
 }
 
-fn contains_sensitive_autocomplete_attr(tag: &str) -> bool {
-    for pattern in ["autocomplete=\"", "autocomplete='"] {
-        if let Some(idx) = tag.find(pattern) {
-            let quote = pattern.as_bytes()[pattern.len() - 1] as char;
-            let after = &tag[idx + pattern.len()..];
-            if let Some(end) = after.find(quote)
-                && is_sensitive_autocomplete(&after[..end])
-            {
-                return true;
+pub(crate) fn scan_html_input_signals(html: &str) -> HtmlInputSignals {
+    let (mut signals, bytes, mut i) = (HtmlInputSignals::default(), html.as_bytes(), 0usize);
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let mut cur = i + 1;
+        while cur < bytes.len() && bytes[cur].is_ascii_alphanumeric() {
+            cur += 1;
+        }
+        let tag = &html[i + 1..cur];
+        let is_input = tag.eq_ignore_ascii_case("input");
+        let is_ctrl =
+            is_input || tag.eq_ignore_ascii_case("select") || tag.eq_ignore_ascii_case("textarea");
+        if !is_ctrl
+            || !bytes
+                .get(cur)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+        {
+            i += 1;
+            continue;
+        }
+        let (mut quote, mut end) = (None, cur);
+        while end < bytes.len() {
+            let b = bytes[end];
+            if quote.is_some_and(|q| q == b) {
+                quote = None;
+            } else if quote.is_none() && (b == b'"' || b == b'\'') {
+                quote = Some(b);
+            } else if quote.is_none() && b == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        parse_tag_attrs(&html[cur..end], is_input, &mut signals);
+        i = (end + 1).min(bytes.len());
+    }
+    signals
+}
+
+fn parse_tag_attrs(attrs: &str, is_input: bool, signals: &mut HtmlInputSignals) {
+    let (b, mut pos) = (attrs.as_bytes(), 0usize);
+    let skip_ws = |p: &mut usize| {
+        while *p < b.len() && b[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    while pos < b.len() {
+        while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b'/') {
+            pos += 1;
+        }
+        let ns = pos;
+        while pos < b.len()
+            && !b[pos].is_ascii_whitespace()
+            && !matches!(b[pos], b'=' | b'/' | b'>')
+        {
+            pos += 1;
+        }
+        if pos == ns {
+            pos += 1;
+            continue;
+        }
+        let attr_name = &attrs[ns..pos];
+        skip_ws(&mut pos);
+        let mut attr_val = "";
+        if pos < b.len() && b[pos] == b'=' {
+            pos += 1;
+            skip_ws(&mut pos);
+            if pos < b.len() && (b[pos] == b'"' || b[pos] == b'\'') {
+                let q = b[pos];
+                pos += 1;
+                let vs = pos;
+                while pos < b.len() && b[pos] != q {
+                    pos += 1;
+                }
+                attr_val = &attrs[vs..pos];
+                pos = (pos + 1).min(b.len());
+            } else {
+                let vs = pos;
+                while pos < b.len() && !b[pos].is_ascii_whitespace() && b[pos] != b'>' {
+                    pos += 1;
+                }
+                attr_val = attrs[vs..pos].trim_end_matches('/');
+            }
+        }
+        if is_input
+            && attr_name.eq_ignore_ascii_case("type")
+            && attr_val.trim().eq_ignore_ascii_case("password")
+        {
+            signals.has_password = true;
+        } else if attr_name.eq_ignore_ascii_case("autocomplete") {
+            for tok in attr_val.split_whitespace() {
+                let lower = tok.trim().to_ascii_lowercase();
+                signals.has_otp |= lower == "one-time-code";
+                signals.has_password |= lower == "current-password" || lower == "new-password";
+                signals.has_credit_card |= lower.starts_with("cc-");
             }
         }
     }
-    if let Some(idx) = tag.find("autocomplete=") {
-        let val = tag[idx + "autocomplete=".len()..]
-            .split_whitespace()
-            .next()
-            .unwrap_or_default();
-        if is_sensitive_autocomplete(val) {
-            return true;
-        }
-    }
-    false
 }
 
 pub fn validate_redaction_box(b: &RedactionBox) -> Result<(), RedactionError> {
-    if !b.x.is_finite()
-        || !b.y.is_finite()
-        || !b.width.is_finite()
-        || !b.height.is_finite()
-        || b.x < 0.0
-        || b.y < 0.0
-        || b.width <= 0.0
-        || b.height <= 0.0
-    {
-        return Err(RedactionError::InvalidBoxDimensions);
+    validate_scaled_redaction_box(b, 1.0)
+}
+
+fn validate_scaled_redaction_box(b: &RedactionBox, dpr: f64) -> Result<(), RedactionError> {
+    let max_c = u32::MAX as f64;
+    let (x1, y1) = (b.x + b.width, b.y + b.height);
+    let (sx0, sy0, sx1, sy1) = (b.x * dpr, b.y * dpr, x1 * dpr, y1 * dpr);
+    let ok = b.x >= 0.0
+        && b.y >= 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && [b.x, b.y, b.width, b.height, x1, y1, sx0, sy0, sx1, sy1]
+            .into_iter()
+            .all(f64::is_finite)
+        && sx1 <= max_c
+        && sy1 <= max_c;
+    ok.then_some(()).ok_or(RedactionError::InvalidBoxDimensions)
+}
+
+fn validate_boxes_and_dpr(boxes: &[RedactionBox], dpr: Option<f64>) -> Result<f64, RedactionError> {
+    if boxes.is_empty() {
+        return Err(RedactionError::MissingLiveBoxes);
     }
-    Ok(())
+    let valid_dpr = dpr
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(RedactionError::InvalidDpr)?;
+    for item in boxes {
+        validate_scaled_redaction_box(item, valid_dpr)?;
+    }
+    Ok(valid_dpr)
 }
 
 pub fn validate_screenshot_redaction(
@@ -155,11 +245,11 @@ pub fn validate_screenshot_redaction(
     live_boxes: Option<&[RedactionBox]>,
     dpr: Option<f64>,
 ) -> Result<ScreenshotRedactionPlan, RedactionError> {
-    let provided_boxes = live_boxes.unwrap_or(&[]);
-    if !sensitive_active && provided_boxes.is_empty() {
+    let provided = live_boxes.unwrap_or(&[]);
+    if !sensitive_active && provided.is_empty() {
         let valid_dpr = match dpr {
-            Some(val) if !val.is_finite() || val <= 0.0 => return Err(RedactionError::InvalidDpr),
-            Some(val) => val,
+            Some(v) if !v.is_finite() || v <= 0.0 => return Err(RedactionError::InvalidDpr),
+            Some(v) => v,
             None => 1.0,
         };
         return Ok(ScreenshotRedactionPlan {
@@ -168,41 +258,32 @@ pub fn validate_screenshot_redaction(
             boxes: Vec::new(),
         });
     }
-    if provided_boxes.is_empty() {
-        return Err(RedactionError::MissingLiveBoxes);
-    }
-    let valid_dpr = match dpr {
-        Some(val) if val.is_finite() && val > 0.0 => val,
-        _ => return Err(RedactionError::InvalidDpr),
-    };
-    for item in provided_boxes {
-        validate_redaction_box(item)?;
-    }
+    let valid_dpr = validate_boxes_and_dpr(provided, dpr)?;
     Ok(ScreenshotRedactionPlan {
         redacted: true,
         dpr: valid_dpr,
-        boxes: provided_boxes.to_vec(),
+        boxes: provided.to_vec(),
     })
 }
 
 impl ScreenshotRedactionPlan {
     pub fn scaled_pixel_rects(&self, img_width: u32, img_height: u32) -> Vec<PixelRect> {
-        let mut rects = Vec::with_capacity(self.boxes.len());
-        for b in &self.boxes {
-            let x0 = ((b.x * self.dpr).floor().max(0.0) as u32).min(img_width);
-            let y0 = ((b.y * self.dpr).floor().max(0.0) as u32).min(img_height);
-            let x1 = (((b.x + b.width) * self.dpr).ceil().max(0.0) as u32).min(img_width);
-            let y1 = (((b.y + b.height) * self.dpr).ceil().max(0.0) as u32).min(img_height);
-            if x1 > x0 && y1 > y0 {
-                rects.push(PixelRect {
+        self.boxes
+            .iter()
+            .filter(|b| validate_scaled_redaction_box(b, self.dpr).is_ok())
+            .filter_map(|b| {
+                let x0 = ((b.x * self.dpr).floor().max(0.0) as u32).min(img_width);
+                let y0 = ((b.y * self.dpr).floor().max(0.0) as u32).min(img_height);
+                let x1 = (((b.x + b.width) * self.dpr).ceil().max(0.0) as u32).min(img_width);
+                let y1 = (((b.y + b.height) * self.dpr).ceil().max(0.0) as u32).min(img_height);
+                (x1 > x0 && y1 > y0).then_some(PixelRect {
                     x: x0,
                     y: y0,
                     width: x1 - x0,
                     height: y1 - y0,
-                });
-            }
-        }
-        rects
+                })
+            })
+            .collect()
     }
 }
 
@@ -214,15 +295,20 @@ pub fn apply_redaction_masks_rgba(
 ) -> Result<bool, RedactionError> {
     let expected_len = (img_width as usize)
         .checked_mul(img_height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|p| p.checked_mul(4))
         .ok_or(RedactionError::InvalidRgbaBuffer)?;
-    if rgba.len() != expected_len {
+    if img_width == 0 || img_height == 0 || rgba.len() != expected_len {
         return Err(RedactionError::InvalidRgbaBuffer);
     }
     if !plan.redacted {
         return Ok(false);
     }
-    for rect in plan.scaled_pixel_rects(img_width, img_height) {
+    validate_boxes_and_dpr(&plan.boxes, Some(plan.dpr))?;
+    let rects = plan.scaled_pixel_rects(img_width, img_height);
+    if rects.is_empty() {
+        return Err(RedactionError::NoPixelsRedacted);
+    }
+    for rect in rects {
         for py in rect.y..(rect.y + rect.height) {
             for px in rect.x..(rect.x + rect.width) {
                 let idx = ((py as usize) * (img_width as usize) + (px as usize)) * 4;
