@@ -242,6 +242,24 @@ pub struct FactoryLoopRecord {
     pub updated_at: String,
 }
 
+impl FactoryLoopRecord {
+    pub fn spend_today_usd(&self) -> Option<f64> {
+        self.loop_data
+            .get("spendToday")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| if v == 0.0 { 0.0 } else { v })
+    }
+
+    pub fn paused_reason(&self) -> Option<&str> {
+        self.loop_data
+            .get("pausedReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 /// Factory work item record returned in `/api/projects/:id/factory`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1756,6 +1774,60 @@ mod tests {
         assert_eq!(vis.path.as_deref(), Some(".agent-flow/VISION.md"));
         assert_eq!(vis.exists, Some(true));
         assert_eq!(vis.vision_text(), "# Goals");
+    }
+
+    #[test]
+    fn factory_loop_record_parses_scalar_spend_today_and_paused_reason() {
+        let paused: FactoryProjectState = serde_json::from_value(json!({
+            "projectId": "p1",
+            "loop": {
+                "projectId": "p1",
+                "state": "paused",
+                "loop": {
+                    "mode": "software_factory",
+                    "pausedReason": "daily_budget",
+                    "spendToday": 22.5,
+                    "consecutiveFailures": 0
+                },
+                "updatedAt": "2026-12-07T00:00:00Z"
+            }
+        }))
+        .expect("deserialize factory state with spendToday");
+        let loop_rec = paused.loop_state.as_ref().expect("loop record");
+        assert_eq!(loop_rec.spend_today_usd(), Some(22.5));
+        assert_eq!(loop_rec.paused_reason(), Some("daily_budget"));
+
+        let zero_int: FactoryLoopRecord = serde_json::from_value(json!({
+            "projectId": "p1",
+            "state": "idle",
+            "loop": { "spendToday": 0, "pausedReason": null }
+        }))
+        .expect("deserialize zero spendToday");
+        assert_eq!(zero_int.spend_today_usd(), Some(0.0));
+        assert_eq!(zero_int.paused_reason(), None);
+
+        let neg_zero = FactoryLoopRecord {
+            project_id: "p1".to_string(),
+            state: "idle".to_string(),
+            loop_data: json!({ "spendToday": -0.0 }),
+            updated_at: String::new(),
+        };
+        assert!(
+            neg_zero
+                .spend_today_usd()
+                .is_some_and(|v| v == 0.0 && v.is_sign_positive())
+        );
+
+        for invalid in [
+            json!({ "projectId": "p1", "state": "idle", "loop": {} }),
+            json!({ "projectId": "p1", "state": "idle", "loop": { "spendToday": -1.0 } }),
+            json!({ "projectId": "p1", "state": "idle", "loop": { "spendToday": "22.5" } }),
+            json!({ "projectId": "p1", "state": "idle", "loop": { "spendToday": { "usd": 22.5 } } }),
+        ] {
+            let rec: FactoryLoopRecord =
+                serde_json::from_value(invalid).expect("deserialize invalid spendToday");
+            assert_eq!(rec.spend_today_usd(), None);
+        }
     }
 
     #[tokio::test]
