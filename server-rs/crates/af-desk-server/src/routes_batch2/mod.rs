@@ -153,6 +153,7 @@ pub struct Batch2State {
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
+    pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
 }
 
 impl Batch2State {
