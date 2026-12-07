@@ -1083,6 +1083,14 @@ pub async fn try_handle_batch2(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if trimmed == "/af/review" || trimmed.starts_with("/af/review/") {
+        return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
+    }
+    if trimmed == "/af/start" && *method == Method::POST {
+        let mut resp = af_cli::handle(method, trimmed, ctx).await?;
+        crate::features::af_cli::review::attach_start_preflight_response(ctx, &mut resp).await;
+        return Some(resp);
+    }
     if trimmed.starts_with("/af/") || trimmed == "/af" {
         return af_cli::handle(method, trimmed, ctx).await;
     }

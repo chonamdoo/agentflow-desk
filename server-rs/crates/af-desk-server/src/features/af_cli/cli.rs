@@ -234,9 +234,6 @@ pub async fn handle(
     if path == "/af/compositions" || path.starts_with("/af/compositions/") {
         return super::compositions::handle(method, path, ctx).await;
     }
-    if path == "/af/review" || path.starts_with("/af/review/") {
-        return super::review::handle(method, path, ctx).await;
-    }
 
     if path == "/af/incidents" && *method == Method::GET {
         let store = read_incidents_store(ctx.data_dir);
@@ -465,10 +462,8 @@ pub async fn handle(
             return Some(project_add_result_response(res, ctx).await);
         }
         if op == "start" {
-            let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
-            let preflight = super::review::collect_start_preflight(&cwd, project_arg, ctx).await;
             return Some(match res {
-                Ok(out) => af_start_result_response_with_preflight(&out, preflight, ctx),
+                Ok(out) => af_start_result_response(&out, ctx),
                 Err(err) => json_error_opts(
                     StatusCode::BAD_GATEWAY,
                     err.code,
@@ -2298,13 +2293,11 @@ fn af_start_result_payload(out: &AfInvokeResult) -> (StatusCode, Value) {
     (status, payload)
 }
 
-fn af_start_result_response_with_preflight(
+fn af_start_result_response(
     out: &AfInvokeResult,
-    preflight: Option<Value>,
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let (status, mut payload) = af_start_result_payload(out);
-    super::review::merge_start_preflight_into_payload(&mut payload, preflight);
+    let (status, payload) = af_start_result_payload(out);
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 

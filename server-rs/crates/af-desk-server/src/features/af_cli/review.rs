@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use af_desk_db::write::now_iso;
 use af_desk_db::{
-    is_provider_disabled, is_setup_completed, read_disabled_providers, read_settings_json,
+    ProjectionReader, is_provider_disabled, is_setup_completed, read_disabled_providers,
+    read_settings_json,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -19,7 +21,6 @@ use crate::routes_batch2::{Batch2Context, parse_json_body};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
-use super::compositions::{read_kit_from_disk, resolve_project_root};
 
 const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
 const AFDESK_AGY_REVIEW_CAPABILITY: &str = "afdesk/8";
@@ -107,6 +108,56 @@ pub async fn handle(
     }
 }
 
+pub async fn attach_start_preflight_response(
+    ctx: &Batch2Context<'_>,
+    resp: &mut Response<Full<Bytes>>,
+) {
+    let Ok(body) = serde_json::from_slice::<Value>(ctx.body) else {
+        return;
+    };
+    let project_arg = body
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if project_arg.is_empty() {
+        return;
+    }
+    let project_root = match resolve_review_project_root(project_arg, ctx).await {
+        Ok((_, root)) => root,
+        Err(_) => {
+            let Ok(canon) = fs::canonicalize(PathBuf::from(project_arg)) else {
+                return;
+            };
+            if !canon.is_dir() {
+                return;
+            }
+            canon
+        }
+    };
+    let Some(preflight) = collect_start_preflight(&project_root, project_arg, ctx).await else {
+        return;
+    };
+    let old_resp = std::mem::replace(resp, Response::new(Full::new(Bytes::new())));
+    let (mut parts, old_body) = old_resp.into_parts();
+    use http_body_util::BodyExt;
+    let Ok(collected) = old_body.collect().await else {
+        return;
+    };
+    let bytes = collected.to_bytes();
+    let Ok(mut payload) = serde_json::from_slice::<Value>(&bytes) else {
+        *resp = Response::from_parts(parts, Full::new(bytes));
+        return;
+    };
+    merge_start_preflight_into_payload(&mut payload, Some(preflight));
+    let Ok(encoded) = serde_json::to_vec(&payload) else {
+        *resp = Response::from_parts(parts, Full::new(bytes));
+        return;
+    };
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    *resp = Response::from_parts(parts, Full::new(Bytes::from(encoded)));
+}
+
 pub async fn collect_start_preflight(
     project_root: &Path,
     project_arg: &str,
@@ -144,7 +195,7 @@ async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(String::as_str)
         .unwrap_or("");
     let refresh = matches!(q.get("refresh").map(String::as_str), Some("1" | "true"));
-    let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
+    let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -163,7 +214,7 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .or_else(|| body.get("project"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
+    let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -398,7 +449,7 @@ async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         );
     }
 
-    let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
+    let (project_id, project_root) = match resolve_review_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -1035,4 +1086,87 @@ pub fn merge_start_preflight_into_payload(payload: &mut Value, preflight: Option
     if let (Some(obj), Some(pf)) = (payload.as_object_mut(), preflight) {
         obj.insert("reviewPreflight".to_string(), pf);
     }
+}
+
+async fn resolve_review_project_root(
+    raw_project_id: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
+    let project_id = raw_project_id.trim().to_string();
+    let bytes = project_id.as_bytes();
+    let valid_id = !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if !valid_id {
+        return Err(review_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Valid project ID is required",
+            ctx,
+        ));
+    }
+    let pid = project_id.clone();
+    let db_path = run_db(ctx.db, move |db| {
+        if let Ok(proj) = db.get_project(&pid) {
+            return Ok(Some(proj.path));
+        }
+        if let Ok(projects) = db.list_projects(false)
+            && let Some(found) = projects.into_iter().find(|p| p.slug == pid || p.id == pid)
+        {
+            return Ok(Some(found.path));
+        }
+        Ok(None)
+    })
+    .await
+    .ok()
+    .flatten();
+    let candidate = db_path.or_else(|| {
+        let reader = ProjectionReader::for_data_dir(ctx.data_dir);
+        let conn = reader.open_readonly()?;
+        conn.query_row(
+            "SELECT path FROM projects WHERE id = ?1 LIMIT 1",
+            [&project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    });
+    let Some(raw_path) = candidate else {
+        return Err(review_error(
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+            &format!("Project not found: {project_id}"),
+            ctx,
+        ));
+    };
+    let Ok(canon) = fs::canonicalize(&raw_path) else {
+        return Err(review_error(
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+            &format!("Project directory does not exist: {raw_path}"),
+            ctx,
+        ));
+    };
+    if !canon.is_dir() {
+        return Err(review_error(
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+            &format!("Project directory does not exist: {raw_path}"),
+            ctx,
+        ));
+    }
+    Ok((project_id, canon))
+}
+
+fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
+    let kit_path = project_root
+        .join(".git")
+        .join("agent-flow")
+        .join("kit")
+        .join("kit.json");
+    let raw = fs::read_to_string(kit_path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    val.is_object().then_some(val)
 }
