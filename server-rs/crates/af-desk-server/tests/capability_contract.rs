@@ -182,6 +182,12 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/providers/codex/history/hide",
         "providers.history",
     ),
+    (
+        "POST",
+        "/api/studios/backup/verify",
+        "studios.backup_verify",
+    ),
+    ("POST", "/api/studios/bot/command", "studios.bot_command"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -756,8 +762,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/studios/bot/command",
-            "studios.bot_command",
+            "/api/utility/speech-summary",
+            "voice.speech",
             "not_built",
         ),
         (

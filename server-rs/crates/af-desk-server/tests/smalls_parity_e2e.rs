@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::write::{now_iso, sha256_lower_hex};
+use af_desk_server::capability::Capability;
 use af_desk_server::chat_attachments::encode_base64;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
@@ -797,6 +799,477 @@ fi
             .len(),
         0
     );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn studios_backup_verify_and_bot_command_e2e_cover_integrity_and_auth() {
+    let h = Harness::start("studios").await;
+
+    let (_, bad_schema) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/backup/verify",
+        Some(r#"{"schema":2}"#),
+    )
+    .await;
+    assert_eq!(bad_schema["verification"]["valid"], false);
+    assert_eq!(
+        bad_schema["verification"]["errors"][0]["code"],
+        "invalid_schema"
+    );
+
+    let catalog = json!({
+        "schema": 1,
+        "studios": [{ "id": "studio-1", "name": "Demo Studio" }],
+        "sessions": [{ "id": "sess-1", "studioId": "studio-1" }],
+        "deliverables": [{
+            "id": "deliv-1",
+            "studioId": "studio-1",
+            "sessionId": "sess-1",
+            "storageKey": "report.md",
+            "sha256": sha256_lower_hex(b"# Verified Report\n")
+        }],
+        "evidence": []
+    });
+    let catalog_bytes = serde_json::to_vec(&catalog).expect("catalog json");
+    let deliv_bytes = b"# Verified Report\n";
+    let f1 = json!({
+        "relativePath": "catalog.json",
+        "sizeBytes": catalog_bytes.len(),
+        "sha256": sha256_lower_hex(&catalog_bytes),
+        "contentBase64": encode_base64(&catalog_bytes)
+    });
+    let f2 = json!({
+        "relativePath": "studio-1/artifacts/report.md",
+        "sizeBytes": deliv_bytes.len(),
+        "sha256": sha256_lower_hex(deliv_bytes),
+        "contentBase64": encode_base64(deliv_bytes)
+    });
+    let canonical = json!({
+        "schema": 1,
+        "kind": "agentflow.studio.backup_manifest",
+        "scopeStudioId": "studio-1",
+        "files": [
+            {
+                "relativePath": f1["relativePath"],
+                "sizeBytes": f1["sizeBytes"],
+                "sha256": f1["sha256"]
+            },
+            {
+                "relativePath": f2["relativePath"],
+                "sizeBytes": f2["sizeBytes"],
+                "sha256": f2["sha256"]
+            }
+        ]
+    });
+    let manifest_sha = sha256_lower_hex(serde_json::to_string(&canonical).unwrap().as_bytes());
+    let valid_bundle = json!({
+        "schema": 1,
+        "kind": "agentflow.studio.backup_manifest",
+        "scopeStudioId": "studio-1",
+        "createdAt": now_iso(),
+        "fileCount": 2,
+        "totalBytes": catalog_bytes.len() + deliv_bytes.len(),
+        "files": [f1, f2],
+        "manifestSha256": manifest_sha
+    });
+
+    let (status_ok, body_ok) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/backup/verify",
+        Some(&valid_bundle.to_string()),
+    )
+    .await;
+    assert_eq!(status_ok, StatusCode::OK, "verify={body_ok}");
+    assert_eq!(body_ok["verification"]["valid"], true);
+    assert_eq!(body_ok["verification"]["verifiedFileCount"], 2);
+
+    let mut tampered = valid_bundle.clone();
+    tampered["manifestSha256"] = json!("a".repeat(64));
+    let (status_tamper, body_tamper) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/backup/verify",
+        Some(&tampered.to_string()),
+    )
+    .await;
+    assert_eq!(status_tamper, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body_tamper["verification"]["valid"], false);
+    assert_eq!(
+        body_tamper["verification"]["errors"][0]["code"],
+        "manifest_sha256_mismatch"
+    );
+
+    let (status_secret, body_secret) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot create youtube-shorts-factory sk-ant-secret"}"#),
+    )
+    .await;
+    assert_eq!(status_secret, StatusCode::BAD_REQUEST);
+    assert_eq!(body_secret["error"]["code"], "plaintext_secret_forbidden");
+
+    let (status_recipes, body_recipes) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot recipes"}"#),
+    )
+    .await;
+    assert_eq!(status_recipes, StatusCode::OK);
+    assert!(
+        !body_recipes["recipes"]
+            .as_array()
+            .expect("recipes")
+            .is_empty()
+    );
+
+    let (status_create, body_create) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot create youtube-shorts-factory \"Shorts Hub\" --locales ko,en --platforms youtube_shorts"}"#),
+    )
+    .await;
+    assert_eq!(status_create, StatusCode::CREATED, "create={body_create}");
+    let studio_id = body_create["studio"]["id"].as_str().expect("studio id");
+
+    let (status_run, body_run) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({ "command": format!("/bot run {studio_id} \"Rust Release Note\"") })
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status_run, StatusCode::CREATED, "run={body_run}");
+    let art_id = body_run["artifacts"][0]["id"].as_str().expect("art id");
+    let art_sha = body_run["artifacts"][0]["sha256"]
+        .as_str()
+        .expect("art sha");
+
+    let (status_no_confirm, body_no_confirm) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(&json!({ "command": format!("/bot approve {studio_id} {art_id}") }).to_string()),
+    )
+    .await;
+    assert_eq!(status_no_confirm, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_no_confirm["error"]["code"],
+        "human_confirmation_required"
+    );
+
+    let (status_bad_sha, body_bad_sha) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({
+                "command": format!("/bot approve {studio_id} {art_id}"),
+                "confirmedHuman": true,
+                "expectedSha256": "1".repeat(64)
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status_bad_sha, StatusCode::CONFLICT);
+    assert_eq!(body_bad_sha["error"]["code"], "sha256_mismatch");
+
+    let (status_approve, body_approve) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({
+                "command": format!("/bot approve {studio_id} {art_id}"),
+                "confirmedHuman": true,
+                "expectedSha256": art_sha,
+                "note": "Checked"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status_approve, StatusCode::OK, "approve={body_approve}");
+    assert_eq!(body_approve["deliverable"]["verified"], true);
+    assert_eq!(
+        body_approve["deliverable"]["verificationStatus"],
+        "approved"
+    );
+
+    let (status_vault, body_vault) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(&json!({ "command": format!("/bot vault {studio_id}") }).to_string()),
+    )
+    .await;
+    assert_eq!(status_vault, StatusCode::OK);
+    assert_eq!(body_vault["items"].as_array().expect("items").len(), 2);
+
+    let (status_caps, body_caps) = send_req(h.port(), TOKEN, "GET", "/api/snapshot", None).await;
+    assert_eq!(status_caps, StatusCode::OK);
+    for cap in [
+        Capability::ImagesConnectionTest,
+        Capability::SetupClaudeSdk,
+        Capability::ProvidersHistory,
+        Capability::StudiosBackupVerify,
+        Capability::StudiosBotCommand,
+    ] {
+        assert_eq!(
+            body_caps["capabilities"]["items"][cap.id()]["state"],
+            "available",
+            "capability {} must be available",
+            cap.id()
+        );
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn studios_bot_command_enforces_mobile_readonly_and_bot_self_approval_guards() {
+    let h = Harness::start("studios-guards").await;
+    let body = json!({
+        "command": "/bot approve studio-1 art-1",
+        "confirmedHuman": true,
+        "expectedSha256": "a".repeat(64),
+    });
+    let srv_state = h.server.state();
+    let payload = serde_json::to_vec(&body).expect("json");
+    let ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &srv_state.model_discovery,
+        db: srv_state.db.as_ref().expect("db"),
+        b2: &srv_state.batch2_state,
+        state: &srv_state.batch3_state,
+        realtime: &srv_state.batch4_state,
+        data_dir: &h.data_dir,
+        host_state: &srv_state.host_state,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "mobile:readonly",
+        bearer_token: None,
+        install_token: "tok",
+        version: "0.1.0",
+        port: 0,
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        body: &payload,
+    };
+    let ro_resp = af_desk_server::routes_batch3::studios_smalls::handle(
+        &Method::POST,
+        "/studios/bot/command",
+        &ctx,
+    )
+    .expect("route");
+    assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+    let ro_bytes = ro_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let ro_json: Value = serde_json::from_slice(&ro_bytes).expect("json");
+    assert_eq!(ro_json["error"]["code"], "forbidden");
+
+    let bot_ctx = af_desk_server::routes_batch3::Batch3Context {
+        actor: "bot:auto-runner",
+        ..ctx
+    };
+    let bot_resp = af_desk_server::routes_batch3::studios_smalls::handle(
+        &Method::POST,
+        "/studios/bot/command",
+        &bot_ctx,
+    )
+    .expect("route");
+    assert_eq!(bot_resp.status(), StatusCode::FORBIDDEN);
+    let bot_bytes = bot_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let bot_json: Value = serde_json::from_slice(&bot_bytes).expect("json");
+    assert_eq!(bot_json["error"]["code"], "bot_self_approval_denied");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn studios_negative_error_codes_cover_all_rejection_paths() {
+    let h = Harness::start("studios-neg").await;
+
+    let (st_bad_cmd, body_bad_cmd) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot unknown-verb"}"#),
+    )
+    .await;
+    assert_eq!(st_bad_cmd, StatusCode::BAD_REQUEST);
+    assert_eq!(body_bad_cmd["error"]["code"], "invalid_bot_command");
+
+    let (st_arr, body_arr) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/backup/verify",
+        Some("[1,2]"),
+    )
+    .await;
+    assert_eq!(st_arr, StatusCode::BAD_REQUEST);
+    assert_eq!(body_arr["error"]["code"], "bad_request");
+
+    let (st_rec, body_rec) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot create nonexistent-recipe \"Demo\""}"#),
+    )
+    .await;
+    assert_eq!(st_rec, StatusCode::NOT_FOUND);
+    assert_eq!(body_rec["error"]["code"], "recipe_not_found");
+
+    let (st_run, body_run) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot run missing-studio \"Topic\""}"#),
+    )
+    .await;
+    assert_eq!(st_run, StatusCode::NOT_FOUND);
+    assert_eq!(body_run["error"]["code"], "studio_not_found");
+
+    let (st_vault, body_vault) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot vault missing-studio"}"#),
+    )
+    .await;
+    assert_eq!(st_vault, StatusCode::NOT_FOUND);
+    assert_eq!(body_vault["error"]["code"], "studio_not_found");
+
+    let (st_bad_id, body_bad_id) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot status INVALID!"}"#),
+    )
+    .await;
+    assert_eq!(st_bad_id, StatusCode::BAD_REQUEST);
+    assert_eq!(body_bad_id["error"]["code"], "invalid_studio_id");
+
+    let (st_target, body_target) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot status missing-target-1"}"#),
+    )
+    .await;
+    assert_eq!(st_target, StatusCode::NOT_FOUND);
+    assert_eq!(body_target["error"]["code"], "status_target_not_found");
+
+    let (_, created) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(r#"{"command":"/bot create youtube-shorts-factory \"Neg Studio\""}"#),
+    )
+    .await;
+    let studio_id = created["studio"]["id"].as_str().expect("studio id");
+
+    let (st_no_sha, body_no_sha) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({
+                "command": format!("/bot approve {studio_id} art-1"),
+                "confirmedHuman": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_no_sha, StatusCode::BAD_REQUEST);
+    assert_eq!(body_no_sha["error"]["code"], "expected_sha256_required");
+
+    let (st_deliv, body_deliv) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({
+                "command": format!("/bot approve {studio_id} missing-art"),
+                "confirmedHuman": true,
+                "expectedSha256": "a".repeat(64)
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_deliv, StatusCode::NOT_FOUND);
+    assert_eq!(body_deliv["error"]["code"], "deliverable_not_found");
+
+    {
+        let srv_state = h.server.state();
+        let mut map = srv_state.batch3_state.studios.lock().expect("studios lock");
+        let studio = map.get_mut(studio_id).expect("studio entry");
+        studio["deliverables"] = json!([
+            {
+                "id": "art-missing-sha",
+                "artifactId": "art-missing-sha",
+                "verificationStatus": "pending",
+                "verified": false
+            }
+        ]);
+    }
+    let (st_empty_sha, body_empty_sha) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({
+                "command": format!("/bot approve {studio_id} art-missing-sha"),
+                "confirmedHuman": true,
+                "expectedSha256": "a".repeat(64)
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_empty_sha, StatusCode::CONFLICT);
+    assert_eq!(body_empty_sha["error"]["code"], "sha256_mismatch");
 
     h.shutdown().await;
 }
