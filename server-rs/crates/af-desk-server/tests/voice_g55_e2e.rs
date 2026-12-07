@@ -557,7 +557,7 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
     fs::write(&model_disk_path, &model_bytes).expect("restore model");
     let runtime_disk_path = f
         .data_dir
-        .join("deps/whisper/1.7.4-test-darwin-arm64/whisper-cli");
+        .join("models/whisper/runtime/darwin-arm64-1.7.4-test/whisper-cli");
     let mut tampered_rt = whisper_bytes.clone();
     tampered_rt[0] ^= 0x01;
     fs::write(&runtime_disk_path, &tampered_rt).expect("tamper runtime");

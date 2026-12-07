@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
@@ -183,7 +183,7 @@ fn norm_ws(s: &str) -> String {
 fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
-fn qstr<'a>(q: &'a HashMap<String, String>, k: &str) -> Option<&'a str> {
+fn qstr<'a>(q: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
     q.get(k).map(String::as_str)
 }
 fn cfg_str<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
@@ -1035,7 +1035,7 @@ fn read_secret(ctx: &Batch3Context<'_>, key: &str, label: &str) -> Result<String
         .get_secret(key)
         .map(|s| s.trim().into())
         .filter(|s: &String| !s.is_empty());
-    s.ok_or_else(|| VoiceErr(StatusCode::CONFLICT, "missing_api_key", msg))
+    s.ok_or(VoiceErr(StatusCode::CONFLICT, "missing_api_key", msg))
 }
 
 async fn handle_voices(ctx: &Batch3Context<'_>) -> RespRes {
@@ -1421,9 +1421,7 @@ pub async fn handle(
         (&Method::POST, "/stt") => handle_stt(headers, ctx).await,
         (&Method::POST, "/utility/speech-summary") => handle_speech_summary(ctx),
         _ => {
-            let Some(rest) = path.strip_prefix("/voice/local/models/") else {
-                return None;
-            };
+            let rest = path.strip_prefix("/voice/local/models/")?;
             if let Some(id) = rest.strip_suffix("/download")
                 && *method == Method::POST
             {
