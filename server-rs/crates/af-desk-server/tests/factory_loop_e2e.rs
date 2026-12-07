@@ -4748,5 +4748,252 @@ async fn retry_mode_semantics_and_structured_409_conflicts() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(terminal_err["error"]["code"], "terminal_factory_item");
 
+    env.db()
+        .upsert_factory_item(
+            &env.pid,
+            Some("legacy-closed-pr"),
+            "failed",
+            "legacy-closed-pr",
+            &json!({
+                "id": "legacy-closed-pr",
+                "workKey": "legacy-closed-pr",
+                "stage": "failed",
+                "pr": { "number": 907, "state": "closed", "merged": false }
+            }),
+        )
+        .expect("seed legacy item with closed pr");
+    let (st, legacy_closed_rereview) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/legacy-closed-pr/retry",
+            env.pid
+        ),
+        Some(json!({ "mode": "rereview" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(legacy_closed_rereview["error"]["code"], "no_open_pr");
+
+    let (st, legacy_closed_default) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/legacy-closed-pr/retry",
+            env.pid
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_closed_default}");
+    assert_eq!(legacy_closed_default["stage"], "queued");
+    assert_eq!(legacy_closed_default["item"]["retryMode"], "rebuild");
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() {
+    let env = BuildEnv::new(
+        "scout-tick-real",
+        json!({ "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }),
+    )
+    .await;
+
+    let (st, scout_denied) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/scout", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(scout_denied["error"]["code"], "not_dark_factory_mode");
+
+    let (st, _) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({
+            "mode": "dark_factory",
+            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(801, "maintainer", "Scout trusted one", 1_764_892_810),
+    );
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(802, "maintainer", "Scout trusted two", 1_764_892_820),
+    );
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(803, "stranger", "Scout untrusted three", 1_764_892_830),
+    );
+
+    let (st, scout_resp) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/scout", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scout_resp}");
+    assert_eq!(scout_resp["action"], "scout");
+    assert_eq!(scout_resp["executed"], true);
+    assert_eq!(scout_resp["intakenQueued"], 2);
+    assert_eq!(scout_resp["intakenIgnored"], 1);
+    assert_eq!(scout_resp["buildsStarted"], 1);
+    assert_eq!(scout_resp["queuedCount"], 1);
+    assert_eq!(scout_resp["executedCount"], 4);
+    assert_eq!(scout_resp["reason"], "");
+    assert_eq!(scout_resp["loop"]["executed"], true);
+    assert_eq!(scout_resp["loop"]["queuedCount"], 1);
+    assert_eq!(scout_resp["loop"]["executedCount"], 4);
+    assert_eq!(scout_resp["loop"]["intakenQueued"], 2);
+    assert_eq!(scout_resp["loop"]["intakenIgnored"], 1);
+
+    let (st, state_after_scout) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let scout_items = state_after_scout["items"].as_array().expect("items");
+    assert_eq!(scout_items.len(), 3);
+    assert_eq!(
+        scout_items
+            .iter()
+            .filter(|i| i["stage"] == "queued")
+            .count(),
+        1
+    );
+    assert_eq!(
+        scout_items
+            .iter()
+            .filter(|i| i["stage"] == "building")
+            .count(),
+        1
+    );
+    assert_eq!(
+        scout_items
+            .iter()
+            .filter(|i| i["stage"] == "ignored")
+            .count(),
+        1
+    );
+
+    let (st, scout_noop) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/scout", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scout_noop}");
+    assert_eq!(scout_noop["executed"], false);
+    assert_eq!(scout_noop["executedCount"], 0);
+    assert_eq!(scout_noop["queuedCount"], 1);
+    assert_eq!(scout_noop["intakenQueued"], 0);
+    assert_eq!(scout_noop["buildsStarted"], 0);
+
+    let item_801 = env.item(801);
+    let run_801 = match &item_801.state.data {
+        StageData::Building { run: Some(r), .. } => r.clone(),
+        other => panic!("expected building run for 801, got {other:?}"),
+    };
+    env.af.set_run_done_sha(
+        &RunId::new(&run_801),
+        Ok(DoneSha::known("0123456789abcdef0123456789abcdef01234567")),
+    );
+    env.af.set_board(
+        &env.pid,
+        Ok(BoardSnapshot {
+            runs: vec![BoardRunEntry {
+                run: RunId::new(&run_801),
+                origin: Some("issue:acme/demo#801".to_string()),
+                request_id: item_801.state.last_request_id.clone(),
+                desired: BoardRunDesired::Done,
+                waiting: WaitingKind::None,
+                card_state: "DONE".to_string(),
+                done_sha: DoneSha::known("0123456789abcdef0123456789abcdef01234567"),
+            }],
+            requests: Vec::new(),
+            prs: Vec::new(),
+            on_hold: false,
+            capacity: None,
+        }),
+    );
+
+    let (st, tick_resp) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_resp}");
+    assert_eq!(tick_resp["action"], "tick");
+    assert_eq!(tick_resp["executed"], true);
+    assert_eq!(tick_resp["queuedCount"], 0);
+    assert_eq!(tick_resp["buildsStarted"], 1);
+    assert!(
+        tick_resp["executedCount"].as_u64().is_some_and(|n| n >= 2),
+        "expected executedCount >= 2, got {tick_resp}"
+    );
+    assert_eq!(tick_resp["loop"]["executed"], true);
+    assert_eq!(tick_resp["loop"]["queuedCount"], 0);
+
+    let item_802 = env.item(802);
+    let run_802 = match &item_802.state.data {
+        StageData::Building { run: Some(r), .. } => r.clone(),
+        other => panic!("expected building run for 802, got {other:?}"),
+    };
+    env.af.set_board(
+        &env.pid,
+        Ok(BoardSnapshot {
+            runs: vec![BoardRunEntry {
+                run: RunId::new(&run_802),
+                origin: Some("issue:acme/demo#802".to_string()),
+                request_id: item_802.state.last_request_id.clone(),
+                desired: BoardRunDesired::Live,
+                waiting: WaitingKind::None,
+                card_state: "IDLE".to_string(),
+                done_sha: DoneSha::Unknown,
+            }],
+            requests: Vec::new(),
+            prs: Vec::new(),
+            on_hold: false,
+            capacity: None,
+        }),
+    );
+
+    let (st, tick_idle) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_idle}");
+    assert_eq!(tick_idle["executed"], false);
+    assert_eq!(tick_idle["executedCount"], 0);
+    assert_eq!(tick_idle["queuedCount"], 0);
+
     env.finish().await;
 }
