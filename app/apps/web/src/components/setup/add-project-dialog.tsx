@@ -27,7 +27,7 @@ interface ProjectAddRemediation {
   code: string;
   title: string;
   description: string;
-  command: string;
+  command?: string;
   envHint?: string;
   lockPath?: string;
   rawMessage: string;
@@ -55,14 +55,21 @@ function resolveProjectAddErrorCode(error: ApiRequestError): string {
   return error.code;
 }
 
+function extractLockPathFromMessage(message: string): string | undefined {
+  const lockMatch = message.match(
+    /(?:at|in)\s+(.+?tools\.lock\.json)|tools\.lock\.json\s*\(([^)]+)\)/,
+  );
+  const candidate = (lockMatch?.[1] ?? lockMatch?.[2])?.trim();
+  return candidate ? candidate : undefined;
+}
+
 function classifyProjectAddRemediation(
   error: unknown,
   lang: "en" | "ko",
 ): ProjectAddRemediation | null {
   if (!(error instanceof ApiRequestError)) return null;
   const code = resolveProjectAddErrorCode(error);
-  const lockMatch = error.message.match(/(?:at|in)\s+([^\s]+tools\.lock\.json)/);
-  const expectedLockPath = lockMatch?.[1];
+  const expectedLockPath = extractLockPathFromMessage(error.message);
   const isKo = lang === "ko";
 
   switch (code) {
@@ -115,11 +122,9 @@ function classifyProjectAddRemediation(
           ? "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다"
           : "Failed to resolve AGENT_FLOW_STATE_ROOT",
         description: isKo
-          ? "AGENT_FLOW_STATE_ROOT 절대 경로를 확인하거나 af tools resolve로 tools.lock.json을 다시 맞춰 주세요."
-          : "Verify AGENT_FLOW_STATE_ROOT is an absolute path, or re-resolve tools.lock.json.",
-        command: "af tools resolve",
-        envHint: "AF_BIN",
-        lockPath: expectedLockPath ?? "tools.lock.json",
+          ? "AGENT_FLOW_STATE_ROOT 환경 변수에 올바른 절대 경로를 지정하거나 비운 뒤 다시 시도해 주세요."
+          : "Verify AGENT_FLOW_STATE_ROOT is a valid absolute path (or unset it) and try again.",
+        envHint: "AGENT_FLOW_STATE_ROOT",
         rawMessage: error.message,
       };
     case "kit_upgrade_blocked":
@@ -344,19 +349,26 @@ export function ProjectSourcePicker({
               <p className="t-2xs ink3 leading-relaxed">{remediation.description}</p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
-            <code className="font-mono text-xs text-foreground">{remediation.command}</code>
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              aria-label="Copy remediation command"
-              onClick={() => void copyWithFeedback(remediation.command)}
-            >
-              <Copy className="size-3" aria-hidden="true" />
-              {lang === "ko" ? "복사" : "Copy"}
-            </Button>
-          </div>
+          {remediation.command ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
+              <code className="font-mono text-xs text-foreground">{remediation.command}</code>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-label={lang === "ko" ? "복구 명령 복사" : "Copy remediation command"}
+                onClick={() =>
+                  void copyWithFeedback(
+                    remediation.command ?? "",
+                    lang === "ko" ? "복구 명령을 복사했습니다" : "Copied remediation command",
+                  )
+                }
+              >
+                <Copy className="size-3" aria-hidden="true" />
+                {lang === "ko" ? "복사" : "Copy"}
+              </Button>
+            </div>
+          ) : null}
           {(remediation.lockPath || remediation.envHint) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 t-2xs ink3">
               {remediation.lockPath ? (

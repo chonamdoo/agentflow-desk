@@ -344,9 +344,10 @@ fn parse_project_add_http_error(
         "state_root_resolution_failed" => Some(ProjectAddFailure {
             summary_ko: "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다."
                 .to_string(),
-            guidance_ko: Some(format!(
-                "`AGENT_FLOW_STATE_ROOT` 설정을 확인하거나 `{remediation_cmd}`로 `tools.lock.json`을 다시 맞춘 뒤 시도해 주세요."
-            )),
+            guidance_ko: Some(
+                "`AGENT_FLOW_STATE_ROOT` 환경 변수가 올바른 절대 경로인지 확인한 뒤 다시 시도해 주세요."
+                    .to_string(),
+            ),
             raw_detail,
             v1_registration: None,
             retry_path,
@@ -3255,6 +3256,33 @@ mod tests {
             .await
             .unwrap_err();
         assert!(mismatch.summary_ko.contains("다른 상태 경로"));
+
+        let state_root_err = ProjectAddFailure::from_desk_error(
+            DeskError::HttpStatus {
+                status: 502,
+                message: serde_json::json!({
+                    "error": {
+                        "code": "state_root_resolution_failed",
+                        "message": "AGENT_FLOW_STATE_ROOT must be an absolute path: rel"
+                    },
+                    "diagnostic": {
+                        "code": "state_root_resolution_failed",
+                        "reason": "AGENT_FLOW_STATE_ROOT must be an absolute path: rel",
+                        "envVarHint": "AGENT_FLOW_STATE_ROOT"
+                    }
+                })
+                .to_string(),
+            },
+            None,
+        );
+        assert!(state_root_err.summary_ko.contains("AGENT_FLOW_STATE_ROOT"));
+        assert!(
+            state_root_err
+                .guidance_ko
+                .as_deref()
+                .unwrap_or("")
+                .contains("AGENT_FLOW_STATE_ROOT")
+        );
 
         let generic = ProjectAddFailure::from_desk_error(
             DeskError::HttpStatus {

@@ -18,6 +18,14 @@ use tokio::net::TcpStream;
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct ChildServer {
     child: Child,
     port: u16,
@@ -30,7 +38,7 @@ impl Drop for ChildServer {
     }
 }
 
-fn temp_dir(label: &str) -> PathBuf {
+fn temp_dir(label: &str) -> TempDirGuard {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -41,7 +49,7 @@ fn temp_dir(label: &str) -> PathBuf {
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    TempDirGuard(dir)
 }
 
 fn migrations_dir() -> PathBuf {
@@ -95,6 +103,7 @@ async fn spawn_isolated_server(
     data_dir: &Path,
     lock_dir: &Path,
     home_dir: &Path,
+    state_root_env: Option<&str>,
 ) -> ChildServer {
     let token_path = root.join("token.txt");
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
@@ -107,7 +116,6 @@ async fn spawn_isolated_server(
     cmd.env("HOME", home_dir)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("AF_BIN")
-        .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AFDESK_B_OFF")
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .args([
@@ -124,17 +132,23 @@ async fn spawn_isolated_server(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
 
-    let mut child = cmd.spawn().expect("spawn af-desk-server");
-    let stdout = child.stdout.take().expect("stdout pipe");
+    if let Some(state_root) = state_root_env {
+        cmd.env("AGENT_FLOW_STATE_ROOT", state_root);
+    } else {
+        cmd.env_remove("AGENT_FLOW_STATE_ROOT");
+    }
+
+    let child = cmd.spawn().expect("spawn af-desk-server");
+    let mut srv = ChildServer { child, port: 0 };
+    let stdout = srv.child.stdout.take().expect("stdout pipe");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let n = reader.read_line(&mut line).expect("read ready line");
     assert!(n > 0, "af-desk-server exited before ready line");
     let ready: Value = serde_json::from_str(line.trim()).expect("parse ready line");
-    let port = ready["port"].as_u64().expect("ready port") as u16;
-    let srv = ChildServer { child, port };
+    srv.port = ready["port"].as_u64().expect("ready port") as u16;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -157,7 +171,8 @@ async fn spawn_isolated_server(
 #[tokio::test]
 async fn real_server_project_add_fails_closed_with_structured_diagnostic_and_succeeds_when_locked()
 {
-    let root = temp_dir("e2e");
+    let root_guard = temp_dir("e2e");
+    let root = &root_guard.0;
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let home_dir = root.join("user-home");
@@ -169,7 +184,7 @@ async fn real_server_project_add_fails_closed_with_structured_diagnostic_and_suc
     fs::create_dir_all(&state_root).expect("mkdir state-root");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
 
-    let srv = spawn_isolated_server(&root, &data_dir, &lock_dir, &home_dir).await;
+    let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
     let repo_str = repo_dir.display().to_string();
     let expected_lock = data_dir.join("tools.lock.json");
 
@@ -340,5 +355,33 @@ async fn real_server_project_add_fails_closed_with_structured_diagnostic_and_suc
     assert!(audit.contains("project") && audit.contains("add"));
 
     drop(srv);
-    let _ = fs::remove_dir_all(&root);
+
+    let sr_root_guard = temp_dir("state-root-err");
+    let sr_root = &sr_root_guard.0;
+    let sr_data = sr_root.join("data");
+    let sr_lock = sr_root.join("lock");
+    let sr_home = sr_root.join("user-home");
+    fs::create_dir_all(&sr_data).expect("mkdir sr data");
+    fs::create_dir_all(&sr_lock).expect("mkdir sr lock");
+    fs::create_dir_all(&sr_home).expect("mkdir sr home");
+    let sr_srv = spawn_isolated_server(
+        sr_root,
+        &sr_data,
+        &sr_lock,
+        &sr_home,
+        Some("relative/state"),
+    )
+    .await;
+    let (st_sr, body_sr) = send_req(
+        sr_srv.port,
+        Method::POST,
+        "/api/af/project-add",
+        Some(&json!({ "path": repo_str })),
+    )
+    .await;
+    assert_eq!(st_sr, StatusCode::BAD_GATEWAY);
+    assert_eq!(body_sr["error"]["code"], "state_root_resolution_failed");
+    assert_eq!(body_sr["diagnostic"]["envVarHint"], "AGENT_FLOW_STATE_ROOT");
+    assert!(body_sr["diagnostic"].get("expectedLockPath").is_none());
+    assert!(body_sr["diagnostic"].get("remediationCommand").is_none());
 }

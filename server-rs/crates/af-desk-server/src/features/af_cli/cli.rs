@@ -2330,21 +2330,31 @@ fn project_add_invoke_error_payload(err: &AfInvokeError, data_dir: &Path) -> (St
     let mut diag = json!({
         "code": err.code,
         "reason": err.message,
-        "remediationCommand": "af tools resolve",
-        "envVarHint": "AF_BIN",
     });
-    if matches!(
-        err.code,
-        "tools_lock_missing"
-            | "tools_lock_invalid"
-            | "af_not_executable"
-            | "state_root_resolution_failed"
-    ) && let Some(obj) = diag.as_object_mut()
-    {
-        obj.insert(
-            "expectedLockPath".to_string(),
-            Value::String(data_dir.join("tools.lock.json").display().to_string()),
-        );
+    if let Some(obj) = diag.as_object_mut() {
+        match err.code {
+            "tools_lock_missing" | "tools_lock_invalid" | "af_not_executable" => {
+                obj.insert(
+                    "expectedLockPath".to_string(),
+                    Value::String(data_dir.join("tools.lock.json").display().to_string()),
+                );
+                obj.insert(
+                    "remediationCommand".to_string(),
+                    Value::String("af tools resolve".to_string()),
+                );
+                obj.insert(
+                    "envVarHint".to_string(),
+                    Value::String("AF_BIN".to_string()),
+                );
+            }
+            "state_root_resolution_failed" => {
+                obj.insert(
+                    "envVarHint".to_string(),
+                    Value::String("AGENT_FLOW_STATE_ROOT".to_string()),
+                );
+            }
+            _ => {}
+        }
     }
     let payload = json!({
         "error": {
@@ -2354,6 +2364,29 @@ fn project_add_invoke_error_payload(err: &AfInvokeError, data_dir: &Path) -> (St
         "diagnostic": diag,
     });
     (StatusCode::BAD_GATEWAY, payload)
+}
+
+fn extract_project_add_prefixed_refusal(stderr: &str, code: &str) -> Option<Option<String>> {
+    if let Some(found) = extract_stderr_prefixed_refusal(stderr, code) {
+        return Some(found);
+    }
+    let suffix = format!("{code}:");
+    stderr.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        let after_af = trimmed
+            .strip_prefix("af ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let (_, after_subcmd) = after_af.split_once(':')?;
+        after_subcmd.trim_start().strip_prefix(&suffix).map(|rest| {
+            let msg = rest.trim();
+            if msg.is_empty() {
+                None
+            } else {
+                Some(msg.to_string())
+            }
+        })
+    })
 }
 
 fn classify_project_add_refusal(
@@ -2376,49 +2409,71 @@ fn classify_project_add_refusal(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let lower_combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
 
-    for (refusal_code, default_msg, remediation_cmd, env_var_hint) in [
-        (
+    let matched = match stdout_code {
+        Some("kit_upgrade_blocked") if exit_code == 78 => Some((
             "kit_upgrade_blocked",
             "Project kit upgrade is blocked by active runs",
             "af status --all",
             None,
-        ),
-        (
+            None,
+        )),
+        Some("state_root_mismatch") => Some((
             "state_root_mismatch",
             "Repository is registered under a different AgentFlow state root",
             "af project add --rebind",
             Some("AGENT_FLOW_STATE_ROOT"),
-        ),
-    ] {
-        let stderr_match = extract_stderr_prefixed_refusal(&out.stderr, refusal_code);
-        if stdout_code == Some(refusal_code)
-            || stderr_match.is_some()
-            || lower_combined.contains(refusal_code)
-        {
-            let message = stdout_msg
-                .clone()
-                .or_else(|| stderr_match.flatten())
-                .or_else(|| non_empty_trimmed_opt(&out.stderr))
-                .or_else(|| non_empty_trimmed_opt(&out.stdout))
-                .unwrap_or_else(|| default_msg.to_string());
-            let mut diag = json!({
-                "code": refusal_code,
-                "exitCode": exit_code,
-                "message": message,
-                "reason": message,
-                "remediationCommand": remediation_cmd,
-            });
-            if let Some(hint) = env_var_hint
-                && let Some(obj) = diag.as_object_mut()
+            None,
+        )),
+        _ => {
+            let mut found = None;
+            if exit_code == 78
+                && let Some(stderr_msg) =
+                    extract_project_add_prefixed_refusal(&out.stderr, "kit_upgrade_blocked")
             {
-                obj.insert("envVarHint".to_string(), Value::String(hint.to_string()));
+                found = Some((
+                    "kit_upgrade_blocked",
+                    "Project kit upgrade is blocked by active runs",
+                    "af status --all",
+                    None,
+                    stderr_msg,
+                ));
             }
-            return Some((StatusCode::CONFLICT, refusal_code, message, diag));
+            if found.is_none()
+                && let Some(stderr_msg) =
+                    extract_project_add_prefixed_refusal(&out.stderr, "state_root_mismatch")
+            {
+                found = Some((
+                    "state_root_mismatch",
+                    "Repository is registered under a different AgentFlow state root",
+                    "af project add --rebind",
+                    Some("AGENT_FLOW_STATE_ROOT"),
+                    stderr_msg,
+                ));
+            }
+            found
         }
+    }?;
+
+    let (refusal_code, default_msg, remediation_cmd, env_var_hint, stderr_msg) = matched;
+    let message = stdout_msg
+        .or(stderr_msg)
+        .or_else(|| non_empty_trimmed_opt(&out.stderr))
+        .or_else(|| non_empty_trimmed_opt(&out.stdout))
+        .unwrap_or_else(|| default_msg.to_string());
+    let mut diag = json!({
+        "code": refusal_code,
+        "exitCode": exit_code,
+        "message": message,
+        "reason": message,
+        "remediationCommand": remediation_cmd,
+    });
+    if let Some(hint) = env_var_hint
+        && let Some(obj) = diag.as_object_mut()
+    {
+        obj.insert("envVarHint".to_string(), Value::String(hint.to_string()));
     }
-    None
+    Some((StatusCode::CONFLICT, refusal_code, message, diag))
 }
 
 async fn project_add_result_response(
@@ -3668,5 +3723,64 @@ mod tests {
             exe: "/usr/local/bin/af".to_string(),
         };
         assert!(super::classify_project_add_refusal(&v1).is_none());
+
+        let v1_with_keyword_path = super::AfInvokeResult {
+            code: Some(2),
+            stdout: String::new(),
+            stderr: [
+                "af install: v1 registration: /Users/dev/kit_upgrade_blocked/.claude/settings.json Stop: '/Users/dev/state_root_mismatch/.agent-flow/bin/agent-flow-hook'",
+                "af: v1 registrations are present — nothing was written",
+            ]
+            .join("\n"),
+            timed_out: false,
+            exe: "/usr/local/bin/af".to_string(),
+        };
+        assert!(super::classify_project_add_refusal(&v1_with_keyword_path).is_none());
+
+        let blocked_exit2 = super::AfInvokeResult {
+            code: Some(2),
+            stdout: String::new(),
+            stderr: "af: kit_upgrade_blocked: wrong exit code\n".to_string(),
+            timed_out: false,
+            exe: "/usr/local/bin/af".to_string(),
+        };
+        assert!(super::classify_project_add_refusal(&blocked_exit2).is_none());
+
+        let structured_wins = super::AfInvokeResult {
+            code: Some(78),
+            stdout: r#"{"refused":"state_root_mismatch","message":"state root differs"}"#
+                .to_string(),
+            stderr: "af: kit_upgrade_blocked: secondary mention\n".to_string(),
+            timed_out: false,
+            exe: "/usr/local/bin/af".to_string(),
+        };
+        let (_, sw_code, _, sw_diag) =
+            super::classify_project_add_refusal(&structured_wins).expect("stdout_code wins");
+        assert_eq!(sw_code, "state_root_mismatch");
+        assert_eq!(sw_diag["envVarHint"], "AGENT_FLOW_STATE_ROOT");
+
+        let state_root_err = super::AfInvokeError {
+            code: "state_root_resolution_failed",
+            message: "AGENT_FLOW_STATE_ROOT must be an absolute path: rel/path".to_string(),
+        };
+        let (sr_status, sr_payload) =
+            super::project_add_invoke_error_payload(&state_root_err, data_dir);
+        assert_eq!(sr_status, http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            sr_payload["diagnostic"]["envVarHint"],
+            "AGENT_FLOW_STATE_ROOT"
+        );
+        assert!(sr_payload["diagnostic"].get("expectedLockPath").is_none());
+        assert!(sr_payload["diagnostic"].get("remediationCommand").is_none());
+
+        let audit_err = super::AfInvokeError {
+            code: "af_audit_log_failed",
+            message: "disk full".to_string(),
+        };
+        let (au_status, au_payload) = super::project_add_invoke_error_payload(&audit_err, data_dir);
+        assert_eq!(au_status, http::StatusCode::BAD_GATEWAY);
+        assert!(au_payload["diagnostic"].get("expectedLockPath").is_none());
+        assert!(au_payload["diagnostic"].get("remediationCommand").is_none());
+        assert!(au_payload["diagnostic"].get("envVarHint").is_none());
     }
 }

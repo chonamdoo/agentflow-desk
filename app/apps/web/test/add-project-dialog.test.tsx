@@ -9,6 +9,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
+import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() } }));
@@ -16,7 +17,10 @@ const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
 
 afterEach(() => {
-  act(() => useUiStore.getState().setAddProjectOpen(false));
+  act(() => {
+    useUiStore.getState().setAddProjectOpen(false);
+    useLocaleStore.getState().setLanguage("en");
+  });
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -263,24 +267,26 @@ describe("ProjectSourcePicker", () => {
       error: new ApiRequestError(
         502,
         "tools_lock_missing",
-        "Missing tools.lock.json at /tmp/desk-home/tools.lock.json and AF_BIN is not set",
+        "Missing tools.lock.json at /tmp/desk home/tools.lock.json and AF_BIN is not set",
       ),
       expectedCode: "tools_lock_missing",
       expectedCommand: "af tools resolve",
       expectedHint: "AF_BIN",
-      expectedLockText: "/tmp/desk-home/tools.lock.json",
+      forbiddenHint: null,
+      expectedLockText: "/tmp/desk home/tools.lock.json",
     },
     {
-      name: "tools_lock_invalid",
+      name: "tools_lock_invalid_mismatch",
       error: new ApiRequestError(
         502,
         "tools_lock_invalid",
-        "Invalid JSON in /tmp/desk-home/tools.lock.json: expected value",
+        "AF_BIN (/tmp/a/af) does not match tools.lock.json (/tmp/desk home/af)",
       ),
       expectedCode: "tools_lock_invalid",
       expectedCommand: "af tools resolve",
       expectedHint: "AF_BIN",
-      expectedLockText: "/tmp/desk-home/tools.lock.json",
+      forbiddenHint: null,
+      expectedLockText: "/tmp/desk home/af",
     },
     {
       name: "af_not_executable",
@@ -292,7 +298,21 @@ describe("ProjectSourcePicker", () => {
       expectedCode: "af_not_executable",
       expectedCommand: "af tools resolve",
       expectedHint: "AF_BIN",
+      forbiddenHint: null,
       expectedLockText: "tools.lock.json",
+    },
+    {
+      name: "state_root_resolution_failed",
+      error: new ApiRequestError(
+        502,
+        "state_root_resolution_failed",
+        "AGENT_FLOW_STATE_ROOT must be an absolute path: rel/state",
+      ),
+      expectedCode: "state_root_resolution_failed",
+      expectedCommand: null,
+      expectedHint: "AGENT_FLOW_STATE_ROOT",
+      forbiddenHint: "AF_BIN",
+      expectedLockText: null,
     },
     {
       name: "kit_upgrade_blocked",
@@ -300,6 +320,7 @@ describe("ProjectSourcePicker", () => {
       expectedCode: "kit_upgrade_blocked",
       expectedCommand: "af status --all",
       expectedHint: null,
+      forbiddenHint: null,
       expectedLockText: null,
     },
     {
@@ -312,13 +333,34 @@ describe("ProjectSourcePicker", () => {
       expectedCode: "state_root_mismatch",
       expectedCommand: "af project add --rebind",
       expectedHint: "AGENT_FLOW_STATE_ROOT",
+      forbiddenHint: null,
+      expectedLockText: null,
+    },
+    {
+      name: "af_failed_fallback_kit_upgrade_blocked",
+      error: new ApiRequestError(200, "af_failed", "af project-add failed (exit 78)", {
+        exitCode: 78,
+        stderr: "af: kit_upgrade_blocked: unfinished run exists",
+        stdout: "",
+        timedOut: false,
+      }),
+      expectedCode: "kit_upgrade_blocked",
+      expectedCommand: "af status --all",
+      expectedHint: null,
+      forbiddenHint: null,
       expectedLockText: null,
     },
   ])(
     "renders inline remediation alert instead of generic toast for $name",
-    async ({ error, expectedCode, expectedCommand, expectedHint, expectedLockText }) => {
+    async ({
+      error,
+      expectedCode,
+      expectedCommand,
+      expectedHint,
+      forbiddenHint,
+      expectedLockText,
+    }) => {
       const mockClient = createMockClient();
-      const onCreated = vi.fn();
       const client: CodeDenClient = {
         ...mockClient,
         kind: "http",
@@ -361,17 +403,102 @@ describe("ProjectSourcePicker", () => {
       const alert = await screen.findByTestId("project-add-remediation-alert");
       expect(alert.getAttribute("role")).toBe("alert");
       expect(alert.getAttribute("data-remediation-code")).toBe(expectedCode);
-      expect(alert.textContent).toContain(expectedCommand);
+      if (expectedCommand) {
+        expect(alert.textContent).toContain(expectedCommand);
+      } else {
+        expect(alert.textContent).not.toContain("af tools resolve");
+      }
       if (expectedHint) {
         expect(alert.textContent).toContain(expectedHint);
+      }
+      if (forbiddenHint) {
+        expect(alert.textContent).not.toContain(forbiddenHint);
       }
       if (expectedLockText) {
         expect(alert.textContent).toContain(expectedLockText);
       }
       expect(toast.error).not.toHaveBeenCalled();
-      expect(onCreated).not.toHaveBeenCalled();
       expect(navigate).not.toHaveBeenCalled();
       expect(useUiStore.getState().addProjectOpen).toBe(true);
     },
   );
+
+  it("handles blocked kit registration and localized copy button feedback", async () => {
+    const mockClient = createMockClient();
+    const writeClipboardSpy = vi.spyOn(platform, "writeClipboard").mockResolvedValue(true);
+    let callCount = 0;
+    const client: CodeDenClient = {
+      ...mockClient,
+      kind: "http",
+      afOp: vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          throw new ApiRequestError(
+            502,
+            "tools_lock_missing",
+            "Missing tools.lock.json at /tmp/desk/tools.lock.json and AF_BIN is not set",
+          );
+        }
+        return {
+          code: 0,
+          stdout: "",
+          stderr: "",
+          timedOut: false,
+          registration: {
+            project: { id: "p-blocked", path: "/work/repo" },
+            added: false,
+            kit: { action: "blocked" as const, version: "0.2.0", capabilities: [] },
+          },
+        };
+      }),
+      listDirectory: vi.fn(async () => ({
+        path: "/work",
+        parent: null,
+        home: "/work",
+        roots: [],
+        truncated: false,
+        entries: [{ name: "repo", path: "/work/repo", hidden: false, isGitRepo: true }],
+      })),
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useUiStore.getState().setAddProjectOpen(true);
+    });
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <AddProjectDialog />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const folderInput = await screen.findByLabelText("Folder path");
+    fireEvent.change(folderInput, { target: { value: "/work/repo" } });
+    const form = folderInput.closest("form");
+    if (!form) throw new Error("Expected form element");
+    fireEvent.submit(form);
+
+    const submitBtn = screen.getByTestId("add-project-submit");
+    await waitFor(() => expect((submitBtn as HTMLButtonElement).disabled).toBe(false));
+    await act(async () => fireEvent.click(submitBtn));
+
+    const firstAlert = await screen.findByTestId("project-add-remediation-alert");
+    expect(firstAlert.getAttribute("data-remediation-code")).toBe("tools_lock_missing");
+    const copyBtn = screen.getByRole("button", { name: "복구 명령 복사" });
+    await act(async () => fireEvent.click(copyBtn));
+    expect(writeClipboardSpy).toHaveBeenCalledWith("af tools resolve");
+    expect(toast.success).toHaveBeenCalledWith("복구 명령을 복사했습니다");
+
+    await act(async () => fireEvent.click(submitBtn));
+    const blockedAlert = await screen.findByTestId("project-add-remediation-alert");
+    expect(blockedAlert.getAttribute("data-remediation-code")).toBe("kit_upgrade_blocked");
+    expect(blockedAlert.textContent).toContain("af status --all");
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
 });
