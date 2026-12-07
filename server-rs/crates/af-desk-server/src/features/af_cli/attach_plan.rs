@@ -83,6 +83,9 @@ pub struct LocalAttachState {
     pub existing_worktrees: BTreeSet<String>,
     pub backoff_until_ms: BTreeMap<String, u64>,
     pub b_off: bool,
+    pub estop_active: bool,
+    pub global_factory_kill_switch: bool,
+    pub project_factory_kill_switches: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +116,8 @@ pub enum AttachSkipReason {
     NeedsInteractiveSession,
     Stalled,
     BackedOff,
+    SuppressedEstop,
+    SuppressedKillSwitch,
 }
 
 impl AttachSkipReason {
@@ -129,8 +134,28 @@ impl AttachSkipReason {
             Self::NeedsInteractiveSession => "needs_interactive_session",
             Self::Stalled => "stalled",
             Self::BackedOff => "backed_off",
+            Self::SuppressedEstop => "suppressed_estop",
+            Self::SuppressedKillSwitch => "suppressed_factory_kill_switch",
         }
     }
+}
+
+pub fn attach_suppressed(
+    origin: Option<&str>,
+    project_id: &str,
+    local: &LocalAttachState,
+) -> Option<AttachSkipReason> {
+    let trimmed = origin?.trim();
+    if (trimmed.starts_with("bot:") || trimmed.starts_with("room:")) && local.estop_active {
+        return Some(AttachSkipReason::SuppressedEstop);
+    }
+    if trimmed.starts_with("issue:")
+        && (local.global_factory_kill_switch
+            || local.project_factory_kill_switches.contains(project_id))
+    {
+        return Some(AttachSkipReason::SuppressedKillSwitch);
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,6 +586,12 @@ pub fn plan_attach(
 
             if local.live_runs.contains(&run_row.run) || planned_runs.contains(&run_row.run) {
                 decisions.push(skip(AttachSkipReason::AlreadyAttachedLocally));
+                continue;
+            }
+
+            let effective_origin = card.origin.as_deref().or(run_row.origin.as_deref());
+            if let Some(reason) = attach_suppressed(effective_origin, &project.id, local) {
+                decisions.push(skip(reason));
                 continue;
             }
 
@@ -1072,5 +1103,41 @@ mod tests {
     #[test]
     fn first_input_never_contains_continue() {
         assert!(!ATTACH_FIRST_INPUT.to_ascii_lowercase().contains("continue"));
+    }
+
+    #[test]
+    fn attach_suppressed_checks_origin_against_estop_and_factory_kill_switch() {
+        let mut local = LocalAttachState {
+            estop_active: true,
+            ..LocalAttachState::default()
+        };
+        assert_eq!(
+            attach_suppressed(Some("bot:b1"), "p1", &local),
+            Some(AttachSkipReason::SuppressedEstop)
+        );
+        assert_eq!(
+            attach_suppressed(Some("room:r1:card:c1"), "p1", &local),
+            Some(AttachSkipReason::SuppressedEstop)
+        );
+        assert_eq!(attach_suppressed(Some("issue:42"), "p1", &local), None);
+        assert_eq!(attach_suppressed(Some("human:u1"), "p1", &local), None);
+        assert_eq!(attach_suppressed(None, "p1", &local), None);
+
+        local.estop_active = false;
+        local.project_factory_kill_switches.insert("p1".to_string());
+        assert_eq!(
+            attach_suppressed(Some("issue:42"), "p1", &local),
+            Some(AttachSkipReason::SuppressedKillSwitch)
+        );
+        assert_eq!(attach_suppressed(Some("issue:42"), "p2", &local), None);
+        assert_eq!(attach_suppressed(Some("bot:b1"), "p1", &local), None);
+
+        local.project_factory_kill_switches.clear();
+        local.global_factory_kill_switch = true;
+        assert_eq!(
+            attach_suppressed(Some("issue:99"), "p2", &local),
+            Some(AttachSkipReason::SuppressedKillSwitch)
+        );
+        assert_eq!(attach_suppressed(Some("bot:b1"), "p2", &local), None);
     }
 }

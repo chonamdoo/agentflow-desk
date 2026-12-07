@@ -19,13 +19,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
+import { PROVIDER_LABELS } from "./agent-config-labels";
 import {
   CONFIG_NAME,
   type NewConfigKind,
   newConfigLocation,
   newConfigTemplate,
 } from "./config-templates";
-import { PROVIDER_LABELS } from "./hook-dialog";
 
 /** Create a skill or subagent in the provider's own folder, from a small template. */
 export function NewConfigFileDialog({

@@ -217,30 +217,66 @@ public struct IncidentsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "장애 접수를 불러오지 못했습니다", detail: error)
+                    RefusalNoticeBanner(title: "장애 초안을 불러오지 못했습니다", detail: error)
+                    Button {
+                        store.send(.load)
+                    } label: {
+                        Text("다시 시도")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
                 }
                 if let overview = state.overview {
                     Text("공유 초안 \(overview.sharedDrafts.count) · 민감 \(overview.privateDrafts.count)")
                         .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-                    InlineNotice(
-                        tone: .needs,
-                        icon: "lock",
-                        title: "이 기기에서는 초안을 읽을 수만 있습니다",
-                        detail: "승인과 공용 발송은 데스크톱에서만 됩니다."
-                    )
+                    if !overview.publishSupported {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "lock",
+                            title: "외부 전송이 꺼져 있습니다",
+                            detail: "이 기기에서는 초안 확인과 저장소 지정만 할 수 있습니다. 승인과 외부 공개는 데스크톱에서 하세요."
+                        )
+                    } else {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "lock",
+                            title: "이 기기에서는 초안을 읽을 수만 있습니다",
+                            detail: "승인과 공용 발송은 데스크톱에서만 됩니다."
+                        )
+                    }
                     SectionHeading(text: "공유 가능 초안")
                     if overview.sharedDrafts.isEmpty {
                         EmptyStateCard(title: "공유 가능 초안이 없습니다", detail: "접수된 장애 초안이 생기면 여기에 나옵니다.")
                     }
                     ForEach(overview.sharedDrafts) { draft in draftRow(draft, palette: palette) }
-                    if !overview.privateDrafts.isEmpty {
-                        SectionHeading(text: "민감 · 비공개")
-                        ForEach(overview.privateDrafts) { draft in draftRow(draft, palette: palette) }
+                    SectionHeading(text: "민감 · 비공개")
+                    if overview.privateDrafts.isEmpty {
+                        EmptyStateCard(title: "비공개 초안이 없습니다", detail: "민감 정보가 포함된 초안은 자동으로 분리됩니다.")
                     }
-                    if overview.unobservedCount + overview.envOnlyCount > 0 {
-                        Text("미관측 \(overview.unobservedCount) · 환경 한정 \(overview.envOnlyCount)")
-                            .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                    ForEach(overview.privateDrafts) { draft in draftRow(draft, palette: palette) }
+                    SectionHeading(text: "미관측 / 환경 오류")
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("미관측(unobserved)")
+                                .font(AgentFlowFont.ui)
+                                .foregroundStyle(palette.fg2)
+                            Spacer(minLength: 0)
+                            Text("\(overview.unobservedCount)건")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg)
+                        }
+                        HStack {
+                            Text("환경 오류(env_only)")
+                                .font(AgentFlowFont.ui)
+                                .foregroundStyle(palette.fg2)
+                            Spacer(minLength: 0)
+                            Text("\(overview.envOnlyCount)건")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg)
+                        }
                     }
+                    .padding(AgentFlowSpace.u3)
+                    .agentFlowCard()
                 } else if state.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
                 }
@@ -270,7 +306,7 @@ private struct IncidentDraftCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(draft.ownerRepo)
+                Text(draft.ownerRepoLabel)
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
@@ -288,6 +324,11 @@ private struct IncidentDraftCardView: View {
             Text("발생 \(draft.occurrenceCount)건")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
+            if let linkedIssue = draft.linkedIssue, !linkedIssue.isEmpty {
+                Text(linkedIssue)
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg3)
+            }
             DisclosureGroup(isExpanded: $diagnosticsExpanded) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("초안 ID: \(draft.id)")
