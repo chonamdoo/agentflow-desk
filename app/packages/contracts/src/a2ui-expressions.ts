@@ -187,8 +187,10 @@ function parseUtcDate(v: unknown): Date | null {
     +(m[6] ?? 0),
   ];
   if (y < 1 || y > 9999 || mo < 1 || mo > 12 || h > 23 || mi > 59 || sc > 59) return null;
-  const ms = Date.UTC(y, mo - 1, da, h, mi, sc);
-  const d = new Date(ms);
+  const d = new Date(0);
+  d.setUTCFullYear(y, mo - 1, da);
+  d.setUTCHours(h, mi, sc, 0);
+  const ms = d.getTime();
   if (d.getUTCFullYear() !== y || d.getUTCMonth() !== mo - 1 || d.getUTCDate() !== da) return null;
   const tz = m[7];
   if (!tz || tz === "Z" || tz === "z") return d;

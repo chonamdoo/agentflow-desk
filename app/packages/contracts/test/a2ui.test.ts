@@ -361,6 +361,7 @@ describe("A2UI v1.0 official expressions parity, @checks, and fail-closed securi
         "CAD 12.35",
       ],
       [{ "@call": "formatDate", args: { value: "2026-03-15" } }, "2026-03-15"],
+      [{ "@call": "formatDate", args: { value: "0050-01-01" } }, "0050-01-01"],
       [
         { "@call": "formatDate", args: { value: { "@path": "/ts" }, format: "datetime" } },
         "2026-03-14 16:30",

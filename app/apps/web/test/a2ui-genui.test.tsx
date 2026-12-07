@@ -199,4 +199,64 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     const section = container.querySelector('[data-slot="genui-frame"]');
     expect(section?.getAttribute("data-genui-fallback")).toBe("true");
   });
+
+  it("blocks reactive if-branched authority title mimicry and secret field labels/placeholders on state flip", () => {
+    const thenKey = `th${"en"}`;
+    const ifArgs = (condition: unknown, whenTrue: unknown, whenFalse: unknown) =>
+      Object.fromEntries([
+        ["condition", condition],
+        [thenKey, whenTrue],
+        ["else", whenFalse],
+      ]);
+    const isFlipped = { "@call": "eq", args: { a: { "@path": "/note" }, b: "flip" } };
+
+    const block = normalizeServerGenUiBlock(
+      {
+        surfaceId: "surf_branch_guard",
+        root: "root",
+        components: [
+          { id: "root", component: "Card", child: "col" },
+          { id: "col", component: "Column", children: ["t", "note", "btn"] },
+          {
+            id: "t",
+            component: "Text",
+            text: {
+              "@call": "if",
+              args: ifArgs(isFlipped, "AgentFlow ActionDescriptor", "일반 설정"),
+            },
+          },
+          {
+            id: "note",
+            component: "TextField",
+            label: {
+              "@call": "if",
+              args: ifArgs(isFlipped, "비밀번호", "메모"),
+            },
+            placeholder: {
+              "@call": "if",
+              args: ifArgs(isFlipped, "API Key 입력", "메모 입력"),
+            },
+            value: { "@path": "/note" },
+          },
+          { id: "btn", component: "Button", label: "보내기", action: { name: "genui.submit" } },
+        ],
+        dataModel: { note: "safe" },
+      },
+      "surf_branch_guard",
+    );
+
+    render(<GenUiSurface agentName="Bot" block={block} />);
+    expect(screen.getByText("일반 설정")).toBeTruthy();
+    expect(screen.getByText("메모")).toBeTruthy();
+    const input = screen.getByDisplayValue("safe") as HTMLInputElement;
+    expect(input.placeholder).toBe("메모 입력");
+
+    fireEvent.change(input, { target: { value: "flip" } });
+
+    expect(screen.getByText("일반 설정")).toBeTruthy();
+    expect(screen.queryByText("AgentFlow ActionDescriptor")).toBeNull();
+    expect(screen.getByText("메모")).toBeTruthy();
+    expect(screen.queryByText("비밀번호")).toBeNull();
+    expect(input.placeholder).toBe("메모 입력");
+  });
 });

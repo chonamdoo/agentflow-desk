@@ -995,6 +995,10 @@ fn a2ui_v1_expressions_parity_security_checks_and_reactive_reevaluation() {
             json!("2026-03-15"),
         ),
         (
+            json!({"@call":"formatDate","args":{"value":"0050-01-01"}}),
+            json!("0050-01-01"),
+        ),
+        (
             json!({"@call":"formatDate","args":{"value":{"@path":"/ts"},"format":"datetime"}}),
             json!("2026-03-14 16:30"),
         ),

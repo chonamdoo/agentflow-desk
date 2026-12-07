@@ -2,8 +2,10 @@ import {
   type A2UiActionPayload,
   type A2UiCheckRule,
   type A2UiCompiledBlock,
+  asksForSecret,
   buildA2UiActionEvent,
   evaluateA2UiChecks,
+  mimicsAuthorityTitle,
   redactSecrets,
   resolveBoundString,
   setJsonPointer,
@@ -239,7 +241,16 @@ const resolveLiveBoundText = (
   expr: unknown,
   dm: Readonly<Record<string, unknown>>,
   fallback: string | undefined,
-) => (expr === undefined ? fallback : sanitizeLiveText(resolveBoundString(expr, dm)) || fallback);
+  reject?: (text: string) => boolean,
+) => {
+  if (expr === undefined) return fallback;
+  const next = sanitizeLiveText(resolveBoundString(expr, dm));
+  return next && !reject?.(next) ? next : fallback;
+};
+const liveTitleOf = (e: unknown, dm: Readonly<Record<string, unknown>>, fb?: string) =>
+  resolveLiveBoundText(e, dm, fb, mimicsAuthorityTitle);
+const liveFieldOf = (e: unknown, dm: Readonly<Record<string, unknown>>, fb?: string) =>
+  resolveLiveBoundText(e, dm, fb, asksForSecret);
 
 function compiledA2UiToBlock(
   compiled: A2UiCompiledBlock,
@@ -747,7 +758,7 @@ function GenUiFormRenderer({
     if (msgs.length > 0) fieldErrorsByKey.set(resolveFieldKey(field, index), msgs);
   }
   const hasValidationErrors = fieldErrorsByKey.size > 0;
-  const liveTitle = resolveLiveBoundText(block.titleExpr, dataModel, block.title);
+  const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -795,11 +806,9 @@ function GenUiFormRenderer({
       )}
       {block.fields.map((field, index) => {
         const key = resolveFieldKey(field, index);
-        const liveLabel =
-          resolveLiveBoundText(field.labelExpr, dataModel, field.label) ?? field.label;
+        const liveLabel = liveFieldOf(field.labelExpr, dataModel, field.label) ?? field.label;
         const livePlaceholder =
-          resolveLiveBoundText(field.placeholderExpr, dataModel, field.placeholder) ??
-          field.placeholder;
+          liveFieldOf(field.placeholderExpr, dataModel, field.placeholder) ?? field.placeholder;
         const errors = fieldErrorsByKey.get(key) ?? [];
         const showError = (touchedFields[key] || submitAttempted) && errors.length > 0;
         return (
@@ -876,7 +885,7 @@ function GenUiChoiceListRenderer({
   const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
     ...(block.a2uiDataModel ?? {}),
   }));
-  const liveTitle = resolveLiveBoundText(block.titleExpr, dataModel, block.title);
+  const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
 
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
@@ -1112,7 +1121,7 @@ function GenUiToggleGroupRenderer({
     ...(block.a2uiDataModel ?? {}),
   }));
   const enabledCount = items.filter((item) => states[item.id] ?? item.enabled).length;
-  const liveTitle = resolveLiveBoundText(block.titleExpr, dataModel, block.title);
+  const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
 
   return (
     <div data-slot="genui-toggle-group">

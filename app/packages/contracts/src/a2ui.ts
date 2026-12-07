@@ -683,12 +683,12 @@ function mimicsAuthorityLabel(label: string): boolean {
   return FORBIDDEN_APPROVAL_WORDS.some((word) => lowered.includes(word));
 }
 
-function mimicsAuthorityTitle(title: string): boolean {
+export function mimicsAuthorityTitle(title: string): boolean {
   const lowered = title.trim().toLowerCase();
   return FORBIDDEN_TITLE_MIMICRY.some((phrase) => lowered.includes(phrase));
 }
 
-function asksForSecret(...parts: readonly string[]): boolean {
+export function asksForSecret(...parts: readonly string[]): boolean {
   return parts.some((part) => SECRET_FIELD_RE.test(part));
 }
 
