@@ -113,7 +113,7 @@ fn agy_ro_conflict_err() -> DbError {
     }
 }
 
-fn session_violates_agy_read_only(
+pub(crate) fn session_violates_agy_read_only(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
@@ -2250,14 +2250,16 @@ mod tests {
         let ingress = IngressMode::Local;
         let data_dir = std::env::temp_dir();
 
-        let expected_capabilities = [
-            ("side-chat", "sessions.side_chat"),
-            ("review", "sessions.review"),
-            ("handoff", "sessions.handoff"),
-            ("promote", "sessions.promote"),
-        ];
+        let expected_capabilities = [("side-chat", "sessions.side_chat")];
         let payload = serde_json::to_vec(&json!({ "text": "read-only question" })).expect("json");
         let probe = crate::capability::ProbeCtx::default();
+        for action in ["review", "handoff", "promote"] {
+            let api_path = format!("/api/sessions/{}/{action}", session.id);
+            assert!(
+                crate::capability::gate(&Method::POST, &api_path, &probe, None, true).is_none(),
+                "built action={action} must pass capability gate"
+            );
+        }
         for (action, expected_capability) in expected_capabilities {
             let api_path = format!("/api/sessions/{}/{action}", session.id);
             let gate_resp = crate::capability::gate(&Method::POST, &api_path, &probe, None, true)

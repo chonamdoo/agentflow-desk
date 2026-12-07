@@ -114,6 +114,9 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "sessions.checkpoints",
     ),
     ("POST", "/api/sessions/s-1/restore", "sessions.checkpoints"),
+    ("POST", "/api/sessions/s-1/review", "sessions.review"),
+    ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
+    ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
     ("GET", "/api/github/connection", "github.sync"),
     ("POST", "/api/projects/p-1/github/sync", "github.sync"),
     ("GET", "/api/sessions/s-1/github", "github.sync"),
@@ -195,8 +198,8 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "POST",
-        "/api/sessions//review",
-        "sessions.review",
+        "/api/sessions//side-chat",
+        "sessions.side_chat",
         "not_built",
     ),
     (
@@ -740,8 +743,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/sessions/s-1/handoff",
-            "sessions.handoff",
+            "/api/studios/bot/command",
+            "studios.bot_command",
             "not_built",
         ),
         (

@@ -1,9 +1,12 @@
-use rusqlite::params;
+use std::collections::HashSet;
+
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::read::get_session_on_conn;
+use crate::models::TurnRecord;
+use crate::read::{get_session_on_conn, row_to_turn};
 use crate::write::append_event_on_conn;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -16,6 +19,38 @@ pub struct CheckpointRecord {
     pub commit: String,
     pub turn_id: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedSourceSnapshot {
+    pub turns_count: i64,
+    pub has_active_turn: bool,
+    pub root_items: Vec<Value>,
+    pub last_turn: Option<TurnRecord>,
+    pub edited_paths: Vec<String>,
+}
+
+fn collect_edited_paths_from_item(item: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == "file_edit"
+        && let Some(changes) = item.get("changes").and_then(Value::as_array)
+    {
+        for change in changes {
+            if let Some(p) = change.get("path").and_then(Value::as_str)
+                && !p.trim().is_empty()
+                && seen.insert(p.to_string())
+            {
+                out.push(p.to_string());
+            }
+        }
+    }
+    if kind == "file_edit"
+        && let Some(p) = item.get("path").and_then(Value::as_str)
+        && !p.trim().is_empty()
+        && seen.insert(p.to_string())
+    {
+        out.push(p.to_string());
+    }
 }
 
 impl DeskDb {
@@ -93,6 +128,110 @@ impl DeskDb {
                 &json!({ "checkpoint": rec }),
             )?;
             Ok((rec, seq))
+        })
+    }
+
+    pub fn load_derived_source_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<DerivedSourceSnapshot, DbError> {
+        self.with_conn(|conn| {
+            let session = get_session_on_conn(conn, session_id)?;
+            let turns_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [session_id],
+                |r| r.get(0),
+            )?;
+            let has_active_turn: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM turns
+                    WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued', 'waiting')
+                )",
+                [session_id],
+                |r| r.get(0),
+            )?;
+
+            let mut root_items = Vec::new();
+            let mut seen_paths = HashSet::new();
+            let mut edited_paths = Vec::new();
+            let last_turn = if let Some(ref tid) = session.root_thread_id {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM items
+                     WHERE session_id = ?1 AND thread_id = ?2
+                     ORDER BY position ASC",
+                )?;
+                let rows = stmt.query_map(params![session_id, tid], |row| row.get::<_, String>(0))?;
+                for raw in rows {
+                    if let Ok(item) = serde_json::from_str::<Value>(&raw?) {
+                        collect_edited_paths_from_item(&item, &mut seen_paths, &mut edited_paths);
+                        root_items.push(item);
+                    }
+                }
+                conn.query_row(
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+                     FROM turns
+                     WHERE session_id = ?1 AND thread_id = ?2
+                     ORDER BY started_at DESC, rowid DESC
+                     LIMIT 1",
+                    params![session_id, tid],
+                    row_to_turn,
+                )
+                .optional()?
+            } else {
+                None
+            };
+
+            Ok(DerivedSourceSnapshot {
+                turns_count,
+                has_active_turn,
+                root_items,
+                last_turn,
+                edited_paths,
+            })
+        })
+    }
+
+    pub fn load_conversation_messages_for_promote(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        self.with_conn(|conn| {
+            let _ = get_session_on_conn(conn, session_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT data FROM items
+                 WHERE session_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for raw in rows {
+                let Ok(item) = serde_json::from_str::<Value>(&raw?) else {
+                    continue;
+                };
+                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+                if kind == "user_message" {
+                    let text = item
+                        .get("input")
+                        .and_then(|v| v.get("text"))
+                        .or_else(|| item.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        out.push(("user".to_string(), text.to_string()));
+                    }
+                } else if kind == "assistant_message" {
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        out.push(("assistant".to_string(), text.to_string()));
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 }
