@@ -10,6 +10,7 @@ pub mod repo_guards;
 pub mod rules;
 pub mod text;
 pub mod token_baseline;
+pub mod wiring_inventory;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,7 +25,9 @@ use crate::lexer::{Language, lex_source};
 use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
-use crate::rules::{RuleContext, check_file_diff, check_gallery_pending_list};
+use crate::rules::{
+    RuleContext, check_file_diff, check_g1_pending_list, check_gallery_pending_list,
+};
 use crate::token_baseline::check_design_tokens;
 
 pub use crate::comments::{CommentFinding, CommentLintOutcome, CommentViolationKind};
@@ -82,6 +85,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             contents.push(content);
         }
         check_gallery_pending_list(&file_diffs, &mut violations);
+        check_g1_pending_list(&file_diffs, &mut violations);
         let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
             .iter()
             .zip(contents.iter())
@@ -151,6 +155,7 @@ pub fn lint_diff_text_with_files(
         contents.push(content);
     }
     check_gallery_pending_list(&file_diffs, &mut violations);
+    check_g1_pending_list(&file_diffs, &mut violations);
     let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
         .iter()
         .zip(contents.iter())
