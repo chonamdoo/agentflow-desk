@@ -302,6 +302,24 @@ pub mod workspace_empty {
     pub const SHORTCUTS_MAX_WIDTH_PX: f32 = 270.0;
 }
 
+pub mod automations_layout {
+    pub const HEADER_LEFT_MIN_WIDTH_PX: f32 = 180.0;
+}
+
+pub mod diff_layout {
+    pub const TOOLBAR_ROW_HEIGHT_PX: f32 = 26.0;
+}
+
+pub mod factory_incidents_layout {
+    pub const FIELD_MULTILINE_MIN_HEIGHT_PX: f32 = 240.0;
+    pub const FIELD_SINGLELINE_HEIGHT_PX: f32 = 36.0;
+}
+
+pub mod recovery_layout {
+    pub const FIELD_MAX_HEIGHT_PX: f32 = 44.0;
+    pub const LIST_MAX_HEIGHT_PX: f32 = 180.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;

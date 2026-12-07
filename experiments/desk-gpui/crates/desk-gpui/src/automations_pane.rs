@@ -17,8 +17,8 @@ use tokio::runtime::Runtime;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, automations_layout, danger_pill_colors,
+    panel_border, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
@@ -146,8 +146,7 @@ pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomatio
     if trimmed.is_empty() {
         return Err("가져올 JSON을 입력해 주세요.".to_string());
     }
-    let val: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("JSON 구문 오류: {e}"))?;
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("JSON 구문 오류: {e}"))?;
     let items: Vec<Value> = if let Some(arr) = val.as_array() {
         arr.clone()
     } else if let Some(arr) = val.get("automations").and_then(Value::as_array) {
@@ -175,7 +174,10 @@ pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomatio
                 .get("description")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
-            enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            enabled: item
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             trigger: item
                 .get("trigger")
                 .cloned()
@@ -987,7 +989,7 @@ impl AutomationsPane {
             .w_full()
             .min_w_0()
             .h(px(34.0))
-            .px(px(10.0))
+            .px(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -1022,8 +1024,8 @@ impl AutomationsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .p(px(2.0))
+            .gap(px(space::S1U))
+            .p(px(space::S0_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
@@ -1034,8 +1036,8 @@ impl AutomationsPane {
             tabs = tabs.child(
                 div()
                     .id(("auto-tab", ix))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.surface_card)
@@ -1077,8 +1079,8 @@ impl AutomationsPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(16.0))
-                .py(px(10.0))
+                .px(px(space::S4U))
+                .py(px(space::S2_5U))
                 .bg(rgb(palette.surface_card))
                 .border_b_1()
                 .border_color(rgba(palette.border_subtle))
@@ -1086,103 +1088,111 @@ impl AutomationsPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
-                .child(self.probe_children(
-                    "auto-top-left",
-                    div()
-                        .min_w(px(180.0))
-                        .max_w_full()
-                        .flex_1()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
-                                .child("자동화 관리"),
-                        )
-                        .child(self.probe_children("auto-tabs", tabs)),
-                ))
-                .child(self.probe_children(
-                    "auto-top-actions",
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("auto-back-schedule-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg2))
-                                .whitespace_nowrap()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| on_schedule())
-                                .child("← 스케줄 달력"),
-                        )
-                        .child(
-                            div()
-                                .id("auto-refresh-btn")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg2))
-                                .whitespace_nowrap()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-                                .child(icon_svg(
-                                    IconName::Refresh,
-                                    12.0,
-                                    Hsla::from(rgb(palette.fg2)),
-                                ))
-                                .child("새로고침"),
-                        )
-                        .child(
-                            div()
-                                .id("auto-new-btn")
-                                .px(px(11.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(cta_bg)
-                                .text_color(cta_fg)
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = AutomationsTab::List;
-                                    this.open_create_editor(cx);
-                                }))
-                                .child("+ 새 자동화"),
-                        ),
-                )),
+                .gap(px(space::S2_5U))
+                .child(
+                    self.probe_children(
+                        "auto-top-left",
+                        div()
+                            .min_w(px(automations_layout::HEADER_LEFT_MIN_WIDTH_PX))
+                            .max_w_full()
+                            .flex_1()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S2_5U))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
+                                    .child("자동화 관리"),
+                            )
+                            .child(self.probe_children("auto-tabs", tabs)),
+                    ),
+                )
+                .child(
+                    self.probe_children(
+                        "auto-top-actions",
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .id("auto-back-schedule-btn")
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| on_schedule())
+                                    .child("← 스케줄 달력"),
+                            )
+                            .child(
+                                div()
+                                    .id("auto-refresh-btn")
+                                    .px(px(space::legacy::PX9))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1U))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                    .child(icon_svg(
+                                        IconName::Refresh,
+                                        12.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child("새로고침"),
+                            )
+                            .child(
+                                div()
+                                    .id("auto-new-btn")
+                                    .px(px(space::legacy::PX11))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
+                                    .bg(cta_bg)
+                                    .text_color(cta_fg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = AutomationsTab::List;
+                                        this.open_create_editor(cx);
+                                    }))
+                                    .child("+ 새 자동화"),
+                            ),
+                    ),
+                ),
         )
     }
 
-    fn render_project_settings_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_project_settings_bar(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let project_label = self
             .active_project_name
             .as_deref()
@@ -1197,7 +1207,7 @@ impl AutomationsPane {
 
         div()
             .w_full()
-            .p(px(12.0))
+            .p(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.surface_card))
             .border_1()
@@ -1206,14 +1216,14 @@ impl AutomationsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .child(
                         div()
                             .truncate()
@@ -1240,7 +1250,7 @@ impl AutomationsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .flex_shrink_0()
                     .child(
                         status_pill(
@@ -1259,8 +1269,8 @@ impl AutomationsPane {
                         d.child(
                             div()
                                 .id("auto-project-toggle-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -1297,7 +1307,11 @@ impl AutomationsPane {
         };
         let (save_bg, save_fg) = primary_action_style(palette, !self.busy);
 
-        let mut trig_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut trig_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         for (ix, kind) in [
             TriggerKindFilter::Manual,
             TriggerKindFilter::Cron,
@@ -1310,8 +1324,8 @@ impl AutomationsPane {
             trig_row = trig_row.child(
                 div()
                     .id(("auto-draft-trigger", ix))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if selected {
                         rgb(palette.s3)
@@ -1338,14 +1352,14 @@ impl AutomationsPane {
 
         let mut card = div()
             .w_full()
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.surface_card))
             .border_1()
             .border_color(palette.active_border())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -1353,7 +1367,7 @@ impl AutomationsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1364,8 +1378,8 @@ impl AutomationsPane {
                     .child(
                         div()
                             .id("auto-draft-enabled")
-                            .px(px(10.0))
-                            .py(px(4.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::PILL))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -1428,12 +1442,12 @@ impl AutomationsPane {
                 .flex()
                 .flex_wrap()
                 .justify_end()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .id("auto-editor-cancel")
-                        .px(px(12.0))
-                        .py(px(6.0))
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .border_1()
@@ -1451,8 +1465,8 @@ impl AutomationsPane {
                 .child(
                     div()
                         .id("auto-editor-save")
-                        .px(px(14.0))
-                        .py(px(6.0))
+                        .px(px(space::S3_5U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::MD))
                         .bg(save_bg)
                         .text_color(save_fg)
@@ -1476,22 +1490,26 @@ impl AutomationsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(self.render_project_settings_bar(palette, cx));
 
         if self.editor_open {
             col = col.child(self.render_editor_card(window, palette, cx));
         }
 
-        let mut filter_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut filter_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         for (ix, f) in TriggerKindFilter::ALL.into_iter().enumerate() {
             let active = self.trigger_filter == f;
             filter_row = filter_row.child(
                 div()
                     .id(("auto-trig-filter", ix))
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s3)
@@ -1527,7 +1545,7 @@ impl AutomationsPane {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(28.0))
+                    .p(px(space::legacy::PX28))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1535,7 +1553,7 @@ impl AutomationsPane {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1547,7 +1565,9 @@ impl AutomationsPane {
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("상단의 + 새 자동화 버튼으로 예약 또는 수동 자동화를 추가하세요."),
+                            .child(
+                                "상단의 + 새 자동화 버튼으로 예약 또는 수동 자동화를 추가하세요.",
+                            ),
                     ),
             );
             return col;
@@ -1573,7 +1593,7 @@ impl AutomationsPane {
                 div()
                     .id(("auto-row", ix))
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1582,20 +1602,20 @@ impl AutomationsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .child(
                                         div()
                                             .truncate()
@@ -1619,8 +1639,8 @@ impl AutomationsPane {
                                     )
                                     .child(
                                         div()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
+                                            .px(px(space::legacy::PX7))
+                                            .py(px(space::S0_5U))
                                             .rounded(px(radius::PILL))
                                             .bg(rgb(palette.s2))
                                             .border_1()
@@ -1646,12 +1666,12 @@ impl AutomationsPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(space::legacy::PX5))
                             .child(
                                 div()
                                     .id(("auto-run-now", ix))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1669,8 +1689,8 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id(("auto-toggle", ix))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1688,8 +1708,8 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id(("auto-edit", ix))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1707,8 +1727,8 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id(("auto-dup", ix))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1726,8 +1746,8 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id(("auto-del", ix))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(danger_bg)
                                     .border_1()
@@ -1748,15 +1768,19 @@ impl AutomationsPane {
     }
 
     fn render_runs_tab(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut filter_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut filter_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         for (ix, f) in RunStatusFilter::ALL.into_iter().enumerate() {
             let active = self.run_filter == f;
             filter_row = filter_row.child(
                 div()
                     .id(("auto-run-filter", ix))
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s3)
@@ -1785,7 +1809,7 @@ impl AutomationsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(self.probe_children("auto-run-filters", filter_row));
 
         let visible: Vec<&AutomationRunRecord> = self
@@ -1798,7 +1822,7 @@ impl AutomationsPane {
             return col.child(
                 div()
                     .w_full()
-                    .p(px(28.0))
+                    .p(px(space::legacy::PX28))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1821,7 +1845,12 @@ impl AutomationsPane {
             let detail = run
                 .skip_reason
                 .as_deref()
-                .or_else(|| run.error.as_ref().and_then(|e| e.get("message")).and_then(Value::as_str))
+                .or_else(|| {
+                    run.error
+                        .as_ref()
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                })
                 .unwrap_or(&run.work_key)
                 .to_string();
             let session_id = run.session_id.clone();
@@ -1831,7 +1860,7 @@ impl AutomationsPane {
                 div()
                     .id(("auto-run-row", ix))
                     .w_full()
-                    .p(px(11.0))
+                    .p(px(space::legacy::PX11))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1840,21 +1869,24 @@ impl AutomationsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(status_pill(palette, "•", status_label, tone).flex_shrink_0())
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        status_pill(palette, "•", status_label, tone)
+                                            .flex_shrink_0(),
+                                    )
                                     .child(
                                         div()
                                             .truncate()
@@ -1881,13 +1913,13 @@ impl AutomationsPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .when_some(session_id, |d, sid| {
                                 d.child(
                                     div()
                                         .id(("auto-run-open-session", ix))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .border_1()
@@ -1904,8 +1936,8 @@ impl AutomationsPane {
                                 d.child(
                                     div()
                                         .id(("auto-run-cancel", ix))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(danger_bg)
                                         .border_1()
@@ -1943,25 +1975,25 @@ impl AutomationsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -1973,12 +2005,12 @@ impl AutomationsPane {
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .child(
                                         div()
                                             .id("auto-export-fetch")
-                                            .px(px(10.0))
-                                            .py(px(4.5))
+                                            .px(px(space::S2_5U))
+                                            .py(px(space::legacy::PX4_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s2))
                                             .border_1()
@@ -1995,8 +2027,8 @@ impl AutomationsPane {
                                     .child(
                                         div()
                                             .id("auto-export-copy")
-                                            .px(px(10.0))
-                                            .py(px(4.5))
+                                            .px(px(space::S2_5U))
+                                            .py(px(space::legacy::PX4_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s2))
                                             .border_1()
@@ -2026,7 +2058,7 @@ impl AutomationsPane {
                         div()
                             .w_full()
                             .max_h(px(160.0))
-                            .p(px(10.0))
+                            .p(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
                             .border_1()
@@ -2041,14 +2073,14 @@ impl AutomationsPane {
             .child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -2069,12 +2101,12 @@ impl AutomationsPane {
                             .flex()
                             .flex_wrap()
                             .justify_end()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .id("auto-import-paste-btn")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .border_1()
@@ -2096,8 +2128,8 @@ impl AutomationsPane {
                             .child(
                                 div()
                                     .id("auto-import-submit-btn")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
+                                    .px(px(space::S3U))
+                                    .py(px(space::legacy::PX5))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)
                                     .text_color(cta_fg)
@@ -2247,7 +2279,7 @@ impl Render for AutomationsPane {
             .max_w(px(960.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(body_content);
 
         let mut root = div()
@@ -2269,8 +2301,8 @@ impl Render for AutomationsPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S2U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
@@ -2283,8 +2315,8 @@ impl Render for AutomationsPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S2U))
                     .bg(palette.tint_bg(palette.done))
                     .border_b_1()
                     .border_color(palette.tint_border(palette.done))
@@ -2294,22 +2326,16 @@ impl Render for AutomationsPane {
             );
         }
 
-        root.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(render_centered_block_scroll_viewport(
-                    "automations-main-scroll",
-                    &self.main_scroll,
-                    16.0,
-                    16.0,
-                    16.0,
-                    padded_body,
-                )),
-        )
+        root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
+            render_centered_block_scroll_viewport(
+                "automations-main-scroll",
+                &self.main_scroll,
+                16.0,
+                16.0,
+                16.0,
+                padded_body,
+            ),
+        ))
     }
 }
 
