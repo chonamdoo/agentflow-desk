@@ -12,19 +12,15 @@
     },
     {
       "key": "af.attach.fastExitThresholdMs",
-      "status": "verified",
-      "consumerPath": "server-rs/crates/af-desk-server/src/features/af_cli/attach.rs",
-      "consumerSymbol": "is_backoff_enabled",
-      "behaviorTestPath": "server-rs/crates/af-desk-server/tests/af_attach_loop_e2e.rs",
-      "behaviorTestSymbol": "backoff_fast_exit_backs_off"
+      "status": "pending",
+      "gId": "G3-009",
+      "reason": "missing_value_mutation_behavior_test"
     },
     {
       "key": "af.attach.maxFastExits",
-      "status": "verified",
-      "consumerPath": "server-rs/crates/af-desk-server/src/features/af_cli/attach.rs",
-      "consumerSymbol": "is_backoff_enabled",
-      "behaviorTestPath": "server-rs/crates/af-desk-server/tests/af_attach_loop_e2e.rs",
-      "behaviorTestSymbol": "backoff_five_plus_fast_exits_never_stall"
+      "status": "pending",
+      "gId": "G3-010",
+      "reason": "missing_value_mutation_behavior_test"
     },
     {
       "key": "af.attach.maxStalledTurns",
@@ -55,8 +51,8 @@
       "status": "verified",
       "consumerPath": "server-rs/crates/af-desk-server/src/factory/loop_task.rs",
       "consumerSymbol": "run_pass_for_handle",
-      "behaviorTestPath": "server-rs/crates/af-desk-server/tests/user_regression_cases.rs",
-      "behaviorTestSymbol": "workflow_progress_kill_switch_matches_factory_settings"
+      "behaviorTestPath": "server-rs/crates/af-desk-server/src/factory/loop_task.rs",
+      "behaviorTestSymbol": "run_pass_gatekeeper_stops_with_zero_port_calls_for_all_step1_conditions"
     },
     {
       "key": "factory.killSwitchRevision",
@@ -88,11 +84,9 @@
     },
     {
       "key": "providers.default",
-      "status": "verified",
-      "consumerPath": "server-rs/crates/af-desk-db/src/settings.rs",
-      "consumerSymbol": "resolve_session_body_with_enabled_provider",
-      "behaviorTestPath": "server-rs/crates/af-desk-db/src/settings.rs",
-      "behaviorTestSymbol": "legacy_opencode_default_falls_back_cleanly_and_explicit_opencode_is_rejected"
+      "status": "pending",
+      "gId": "G3-007",
+      "reason": "missing_value_mutation_behavior_test"
     },
     {
       "key": "providers.disabled",
@@ -104,11 +98,9 @@
     },
     {
       "key": "providers.roles",
-      "status": "verified",
-      "consumerPath": "server-rs/crates/af-desk-db/src/settings.rs",
-      "consumerSymbol": "resolve_session_body_with_enabled_provider",
-      "behaviorTestPath": "server-rs/crates/af-desk-db/src/settings.rs",
-      "behaviorTestSymbol": "legacy_opencode_default_falls_back_cleanly_and_explicit_opencode_is_rejected"
+      "status": "pending",
+      "gId": "G3-008",
+      "reason": "missing_value_mutation_behavior_test"
     },
     {
       "key": "responseStyle.customText",
@@ -160,11 +152,9 @@
     },
     {
       "key": "setup.completedAt",
-      "status": "verified",
-      "consumerPath": "server-rs/crates/af-desk-db/src/settings.rs",
-      "consumerSymbol": "sync_setup_completion_fields",
-      "behaviorTestPath": "server-rs/crates/af-desk-db/src/settings.rs",
-      "behaviorTestSymbol": "syncs_setup_completed_flat_and_nested_keys_on_read_and_patch"
+      "status": "pending",
+      "gId": "G3-011",
+      "reason": "normalization_only_no_runtime_effect_test"
     },
     {
       "key": "setupCompleted",
@@ -182,17 +172,15 @@
     },
     {
       "key": "usage.budgets",
-      "status": "verified",
-      "consumerPath": "server-rs/crates/af-desk-db/src/read.rs",
-      "consumerSymbol": "usage_budgets_with_tz",
-      "behaviorTestPath": "server-rs/crates/af-desk-db/src/read.rs",
-      "behaviorTestSymbol": "usage_budgets_computes_per_window_spent_usd"
+      "status": "pending",
+      "gId": "G3-006",
+      "reason": "no_runtime_consumer_stored_in_usage_settings_json"
     },
     {
       "key": "usage.prices",
       "status": "pending",
       "gId": "G3-004",
-      "reason": "missing_behavior_test_for_custom_prices"
+      "reason": "no_runtime_consumer_stored_in_usage_settings_json"
     },
     {
       "key": "version",

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::feature_map::{is_rust_test_file, strip_rust_cfg_test};
+use crate::feature_map::is_rust_test_file;
 
 pub const DEFAULT_SETTINGS_SOURCE_PATH: &str = "server-rs/crates/af-desk-db/src/settings.rs";
 pub const DEFAULT_SETTINGS_FN_NAME: &str = "default_settings_json";
@@ -134,44 +134,57 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
 
 pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
     let mut errors = Vec::new();
+    let canon_root = match fs::canonicalize(repo_root) {
+        Ok(p) => p,
+        Err(err) => {
+            errors.push(format!("failed to canonicalize repo root: {err}"));
+            return GateReport {
+                ok: false,
+                total_keys: 0,
+                verified_count: 0,
+                pending_count: 0,
+                base_pending_count: None,
+                errors,
+            };
+        }
+    };
 
-    let schema_file = repo_root.join(DEFAULT_SETTINGS_SOURCE_PATH);
-    let schema_keys = match fs::read_to_string(&schema_file) {
-        Ok(src) => match extract_persisted_settings_keys(&src) {
-            Ok(keys) => keys,
+    let schema_keys =
+        match read_safe_repo_file(&canon_root, repo_root, DEFAULT_SETTINGS_SOURCE_PATH) {
+            Ok((_, src)) => match extract_persisted_settings_keys(&src) {
+                Ok(keys) => keys,
+                Err(err) => {
+                    errors.push(format!("{DEFAULT_SETTINGS_SOURCE_PATH}: {err}"));
+                    BTreeSet::new()
+                }
+            },
             Err(err) => {
-                errors.push(format!("{DEFAULT_SETTINGS_SOURCE_PATH}: {err}"));
+                errors.push(format!(
+                    "schema source {DEFAULT_SETTINGS_SOURCE_PATH}: {err}"
+                ));
                 BTreeSet::new()
             }
-        },
-        Err(err) => {
-            errors.push(format!(
-                "failed to read schema source {DEFAULT_SETTINGS_SOURCE_PATH}: {err}"
-            ));
-            BTreeSet::new()
-        }
-    };
+        };
 
-    let registry_file = repo_root.join(REGISTRY_PATH);
-    let registry: Option<SettingsRegistry> = match fs::read_to_string(&registry_file) {
-        Ok(raw) => match serde_json::from_str::<SettingsRegistry>(&raw) {
-            Ok(parsed) => Some(parsed),
+    let registry: Option<SettingsRegistry> =
+        match read_safe_repo_file(&canon_root, repo_root, REGISTRY_PATH) {
+            Ok((_, raw)) => match serde_json::from_str::<SettingsRegistry>(&raw) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    errors.push(format!("failed to parse {REGISTRY_PATH}: {err}"));
+                    None
+                }
+            },
             Err(err) => {
-                errors.push(format!("failed to parse {REGISTRY_PATH}: {err}"));
+                errors.push(format!("{REGISTRY_PATH}: {err}"));
                 None
             }
-        },
-        Err(err) => {
-            errors.push(format!("failed to read {REGISTRY_PATH}: {err}"));
-            None
-        }
-    };
+        };
 
-    let pending_file = repo_root.join(PENDING_PATH);
-    let pending_entries = match fs::read_to_string(&pending_file) {
-        Ok(raw) => parse_pending_list(&raw, PENDING_PATH, &mut errors),
+    let pending_entries = match read_safe_repo_file(&canon_root, repo_root, PENDING_PATH) {
+        Ok((_, raw)) => parse_pending_list(&raw, PENDING_PATH, &mut errors),
         Err(err) => {
-            errors.push(format!("failed to read {PENDING_PATH}: {err}"));
+            errors.push(format!("{PENDING_PATH}: {err}"));
             Vec::new()
         }
     };
@@ -205,7 +218,7 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
             match entry.status {
                 EntryStatus::Verified => {
                     verified_count += 1;
-                    verify_verified_entry(repo_root, entry, &mut errors);
+                    verify_verified_entry(&canon_root, repo_root, entry, &mut errors);
                 }
                 EntryStatus::Pending => {
                     verify_pending_entry(entry, &mut pending_registry, &mut errors);
@@ -271,7 +284,35 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
     }
 }
 
-fn verify_verified_entry(repo_root: &Path, entry: &RegistryEntry, errors: &mut Vec<String>) {
+fn read_safe_repo_file(
+    canon_root: &Path,
+    repo_root: &Path,
+    rel: &str,
+) -> Result<(String, String), String> {
+    if !is_safe_rel_path(rel) {
+        return Err(format!("unsafe relative path `{rel}`"));
+    }
+    let joined = repo_root.join(rel);
+    let meta = fs::symlink_metadata(&joined).map_err(|e| format!("missing `{rel}`: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("symlink path `{rel}` is not allowed"));
+    }
+    let canon_file =
+        fs::canonicalize(&joined).map_err(|e| format!("canonicalize `{rel}` failed: {e}"))?;
+    let rel_canon = canon_file
+        .strip_prefix(canon_root)
+        .map_err(|_| format!("path `{rel}` escapes repository root"))?;
+    let canon_posix = rel_canon.to_string_lossy().replace('\\', "/");
+    let content = fs::read_to_string(&canon_file).map_err(|e| format!("read failed: {e}"))?;
+    Ok((canon_posix, content))
+}
+
+fn verify_verified_entry(
+    canon_root: &Path,
+    repo_root: &Path,
+    entry: &RegistryEntry,
+    errors: &mut Vec<String>,
+) {
     if entry.g_id.is_some() {
         errors.push(format!(
             "{REGISTRY_PATH}: verified key `{}` must not declare gId",
@@ -316,69 +357,68 @@ fn verify_verified_entry(repo_root: &Path, entry: &RegistryEntry, errors: &mut V
         return;
     };
 
-    if !is_safe_rel_path(consumer_path) {
-        errors.push(format!(
-            "{REGISTRY_PATH}: invalid consumerPath `{consumer_path}` for `{}`",
-            entry.key
-        ));
-    } else if is_test_source_path(consumer_path) {
+    if is_test_source_path(consumer_path) {
         errors.push(format!(
             "{REGISTRY_PATH}: consumerPath `{consumer_path}` for `{}` must be production code",
             entry.key
         ));
     } else {
-        let full_consumer = repo_root.join(consumer_path);
-        match fs::read_to_string(&full_consumer) {
-            Ok(raw) => {
-                let prod_src = if consumer_path.ends_with(".rs") {
-                    strip_rust_cfg_test(&raw)
-                } else {
-                    raw
-                };
-                if !contains_whole_identifier(&prod_src, consumer_symbol) {
+        match read_safe_repo_file(canon_root, repo_root, consumer_path) {
+            Ok((canon_rel, raw)) => {
+                if is_test_source_path(&canon_rel) {
                     errors.push(format!(
-                        "consumer symbol `{consumer_symbol}` not found in production code `{consumer_path}` for `{}`",
+                        "{REGISTRY_PATH}: canonical consumerPath `{canon_rel}` for `{}` is a test file",
                         entry.key
                     ));
+                } else {
+                    let prod_src = if canon_rel.ends_with(".rs") {
+                        split_rust_prod_and_test(&raw).0
+                    } else {
+                        strip_js_comments(&raw)
+                    };
+                    if !contains_code_identifier(&prod_src, consumer_symbol) {
+                        errors.push(format!(
+                            "consumer symbol `{consumer_symbol}` not found in production code `{consumer_path}` for `{}`",
+                            entry.key
+                        ));
+                    }
                 }
             }
             Err(err) => {
                 errors.push(format!(
-                    "failed to read consumerPath `{consumer_path}` for `{}`: {err}",
+                    "invalid consumerPath `{consumer_path}` for `{}`: {err}",
                     entry.key
                 ));
             }
         }
     }
 
-    if !is_safe_rel_path(test_path) {
-        errors.push(format!(
-            "{REGISTRY_PATH}: invalid behaviorTestPath `{test_path}` for `{}`",
-            entry.key
-        ));
-    } else {
-        let full_test = repo_root.join(test_path);
-        match fs::read_to_string(&full_test) {
-            Ok(raw) => {
-                let ok = if test_path.ends_with(".rs") {
-                    let regions = extract_rust_test_region(&raw, is_rust_test_file(test_path));
-                    has_rust_test_fn(&regions, test_symbol)
+    match read_safe_repo_file(canon_root, repo_root, test_path) {
+        Ok((canon_rel, raw)) => {
+            let ok = if canon_rel.ends_with(".rs") {
+                let region = if is_rust_test_file(&canon_rel) {
+                    raw
                 } else {
-                    is_test_source_path(test_path) && raw.contains(test_symbol)
+                    split_rust_prod_and_test(&raw).1
                 };
-                if !ok {
-                    errors.push(format!(
-                        "behavior test symbol `{test_symbol}` not found in `{test_path}` for `{}`",
-                        entry.key
-                    ));
-                }
-            }
-            Err(err) => {
+                has_rust_test_fn(&region, test_symbol)
+            } else if is_test_source_path(&canon_rel) {
+                has_js_test_case(&raw, test_symbol)
+            } else {
+                false
+            };
+            if !ok {
                 errors.push(format!(
-                    "failed to read behaviorTestPath `{test_path}` for `{}`: {err}",
+                    "behavior test symbol `{test_symbol}` not found as active test in `{test_path}` for `{}`",
                     entry.key
                 ));
             }
+        }
+        Err(err) => {
+            errors.push(format!(
+                "invalid behaviorTestPath `{test_path}` for `{}`: {err}",
+                entry.key
+            ));
         }
     }
 }
@@ -388,7 +428,11 @@ fn verify_pending_entry(
     pending_registry: &mut BTreeMap<String, String>,
     errors: &mut Vec<String>,
 ) {
-    let Some(g_id) = entry.g_id.as_deref().filter(|s| is_valid_g_id(s)) else {
+    let Some(g_id) = entry
+        .g_id
+        .as_deref()
+        .filter(|s| parse_g_id_num(s).is_some())
+    else {
         errors.push(format!(
             "{REGISTRY_PATH}: pending key `{}` requires gId matching G3-NNN",
             entry.key
@@ -412,7 +456,7 @@ fn verify_pending_entry(
 fn parse_pending_list(raw: &str, label: &str, errors: &mut Vec<String>) -> Vec<PendingEntry> {
     let mut entries = Vec::new();
     let mut seen_ids = BTreeSet::new();
-    let mut prev_id: Option<String> = None;
+    let mut prev_num: Option<(u64, String)> = None;
 
     for (idx, raw_line) in raw.lines().enumerate() {
         let line_no = idx + 1;
@@ -430,24 +474,24 @@ fn parse_pending_list(raw: &str, label: &str, errors: &mut Vec<String>) -> Vec<P
         let g_id = cols[0].trim();
         let key = cols[1].trim();
         let reason = cols[2].trim();
-        if !is_valid_g_id(g_id) {
+        let Some(num) = parse_g_id_num(g_id) else {
             errors.push(format!(
                 "{label}:{line_no}: invalid pending ID `{g_id}` (expected G3-NNN)"
             ));
             continue;
-        }
+        };
         if !seen_ids.insert(g_id.to_string()) {
             errors.push(format!("{label}:{line_no}: duplicate pending ID `{g_id}`"));
             continue;
         }
-        if let Some(prev) = prev_id.as_deref()
-            && g_id < prev
+        if let Some((prev_n, prev_id)) = prev_num.as_ref()
+            && num < *prev_n
         {
             errors.push(format!(
-                "{label}:{line_no}: pending IDs must be sorted (`{g_id}` follows `{prev}`)"
+                "{label}:{line_no}: pending IDs must be sorted (`{g_id}` follows `{prev_id}`)"
             ));
         }
-        prev_id = Some(g_id.to_string());
+        prev_num = Some((num, g_id.to_string()));
         entries.push(PendingEntry {
             g_id: g_id.to_string(),
             key: key.to_string(),
@@ -463,13 +507,23 @@ fn check_shrink_only_against_base(
     current_map: &BTreeMap<String, String>,
     errors: &mut Vec<String>,
 ) -> Option<usize> {
+    if base_ref.is_empty() || base_ref.starts_with('-') {
+        errors.push(format!("invalid git base ref `{base_ref}`"));
+        return None;
+    }
+
     let verify_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base_ref}^{{commit}}"),
+        ])
         .output();
-    match verify_out {
-        Ok(out) if out.status.success() => {}
+    let base_sha = match verify_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         Ok(out) => {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
             errors.push(format!("invalid git base ref `{base_ref}`: {msg}"));
@@ -479,23 +533,50 @@ fn check_shrink_only_against_base(
             errors.push(format!("failed to invoke git for `{base_ref}`: {err}"));
             return None;
         }
-    }
+    };
 
-    let spec = format!("{base_ref}:{PENDING_PATH}");
-    let exists_out = Command::new("git")
+    let tree_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["cat-file", "-e", &spec])
+        .args([
+            "ls-tree",
+            "--name-only",
+            &base_sha,
+            "--",
+            PENDING_PATH,
+            REGISTRY_PATH,
+        ])
         .output();
-    match exists_out {
-        Ok(out) if out.status.success() => {}
-        Ok(_) => return Some(0),
-        Err(err) => {
-            errors.push(format!("failed to check base pending file `{spec}`: {err}"));
+    let present_files: BTreeSet<String> = match tree_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            errors.push(format!("failed to inspect base tree `{base_sha}`: {msg}"));
             return None;
         }
+        Err(err) => {
+            errors.push(format!("failed to execute git ls-tree `{base_sha}`: {err}"));
+            return None;
+        }
+    };
+
+    let has_pending = present_files.contains(PENDING_PATH);
+    let has_registry = present_files.contains(REGISTRY_PATH);
+    if !has_pending {
+        if has_registry {
+            errors.push(format!(
+                "base commit `{base_ref}` has {REGISTRY_PATH} without {PENDING_PATH}; refusing to bypass shrink-only check"
+            ));
+        }
+        return None;
     }
 
+    let spec = format!("{base_sha}:{PENDING_PATH}");
     let show_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -539,19 +620,20 @@ fn check_shrink_only_against_base(
     Some(base_entries.len())
 }
 
-fn is_valid_g_id(s: &str) -> bool {
-    let Some(digits) = s.strip_prefix("G3-") else {
-        return false;
-    };
-    digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit())
+fn parse_g_id_num(s: &str) -> Option<u64> {
+    let digits = s.strip_prefix("G3-")?;
+    if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
         return false;
     }
-    let path = Path::new(rel);
-    path.components()
+    Path::new(rel)
+        .components()
         .all(|comp| matches!(comp, Component::Normal(_)))
 }
 
@@ -563,113 +645,351 @@ fn is_test_source_path(rel: &str) -> bool {
         || rel.ends_with(".spec.tsx")
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_whole_identifier(haystack: &str, ident: &str) -> bool {
-    if ident.is_empty() {
+fn contains_code_identifier(source: &str, target: &str) -> bool {
+    if target.is_empty() {
         return false;
     }
-    let bytes = haystack.as_bytes();
-    let needle = ident.as_bytes();
-    let mut offset = 0usize;
-    while let Some(pos) = haystack[offset..].find(ident) {
-        let start = offset + pos;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-fn extract_rust_test_region(source: &str, whole_file_is_test: bool) -> String {
-    if whole_file_is_test {
-        return source.to_string();
-    }
     let bytes = source.as_bytes();
-    let mut collected = String::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        if bytes[pos] == b'#'
-            && let Some(brace_pos) = find_cfg_test_mod_brace(source, pos)
-            && let Some(end_pos) = find_matching_delim(bytes, brace_pos, b'{', b'}')
-        {
-            collected.push_str(&source[brace_pos..=end_pos]);
-            collected.push('\n');
-            pos = end_pos + 1;
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        if is_ident_start(bytes[pos]) {
+            let end = scan_ident_end(bytes, pos);
+            if &source[pos..end] == target {
+                return true;
+            }
+            pos = end;
             continue;
         }
         pos += 1;
     }
-    collected
+    false
+}
+
+fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start + 1;
+    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+fn split_rust_prod_and_test(source: &str) -> (String, String) {
+    let bytes = source.as_bytes();
+    let mut prod = String::with_capacity(source.len());
+    let mut test_only = String::new();
+    let mut copy_from = 0usize;
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        if bytes[pos] == b'#' && bytes.get(pos + 1) == Some(&b'[') {
+            let attr_start = pos;
+            let mut cursor = pos;
+            let mut has_cfg_test = false;
+            while cursor < bytes.len()
+                && bytes[cursor] == b'#'
+                && bytes.get(cursor + 1) == Some(&b'[')
+            {
+                let Some(attr_close) = find_matching_delim(bytes, cursor + 1, b'[', b']') else {
+                    break;
+                };
+                if is_cfg_test_attr(&source[cursor..=attr_close]) {
+                    has_cfg_test = true;
+                }
+                cursor = skip_rust_ws_comments(bytes, attr_close + 1);
+            }
+            if has_cfg_test && let Some(item_end) = find_rust_cfg_test_extent(source, bytes, cursor)
+            {
+                prod.push_str(&source[copy_from..attr_start]);
+                prod.push(' ');
+                test_only.push_str(&source[attr_start..=item_end]);
+                test_only.push('\n');
+                pos = item_end + 1;
+                copy_from = pos;
+                continue;
+            }
+            pos = cursor.max(pos + 1);
+            continue;
+        }
+        pos += 1;
+    }
+    prod.push_str(&source[copy_from..]);
+    (prod, test_only)
+}
+
+fn is_cfg_test_attr(attr_raw: &str) -> bool {
+    normalize_attr(attr_raw) == "#[cfg(test)]"
+}
+
+fn find_rust_cfg_test_extent(source: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = skip_rust_ws_comments(bytes, start);
+    let mut is_use = false;
+    let mut is_item = false;
+    if pos < bytes.len() && is_ident_start(bytes[pos]) {
+        let mut peek = pos;
+        let first_end = scan_ident_end(bytes, peek);
+        if &source[peek..first_end] == "pub" {
+            peek = skip_rust_ws_comments(bytes, first_end);
+            if bytes.get(peek) == Some(&b'(')
+                && let Some(p_end) = find_matching_delim(bytes, peek, b'(', b')')
+            {
+                peek = skip_rust_ws_comments(bytes, p_end + 1);
+            }
+        }
+        if peek < bytes.len() && is_ident_start(bytes[peek]) {
+            let kw_end = scan_ident_end(bytes, peek);
+            let kw = &source[peek..kw_end];
+            is_use = kw == "use";
+            is_item = matches!(
+                kw,
+                "mod"
+                    | "fn"
+                    | "async"
+                    | "unsafe"
+                    | "const"
+                    | "extern"
+                    | "struct"
+                    | "enum"
+                    | "trait"
+                    | "impl"
+                    | "type"
+                    | "static"
+                    | "use"
+                    | "macro_rules"
+            );
+        }
+    }
+
+    while pos < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        match bytes[pos] {
+            b';' => return Some(pos),
+            b',' if !is_item => return Some(pos),
+            b'}' | b')' | b']' => return pos.checked_sub(1),
+            b'{' => {
+                let end = find_matching_delim(bytes, pos, b'{', b'}')?;
+                if !is_use && is_item {
+                    return Some(end);
+                }
+                pos = end + 1;
+            }
+            b'(' => {
+                let end = find_matching_delim(bytes, pos, b'(', b')')?;
+                pos = end + 1;
+            }
+            b'[' => {
+                let end = find_matching_delim(bytes, pos, b'[', b']')?;
+                pos = end + 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
 }
 
 fn has_rust_test_fn(test_region: &str, fn_name: &str) -> bool {
     if fn_name.is_empty() {
         return false;
     }
-    let pattern = format!("fn {fn_name}");
     let bytes = test_region.as_bytes();
-    let mut offset = 0usize;
-    while let Some(pos) = test_region[offset..].find(&pattern) {
-        let abs = offset + pos;
-        let left_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
-        let after = abs + pattern.len();
-        let mut cursor = after;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+    let mut pos = 0usize;
+    let mut attrs: Vec<String> = Vec::new();
+
+    while pos < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
+            pos = next;
+            continue;
         }
-        if left_ok && bytes.get(cursor) == Some(&b'(') {
-            return true;
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+            continue;
         }
-        offset = abs + 1;
+        if bytes[pos] == b'#' && bytes.get(pos + 1) == Some(&b'[') {
+            if let Some(close) = find_matching_delim(bytes, pos + 1, b'[', b']') {
+                attrs.push(normalize_attr(&test_region[pos..=close]));
+                pos = close + 1;
+                continue;
+            }
+            break;
+        }
+        if is_ident_start(bytes[pos]) {
+            let end = scan_ident_end(bytes, pos);
+            let word = &test_region[pos..end];
+            match word {
+                "pub" => {
+                    let after = skip_rust_ws_comments(bytes, end);
+                    if bytes.get(after) == Some(&b'(')
+                        && let Some(close) = find_matching_delim(bytes, after, b'(', b')')
+                    {
+                        pos = close + 1;
+                        continue;
+                    }
+                    pos = end;
+                    continue;
+                }
+                "async" | "unsafe" | "const" => {
+                    pos = end;
+                    continue;
+                }
+                "extern" => {
+                    let after = skip_rust_ws_comments(bytes, end);
+                    if bytes.get(after) == Some(&b'"')
+                        && let Some(str_end) = skip_rust_string_or_comment(bytes, after)
+                    {
+                        pos = str_end;
+                        continue;
+                    }
+                    pos = end;
+                    continue;
+                }
+                "fn" => {
+                    let after_fn = skip_rust_ws_comments(bytes, end);
+                    if after_fn < bytes.len() && is_ident_start(bytes[after_fn]) {
+                        let name_end = scan_ident_end(bytes, after_fn);
+                        let name = &test_region[after_fn..name_end];
+                        let after_name = skip_rust_ws_comments(bytes, name_end);
+                        if bytes.get(after_name) == Some(&b'(') && name == fn_name {
+                            let has_test = attrs.iter().any(|a| is_test_attribute(a));
+                            let has_ignore = attrs.iter().any(|a| is_ignore_attribute(a));
+                            if has_test && !has_ignore {
+                                return true;
+                            }
+                        }
+                    }
+                    attrs.clear();
+                    pos = end;
+                    continue;
+                }
+                _ => {
+                    attrs.clear();
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+        attrs.clear();
+        pos += 1;
     }
     false
 }
 
-fn find_cfg_test_mod_brace(source: &str, start: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    if !bytes[start..].starts_with(b"#[cfg(test)]") {
-        return None;
+fn normalize_attr(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(next) = skip_rust_comment(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if let Some(next) = skip_rust_string_or_char(bytes, pos) {
+            out.push_str(&raw[pos..next]);
+            pos = next;
+            continue;
+        }
+        let c = raw[pos..].chars().next().unwrap_or('\0');
+        out.push(c);
+        pos += c.len_utf8();
     }
-    let mut pos = skip_ws_and_comments(bytes, start + b"#[cfg(test)]".len());
-    if bytes[pos..].starts_with(b"pub")
-        && bytes.get(pos + 3).is_some_and(|b| b.is_ascii_whitespace())
-    {
-        pos = skip_ws_and_comments(bytes, pos + 3);
+    out
+}
+
+fn attr_head(norm_attr: &str) -> &str {
+    let inner = norm_attr
+        .strip_prefix("#[")
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(norm_attr);
+    let before_paren = inner.split('(').next().unwrap_or(inner);
+    before_paren.split('=').next().unwrap_or(before_paren)
+}
+
+fn is_test_attribute(norm_attr: &str) -> bool {
+    let head = attr_head(norm_attr);
+    head == "test" || head.ends_with("::test")
+}
+
+fn is_ignore_attribute(norm_attr: &str) -> bool {
+    let head = attr_head(norm_attr);
+    head == "ignore" || head.ends_with("::ignore")
+}
+
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(next) = skip_rust_comment(bytes, pos) {
+            out.push(' ');
+            pos = next;
+            continue;
+        }
+        if let Some(ch) = bytes.get(pos).copied()
+            && matches!(ch, b'"' | b'\'' | b'`')
+        {
+            let mut idx = pos + 1;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' {
+                    idx = (idx + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[idx] == ch {
+                    idx += 1;
+                    break;
+                }
+                idx += 1;
+            }
+            out.push_str(&src[pos..idx]);
+            pos = idx;
+            continue;
+        }
+        let c = src[pos..].chars().next().unwrap_or('\0');
+        out.push(c);
+        pos += c.len_utf8();
     }
-    if !bytes[pos..].starts_with(b"mod")
-        || !bytes.get(pos + 3).is_some_and(|b| b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    pos = skip_ws_and_comments(bytes, pos + 3);
-    let name_start = pos;
-    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
-        pos += 1;
-    }
-    if pos == name_start {
-        return None;
-    }
-    pos = skip_ws_and_comments(bytes, pos);
-    (bytes.get(pos) == Some(&b'{')).then_some(pos)
+    out
+}
+
+fn has_js_test_case(raw: &str, test_symbol: &str) -> bool {
+    let clean = strip_js_comments(raw);
+    let q1 = format!("\"{test_symbol}\"");
+    let q2 = format!("'{test_symbol}'");
+    let q3 = format!("`{test_symbol}`");
+    clean.contains(&q1) || clean.contains(&q2) || clean.contains(&q3)
 }
 
 pub fn extract_persisted_settings_keys(settings_rs_src: &str) -> Result<BTreeSet<String>, String> {
-    let bytes = settings_rs_src.as_bytes();
-    let fn_pos = find_fn_default_settings_json(settings_rs_src)
+    let prod_only = split_rust_prod_and_test(settings_rs_src).0;
+    let bytes = prod_only.as_bytes();
+    let fn_pos = find_fn_default_settings_json(&prod_only)
         .ok_or_else(|| format!("missing `{DEFAULT_SETTINGS_FN_NAME}` function"))?;
     let fn_brace = find_next_brace(bytes, fn_pos)
         .ok_or_else(|| format!("missing body brace for `{DEFAULT_SETTINGS_FN_NAME}`"))?;
     let fn_end = find_matching_delim(bytes, fn_brace, b'{', b'}')
         .ok_or_else(|| format!("unclosed body brace for `{DEFAULT_SETTINGS_FN_NAME}`"))?;
 
-    let body = &settings_rs_src[fn_brace..=fn_end];
+    let body = &prod_only[fn_brace..=fn_end];
     let body_bytes = body.as_bytes();
     let json_pos = find_json_macro_object_brace(body)
         .ok_or_else(|| format!("missing `json!({{ ... }})` in `{DEFAULT_SETTINGS_FN_NAME}`"))?;
@@ -687,21 +1007,31 @@ pub fn extract_persisted_settings_keys(settings_rs_src: &str) -> Result<BTreeSet
 }
 
 fn find_fn_default_settings_json(src: &str) -> Option<usize> {
-    let needle = format!("fn {DEFAULT_SETTINGS_FN_NAME}");
     let bytes = src.as_bytes();
-    let mut offset = 0usize;
-    while let Some(pos) = src[offset..].find(&needle) {
-        let abs = offset + pos;
-        let left_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
-        let after = abs + needle.len();
-        let mut cursor = after;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
+            pos = next;
+            continue;
         }
-        if left_ok && bytes.get(cursor) == Some(&b'(') {
-            return Some(abs);
+        if is_ident_start(bytes[pos]) {
+            let end = scan_ident_end(bytes, pos);
+            if &src[pos..end] == "fn" {
+                let name_start = skip_rust_ws_comments(bytes, end);
+                if name_start < bytes.len() && is_ident_start(bytes[name_start]) {
+                    let name_end = scan_ident_end(bytes, name_start);
+                    if &src[name_start..name_end] == DEFAULT_SETTINGS_FN_NAME {
+                        let after_name = skip_rust_ws_comments(bytes, name_end);
+                        if bytes.get(after_name) == Some(&b'(') {
+                            return Some(pos);
+                        }
+                    }
+                }
+            }
+            pos = end;
+            continue;
         }
-        offset = abs + 1;
+        pos += 1;
     }
     None
 }
@@ -709,7 +1039,7 @@ fn find_fn_default_settings_json(src: &str) -> Option<usize> {
 fn find_next_brace(bytes: &[u8], start: usize) -> Option<usize> {
     let mut pos = start;
     while pos < bytes.len() {
-        if let Some(next) = skip_string_or_comment(bytes, pos) {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
             pos = next;
             continue;
         }
@@ -725,14 +1055,14 @@ fn find_json_macro_object_brace(body: &str) -> Option<usize> {
     let bytes = body.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        if let Some(next) = skip_string_or_comment(bytes, pos) {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
             pos = next;
             continue;
         }
-        if bytes[pos..].starts_with(b"json!") {
-            let after_macro = skip_ws_and_comments(bytes, pos + 5);
+        if bytes[pos..].starts_with(b"json!") && (pos == 0 || !is_ident_byte(bytes[pos - 1])) {
+            let after_macro = skip_rust_ws_comments(bytes, pos + 5);
             if bytes.get(after_macro) == Some(&b'(') {
-                let obj_start = skip_ws_and_comments(bytes, after_macro + 1);
+                let obj_start = skip_rust_ws_comments(bytes, after_macro + 1);
                 if bytes.get(obj_start) == Some(&b'{') {
                     return Some(obj_start);
                 }
@@ -749,14 +1079,14 @@ fn collect_json_object_keys(
     out: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let bytes = inner.as_bytes();
-    let mut pos = skip_ws_and_comments(bytes, 0);
+    let mut pos = skip_rust_ws_comments(bytes, 0);
     while pos < bytes.len() {
         let (key, after_key) = parse_json_string(inner, pos)?;
-        let colon_pos = skip_ws_and_comments(bytes, after_key);
+        let colon_pos = skip_rust_ws_comments(bytes, after_key);
         if bytes.get(colon_pos) != Some(&b':') {
             return Err(format!("expected `:` after settings key `{key}`"));
         }
-        let val_start = skip_ws_and_comments(bytes, colon_pos + 1);
+        let val_start = skip_rust_ws_comments(bytes, colon_pos + 1);
         if val_start >= bytes.len() {
             return Err(format!("missing value for settings key `{key}`"));
         }
@@ -767,10 +1097,11 @@ fn collect_json_object_keys(
         };
 
         let val_end = find_top_level_comma_or_end(bytes, val_start)?;
-        let val_slice = inner[val_start..val_end].trim();
-        if let Some(nested_inner) = unwrap_object_literal(val_slice)? {
+        if let Some((obj_open, obj_close)) =
+            find_nested_object_bounds(inner, bytes, val_start, val_end)
+        {
             let before = out.len();
-            collect_json_object_keys(nested_inner, &full_key, out)?;
+            collect_json_object_keys(&inner[obj_open + 1..obj_close], &full_key, out)?;
             if out.len() == before {
                 out.insert(full_key);
             }
@@ -779,7 +1110,7 @@ fn collect_json_object_keys(
         }
 
         pos = if bytes.get(val_end) == Some(&b',') {
-            skip_ws_and_comments(bytes, val_end + 1)
+            skip_rust_ws_comments(bytes, val_end + 1)
         } else {
             val_end
         };
@@ -787,21 +1118,45 @@ fn collect_json_object_keys(
     Ok(())
 }
 
-fn unwrap_object_literal(val: &str) -> Result<Option<&str>, String> {
-    let trimmed = val.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Ok(Some(&trimmed[1..trimmed.len() - 1]));
+fn find_nested_object_bounds(
+    src: &str,
+    bytes: &[u8],
+    val_start: usize,
+    val_end: usize,
+) -> Option<(usize, usize)> {
+    let start = skip_rust_ws_comments(bytes, val_start);
+    if start >= val_end {
+        return None;
     }
-    if let Some(after_macro) = trimmed.strip_prefix("json!") {
-        let after_ws = after_macro.trim();
-        if after_ws.starts_with('(') && after_ws.ends_with(')') {
-            let inner = after_ws[1..after_ws.len() - 1].trim();
-            if inner.starts_with('{') && inner.ends_with('}') {
-                return Ok(Some(&inner[1..inner.len() - 1]));
-            }
+    let obj_open = if bytes[start] == b'{' {
+        start
+    } else if src[start..val_end].starts_with("json!") {
+        let after_macro = skip_rust_ws_comments(bytes, start + 5);
+        if bytes.get(after_macro) != Some(&b'(') {
+            return None;
         }
-    }
-    Ok(None)
+        let after_paren = skip_rust_ws_comments(bytes, after_macro + 1);
+        if bytes.get(after_paren) != Some(&b'{') {
+            return None;
+        }
+        let close = find_matching_delim(bytes, after_paren, b'{', b'}')?;
+        let after_obj = skip_rust_ws_comments(bytes, close + 1);
+        let paren_close = find_matching_delim(bytes, after_macro, b'(', b')')?;
+        if after_obj != paren_close {
+            return None;
+        }
+        let trailing = skip_rust_ws_comments(bytes, paren_close + 1);
+        if trailing != val_end {
+            return None;
+        }
+        return Some((after_paren, close));
+    } else {
+        return None;
+    };
+
+    let close = find_matching_delim(bytes, obj_open, b'{', b'}')?;
+    let trailing = skip_rust_ws_comments(bytes, close + 1);
+    (trailing == val_end).then_some((obj_open, close))
 }
 
 fn parse_json_string(src: &str, start: usize) -> Result<(String, usize), String> {
@@ -839,7 +1194,7 @@ fn find_top_level_comma_or_end(bytes: &[u8], start: usize) -> Result<usize, Stri
     let mut depth_paren = 0usize;
     let mut depth_bracket = 0usize;
     while pos < bytes.len() {
-        if let Some(next) = skip_string_or_comment(bytes, pos) {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
             pos = next;
             continue;
         }
@@ -878,25 +1233,14 @@ fn find_top_level_comma_or_end(bytes: &[u8], start: usize) -> Result<usize, Stri
     Ok(bytes.len())
 }
 
-fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+fn skip_rust_ws_comments(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() {
         if bytes[pos].is_ascii_whitespace() {
             pos += 1;
             continue;
         }
-        if bytes[pos..].starts_with(b"//") {
-            pos += 2;
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            continue;
-        }
-        if bytes[pos..].starts_with(b"/*") {
-            pos += 2;
-            while pos + 1 < bytes.len() && !bytes[pos..].starts_with(b"*/") {
-                pos += 1;
-            }
-            pos = (pos + 2).min(bytes.len());
+        if let Some(next) = skip_rust_comment(bytes, pos) {
+            pos = next;
             continue;
         }
         break;
@@ -904,7 +1248,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn skip_string_or_comment(bytes: &[u8], pos: usize) -> Option<usize> {
+fn skip_rust_comment(bytes: &[u8], pos: usize) -> Option<usize> {
     if bytes[pos..].starts_with(b"//") {
         let mut idx = pos + 2;
         while idx < bytes.len() && bytes[idx] != b'\n' {
@@ -913,40 +1257,122 @@ fn skip_string_or_comment(bytes: &[u8], pos: usize) -> Option<usize> {
         return Some(idx);
     }
     if bytes[pos..].starts_with(b"/*") {
+        let mut depth = 1usize;
         let mut idx = pos + 2;
-        while idx + 1 < bytes.len() && !bytes[idx..].starts_with(b"*/") {
-            idx += 1;
-        }
-        return Some((idx + 2).min(bytes.len()));
-    }
-    if bytes[pos] == b'"' {
-        let mut idx = pos + 1;
-        while idx < bytes.len() {
-            if bytes[idx] == b'\\' {
+        while idx + 1 < bytes.len() && depth > 0 {
+            if bytes[idx..].starts_with(b"/*") {
+                depth += 1;
                 idx += 2;
-                continue;
+            } else if bytes[idx..].starts_with(b"*/") {
+                depth -= 1;
+                idx += 2;
+            } else {
+                idx += 1;
             }
-            if bytes[idx] == b'"' {
-                return Some(idx + 1);
-            }
-            idx += 1;
         }
-        return Some(bytes.len());
-    }
-    if bytes[pos] == b'r'
-        && let Some((end, _)) = match_raw_string(bytes, pos)
-    {
-        return Some(end);
+        return Some(if depth == 0 { idx } else { bytes.len() });
     }
     None
 }
 
-fn match_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    if bytes.get(start) != Some(&b'r') {
+fn skip_rust_string_or_char(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes[pos] == b'"' {
+        return Some(scan_quoted_end(bytes, pos + 1, b'"'));
+    }
+    if (bytes[pos] == b'b' || bytes[pos] == b'c')
+        && bytes.get(pos + 1) == Some(&b'"')
+        && (pos == 0 || !is_ident_byte(bytes[pos - 1]))
+    {
+        return Some(scan_quoted_end(bytes, pos + 2, b'"'));
+    }
+    if bytes[pos] == b'r'
+        && (pos == 0 || !is_ident_byte(bytes[pos - 1]))
+        && let Some(end) = match_raw_string(bytes, pos)
+    {
+        return Some(end);
+    }
+    if (bytes[pos] == b'b' || bytes[pos] == b'c')
+        && bytes.get(pos + 1) == Some(&b'r')
+        && (pos == 0 || !is_ident_byte(bytes[pos - 1]))
+        && let Some(end) = match_raw_string(bytes, pos + 1)
+    {
+        return Some(end);
+    }
+    if bytes[pos] == b'b'
+        && bytes.get(pos + 1) == Some(&b'\'')
+        && (pos == 0 || !is_ident_byte(bytes[pos - 1]))
+        && let Some(end) = match_char_literal(bytes, pos + 1)
+    {
+        return Some(end);
+    }
+    if bytes[pos] == b'\'' {
+        return match_char_literal(bytes, pos);
+    }
+    None
+}
+
+fn skip_rust_string_or_comment(bytes: &[u8], pos: usize) -> Option<usize> {
+    skip_rust_comment(bytes, pos).or_else(|| skip_rust_string_or_char(bytes, pos))
+}
+
+fn skip_rust_non_code(bytes: &[u8], pos: usize) -> Option<usize> {
+    skip_rust_string_or_comment(bytes, pos)
+}
+
+fn scan_quoted_end(bytes: &[u8], mut idx: usize, quote: u8) -> usize {
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' {
+            idx = (idx + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[idx] == quote {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    bytes.len()
+}
+
+fn match_char_literal(bytes: &[u8], quote_pos: usize) -> Option<usize> {
+    if bytes.get(quote_pos) != Some(&b'\'') {
+        return None;
+    }
+    let next = quote_pos + 1;
+    if next >= bytes.len() {
+        return None;
+    }
+    if bytes[next] == b'\\' {
+        let mut idx = next + 2;
+        let limit = (next + 12).min(bytes.len());
+        while idx < limit {
+            if bytes[idx] == b'\'' {
+                return Some(idx + 1);
+            }
+            if bytes[idx] == b'\n' {
+                return None;
+            }
+            idx += 1;
+        }
+        return None;
+    }
+    if bytes[next] == b'\'' || bytes[next] == b'\n' {
+        return None;
+    }
+    let ch_len = std::str::from_utf8(&bytes[next..])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(char::len_utf8)
+        .unwrap_or(1);
+    let close = next + ch_len;
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
+}
+
+fn match_raw_string(bytes: &[u8], r_pos: usize) -> Option<usize> {
+    if bytes.get(r_pos) != Some(&b'r') {
         return None;
     }
     let mut hashes = 0usize;
-    let mut idx = start + 1;
+    let mut idx = r_pos + 1;
     while bytes.get(idx) == Some(&b'#') {
         hashes += 1;
         idx += 1;
@@ -962,12 +1388,12 @@ fn match_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
                 match_hashes += 1;
             }
             if match_hashes == hashes {
-                return Some((idx + 1 + hashes, hashes));
+                return Some(idx + 1 + hashes);
             }
         }
         idx += 1;
     }
-    Some((bytes.len(), hashes))
+    Some(bytes.len())
 }
 
 fn find_matching_delim(bytes: &[u8], open_pos: usize, open: u8, close: u8) -> Option<usize> {
@@ -977,7 +1403,7 @@ fn find_matching_delim(bytes: &[u8], open_pos: usize, open: u8, close: u8) -> Op
     let mut depth = 0usize;
     let mut pos = open_pos;
     while pos < bytes.len() {
-        if let Some(next) = skip_string_or_comment(bytes, pos) {
+        if let Some(next) = skip_rust_non_code(bytes, pos) {
             pos = next;
             continue;
         }
