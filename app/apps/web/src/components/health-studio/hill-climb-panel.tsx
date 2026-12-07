@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Badge,
   Card,
@@ -16,15 +17,25 @@ import {
   StatCard,
   Well,
 } from "@/components/ui/design-system";
-import type { HillClimbRunsResponse } from "./health-studio-api";
+import {
+  type HillClimbRunsResponse,
+  normalizeHillClimbVerdict,
+  type StartHillClimbInput,
+  type StartHillClimbResponse,
+} from "./health-studio-api";
+import { HillClimbForm } from "./hill-climb-form";
 
 const OFFLINE_HILL_CLIMB_CMD =
-  "python3 tools/skill-eval-loop/run_loop.py hill-climb --skill skills/desk/<skill>/1.0.0/SKILL.md --benchmark <sealed-benchmark.json> --max-rounds 3";
+  "af-skill-eval-loop hill-climb --skill <skill-dir>/SKILL.md --benchmark <sealed-benchmark.json> --max-rounds 3 --layer 0 --format json";
 
 function verdictMeta(verdict: string): { readonly label: string; readonly tone: DsStatusTone } {
-  switch (verdict) {
+  switch (normalizeHillClimbVerdict(verdict)) {
     case "PASS":
       return { label: "개선 통과", tone: "done" };
+    case "IMPROVED":
+      return { label: "점수 개선됨", tone: "done" };
+    case "DISCARDED":
+      return { label: "개선 보류", tone: "idle" };
     case "ESCALATE_STEP_BACK":
       return { label: "상한 도달 · 재검토", tone: "needs" };
     case "BLOCKED_ARCH_GAP":
@@ -53,9 +64,21 @@ export interface HillClimbPanelProps {
   readonly data: HillClimbRunsResponse | null;
   readonly loading: boolean;
   readonly error: string | null;
+  readonly starting?: boolean;
+  readonly startError?: string | null;
+  readonly onStartRun?: (input: StartHillClimbInput) => Promise<StartHillClimbResponse | null>;
 }
 
-export function HillClimbPanel({ data, loading, error }: HillClimbPanelProps) {
+export function HillClimbPanel({
+  data,
+  loading,
+  error,
+  starting = false,
+  startError = null,
+  onStartRun,
+}: HillClimbPanelProps) {
+  const [lastStartedRun, setLastStartedRun] = useState<StartHillClimbResponse | null>(null);
+
   if (loading && !data) {
     return (
       <div className="space-y-4" data-testid="health-studio-hill-climb-loading">
@@ -113,6 +136,36 @@ export function HillClimbPanel({ data, loading, error }: HillClimbPanelProps) {
             data-testid="hill-climb-stat-cap"
           />
         </div>
+      )}
+
+      {onStartRun && (
+        <HillClimbForm
+          hardMaxRoundsCap={cap}
+          starting={starting}
+          error={startError}
+          onStartRun={onStartRun}
+          onStarted={(result) => setLastStartedRun(result)}
+        />
+      )}
+
+      {lastStartedRun && (
+        <Well
+          tone={verdictMeta(lastStartedRun.run.verdict).tone}
+          className="flex flex-wrap items-center justify-between gap-2 border border-line text-xs"
+          data-testid="hill-climb-last-run-notice"
+        >
+          <span>
+            방금 실행한{" "}
+            <span className="font-mono font-semibold text-fg">{lastStartedRun.run.skillId}</span>{" "}
+            시험이 완료되었습니다.
+          </span>
+          <div className="flex items-center gap-2">
+            <Badge tone={verdictMeta(lastStartedRun.run.verdict).tone}>
+              {verdictMeta(lastStartedRun.run.verdict).label}
+            </Badge>
+            <span className="font-mono text-2xs text-fg3">종료 코드 {lastStartedRun.exitCode}</span>
+          </div>
+        </Well>
       )}
 
       {runs.length === 0 ? (
@@ -208,6 +261,15 @@ export function HillClimbPanel({ data, loading, error }: HillClimbPanelProps) {
                     </div>
                   )}
 
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Chip>
+                      {run.paidLlmCalls === 0 ? "유료 호출 0회" : `유료 호출 ${run.paidLlmCalls}회`}
+                    </Chip>
+                    {run.requiresOwnerApprovalToSwapPin && (
+                      <Chip tone="needs">핀 교체: 소유자 승인 필요</Chip>
+                    )}
+                  </div>
+
                   <details
                     className="rounded-[var(--r-md)] border border-line bg-s2 px-3.5 py-2.5 text-xs text-fg2"
                     data-testid={`hill-climb-diagnostics-${run.runId}`}
@@ -217,6 +279,11 @@ export function HillClimbPanel({ data, loading, error }: HillClimbPanelProps) {
                       <KeyValueList
                         items={[
                           { key: "runId", label: "실행 ID", value: run.runId },
+                          {
+                            key: "normalizedVerdict",
+                            label: "정규화 판정",
+                            value: normalizeHillClimbVerdict(run.verdict),
+                          },
                           { key: "verdict", label: "원시 판정 코드", value: run.verdict },
                           {
                             key: "sha",

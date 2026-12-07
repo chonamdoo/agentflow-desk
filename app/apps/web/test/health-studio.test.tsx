@@ -7,6 +7,7 @@ import {
   type BotSkillHealthSummary,
   HealthStudioPage,
   type HillClimbRunsResponse,
+  normalizeHillClimbVerdict,
   type OncallReproPlan,
   type OncallReproRunsResponse,
   translateStudioErrorMessage,
@@ -94,6 +95,15 @@ const SAMPLE_HEALTH_7D: BotSkillHealthSummary = {
       pinnedBotCount: 2,
       bundledPresent: true,
       activeBots: ["bot-alpha", "bot-beta"],
+      healthyBots: 1,
+      failingBots: 0,
+      sampleCount: 5,
+    },
+    {
+      skillId: "unmeasured-bundled-skill",
+      pinnedBotCount: 1,
+      bundledPresent: true,
+      activeBots: ["bot-alpha"],
       healthyBots: 1,
       failingBots: 0,
     },
@@ -287,6 +297,16 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     expect(screen.getByTestId("health-bot-card-bot-alpha")).toBeTruthy();
     expect(screen.getByTestId("health-bot-card-bot-gamma")).toBeTruthy();
     expect(screen.getByTestId("health-skill-card-control-desk")).toBeTruthy();
+    expect(screen.getByTestId("health-skill-card-control-desk").textContent).toContain(
+      "실행 표본 5회",
+    );
+    expect(
+      screen.getByTestId("health-skill-card-control-desk").querySelector('[data-slot="badge"]')
+        ?.textContent,
+    ).toBe("안정");
+    const unmeasuredCard = screen.getByTestId("health-skill-card-unmeasured-bundled-skill");
+    expect(unmeasuredCard.textContent).toContain("실행 표본 미계측");
+    expect(unmeasuredCard.querySelector('[data-slot="badge"]')?.textContent).toBe("미계측");
     expect(screen.getByTestId("health-skill-card-custom-local-skill")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("health-filter-failing"));
@@ -436,10 +456,153 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     expect(badge?.textContent).toBe("확인 필요");
   });
 
-  it("translates backend error codes to plain Korean without exposing raw protocol codes", () => {
-    const msg = translateStudioErrorMessage("capability_unavailable", 503);
-    expect(msg).not.toContain("capability_unavailable");
-    expect(msg).toContain("비활성화");
+  it("validates and triggers POST /api/bots/hill-climb-runs and refreshes hill-climb runs", async () => {
+    let hillRuns: HillClimbRunsResponse = {
+      ...SAMPLE_HILL_CLIMB,
+      totalRuns: 0,
+      passingRuns: 0,
+      escalatedRuns: 0,
+      runs: [],
+    };
+    const postedPayloads: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/api/bots/health-summary")) {
+          return Response.json(SAMPLE_HEALTH_7D);
+        }
+        if (url.includes("/api/oncall/repro-runs")) {
+          return Response.json({
+            schemaVersion: "oncall-repro/1",
+            generatedAt: "2026-12-03T06:00:00Z",
+            total: 0,
+            awaitingApproval: 0,
+            approved: 0,
+            rejected: 0,
+            runs: [],
+          });
+        }
+        if (method === "POST" && url.includes("/api/bots/hill-climb-runs")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          postedPayloads.push(body);
+          const baseRun = SAMPLE_HILL_CLIMB.runs[0];
+          if (!baseRun) {
+            throw new Error("missing sample run");
+          }
+          const createdRun = {
+            ...baseRun,
+            runId: "20261207-ops-audit-run",
+            skillId: String(body.skillId ?? "ops-audit"),
+            verdict: "improved",
+          };
+          hillRuns = {
+            ...SAMPLE_HILL_CLIMB,
+            totalRuns: 1,
+            passingRuns: 1,
+            runs: [createdRun],
+          };
+          return Response.json({ run: createdRun, exitCode: 0 }, { status: 201 });
+        }
+        if (url.includes("/api/bots/hill-climb-runs")) {
+          return Response.json(hillRuns);
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    renderWithClient(<HealthStudioPage initialTab="hill-climb" />, undefined, { withRouter: true });
+
+    expect(await screen.findByTestId("hill-climb-empty")).toBeTruthy();
+
+    fireEvent.submit(screen.getByTestId("hill-climb-start-form"));
+    expect((await screen.findByTestId("hill-climb-start-error")).textContent).toContain(
+      "스킬 ID 또는 스킬 파일 경로",
+    );
+    expect(postedPayloads.length).toBe(0);
+
+    fireEvent.change(screen.getByTestId("hill-climb-skill-path-input"), {
+      target: { value: "skill-eval-loop/inputs/base/SKILL.md" },
+    });
+    fireEvent.submit(screen.getByTestId("hill-climb-start-form"));
+    expect((await screen.findByTestId("hill-climb-start-error")).textContent).toContain(
+      "봉인된 기준 파일 경로",
+    );
+    expect(postedPayloads.length).toBe(0);
+
+    fireEvent.change(screen.getByTestId("hill-climb-skill-id-input"), {
+      target: { value: "ops-audit" },
+    });
+    fireEvent.change(screen.getByTestId("hill-climb-benchmark-path-input"), {
+      target: { value: "skill-eval-loop/inputs/bench.json" },
+    });
+    fireEvent.submit(screen.getByTestId("hill-climb-start-form"));
+
+    expect(await screen.findByTestId("hill-climb-last-run-notice")).toBeTruthy();
+    expect(await screen.findByTestId("hill-climb-card-20261207-ops-audit-run")).toBeTruthy();
+    expect(
+      screen
+        .getByTestId("hill-climb-card-20261207-ops-audit-run")
+        .querySelector('[data-slot="badge"]')?.textContent,
+    ).toBe("점수 개선됨");
+    expect(postedPayloads).toEqual([
+      {
+        skillId: "ops-audit",
+        skillPath: "skill-eval-loop/inputs/base/SKILL.md",
+        benchmarkPath: "skill-eval-loop/inputs/bench.json",
+        maxRounds: 3,
+      },
+    ]);
+  });
+
+  it("shows load error when oncall repro endpoint is unavailable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes("/api/bots/health-summary")) {
+          return Response.json(SAMPLE_HEALTH_7D);
+        }
+        if (url.includes("/api/oncall/repro-runs")) {
+          return Response.json(
+            { error: { code: "capability_unavailable", message: "Disabled" } },
+            { status: 503 },
+          );
+        }
+        if (url.includes("/api/bots/hill-climb-runs")) {
+          return Response.json(SAMPLE_HILL_CLIMB);
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    renderWithClient(<HealthStudioPage initialTab="repro" />, undefined, { withRouter: true });
+    expect(await screen.findByTestId("health-studio-repro-error")).toBeTruthy();
+    expect(screen.getByTestId("health-studio-repro-error").textContent).toContain("비활성화");
+  });
+
+  it("normalizes hill-climb verdicts and translates all backend error codes to plain Korean", () => {
+    expect(normalizeHillClimbVerdict("pass")).toBe("PASS");
+    expect(normalizeHillClimbVerdict("improved")).toBe("IMPROVED");
+    expect(normalizeHillClimbVerdict("discarded")).toBe("DISCARDED");
+    expect(normalizeHillClimbVerdict("blocked_arch_or_ci_gap")).toBe("BLOCKED_ARCH_GAP");
+    expect(normalizeHillClimbVerdict("escalate_step_back")).toBe("ESCALATE_STEP_BACK");
+
+    for (const [code, status, expected] of [
+      ["capability_unavailable", 503, "비활성화"],
+      ["skill_eval_runner_unavailable", 503, "실행 파일"],
+      ["missing_hill_climb_inputs", 400, "스킬 파일"],
+      ["offline_layer_zero_required", 400, "오프라인"],
+      ["invalid_max_rounds", 400, "1회에서 3회"],
+      ["path_escape", 403, "작업 폴더"],
+      ["hill_climb_exec_failed", 400, "시험 실행"],
+    ] as const) {
+      const msg = translateStudioErrorMessage(code, status);
+      expect(msg).not.toContain(code);
+      expect(msg).toContain(expected);
+    }
   });
 
   it("rejects malformed backend JSON payloads cleanly via Zod runtime validation", async () => {
