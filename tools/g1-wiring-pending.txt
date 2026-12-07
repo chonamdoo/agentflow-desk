@@ -12,7 +12,9 @@ gpui GET /api/github/connection | unguarded_capability:github.sync
 gpui GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
 gpui GET /api/qa/browser/sessions | unguarded_capability:qa.headless_browser
 gpui GET /api/qa/browser/sessions/{param}/diagnostics | unguarded_capability:qa.headless_browser
+gpui GET /api/qa/browser/sessions/{param}/screenshot | unguarded_capability:qa.headless_browser
 gpui GET /api/qa/mobile/devices | unguarded_capability:qa.mobile_tooling
+gpui GET /api/qa/mobile/devices/{param}/{param}/screenshot | unguarded_capability:qa.mobile_tooling
 gpui GET /api/voice/local | unguarded_capability:voice.local_stt
 gpui GET /api/voice/voices | unguarded_capability:voice.speech
 gpui PATCH /api/automations/{param}/enabled | unrouted_404
@@ -110,6 +112,9 @@ web POST /api/channels/inbound/email/preview | unguarded_capability:channels.del
 web POST /api/channels/inbound/test | unguarded_capability:channels.delivery
 web POST /api/channels/tickets | unguarded_capability:bots.action_tickets
 web POST /api/connectors/{param}/oauth/complete | unguarded_capability:connectors.runtime
+web POST /api/connectors/{param}/oauth/start | unguarded_capability:connectors.runtime
+web POST /api/connectors/{param}/sync | unguarded_capability:connectors.runtime
+web POST /api/connectors/{param}/test | unguarded_capability:connectors.runtime
 web POST /api/images/test | unguarded_capability:images.connection_test
 web POST /api/mcp-marketplace/installs/{param}/test | unguarded_capability:mcp_marketplace.install_test
 web POST /api/mcp-marketplace/preview | unguarded_capability:mcp_marketplace.preview

@@ -16,6 +16,7 @@ use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableErrorBody,
 };
+use af_protocol::host_mode::HostStatusResponse;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -188,6 +189,8 @@ async fn send_probe(port: u16, method: &str, path: &str) -> Result<ProbeResponse
         .map_err(|e| format!("invalid method {method}: {e}"))?;
     let body_bytes = if matches!(hyper_method, Method::GET | Method::HEAD | Method::DELETE) {
         Vec::new()
+    } else if hyper_method == Method::POST && concrete == "/api/qa/browser/sessions" {
+        br#"{"preset":"invalid"}"#.to_vec()
     } else {
         b"{}".to_vec()
     };
@@ -407,6 +410,8 @@ async fn g1_client_server_wiring_and_capability_gate() {
         ("GET", "/api/sessions/{param}/work-items"),
         ("POST", "/api/projects/{param}/self-improvement/refresh"),
         ("GET", "/api/qa/browser/sessions"),
+        ("GET", "/api/qa/browser/sessions/{param}/screenshot"),
+        ("GET", "/api/qa/mobile/devices/{param}/{param}/screenshot"),
         ("GET", "/api/bots/{param}/computer/stream"),
     ] {
         assert!(gpui_calls.contains(&required), "missing gpui {required:?}");
@@ -414,8 +419,10 @@ async fn g1_client_server_wiring_and_capability_gate() {
     for required in [
         ("GET", "/api/snapshot"),
         ("GET", "/api/bots/packs"),
+        ("GET", "/api/studios"),
         ("GET", "/api/bots/health-summary"),
         ("GET", "/api/auth/status"),
+        ("POST", "/api/connectors/{param}/test"),
         ("POST", "/api/channels/connectors/{param}/test"),
         ("POST", "/api/orchestration/orchestrator/messages"),
         ("POST", "/api/bots/templates/{param}/preview"),
@@ -445,6 +452,14 @@ async fn g1_client_server_wiring_and_capability_gate() {
             cap_id.id()
         );
     }
+
+    let host_resp = send_probe(harness.port(), "GET", "/api/host/status")
+        .await
+        .expect("host status probe");
+    assert_eq!(host_resp.status, StatusCode::OK);
+    let host_body = host_resp.body_json.expect("valid host status JSON");
+    let _: HostStatusResponse =
+        serde_json::from_value(host_body).expect("decode af_protocol::HostStatusResponse");
 
     let unique_endpoints: BTreeSet<(String, String)> = calls
         .iter()

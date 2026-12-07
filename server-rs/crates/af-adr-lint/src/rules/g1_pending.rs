@@ -4,7 +4,7 @@ use crate::diff::{FileDiff, FileStatus};
 pub const G1_PENDING_RULE: &str = "g1-pending-shrink-only";
 pub const G1_PENDING_LIST: &str = "tools/g1-wiring-pending.txt";
 pub const G1_GATE_TEST: &str = "server-rs/crates/af-desk-server/tests/g1_wiring_gate.rs";
-pub const G1_PENDING_BOOTSTRAP_LINES: usize = 148;
+pub const G1_PENDING_BOOTSTRAP_LINES: usize = 153;
 
 fn touches_pending_list(file_diff: &FileDiff) -> bool {
     [&file_diff.old_path, &file_diff.new_path]

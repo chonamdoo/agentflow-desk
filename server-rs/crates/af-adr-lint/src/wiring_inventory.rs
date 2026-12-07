@@ -708,7 +708,7 @@ impl RustFnVisitor {
                     _ => vec!["api/bots/{param}".to_string()],
                 }
             }
-            "as_str" | "clone" | "trim" | "to_string" => self.resolve_paths(&mc.receiver),
+            "as_str" | "clone" | "trim" | "to_string" | "path" => self.resolve_paths(&mc.receiver),
             "as_deref" => self.resolve_paths(&mc.receiver),
             "map_err" => self.resolve_paths(&mc.receiver),
             _ => Vec::new(),
@@ -2047,9 +2047,12 @@ fn skip_ts_generics(tokens: &[TsTok], lt_idx: usize) -> Option<usize> {
         return None;
     }
     let mut depth = 1usize;
+    let mut brace_depth = 0usize;
     let mut i = lt_idx + 1;
     while i < tokens.len() && depth > 0 {
         match tokens[i] {
+            TsTok::Punct('{', _) => brace_depth += 1,
+            TsTok::Punct('}', _) => brace_depth = brace_depth.saturating_sub(1),
             TsTok::Punct('<', _) => depth += 1,
             TsTok::Punct('>', _) => {
                 let is_arrow = i > lt_idx + 1 && matches!(tokens[i - 1], TsTok::Punct('=', _));
@@ -2057,7 +2060,7 @@ fn skip_ts_generics(tokens: &[TsTok], lt_idx: usize) -> Option<usize> {
                     depth -= 1;
                 }
             }
-            TsTok::Punct(';', _) => return None,
+            TsTok::Punct(';', _) if brace_depth == 0 => return None,
             _ => {}
         }
         i += 1;
@@ -2674,6 +2677,7 @@ export function api(http: Fetcher, origin: string) {
     kill: (pid) => post<unknown>(`/projects/${pid}/kill-switch`, {}),
     mentions: (pid) => mentionsFrom(`/projects/${pid}/files`),
     connectors: () => requestJson<{ items: string[] }>("/connectors"),
+    connectorTest: (p) => requestJson<{ ok: boolean; error: string | null }>(`/connectors/${p}/test`, { method: "POST" }),
     packs: () => fetchJsonOptional<{ packs?: string[] }>("/api/bots/packs"),
     stream: (bid) => new EventSource(`${origin}/api/bots/${bid}/computer/stream`),
     gc: () => executeAf("gc", {}),
@@ -2693,6 +2697,7 @@ export function api(http: Fetcher, origin: string) {
             ("POST", "/api/projects/{param}/kill-switch"),
             ("GET", "/api/projects/{param}/files"),
             ("GET", "/api/channels/connectors"),
+            ("POST", "/api/channels/connectors/{param}/test"),
             ("GET", "/api/bots/packs"),
             ("GET", "/api/bots/health-summary"),
             ("GET", "/api/bots/{param}/computer/stream"),
@@ -2716,6 +2721,8 @@ impl DeskClient {
         let _ = self.bots_send_json(Method::POST, url2, None::<&()>).await;
         let url3 = self.browser_url("b1", &["navigate"])?;
         let _ = self.post_url_json(url3, &()).await;
+        let _ = self.get_bytes(self.browser_url("b1", &["screenshot"])?.path()).await;
+        let _ = self.get_bytes(self.mobile_url(QaPlatform::Ios, "d1", "screenshot")?.path()).await;
         let _ = self.authorized_stream_request(Method::GET, self.config.http_url("api/bots/b1/computer/stream")?);
         let h_url = self.config.http_url("api/health")?;
         let _ = get_unauthenticated_json(&self.http, h_url, "127.0.0.1").await;
@@ -2741,6 +2748,8 @@ impl DeskClient {
             ("GET", "/api/sessions/{param}/work-items"),
             ("POST", "/api/provider-accounts/{param}/refresh"),
             ("POST", "/api/qa/browser/sessions/{param}/navigate"),
+            ("GET", "/api/qa/browser/sessions/{param}/screenshot"),
+            ("GET", "/api/qa/mobile/devices/{param}/{param}/screenshot"),
             ("GET", "/api/bots/b1/computer/stream"),
             ("GET", "/api/health"),
             ("POST", "/api/auth/device/exchange"),
