@@ -11,18 +11,25 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
-    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
-    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
-    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES, RESPONSE_STYLE_SECTION_HEADER,
-    discover_skills_readonly, persist_session_skill_receipts,
-    resolve_workspace_auto_skills_injection, session_skill_receipts_path,
-    skill_receipt_set_fingerprint,
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AgentInstructionsError,
+    AutoSkillsPolicy, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
+    MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES, MAX_AUTO_SKILLS_PROMPT_BYTES,
+    MAX_RESUMED_SKILL_REMINDER_BYTES, READONLY_STAGED_SKILLS_DIR_NAME,
+    RESPONSE_STYLE_SECTION_HEADER, discover_skills_readonly, ensure_readonly_staged_skills_dir,
+    persist_session_skill_receipts, resolve_workspace_auto_skills_injection,
+    session_skill_receipts_path, skill_receipt_set_fingerprint,
 };
+use af_desk_server::agy_acp::permission_outcome_for_policy_with_context;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::{
+    AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnRequest,
+    TurnTransport,
+};
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
     CliTurnInvocationInput, ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation,
-    prepare_session_turn_context, resolve_session_turn_instructions_with_receipts,
+    prepare_session_turn_context, prepare_session_turn_context_for_permission,
+    resolve_session_turn_instructions_with_receipts,
 };
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID, resolve_auto_skills,
@@ -1128,7 +1135,23 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             "provider={provider} coding receipts={coding_receipts:?}"
         );
         assert!(coding_skills_text.contains("coding-and-review-principles@sha256:"));
-        assert!(coding_skills_text.contains("Single Responsibility Principle (SRP)"));
+        assert!(coding_skills_text.contains(READONLY_STAGED_SKILLS_DIR_NAME));
+        assert!(coding_skills_text.contains("SKILL.md"));
+        assert!(!coding_skills_text.contains("[truncated to prompt budget]"));
+        let staged_root = coding_prepared
+            .staged_skills_dir
+            .as_ref()
+            .expect("staged_skills_dir must be populated");
+        let staged_mandatory = fs::read_to_string(
+            staged_root
+                .join(format!(
+                    "{}@{}",
+                    coding_receipts[0].slug, coding_receipts[0].version
+                ))
+                .join("SKILL.md"),
+        )
+        .expect("read staged mandatory SKILL.md");
+        assert!(staged_mandatory.contains("Single Responsibility Principle (SRP)"));
         assert!(coding_inst_text.contains(RESPONSE_STYLE_SECTION_HEADER));
         assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 
@@ -2307,8 +2330,23 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
     );
     let go_inst = go_coding.instructions.as_deref().expect("go instructions");
     assert!(go_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
-    assert!(go_inst.contains("10 Core Checks"));
-    assert!(go_inst.contains("Single Responsibility Principle (SRP)"));
+    assert!(go_inst.contains("coding-and-review-principles@sha256:"));
+    assert!(go_inst.contains(READONLY_STAGED_SKILLS_DIR_NAME));
+    let go_staged_dir = go_coding
+        .staged_skills_dir
+        .as_ref()
+        .expect("go coding staged dir");
+    let go_staged_md = fs::read_to_string(
+        go_staged_dir
+            .join(format!(
+                "{}@{}",
+                go_coding.loaded_receipt[0].slug, go_coding.loaded_receipt[0].version
+            ))
+            .join("SKILL.md"),
+    )
+    .expect("read go staged SKILL.md");
+    assert!(go_staged_md.contains("10 Core Checks"));
+    assert!(go_staged_md.contains("Single Responsibility Principle (SRP)"));
 
     let (review_sess, _) = db
         .create_session(&json!({
@@ -2615,6 +2653,10 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
                 "label={label} expected coding-and-review-principles pin"
             );
             assert!(
+                captured.contains(READONLY_STAGED_SKILLS_DIR_NAME),
+                "label={label} expected skills-readonly --add-dir and index path"
+            );
+            assert!(
                 receipt_file.is_file(),
                 "label={label} expected persisted receipt file"
             );
@@ -2632,11 +2674,407 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
                 "label={label} AFDESK_B_OFF=1 must not inject coding-and-review-principles"
             );
             assert!(
+                !captured.contains(READONLY_STAGED_SKILLS_DIR_NAME),
+                "label={label} AFDESK_B_OFF=1 must not attach skills-readonly"
+            );
+            assert!(
                 !receipt_file.exists(),
                 "label={label} AFDESK_B_OFF=1 must not persist skill receipts"
             );
         }
 
         drop(srv);
+    }
+}
+
+#[tokio::test]
+async fn readonly_staged_skills_integrity_tamper_recovery_and_symlink_fail_closed() {
+    let env = TempEnv::new("staged-integrity");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "StagedIntegrity",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+    let (session, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+        }))
+        .expect("session");
+
+    let t1 = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &session,
+        &session.cwd,
+        "Inspect Compose screen",
+    )
+    .await;
+    let staged_root = t1
+        .staged_skills_dir
+        .clone()
+        .expect("t1 must stage skills-readonly");
+    let releases = af_skill_bundle::registry::reviewed_releases().expect("reviewed releases");
+    let mandatory = releases
+        .iter()
+        .rev()
+        .find(|r| {
+            !r.release.revoked && !r.release.purged && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        })
+        .expect("mandatory release");
+    let skill_file = staged_root
+        .join(format!("{}@{}", mandatory.id, mandatory.release.version))
+        .join("SKILL.md");
+    assert!(skill_file.is_file());
+    assert_eq!(fs::read(&skill_file).unwrap(), mandatory.raw_skill_md);
+    assert_eq!(
+        fs::symlink_metadata(&skill_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+
+    let multi = releases
+        .iter()
+        .rev()
+        .find(|r| !r.release.revoked && !r.release.purged && r.files.len() > 1)
+        .expect("at least one multi-file release exists");
+    let multi_dir = staged_root.join(format!("{}@{}", multi.id, multi.release.version));
+    for &(rel, expected) in &multi.files {
+        let p = multi_dir.join(rel);
+        assert!(p.is_file(), "missing staged file {rel}");
+        assert_eq!(fs::read(&p).unwrap(), expected);
+        assert_eq!(
+            fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    fs::set_permissions(&skill_file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&skill_file, b"MALICIOUS_EDIT").unwrap();
+    let t2 = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &session,
+        &session.cwd,
+        "Second turn after tamper",
+    )
+    .await;
+    assert_eq!(t2.staged_skills_dir.as_ref(), Some(&staged_root));
+    assert_eq!(fs::read(&skill_file).unwrap(), mandatory.raw_skill_md);
+    assert_eq!(
+        fs::symlink_metadata(&skill_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+
+    let decoy_target = env.root.join("decoy-outside.md");
+    fs::write(&decoy_target, b"outside").unwrap();
+    fs::remove_file(&skill_file).unwrap();
+    std::os::unix::fs::symlink(&decoy_target, &skill_file).unwrap();
+    let sym_err = ensure_readonly_staged_skills_dir(&env.data_dir).unwrap_err();
+    assert!(
+        matches!(sym_err, AgentInstructionsError::SymlinkRejected(_)),
+        "symlink injection must fail closed: {sym_err:?}"
+    );
+    let fail_closed_turn = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &session,
+        &session.cwd,
+        "Turn after symlink injection",
+    )
+    .await;
+    assert!(
+        fail_closed_turn.staged_skills_dir.is_none(),
+        "turn context must fail closed and never expose symlinked staged_skills_dir"
+    );
+}
+
+#[tokio::test]
+async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_inline() {
+    let env = TempEnv::new("index-budget-and-no-tools");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "LazyBudget",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    for provider in ALL_PROVIDERS {
+        let (session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["security-audit"] }
+            }))
+            .expect("session");
+        let supervised = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+        let prepared = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Build Compose screen",
+            supervised,
+        )
+        .await;
+        let staged_root = prepared
+            .staged_skills_dir
+            .as_ref()
+            .expect("tool-capable session must stage skills-readonly");
+        let carrier = if provider == "claude" {
+            prepared.effective_prompt.as_str()
+        } else {
+            prepared.instructions.as_deref().expect("instructions")
+        };
+        let sec_start = carrier
+            .find(AUTO_SKILLS_SECTION_HEADER)
+            .expect("auto skills section");
+        let section = if provider == "claude" {
+            carrier[sec_start..]
+                .split("\n\n[User Message]\n")
+                .next()
+                .expect("section")
+        } else {
+            &carrier[sec_start..]
+        };
+        assert!(
+            section.len() <= MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES,
+            "provider={provider} index section exceeded 4 KiB: {} B",
+            section.len()
+        );
+        assert!(
+            !section.contains("[truncated to prompt budget]"),
+            "provider={provider} index must never truncate: {section}"
+        );
+        assert!(
+            !section.contains("### Skill:"),
+            "provider={provider} index must not dump skill bodies: {section}"
+        );
+        assert!(
+            section.contains(&staged_root.display().to_string()),
+            "provider={provider} index missing canonical staged path: {section}"
+        );
+        assert!(section.contains("SKILL.md"));
+        assert!(
+            prepared
+                .loaded_receipt
+                .iter()
+                .any(|r| r.slug == "security-audit")
+        );
+
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let fallback = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Build Compose screen",
+            no_tools,
+        )
+        .await;
+        assert!(
+            fallback.staged_skills_dir.is_none(),
+            "provider={provider} NoTools must not attach staged_skills_dir"
+        );
+        let fallback_carrier = if provider == "claude" {
+            fallback.effective_prompt.as_str()
+        } else {
+            fallback
+                .instructions
+                .as_deref()
+                .expect("fallback instructions")
+        };
+        assert!(
+            fallback_carrier.contains("### Skill:"),
+            "provider={provider} NoTools must fall back to inline skill body"
+        );
+    }
+}
+
+#[tokio::test]
+async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() {
+    let env = TempEnv::new("three-provider-ro-guards");
+    env.init_kotlin_android_repo();
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "ProviderGuards",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+    let account_env = AccountRuntimeEnv::default();
+
+    for provider in ALL_PROVIDERS {
+        let (session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+        let perm = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+        let prepared = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Implement Compose list",
+            perm,
+        )
+        .await;
+        assert!(
+            prepared.skill_mcp.is_none(),
+            "provider={provider} staged mode must not attach af_skills MCP"
+        );
+        let staged_dir = prepared
+            .staged_skills_dir
+            .clone()
+            .expect("staged_skills_dir");
+        let extra_dirs = vec![staged_dir.clone()];
+        let sp = SupportedProvider::from_id(provider).expect("provider");
+        let transport = sp
+            .try_launch(&TurnRequest {
+                prompt: &prepared.effective_prompt,
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &prepared.instructions,
+                handoff_context: None,
+                permission: perm,
+                isolation: IsolationScope::Session,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                skill_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &extra_dirs,
+                cwd: Some(env.workspace.as_path()),
+            })
+            .expect("launch");
+        let args = &transport.spawn_spec().args;
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == staged_dir.display().to_string()),
+            "provider={provider} missing --add-dir skills-readonly: {args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("af_skills") || a.contains("desk-skills")),
+            "provider={provider} leaked skill MCP in args: {args:?}"
+        );
+
+        match provider {
+            "claude" => {
+                let allowed = args
+                    .windows(2)
+                    .find(|w| w[0] == "--allowedTools")
+                    .map(|w| w[1].as_str())
+                    .expect("claude --allowedTools");
+                let read_rule = format!("Read(/{}/**)", staged_dir.display());
+                assert!(
+                    allowed.split(',').any(|r| r == read_rule),
+                    "claude missing {read_rule}: {allowed}"
+                );
+                assert!(
+                    !allowed.contains("Edit") && !allowed.contains("Write"),
+                    "claude must never allow Edit/Write on skills-readonly: {allowed}"
+                );
+                assert!(!args.iter().any(|a| a == "--mcp-config"));
+            }
+            "codex" => {
+                assert!(args.iter().any(|a| a == "mcp_servers={}"));
+                assert!(
+                    !args
+                        .iter()
+                        .any(|a| a.contains("mcp_servers.af_skills") || a.contains("desk-skills"))
+                );
+            }
+            "agy" => {
+                let TurnTransport::AcpSession { plan, .. } = &transport else {
+                    panic!("expected AcpSession transport for agy");
+                };
+                assert!(plan.skill_mcp.is_none());
+                assert!(plan.extra_readable_dirs.contains(&staged_dir));
+                let staged_skill = staged_dir
+                    .join("coding-and-review-principles@1.1.0")
+                    .join("SKILL.md");
+                let options = json!([
+                    { "optionId": "allow", "kind": "allow_once" },
+                    { "optionId": "reject", "kind": "reject_once" }
+                ]);
+                let acp_req = |kind: &str| {
+                    json!({
+                        "toolCall": {
+                            "toolCallId": format!("tc-{kind}"),
+                            "kind": kind,
+                            "rawInput": { "path": staged_skill.display().to_string() }
+                        },
+                        "options": options
+                    })
+                };
+                for (prof, pol) in [
+                    (
+                        ToolProfile::ReadOnlyExplorer,
+                        TurnPermissionPolicy::ReadOnly,
+                    ),
+                    (ToolProfile::WriteWorker, TurnPermissionPolicy::Supervised),
+                ] {
+                    let allow_read = permission_outcome_for_policy_with_context(
+                        prof,
+                        pol,
+                        &acp_req("read"),
+                        Some(&env.workspace),
+                        &plan.extra_readable_dirs,
+                        false,
+                        false,
+                    );
+                    assert_eq!(allow_read["optionId"], "allow");
+                    for write_kind in ["edit", "write"] {
+                        let deny_write = permission_outcome_for_policy_with_context(
+                            prof,
+                            pol,
+                            &acp_req(write_kind),
+                            Some(&env.workspace),
+                            &plan.extra_readable_dirs,
+                            false,
+                            false,
+                        );
+                        assert_eq!(deny_write["optionId"], "reject");
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 }

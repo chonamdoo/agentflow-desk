@@ -1,0 +1,1362 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::write::now_millis;
+use af_desk_db::{
+    DeskDb, RecordTurnUsageInput, check_endpoint_url_against_hosts, read_http_endpoint_hosts,
+    read_settings_json,
+};
+use af_desk_server::agent_instructions::{
+    TOKEN_SAVER_SECTION_HEADER, load_effective_instructions_for_session,
+};
+use af_desk_server::bot_chat_runner::BotChatRuntime;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
+use af_desk_server::power_gate::PowerGate;
+use af_desk_server::providers::SupportedProvider;
+use af_desk_server::routes_batch3::Batch3State;
+use af_desk_server::schedule::{
+    RoutineSchedulerState, collect_due_routine_slots_in_dir, run_routine_scheduler_tick,
+    run_worktree_cleanup_tick,
+};
+use af_desk_server::server::spawn_server;
+use chrono::{TimeDelta, Utc};
+use futures_util::StreamExt;
+use http::{Method, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TEST_TOKEN: &str = "g49-settings-runtime-test-token-0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-g49-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    af_desk_db::test_support::migrations_dir()
+}
+
+fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        attach_port: None,
+        token: TEST_TOKEN.to_string(),
+        version: "0.0.0-test".to_string(),
+        data_dir: Some(data_dir),
+        migrations_dir: Some(migrations_dir()),
+        web_dir: None,
+        lock_home: lock_dir,
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        instance_id: "inst-g49-test".to_string(),
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    }
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+use http::Request;
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn g49_providers_default_and_roles_mutation_controls_created_session() {
+    let root = unique_temp_dir("providers-roles");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, patched1) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "default": SupportedProvider::Codex.id(),
+                "roles": {
+                    "reviewer": {
+                        "provider": SupportedProvider::Claude.id(),
+                        "model": "claude-sonnet-4-5",
+                        "effort": "low"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched1}");
+
+    let (st, s_default_codex) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "agent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{s_default_codex}");
+    assert_eq!(
+        s_default_codex["session"]["provider"],
+        SupportedProvider::Codex.id()
+    );
+
+    let (st, s_reviewer_claude) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "reviewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{s_reviewer_claude}");
+    assert_eq!(
+        s_reviewer_claude["session"]["provider"],
+        SupportedProvider::Claude.id()
+    );
+    assert_eq!(s_reviewer_claude["session"]["model"], "claude-sonnet-4-5");
+    assert_eq!(s_reviewer_claude["session"]["effort"], "low");
+
+    let (st, patched2) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "default": SupportedProvider::Claude.id(),
+                "roles": {
+                    "reviewer": {
+                        "provider": SupportedProvider::Codex.id(),
+                        "model": "gpt-5.4",
+                        "effort": "high"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched2}");
+
+    let (st, s_default_claude) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "agent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{s_default_claude}");
+    assert_eq!(
+        s_default_claude["session"]["provider"],
+        SupportedProvider::Claude.id()
+    );
+
+    let (st, s_reviewer_codex) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "cwd": repo_dir.display().to_string(), "role": "reviewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{s_reviewer_codex}");
+    assert_eq!(
+        s_reviewer_codex["session"]["provider"],
+        SupportedProvider::Codex.id()
+    );
+    assert_eq!(s_reviewer_codex["session"]["model"], "gpt-5.4");
+    assert_eq!(s_reviewer_codex["session"]["effort"], "high");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_usage_budgets_and_prices_from_settings_json_affect_usage_endpoints() {
+    let root = unique_temp_dir("usage-settings");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-usage-g49".to_string(),
+        turn_id: "t-usage-g49".to_string(),
+        thread_id: "th-usage-g49".to_string(),
+        project_id: None,
+        provider: SupportedProvider::Claude.id().to_string(),
+        account_id: None,
+        model: "custom-priced-model".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        automation_id: None,
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+        ts: Some(now_ts),
+        ..Default::default()
+    })
+    .expect("record turn usage");
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let report_path = format!("/api/usage/report?from={today}&to={today}");
+    let (st, report_before) = http_req(port, Method::GET, &report_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{report_before}");
+    assert_eq!(report_before["totals"]["estimatedCostUsd"], json!(0.0));
+    assert_eq!(report_before["totals"]["unpricedTurns"], json!(1));
+
+    let (st, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "usage": {
+                "prices": [{
+                    "provider": SupportedProvider::Claude.id(),
+                    "model": "custom-priced-model",
+                    "inputPerMTok": 4.25,
+                    "outputPerMTok": 10.0,
+                    "cacheReadPerMTok": 0.0,
+                    "cacheWritePerMTok": 0.0
+                }],
+                "budgets": [{
+                    "id": "b-settings-daily",
+                    "projectId": null,
+                    "period": "daily",
+                    "limitUsd": 2.0,
+                    "warnAtPercent": 80,
+                    "enabled": true
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let (st, report_after) = http_req(port, Method::GET, &report_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{report_after}");
+    assert_eq!(report_after["totals"]["estimatedCostUsd"], json!(4.25));
+    assert_eq!(report_after["totals"]["unpricedTurns"], json!(0));
+
+    let (st, budgets_after) = http_req(port, Method::GET, "/api/usage/budgets", None).await;
+    assert_eq!(st, StatusCode::OK, "{budgets_after}");
+    let budgets = budgets_after["budgets"].as_array().expect("budgets");
+    assert_eq!(budgets.len(), 1);
+    assert_eq!(budgets[0]["budget"]["id"], "b-settings-daily");
+    assert_eq!(budgets[0]["spentUsd"], json!(4.25));
+    assert_eq!(budgets[0]["state"], "exceeded");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_token_saver_injects_scoped_instructions_across_global_role_and_project() {
+    let root = unique_temp_dir("token-saver");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(proj_dir.join(".git")).expect("proj git");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    assert!(
+        load_effective_instructions_for_session(
+            &data_dir,
+            Some(&proj_dir),
+            false,
+            false,
+            "agent",
+            Some("proj-1"),
+        )
+        .is_some_and(|text| !text.contains(TOKEN_SAVER_SECTION_HEADER))
+    );
+
+    let (st, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "tokenSaver": {
+                "default": "lite",
+                "roles": {
+                    "pm": "full"
+                },
+                "projects": {
+                    "proj-1": { "level": "ultra" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let agent_default = load_effective_instructions_for_session(
+        &data_dir,
+        Some(&proj_dir),
+        false,
+        false,
+        "agent",
+        None,
+    )
+    .expect("lite instructions");
+    assert!(agent_default.contains(TOKEN_SAVER_SECTION_HEADER));
+    assert!(agent_default.contains("Use terse answers, the least code needed"));
+
+    let pm_role = load_effective_instructions_for_session(
+        &data_dir,
+        Some(&proj_dir),
+        false,
+        false,
+        "pm",
+        None,
+    )
+    .expect("full instructions");
+    assert!(pm_role.contains("drop filler words, allow sentence fragments"));
+
+    let proj_override = load_effective_instructions_for_session(
+        &data_dir,
+        Some(&proj_dir),
+        false,
+        false,
+        "agent",
+        Some("proj-1"),
+    )
+    .expect("ultra instructions");
+    assert!(proj_override.contains("One point per line, favor code over prose"));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_automations_enabled_master_switch_gates_routine_scheduler() {
+    let root = unique_temp_dir("automations-enabled");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("data");
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
+
+    let bot = db
+        .create_bot(&json!({
+            "displayName": "SchedBot",
+            "agentHarness": SupportedProvider::Claude.id(),
+            "role": "pm"
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    db.create_bot_routine(
+        &bot_id,
+        &json!({
+            "routineId": "hourly-check",
+            "title": "Hourly check",
+            "promptMd": "Check status",
+            "scheduleMode": "interval",
+            "intervalMinutes": 1,
+            "timezone": "UTC",
+            "paused": false
+        }),
+    )
+    .expect("create routine");
+
+    let start_ms = now_millis() - 120_000;
+    let tick_ms = now_millis();
+
+    db.patch_settings_json(&data_dir, &json!({ "automations": { "enabled": false } }))
+        .expect("disable automations");
+    let mut state_off = RoutineSchedulerState::new(start_ms);
+    let due_off = collect_due_routine_slots_in_dir(&db, &data_dir, &mut state_off, tick_ms)
+        .expect("collect off");
+    assert!(
+        due_off.is_empty(),
+        "expected 0 due slots when automations.enabled=false: {due_off:?}"
+    );
+
+    let runtime = BotChatRuntime {
+        db: Arc::clone(&db),
+        state: Arc::new(Batch3State::default()),
+        realtime: Arc::new(Batch4State::default()),
+        data_dir: data_dir.clone(),
+    };
+    let power_gate = Arc::new(PowerGate::new());
+    let (_tx, rx) = watch::channel(false);
+    let mut async_state = RoutineSchedulerState::new(start_ms);
+    run_routine_scheduler_tick(&runtime, &power_gate, &mut async_state, tick_ms, &rx).await;
+    let runs_while_off = db.list_bot_runs(&bot_id).expect("runs off");
+    assert!(runs_while_off.is_empty(), "{runs_while_off:?}");
+
+    db.patch_settings_json(&data_dir, &json!({ "automations": { "enabled": true } }))
+        .expect("enable automations");
+    let mut state_on = RoutineSchedulerState::new(start_ms);
+    let due_on = collect_due_routine_slots_in_dir(&db, &data_dir, &mut state_on, tick_ms)
+        .expect("collect on");
+    assert!(
+        !due_on.is_empty(),
+        "expected due slots once automations.enabled=true"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only() {
+    let root = unique_temp_dir("worktrees-cleanup");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+    run_git(&repo_dir, &["init"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(&repo_dir, &["config", "user.email", "tester@example.com"]);
+    fs::write(repo_dir.join("README.md"), "base\n").expect("write readme");
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let wt_stale = root.join("wt-stale");
+    let wt_open_pr = root.join("wt-open-pr");
+    let wt_recent = root.join("wt-recent");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            wt_stale.to_str().unwrap(),
+            "-b",
+            "br-stale",
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            wt_open_pr.to_str().unwrap(),
+            "-b",
+            "br-pr",
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            wt_recent.to_str().unwrap(),
+            "-b",
+            "br-recent",
+        ],
+    );
+
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "CleanupRepo",
+            "path": repo_dir.display().to_string()
+        }))
+        .expect("create project");
+
+    let s_stale = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": wt_stale.display().to_string(),
+            "worktreePath": wt_stale.display().to_string()
+        }))
+        .expect("create stale")
+        .0;
+    let s_open_pr = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": wt_open_pr.display().to_string(),
+            "worktreePath": wt_open_pr.display().to_string()
+        }))
+        .expect("create open pr")
+        .0;
+    let _s_recent = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": wt_recent.display().to_string(),
+            "worktreePath": wt_recent.display().to_string()
+        }))
+        .expect("create recent")
+        .0;
+
+    let stale_iso = (Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'done', updated_at = ?2 WHERE id IN (?1, ?3)",
+            af_desk_db::rusqlite::params![s_stale.id, stale_iso, s_open_pr.id],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET pr = '{\"number\":7,\"state\":\"open\"}' WHERE id = ?1",
+            af_desk_db::rusqlite::params![s_open_pr.id],
+        )?;
+        Ok(())
+    })
+    .expect("backdate stale sessions");
+
+    db.patch_settings_json(
+        &data_dir,
+        &json!({ "worktrees": { "cleanup": false, "afterDays": 3 } }),
+    )
+    .expect("disable cleanup");
+    assert_eq!(
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis()).await,
+        0
+    );
+    assert!(wt_stale.exists());
+
+    db.patch_settings_json(
+        &data_dir,
+        &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
+    )
+    .expect("enable cleanup");
+    assert_eq!(
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis()).await,
+        1
+    );
+    assert!(!wt_stale.exists(), "stale clean worktree must be removed");
+    assert!(wt_open_pr.exists(), "open PR worktree must be preserved");
+    assert!(wt_recent.exists(), "recent worktree must be preserved");
+    assert!(
+        db.get_session(&s_stale.id)
+            .expect("get stale")
+            .worktree_removed_at
+            .is_some()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
+    let root = unique_temp_dir("auto-retry");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git");
+
+    let count_file = root.join("calls.txt");
+    let state_file = root.join("attempt1.done");
+    let fake_cli = root.join("fake-claude");
+    fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\necho 1 >> '{}'\nif [ ! -f '{}' ]; then\n  touch '{}'\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"result\":\"recovered-ok\"}}'\n",
+            count_file.display(),
+            state_file.display(),
+            state_file.display()
+        ),
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(10)]));
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "autoRetry": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, s_off) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "cwd": repo_dir.display().to_string(),
+            "text": "first turn"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{s_off}");
+    let sid_off = s_off["session"]["id"].as_str().expect("sid_off");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) =
+            http_req(port, Method::GET, &format!("/api/sessions/{sid_off}"), None).await;
+        let turn_status = detail["turns"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|t| t["status"].as_str())
+            .unwrap_or("");
+        if turn_status == "failed" || turn_status == "completed" {
+            assert_eq!(turn_status, "failed", "{detail}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for off failure: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("calls")
+            .lines()
+            .count(),
+        1
+    );
+
+    let _ = fs::remove_file(&state_file);
+    let _ = fs::remove_file(&count_file);
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "autoRetry": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, s_on) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "cwd": repo_dir.display().to_string(),
+            "text": "second turn"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{s_on}");
+    let sid_on = s_on["session"]["id"].as_str().expect("sid_on");
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) =
+            http_req(port, Method::GET, &format!("/api/sessions/{sid_on}"), None).await;
+        let turn_status = detail["turns"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|t| t["status"].as_str())
+            .unwrap_or("");
+        if turn_status == "completed" || turn_status == "failed" {
+            assert_eq!(turn_status, "completed", "{detail}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for auto retry: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("calls2")
+            .lines()
+            .count(),
+        2
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_providers_http_endpoint_hosts_rejects_invalid_and_checks_allowlist() {
+    let root = unique_temp_dir("http-hosts");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_bad, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "httpEndpointHosts": ["localhost"] } })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+    let (st_ok, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "httpEndpointHosts": ["remote-llm.example.test"] } })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{patched}");
+
+    let hosts = read_http_endpoint_hosts(&read_settings_json(&data_dir));
+    assert_eq!(hosts, vec!["remote-llm.example.test".to_string()]);
+    assert!(check_endpoint_url_against_hosts("https://other.example.test/v1", &hosts).is_err());
+    assert!(check_endpoint_url_against_hosts("https://remote-llm.example.test/v1", &hosts).is_ok());
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_claude_owner_session_on_allowlisted_https_api_key_account_succeeds() {
+    let root = unique_temp_dir("claude-api-ep");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git");
+
+    fs::write(
+        data_dir.join("secrets.json"),
+        r#"{"claude_ep_secret":"sk-ant-ep-ready-123"}"#,
+    )
+    .expect("write secrets");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db.create_provider_account(&json!({
+        "id": "acc-claude-ep",
+        "providerKind": SupportedProvider::Claude.id(),
+        "label": "Claude Allowlisted Endpoint",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:claude_ep_secret",
+        "endpointUrl": "https://claude-ep.example.test/v1",
+        "enabled": true
+    }))
+    .expect("create account");
+    drop(db);
+
+    let env_log = root.join("env.log");
+    let fake_cli = root.join("fake-claude");
+    fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\nset -eu\nprintf '%s|%s\\n' \"${{ANTHROPIC_API_KEY:-}}\" \"${{ANTHROPIC_BASE_URL:-}}\" >> '{}'\nif [ \"${{ANTHROPIC_API_KEY:-}}\" != \"sk-ant-ep-ready-123\" ] || [ \"${{ANTHROPIC_BASE_URL:-}}\" != \"https://claude-ep.example.test/v1\" ]; then\n  echo 'HTTP 401 Unauthorized login_required' >&2\n  exit 1\nfi\necho '{{\"type\":\"result\",\"result\":\"claude-endpoint-ok\",\"session_id\":\"s-ep-1\"}}'\n",
+            env_log.display()
+        ),
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "httpEndpointHosts": ["claude-ep.example.test"] } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "accountId": "acc-claude-ep",
+            "cwd": repo_dir.display().to_string(),
+            "text": "ping endpoint"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"].as_str().expect("sid");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+        let turn_status = detail["turns"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|t| t["status"].as_str())
+            .unwrap_or("");
+        if turn_status == "completed" || turn_status == "failed" {
+            assert_eq!(turn_status, "completed", "{detail}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for endpoint session turn: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let logged = fs::read_to_string(&env_log).expect("env log");
+    assert_eq!(
+        logged.trim(),
+        "sk-ant-ep-ready-123|https://claude-ep.example.test/v1"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_bot_host_rejection_exposes_reason_code_and_null_status_code() {
+    let root = unique_temp_dir("bot-host-reject");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+
+    fs::write(
+        data_dir.join("secrets.json"),
+        r#"{"bot_ep_secret":"sk-bot-ep-123"}"#,
+    )
+    .expect("write secrets");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db.create_provider_account(&json!({
+        "id": "acc-bot-blocked",
+        "providerKind": SupportedProvider::Claude.id(),
+        "label": "Blocked Endpoint",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:bot_ep_secret",
+        "endpointUrl": "https://blocked-bot.example.test/v1",
+        "enabled": true
+    }))
+    .expect("create account");
+    db.create_bot(&json!({
+        "botId": "bot-host-reject",
+        "slug": "bot-host-reject",
+        "displayName": "Host Reject Bot",
+        "role": "researcher",
+        "agentHarness": SupportedProvider::Claude.id(),
+        "accountId": "acc-bot-blocked"
+    }))
+    .expect("create bot");
+    drop(db);
+
+    let fake_cli = root.join("fake-claude");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\necho unexpected-cli-run >&2\nexit 1\n",
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "httpEndpointHosts": ["allowed-only.example.test"] } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let ws_url = format!("ws://127.0.0.1:{port}/ws");
+    let mut ws_req = ws_url.into_client_request().expect("ws req");
+    ws_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect ws");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+
+    let (st, sent) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-host-reject/messages",
+        Some(json!({
+            "conversationId": "conv-host-reject",
+            "content": "should fail host check"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let assistant_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("assistant id")
+        .to_string();
+
+    let mut failed_event_payload: Option<Value> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && failed_event_payload.is_none() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(remaining, ws.next()).await
+        else {
+            break;
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let events: Vec<&Value> = if frame["type"] == "events" {
+            frame["events"]
+                .as_array()
+                .map(|arr| arr.iter().collect())
+                .unwrap_or_default()
+        } else if frame["type"] == "bot.chat.message" {
+            vec![&frame]
+        } else {
+            Vec::new()
+        };
+        for ev in events {
+            if ev["type"] == "bot.chat.message"
+                && ev["payload"]["messageId"].as_str() == Some(&assistant_id)
+                && ev["payload"]["phase"] == "failed"
+            {
+                failed_event_payload = Some(ev["payload"].clone());
+                break;
+            }
+        }
+    }
+
+    let ev_payload = failed_event_payload.expect("expected failed bot.chat.message stream event");
+    assert_eq!(ev_payload["reasonCode"], "endpoint_host_not_allowed");
+    assert_eq!(ev_payload.get("statusCode"), Some(&Value::Null));
+
+    let (st, msgs) = http_req(
+        port,
+        Method::GET,
+        "/api/bots/bot-host-reject/messages?conversationId=conv-host-reject",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{msgs}");
+    let final_msg = msgs["messages"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|m| m["messageId"].as_str() == Some(&assistant_id))
+        })
+        .expect("assistant message in GET /messages");
+    assert_eq!(final_msg["phase"], "failed");
+    assert_eq!(final_msg["reasonCode"], "endpoint_host_not_allowed");
+    assert_eq!(final_msg.get("statusCode"), Some(&Value::Null));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit() {
+    let root = unique_temp_dir("limit-auto-retry");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git");
+
+    let near_reset = (Utc::now() + TimeDelta::seconds(20)).to_rfc3339();
+    let count_file = root.join("calls.txt");
+    let state_file = root.join("limit1.done");
+    let fake_cli = root.join("fake-claude");
+    fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\necho 1 >> '{}'\nif [ ! -f '{}' ]; then\n  touch '{}'\n  echo 'HTTP 429 Too Many Requests · resets {}' >&2\n  exit 1\nfi\necho '{{\"type\":\"result\",\"result\":\"resumed-after-limit-ok\",\"session_id\":\"s-lim-ok\"}}'\n",
+            count_file.display(),
+            state_file.display(),
+            state_file.display(),
+            near_reset
+        ),
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(25)]));
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "sessions": { "autoRetry": true },
+            "providers": { "autoSwitchOnLimit": false }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": repo_dir.display().to_string(),
+            "text": "run task"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"].as_str().expect("sid");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+        let turns = detail["turns"].as_array().cloned().unwrap_or_default();
+        if turns.len() >= 2 && turns[1]["status"] == "completed" {
+            assert_eq!(turns[0]["status"], "failed", "{detail}");
+            assert_eq!(turns[0]["error"]["code"], "usage_limit_reached", "{detail}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for scheduled usage-limit auto-retry: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("calls")
+            .lines()
+            .count(),
+        2
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_project_pm_slot_override_beats_global_pm_provider_model_and_effort() {
+    let root = unique_temp_dir("proj-pm-slot");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git");
+
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "Project PM Override",
+            "path": repo_dir.display().to_string(),
+            "defaultProvider": SupportedProvider::Claude.id()
+        }))
+        .expect("create project");
+    drop(db);
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "pm": {
+                    "provider": SupportedProvider::Claude.id(),
+                    "model": "claude-sonnet-4-6",
+                    "effort": "low"
+                },
+                "projects": {
+                    &project.id: {
+                        "pm": {
+                            "provider": SupportedProvider::Codex.id(),
+                            "model": "gpt-5.3-codex",
+                            "effort": "high"
+                        }
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "projectId": project.id, "role": "pm" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["session"]["provider"],
+        SupportedProvider::Codex.id()
+    );
+    assert_eq!(created["session"]["model"], "gpt-5.3-codex");
+    assert_eq!(created["session"]["effort"], "high");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g49_resumed_codex_turn_reinjects_token_saver_when_project_override_cleared_to_lite() {
+    let root = unique_temp_dir("codex-resume-ts");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git");
+
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let (project, _) = db
+        .create_project(&json!({
+            "name": "Codex Token Saver",
+            "path": repo_dir.display().to_string()
+        }))
+        .expect("create project");
+    drop(db);
+
+    let prompts_dir = root.join("prompts");
+    fs::create_dir_all(&prompts_dir).expect("prompts dir");
+    let fake_cli = root.join("fake-codex");
+    fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\nset -eu\nn=$(ls '{}' | wc -l | tr -d ' ')\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf '%s' \"$last\" > '{}/turn-'\"$n\"'.txt'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"codex-th-ts-1\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"codex-ok\"}}}}'\n",
+            prompts_dir.display(),
+            prompts_dir.display()
+        ),
+    )
+    .expect("write fake codex");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "tokenSaver": {
+                "default": "lite",
+                "projects": {
+                    &project.id: { "level": "full" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Codex.id(),
+            "projectId": project.id,
+            "cwd": repo_dir.display().to_string(),
+            "text": "turn one full"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"].as_str().expect("sid").to_string();
+
+    let wait_turn_count = |expected: usize| {
+        let sid_c = sid.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let (_, detail) =
+                    http_req(port, Method::GET, &format!("/api/sessions/{sid_c}"), None).await;
+                let turns = detail["turns"].as_array().cloned().unwrap_or_default();
+                if turns.len() == expected && turns.iter().all(|t| t["status"] == "completed") {
+                    break detail;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {expected} completed turns: {detail}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
+
+    let d1 = wait_turn_count(1).await;
+    assert_eq!(d1["session"]["resumeToken"], "codex-th-ts-1");
+
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "tokenSaver": {
+                "projects": {
+                    &project.id: null
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sent2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "turn two lite" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent2}");
+    wait_turn_count(2).await;
+
+    let turn2_prompt = fs::read_to_string(prompts_dir.join("turn-1.txt")).expect("turn 2 prompt");
+    assert!(
+        turn2_prompt.contains(TOKEN_SAVER_SECTION_HEADER)
+            && turn2_prompt.contains("Use terse answers, the least code needed"),
+        "expected lite Token Saver note in resumed turn 2 prompt: {turn2_prompt}"
+    );
+
+    let (st, sent3) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "turn three unchanged" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent3}");
+    wait_turn_count(3).await;
+
+    let turn3_prompt = fs::read_to_string(prompts_dir.join("turn-2.txt")).expect("turn 3 prompt");
+    assert!(
+        !turn3_prompt.contains(TOKEN_SAVER_SECTION_HEADER),
+        "unchanged resumed turn 3 must not re-inject Token Saver: {turn3_prompt}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -3,18 +3,25 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use af_desk_db::settings::{ResponseStyleSettingsData, read_response_style_settings};
+use af_desk_db::settings::{
+    ResponseStyleSettingsData, TokenSaverLevel, read_response_style_settings,
+    read_token_saver_level,
+};
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
     MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill,
     detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills_with_budget,
 };
-use af_skill_bundle::fs_no_follow::{append_line_no_follow, read_utf8_no_follow_ancestors};
+use af_skill_bundle::fs_no_follow::{
+    append_line_no_follow, ensure_dir_chain_no_follow, open_regular_no_follow,
+    read_utf8_no_follow_ancestors,
+};
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::Read as _;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -26,6 +33,8 @@ pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
 pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = "";
 
 pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
+
+pub const TOKEN_SAVER_SECTION_HEADER: &str = "[Token Saver]";
 
 pub const NO_COMMENT_POLICY_SECTION_HEADER: &str = "[Project Policy: No-Comments]";
 
@@ -105,6 +114,10 @@ const DIFF_CONTEXT_LINES: usize = 3;
 
 /// Default prompt byte cap for auto-loaded stack skills injected into a Desk session turn.
 pub const MAX_AUTO_SKILLS_PROMPT_BYTES: usize = 24_576;
+/// Prompt byte cap for lazy 1-line staged skill index sections.
+pub const MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES: usize = 4_096;
+/// Subdirectory under `<data_dir>` where signature-verified read-only skills are staged.
+pub const READONLY_STAGED_SKILLS_DIR_NAME: &str = "skills-readonly";
 /// Header marker used for the host-injected auto-loaded stack skills prompt section.
 pub const AUTO_SKILLS_SECTION_HEADER: &str = "[Auto-Loaded Stack Skills]";
 /// Header marker used for the compact pinned-ref reminder on unchanged resumed turns.
@@ -112,6 +125,16 @@ pub const AUTO_SKILLS_REMINDER_HEADER: &str = "[Active Stack Skills Reminder]";
 /// Maximum byte length of the compact pinned-ref reminder on unchanged resumed turns.
 pub const MAX_RESUMED_SKILL_REMINDER_BYTES: usize = 512;
 const MAX_SESSION_RECEIPT_LOG_READ_BYTES: u64 = 512 * 1024;
+const STAGED_SKILL_DESCRIPTION_MAX_BYTES: usize = 320;
+const STAGED_RELEASE_MARKER_FILE: &str = ".release-sha256";
+const STAGED_INDEX_INSTRUCTION_LINE: &str = "Read the staged SKILL.md (and any relative reference/*.md files inside its directory) when your task matches its description.";
+
+/// Delivery mode for host-selected stack skills in a session turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillDeliveryMode {
+    StagedIndex { skills_root: PathBuf },
+    InlineBody,
+}
 
 /// Caller-configurable policy controlling automatic stack-aware skill injection for a session turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,8 +235,13 @@ fn format_auto_skills_prompt_section(
         }
         let skills_left = skill_count.saturating_sub(idx).max(1);
         let fair_share = remaining.saturating_sub(header.len()) / skills_left;
+        let is_owner_pin = loaded_receipt
+            .get(idx)
+            .is_some_and(|entry| entry.source == "owner_pin");
         let min_share = if is_mandatory_skill_for_task(&skill.id, resolution.task_kind) {
             skill.instructions_md.len().min(6_144)
+        } else if is_owner_pin {
+            skill.instructions_md.len()
         } else {
             512
         };
@@ -265,6 +293,510 @@ fn format_auto_skills_prompt_section(
     out.push_str(&bodies);
     debug_assert!(out.len() <= byte_budget);
     (out, included_indices, any_body_truncated)
+}
+
+fn is_macos_root_dir_alias(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn ensure_dir_no_symlinks_from_root(path: &Path) -> Result<(), AgentInstructionsError> {
+    if path.as_os_str().is_empty() {
+        return Err(AgentInstructionsError::Io(
+            "Empty directory path".to_string(),
+        ));
+    }
+    let components: Vec<std::path::Component<'_>> = path.components().collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(AgentInstructionsError::SymlinkRejected(
+                    path.display().to_string(),
+                ));
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                cur.push(std::path::Component::RootDir.as_os_str());
+                continue;
+            }
+            std::path::Component::Normal(seg) => cur.push(seg),
+        }
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !is_last && is_macos_root_dir_alias(&cur) {
+                        continue;
+                    }
+                    return Err(AgentInstructionsError::SymlinkRejected(
+                        cur.display().to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(AgentInstructionsError::NotRegularFile(
+                        cur.display().to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|io_err| {
+                    AgentInstructionsError::Io(format!("{}: {io_err}", cur.display()))
+                })?;
+            }
+            Err(err) => {
+                return Err(AgentInstructionsError::Io(format!(
+                    "{}: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_staged_dir_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
+fn map_bundle_fs_error(err: af_skill_bundle::SkillBundleError) -> AgentInstructionsError {
+    if err.code() == "symlink_rejected" {
+        AgentInstructionsError::SymlinkRejected(err.to_string())
+    } else if err.code() == "non_regular_file" || err.code() == "not_a_directory" {
+        AgentInstructionsError::NotRegularFile(err.to_string())
+    } else {
+        AgentInstructionsError::Io(err.to_string())
+    }
+}
+
+fn staged_file_matches_readonly(
+    path: &Path,
+    expected_bytes: &[u8],
+) -> Result<bool, AgentInstructionsError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(AgentInstructionsError::Io(format!(
+                "{}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(AgentInstructionsError::SymlinkRejected(
+            path.display().to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(AgentInstructionsError::NotRegularFile(
+            path.display().to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o777) != 0o444 {
+            return Ok(false);
+        }
+    }
+    if meta.len() != expected_bytes.len() as u64 {
+        return Ok(false);
+    }
+    let (mut file, opened_meta) = open_regular_no_follow(path).map_err(map_bundle_fs_error)?;
+    if opened_meta.len() != expected_bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = Vec::with_capacity(expected_bytes.len().min(64 * 1024));
+    file.read_to_end(&mut buf)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", path.display())))?;
+    Ok(buf.as_slice() == expected_bytes)
+}
+
+fn write_readonly_file_atomic(
+    parent_dir: &Path,
+    leaf_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, AgentInstructionsError> {
+    if !is_safe_staged_dir_segment(leaf_name) {
+        return Err(AgentInstructionsError::Io(format!(
+            "Unsafe staged file name: {leaf_name}"
+        )));
+    }
+    let parent_meta = fs::symlink_metadata(parent_dir)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", parent_dir.display())))?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(AgentInstructionsError::SymlinkRejected(
+            parent_dir.display().to_string(),
+        ));
+    }
+    if !parent_meta.is_dir() {
+        return Err(AgentInstructionsError::NotRegularFile(
+            parent_dir.display().to_string(),
+        ));
+    }
+    let dest = parent_dir.join(leaf_name);
+    if let Ok(dest_meta) = fs::symlink_metadata(&dest) {
+        if dest_meta.file_type().is_symlink() {
+            return Err(AgentInstructionsError::SymlinkRejected(
+                dest.display().to_string(),
+            ));
+        }
+        if !dest_meta.is_file() {
+            return Err(AgentInstructionsError::NotRegularFile(
+                dest.display().to_string(),
+            ));
+        }
+    }
+    let tmp_path = parent_dir.join(format!(".tmp-{leaf_name}-{}", Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", tmp_path.display())))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AgentInstructionsError::Io(format!(
+            "{}: {err}",
+            tmp_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o444)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AgentInstructionsError::Io(format!(
+                "{}: {err}",
+                tmp_path.display()
+            )));
+        }
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AgentInstructionsError::Io(format!(
+            "{}: {err}",
+            dest.display()
+        )));
+    }
+    Ok(dest)
+}
+
+fn stage_release_tree_readonly(
+    release_dir: &Path,
+    files: &[(&str, &[u8])],
+    release_sha256: &str,
+) -> Result<(), AgentInstructionsError> {
+    let marker_path = release_dir.join(STAGED_RELEASE_MARKER_FILE);
+    let marker_bytes = release_sha256.as_bytes();
+    let mut all_valid = staged_file_matches_readonly(&marker_path, marker_bytes)?;
+    if all_valid {
+        for &(rel_path, expected_bytes) in files {
+            if !is_safe_staged_rel_path(rel_path) {
+                return Err(AgentInstructionsError::Io(format!(
+                    "Unsafe staged skill path: {rel_path}"
+                )));
+            }
+            let target_path = walk_staged_existing_parent_no_follow(release_dir, rel_path)?;
+            let Some(target_path) = target_path else {
+                all_valid = false;
+                break;
+            };
+            if !staged_file_matches_readonly(&target_path, expected_bytes)? {
+                all_valid = false;
+                break;
+            }
+        }
+    }
+    if all_valid {
+        return Ok(());
+    }
+
+    for &(rel_path, expected_bytes) in files {
+        if !is_safe_staged_rel_path(rel_path) {
+            return Err(AgentInstructionsError::Io(format!(
+                "Unsafe staged skill path: {rel_path}"
+            )));
+        }
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        let parent_dir = if segments.len() > 1 {
+            ensure_dir_chain_no_follow(release_dir, &segments[..segments.len() - 1].join("/"))
+                .map_err(map_bundle_fs_error)?
+        } else {
+            release_dir.to_path_buf()
+        };
+        let leaf = segments[segments.len() - 1];
+        let dest = parent_dir.join(leaf);
+        if !staged_file_matches_readonly(&dest, expected_bytes)? {
+            write_readonly_file_atomic(&parent_dir, leaf, expected_bytes)?;
+        }
+    }
+    if !staged_file_matches_readonly(&marker_path, marker_bytes)? {
+        write_readonly_file_atomic(release_dir, STAGED_RELEASE_MARKER_FILE, marker_bytes)?;
+    }
+    Ok(())
+}
+
+fn is_safe_staged_rel_path(rel_path: &str) -> bool {
+    !rel_path.is_empty()
+        && !rel_path.starts_with('/')
+        && !rel_path.ends_with('/')
+        && !rel_path.contains('\\')
+        && !rel_path.contains('\0')
+        && rel_path.split('/').all(is_safe_staged_dir_segment)
+}
+
+fn walk_staged_existing_parent_no_follow(
+    release_dir: &Path,
+    rel_path: &str,
+) -> Result<Option<PathBuf>, AgentInstructionsError> {
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let mut cur = release_dir.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let is_last = idx + 1 == segments.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AgentInstructionsError::SymlinkRejected(
+                        cur.display().to_string(),
+                    ));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(AgentInstructionsError::NotRegularFile(
+                        cur.display().to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(AgentInstructionsError::Io(format!(
+                    "{}: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Stages all non-revoked signature-verified embedded skill releases under `<data_dir>/skills-readonly/` with `0o444` permissions and tamper recovery.
+pub fn ensure_readonly_staged_skills_dir(
+    data_dir: &Path,
+) -> Result<PathBuf, AgentInstructionsError> {
+    ensure_dir_no_symlinks_from_root(data_dir)?;
+    let skills_root = data_dir.join(READONLY_STAGED_SKILLS_DIR_NAME);
+    match fs::symlink_metadata(&skills_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AgentInstructionsError::SymlinkRejected(
+                    skills_root.display().to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(AgentInstructionsError::NotRegularFile(
+                    skills_root.display().to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir(&skills_root).map_err(|io_err| {
+                AgentInstructionsError::Io(format!("{}: {io_err}", skills_root.display()))
+            })?;
+        }
+        Err(err) => {
+            return Err(AgentInstructionsError::Io(format!(
+                "{}: {err}",
+                skills_root.display()
+            )));
+        }
+    }
+    let canonical_root = fs::canonicalize(&skills_root)
+        .map_err(|err| AgentInstructionsError::Io(format!("{}: {err}", skills_root.display())))?;
+    let releases =
+        reviewed_releases().map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
+    for release in releases {
+        if release.release.revoked || release.release.purged {
+            continue;
+        }
+        if !is_safe_staged_dir_segment(&release.id)
+            || !is_safe_staged_dir_segment(&release.release.version)
+        {
+            return Err(AgentInstructionsError::Io(format!(
+                "Unsafe staged release identifier: {}@{}",
+                release.id, release.release.version
+            )));
+        }
+        let release_dir =
+            canonical_root.join(format!("{}@{}", release.id, release.release.version));
+        match fs::symlink_metadata(&release_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AgentInstructionsError::SymlinkRejected(
+                        release_dir.display().to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(AgentInstructionsError::NotRegularFile(
+                        release_dir.display().to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&release_dir).map_err(|io_err| {
+                    AgentInstructionsError::Io(format!("{}: {io_err}", release_dir.display()))
+                })?;
+            }
+            Err(err) => {
+                return Err(AgentInstructionsError::Io(format!(
+                    "{}: {err}",
+                    release_dir.display()
+                )));
+            }
+        }
+        let fallback_files = [("SKILL.md", release.raw_skill_md)];
+        let files_slice: &[(&str, &[u8])] = if release.files.is_empty() {
+            &fallback_files
+        } else {
+            &release.files
+        };
+        stage_release_tree_readonly(&release_dir, files_slice, &release.release.tree.sha256)?;
+    }
+    Ok(canonical_root)
+}
+
+fn normalize_staged_skill_description(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let redacted = af_redact::redact_sensitive_text_untruncated(&cleaned);
+    if redacted.len() <= STAGED_SKILL_DESCRIPTION_MAX_BYTES {
+        return redacted;
+    }
+    let suffix = "...";
+    let avail = STAGED_SKILL_DESCRIPTION_MAX_BYTES.saturating_sub(suffix.len());
+    let mut end = avail;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &redacted[..end])
+}
+
+/// Formats auto-loaded skills as a compact `<= 4,096 B` 1-line index pointing into read-only staged `SKILL.md` files while preserving host-pinned receipts.
+pub fn format_auto_skills_index_section(
+    resolution: &AutoSkillResolution,
+    loaded_receipt: &[LoadedSkillReceiptEntry],
+    skills_root: &Path,
+    byte_budget: usize,
+) -> (String, Vec<usize>, bool) {
+    let effective_budget = byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES);
+    if effective_budget == 0 || resolution.skills.is_empty() {
+        return (String::new(), Vec::new(), false);
+    }
+    let stacks_text = if resolution.detected_stacks.is_empty() {
+        "none (core baseline)".to_string()
+    } else {
+        resolution
+            .detected_stacks
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let prefix = format!(
+        "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {stacks_text}\nTask kind: {}\nLoaded receipt (host-pinned slug@sha256):",
+        resolution.task_kind.as_str()
+    );
+    let instruction_block = format!("\n\n{STAGED_INDEX_INSTRUCTION_LINE}");
+    if prefix.len().saturating_add(instruction_block.len()) >= effective_budget {
+        return (String::new(), Vec::new(), true);
+    }
+
+    let mut receipt_block = String::new();
+    let mut index_block = String::new();
+    let mut included_indices = Vec::new();
+    let mut any_truncated = false;
+    let canonical_root =
+        fs::canonicalize(skills_root).unwrap_or_else(|_| skills_root.to_path_buf());
+
+    for (idx, skill) in resolution.skills.iter().enumerate() {
+        let Some(receipt_entry) = loaded_receipt.get(idx) else {
+            break;
+        };
+        let receipt_line = format!(
+            "\n- {} ({})",
+            receipt_entry.pinned_ref, receipt_entry.source
+        );
+        let skill_dir = canonical_root.join(format!("{}@{}", skill.id, skill.version));
+        let staged_skill_md = fs::canonicalize(&skill_dir)
+            .unwrap_or(skill_dir)
+            .join("SKILL.md");
+        let desc = normalize_staged_skill_description(&skill.description);
+        let index_line = if desc.is_empty() {
+            format!(
+                "\n- {} ({}) -> {}",
+                skill.id,
+                skill.pinned_ref(),
+                staged_skill_md.display()
+            )
+        } else {
+            format!(
+                "\n- {} ({}): {} -> {}",
+                skill.id,
+                skill.pinned_ref(),
+                desc,
+                staged_skill_md.display()
+            )
+        };
+        let next_total = prefix
+            .len()
+            .saturating_add(receipt_block.len())
+            .saturating_add(receipt_line.len())
+            .saturating_add(instruction_block.len())
+            .saturating_add(index_block.len())
+            .saturating_add(index_line.len());
+        if next_total > effective_budget {
+            any_truncated = true;
+            break;
+        }
+        receipt_block.push_str(&receipt_line);
+        index_block.push_str(&index_line);
+        included_indices.push(idx);
+    }
+
+    if included_indices.is_empty() {
+        return (String::new(), Vec::new(), any_truncated);
+    }
+
+    let out = format!("{prefix}{receipt_block}{instruction_block}{index_block}");
+    debug_assert!(out.len() <= effective_budget);
+    (out, included_indices, any_truncated)
 }
 
 /// Formats auto-loaded skills in MCP compact mode: mandatory skills stay inline in full while non-mandatory skills emit compact `<<<skill-mcp …>>>` index entries.
@@ -411,10 +943,27 @@ pub fn resolve_workspace_auto_skills_injection(
 }
 
 pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+) -> Option<AutoSkillsInjection> {
+    resolve_workspace_auto_skills_injection_with_mode(
+        data_dir,
+        workspace_dir,
+        policy,
+        class_b_off,
+        &SkillDeliveryMode::InlineBody,
+    )
+}
+
+/// Resolves stack-matched embedded skills using the selected `SkillDeliveryMode` (`StagedIndex` or `InlineBody`) and Class B toggle.
+pub fn resolve_workspace_auto_skills_injection_with_mode(
     _data_dir: &Path,
     workspace_dir: &Path,
     policy: &AutoSkillsPolicy,
     class_b_off: bool,
+    delivery_mode: &SkillDeliveryMode,
 ) -> Option<AutoSkillsInjection> {
     if class_b_off {
         return None;
@@ -439,10 +988,9 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
     let mut candidate_receipts: Vec<LoadedSkillReceiptEntry> = Vec::new();
 
     if has_mandatory
-        && let Some(mandatory_release) = releases
-            .iter()
-            .rev()
-            .find(|r| !r.release.revoked && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+        && let Some(mandatory_release) = releases.iter().rev().find(|r| {
+            !r.release.revoked && !r.release.purged && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        })
     {
         seen_ids.insert(mandatory_release.id.clone());
         let explicitly_pinned = policy
@@ -486,7 +1034,7 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         let Some(found) = releases
             .iter()
             .rev()
-            .find(|r| !r.release.revoked && r.id == pin)
+            .find(|r| !r.release.revoked && !r.release.purged && r.id == pin)
         else {
             continue;
         };
@@ -509,13 +1057,17 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         candidate_skills.push(resolved);
     }
 
+    let candidate_byte_budget = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { .. } => 0,
+        SkillDeliveryMode::InlineBody => policy.byte_budget,
+    };
     let (detected_stacks, mut truncated_by_budget) = if policy.enabled {
         match resolve_auto_skills_with_budget(
             workspace_dir,
             policy.task_kind,
             policy.query_hint.as_deref(),
             clamped_max,
-            policy.byte_budget,
+            candidate_byte_budget,
         ) {
             Ok(auto) => {
                 let target_cap = clamped_max.max(candidate_skills.len());
@@ -544,19 +1096,33 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         return None;
     }
 
+    let effective_budget = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { .. } => {
+            policy.byte_budget.min(MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES)
+        }
+        SkillDeliveryMode::InlineBody => policy.byte_budget,
+    };
     let candidate_resolution = AutoSkillResolution {
         task_kind: policy.task_kind,
         detected_stacks: detected_stacks.clone(),
         skills: candidate_skills,
         total_body_bytes: 0,
-        byte_budget: policy.byte_budget,
+        byte_budget: effective_budget,
         truncated_by_budget,
     };
-    let (prompt_section, included_indices, body_truncated) = format_auto_skills_prompt_section(
-        &candidate_resolution,
-        &candidate_receipts,
-        policy.byte_budget,
-    );
+    let (prompt_section, included_indices, body_truncated) = match delivery_mode {
+        SkillDeliveryMode::StagedIndex { skills_root } => format_auto_skills_index_section(
+            &candidate_resolution,
+            &candidate_receipts,
+            skills_root,
+            policy.byte_budget,
+        ),
+        SkillDeliveryMode::InlineBody => format_auto_skills_prompt_section(
+            &candidate_resolution,
+            &candidate_receipts,
+            policy.byte_budget,
+        ),
+    };
     if included_indices.is_empty() {
         return None;
     }
@@ -579,7 +1145,7 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         detected_stacks,
         skills: included_skills,
         total_body_bytes,
-        byte_budget: policy.byte_budget,
+        byte_budget: effective_budget,
         truncated_by_budget,
     };
 
@@ -928,6 +1494,31 @@ pub fn load_global_instructions_for_cli_sync(
     }
 }
 
+pub fn resolve_token_saver_prompt(level: TokenSaverLevel) -> Option<&'static str> {
+    match level {
+        TokenSaverLevel::Off => None,
+        TokenSaverLevel::Lite => Some(
+            "Use terse answers, the least code needed, and narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+        ),
+        TokenSaverLevel::Full => Some(
+            "Use terse answers, drop filler words, allow sentence fragments, write the least code needed, and run narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+        ),
+        TokenSaverLevel::Ultra => Some(
+            "One point per line, favor code over prose, drop filler words, allow sentence fragments, write minimal code, and run narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+        ),
+    }
+}
+
+pub fn load_active_token_saver(
+    data_dir: &Path,
+    role: &str,
+    project_id: Option<&str>,
+) -> (TokenSaverLevel, Option<&'static str>) {
+    let settings = af_desk_db::read_settings_json(data_dir);
+    let level = read_token_saver_level(&settings, role, project_id);
+    (level, resolve_token_saver_prompt(level))
+}
+
 pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
     load_effective_instructions_with_options(data_dir, project_dir, false)
 }
@@ -937,7 +1528,7 @@ pub fn load_effective_instructions_with_options(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, None)
 }
 
 pub fn load_effective_instructions_outside_checkout(
@@ -945,7 +1536,24 @@ pub fn load_effective_instructions_outside_checkout(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, None)
+}
+
+pub fn load_effective_instructions_for_session(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+    outside_checkout: bool,
+    role: &str,
+    project_id: Option<&str>,
+) -> Option<String> {
+    load_effective_instructions_inner(
+        data_dir,
+        project_dir,
+        no_comment_policy,
+        outside_checkout,
+        Some((role, project_id)),
+    )
 }
 
 fn load_effective_instructions_inner(
@@ -953,6 +1561,7 @@ fn load_effective_instructions_inner(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
     include_repo_instruction_files: bool,
+    token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> Option<String> {
     let mut sections = Vec::new();
     let (_, style_prompt) = load_active_response_style(data_dir);
@@ -1006,6 +1615,11 @@ fn load_effective_instructions_inner(
     }
     if no_comment_policy && project_dir.is_some() {
         sections.push(NO_COMMENT_POLICY_INSTRUCTION_BLOCK.to_string());
+    }
+    if let Some((role, project_id)) = token_saver_scope
+        && let (_, Some(note)) = load_active_token_saver(data_dir, role, project_id)
+    {
+        sections.push(format!("{TOKEN_SAVER_SECTION_HEADER}\n{note}"));
     }
     if sections.is_empty() {
         None
@@ -3954,6 +4568,253 @@ mod tests {
             true,
         );
         assert!(review_bypassed.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_readonly_staged_skills_dir_enforces_0444_idempotency_tamper_recovery_and_symlink_fail_closed()
+     {
+        let root = temp_dir("staged-skills-dir");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage skills");
+        assert!(staged_root.is_dir());
+
+        let releases = reviewed_releases().expect("reviewed releases");
+        let mandatory = releases
+            .iter()
+            .rev()
+            .find(|r| {
+                !r.release.revoked && !r.release.purged && r.id == "coding-and-review-principles"
+            })
+            .expect("mandatory release");
+        let staged_dir =
+            staged_root.join(format!("{}@{}", mandatory.id, mandatory.release.version));
+        let staged_skill = staged_dir.join("SKILL.md");
+        assert!(staged_skill.is_file());
+        assert_eq!(fs::read(&staged_skill).unwrap(), mandatory.raw_skill_md);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&staged_skill)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o444);
+        }
+
+        let multi_file = releases
+            .iter()
+            .rev()
+            .find(|r| !r.release.revoked && !r.release.purged && r.files.len() > 1);
+        if let Some(multi) = multi_file {
+            let multi_dir = staged_root.join(format!("{}@{}", multi.id, multi.release.version));
+            for &(rel, expected) in &multi.files {
+                let p = multi_dir.join(rel);
+                assert!(p.is_file(), "missing companion {rel}");
+                assert_eq!(fs::read(&p).unwrap(), expected);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o444);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_skill, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(&staged_skill, b"TAMPERED_PAYLOAD").unwrap();
+            let recovered_root =
+                ensure_readonly_staged_skills_dir(&data_dir).expect("recover tamper");
+            assert_eq!(recovered_root, staged_root);
+            assert_eq!(fs::read(&staged_skill).unwrap(), mandatory.raw_skill_md);
+            let recovered_mode = fs::symlink_metadata(&staged_skill)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(recovered_mode, 0o444);
+        }
+
+        let staged_again = ensure_readonly_staged_skills_dir(&data_dir).expect("idempotent");
+        assert_eq!(staged_again, staged_root);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let evil_target = root.join("evil");
+            fs::create_dir_all(&evil_target).unwrap();
+            fs::remove_file(&staged_skill).unwrap();
+            symlink(evil_target.join("leak.md"), &staged_skill).unwrap();
+            let err = ensure_readonly_staged_skills_dir(&data_dir).unwrap_err();
+            assert!(
+                matches!(err, AgentInstructionsError::SymlinkRejected(_)),
+                "expected SymlinkRejected for leaf symlink, got {err:?}"
+            );
+
+            let symlink_data = root.join("sym-data");
+            symlink(&data_dir, &symlink_data).unwrap();
+            let err_root = ensure_readonly_staged_skills_dir(&symlink_data).unwrap_err();
+            assert!(
+                matches!(err_root, AgentInstructionsError::SymlinkRejected(_)),
+                "expected SymlinkRejected for data_dir symlink, got {err_root:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_index_mode_stays_under_4kib_without_truncation_and_inline_mode_protects_owner_pin() {
+        let root = temp_dir("staged-index-and-owner-pin");
+        let data_dir = root.join("data");
+        let rust_ws = root.join("rust-ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&rust_ws).unwrap();
+        fs::write(rust_ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(rust_ws.join("src_lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+
+        let staged_root = ensure_readonly_staged_skills_dir(&data_dir).expect("stage");
+        let policy = AutoSkillsPolicy {
+            task_kind: AutoSkillTaskKind::Coding,
+            pinned_skill_ids: vec!["security-audit".to_string()],
+            ..AutoSkillsPolicy::default()
+        };
+
+        let staged = resolve_workspace_auto_skills_injection_with_mode(
+            &data_dir,
+            &rust_ws,
+            &policy,
+            false,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root.clone(),
+            },
+        )
+        .expect("staged injection");
+        assert!(staged.prompt_section.len() <= MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES);
+        assert!(staged.prompt_section.contains(AUTO_SKILLS_SECTION_HEADER));
+        assert!(
+            staged
+                .prompt_section
+                .contains("Loaded receipt (host-pinned slug@sha256):")
+        );
+        assert!(
+            !staged
+                .prompt_section
+                .contains("[truncated to prompt budget]")
+        );
+        assert!(
+            !staged
+                .prompt_section
+                .contains("Single Responsibility Principle (SRP)")
+        );
+        assert!(
+            staged
+                .prompt_section
+                .contains(&staged_root.display().to_string())
+        );
+        assert!(!staged.resolution.truncated_by_budget);
+
+        let bypassed = resolve_workspace_auto_skills_injection_with_mode(
+            &data_dir,
+            &rust_ws,
+            &policy,
+            true,
+            &SkillDeliveryMode::StagedIndex {
+                skills_root: staged_root,
+            },
+        );
+        assert!(bypassed.is_none());
+
+        let long_pin_body =
+            "PINNED_RULE_START\n".to_string() + &"x".repeat(16_000) + "\nPINNED_RULE_END";
+        let custom_resolution = AutoSkillResolution {
+            task_kind: AutoSkillTaskKind::Coding,
+            detected_stacks: vec![af_skill_bundle::auto_resolve::WorkspaceStack::Rust],
+            skills: vec![
+                ResolvedAutoSkill {
+                    id: "coding-and-review-principles".to_string(),
+                    version: "1.1.0".to_string(),
+                    name: "coding-and-review-principles".to_string(),
+                    description: "Mandatory coding".to_string(),
+                    sha256: "a".repeat(64),
+                    score: u32::MAX,
+                    reasons: vec!["mandatory:coding".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: 5_000,
+                    instructions_md: "M".repeat(5_000),
+                },
+                ResolvedAutoSkill {
+                    id: "custom-long-pin".to_string(),
+                    version: "1.0.0".to_string(),
+                    name: "custom-long-pin".to_string(),
+                    description: "Owner pinned".to_string(),
+                    sha256: "b".repeat(64),
+                    score: u32::MAX,
+                    reasons: vec!["owner_pin".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: long_pin_body.len(),
+                    instructions_md: long_pin_body,
+                },
+                ResolvedAutoSkill {
+                    id: "auto-stack-1".to_string(),
+                    version: "1.0.0".to_string(),
+                    name: "auto-stack-1".to_string(),
+                    description: "Stack 1".to_string(),
+                    sha256: "c".repeat(64),
+                    score: 100,
+                    reasons: vec!["stack".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: 6_000,
+                    instructions_md: "S1".repeat(3_000),
+                },
+                ResolvedAutoSkill {
+                    id: "auto-stack-2".to_string(),
+                    version: "1.0.0".to_string(),
+                    name: "auto-stack-2".to_string(),
+                    description: "Stack 2".to_string(),
+                    sha256: "d".repeat(64),
+                    score: 90,
+                    reasons: vec!["stack".to_string()],
+                    matched_stacks: Vec::new(),
+                    body_bytes: 6_000,
+                    instructions_md: "S2".repeat(3_000),
+                },
+            ],
+            total_body_bytes: 33_000,
+            byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,
+            truncated_by_budget: false,
+        };
+        let receipts = vec![
+            LoadedSkillReceiptEntry::from_resolved(
+                &custom_resolution.skills[0],
+                "host_pre_turn_injection",
+            ),
+            LoadedSkillReceiptEntry::from_resolved(&custom_resolution.skills[1], "owner_pin"),
+            LoadedSkillReceiptEntry::from_resolved(
+                &custom_resolution.skills[2],
+                "host_pre_turn_injection",
+            ),
+            LoadedSkillReceiptEntry::from_resolved(
+                &custom_resolution.skills[3],
+                "host_pre_turn_injection",
+            ),
+        ];
+        let (inline_section, _, _) = format_auto_skills_prompt_section(
+            &custom_resolution,
+            &receipts,
+            MAX_AUTO_SKILLS_PROMPT_BYTES,
+        );
+        assert!(
+            inline_section.contains("PINNED_RULE_END"),
+            "owner_pin must not be starved by fair_share against auto-stack skills"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -104,6 +104,36 @@ async fn send_post_json(port: u16, path: &str, body: &Value) -> (StatusCode, Val
     (status, json)
 }
 
+async fn send_get_json(port: u16, path: &str) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build get request");
+    let resp = sender.send_request(req).await.expect("send get");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect get body")
+        .to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).expect("parse get json");
+    (status, json)
+}
+
 fn init_git_repo(dir: &Path, origin_url: Option<&str>) {
     fs::create_dir_all(dir).expect("mkdir repo");
     let run = |args: &[&str]| {
@@ -247,6 +277,116 @@ async fn post_projects_supports_create_project_request_source_and_legacy_path_co
     let (st_missing, body_missing) = send_post_json(port, "/api/projects", &json!({})).await;
     assert_eq!(st_missing, StatusCode::BAD_REQUEST);
     assert_eq!(body_missing["error"]["code"], json!("invalid_request"));
+
+    let explicit_dir = root.join("explicit-local-with-gh");
+    fs::create_dir_all(&explicit_dir).expect("mkdir explicit");
+    let (st_exp, body_exp) = send_post_json(
+        port,
+        "/api/projects",
+        &json!({
+            "source": { "type": "local", "path": explicit_dir.display().to_string() },
+            "kind": "local",
+            "name": "Explicit Local With GitHub",
+            "github": {
+                "owner": "acme",
+                "repo": "explicit-local",
+                "remoteUrl": "https://x-token:ghp_explicit_secret@github.com/acme/explicit-local.git",
+                "defaultBranch": "main",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::CREATED, "explicit={body_exp}");
+    assert_eq!(body_exp["project"]["kind"], json!("local"));
+    assert_eq!(body_exp["project"]["github"]["owner"], json!("acme"));
+    assert_eq!(
+        body_exp["project"]["github"]["repo"],
+        json!("explicit-local")
+    );
+    assert_eq!(
+        body_exp["project"]["github"]["remoteUrl"],
+        json!("https://github.com/acme/explicit-local.git")
+    );
+    assert!(!body_exp.to_string().contains("ghp_explicit_secret"));
+    let exp_id = body_exp["project"]["id"]
+        .as_str()
+        .expect("explicit id")
+        .to_string();
+    let (st_get_exp, body_get_exp) = send_get_json(port, &format!("/api/projects/{exp_id}")).await;
+    assert_eq!(st_get_exp, StatusCode::OK, "get explicit={body_get_exp}");
+    assert_eq!(body_get_exp["kind"], json!("local"));
+    assert_eq!(body_get_exp["github"]["owner"], json!("acme"));
+    assert_eq!(
+        body_get_exp["github"]["remoteUrl"],
+        json!("https://github.com/acme/explicit-local.git")
+    );
+    assert!(!body_get_exp.to_string().contains("ghp_explicit_secret"));
+
+    let bare_src = root.join("bare-src.git");
+    let seed_repo = root.join("seed-clone-repo");
+    init_git_repo(&seed_repo, None);
+    let bare_ok = Command::new("git")
+        .args([
+            "clone",
+            "--bare",
+            seed_repo.to_str().expect("seed utf8"),
+            bare_src.to_str().expect("bare utf8"),
+        ])
+        .status()
+        .expect("git clone --bare")
+        .success();
+    assert!(bare_ok, "bare clone setup");
+    let file_url = format!("file://{}", bare_src.display());
+    let (st_clone_default, body_clone_default) = send_post_json(
+        port,
+        "/api/projects",
+        &json!({
+            "source": { "type": "clone", "url": file_url },
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_clone_default,
+        StatusCode::CREATED,
+        "clone default={body_clone_default}"
+    );
+    let cloned_path = PathBuf::from(
+        body_clone_default["project"]["path"]
+            .as_str()
+            .expect("cloned path"),
+    );
+    assert!(
+        cloned_path.starts_with(root.join("data").join("clones")),
+        "expected data_dir/clones confinement, got {}",
+        cloned_path.display()
+    );
+    assert!(cloned_path.join(".git").exists());
+    assert_eq!(body_clone_default["project"]["isGitRepo"], json!(true));
+    assert_eq!(body_clone_default["detected"]["isGitRepo"], json!(true));
+
+    let clone_parent = root.join("custom-clone-parent");
+    fs::create_dir_all(&clone_parent).expect("mkdir clone parent");
+    let (st_clone_parent, body_clone_parent) = send_post_json(
+        port,
+        "/api/projects",
+        &json!({
+            "source": {
+                "type": "clone",
+                "url": format!("file://{}", bare_src.display()),
+                "parentDir": clone_parent.display().to_string(),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_clone_parent,
+        StatusCode::CREATED,
+        "clone parent={body_clone_parent}"
+    );
+    assert_eq!(
+        body_clone_parent["project"]["path"],
+        json!(clone_parent.join("bare-src").display().to_string())
+    );
 
     server.shutdown().await;
 }

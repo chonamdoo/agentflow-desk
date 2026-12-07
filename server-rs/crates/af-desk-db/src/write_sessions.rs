@@ -1636,6 +1636,50 @@ impl DeskDb {
         Ok((self.get_session(id)?, seq))
     }
 
+    /// Lists non-removed session worktrees inactive since `cutoff_iso` without open pull requests.
+    pub fn list_stale_inactive_session_worktrees(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<Vec<(String, Option<String>, String)>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, worktree_path, pr FROM sessions \
+                 WHERE worktree_removed_at IS NULL \
+                   AND TRIM(COALESCE(worktree_path, '')) != '' \
+                   AND updated_at <= ?1 \
+                   AND COALESCE(LOWER(status), '') NOT IN ('running', 'queued', 'starting') \
+                 ORDER BY updated_at ASC LIMIT 200",
+            )?;
+            let rows = stmt.query_map(params![cutoff_iso], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            let mut candidates = Vec::new();
+            for row in rows {
+                let (id, project_id, wt_path, pr_raw) = row?;
+                let has_open_pr = pr_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .is_some_and(|v| {
+                        let st = v
+                            .get("state")
+                            .or_else(|| v.get("prState"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("open");
+                        st.eq_ignore_ascii_case("open")
+                    });
+                if !has_open_pr {
+                    candidates.push((id, project_id, wt_path));
+                }
+            }
+            Ok(candidates)
+        })
+    }
+
     /// Marks a session's linked worktree as removed on disk.
     pub fn mark_session_worktree_removed(&self, id: &str) -> Result<SessionRecord, DbError> {
         let sid = id.to_string();

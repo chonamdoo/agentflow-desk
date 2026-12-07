@@ -55,7 +55,9 @@ pub async fn handle(
                     );
                 }
                 if let Some(gh) = det.get("github").filter(|v| !v.is_null()) {
-                    if !obj.contains_key("github") {
+                    let is_explicit_local =
+                        obj.get("kind").and_then(Value::as_str) == Some("local");
+                    if !is_explicit_local && !obj.contains_key("github") {
                         obj.insert("github".to_string(), gh.clone());
                     }
                     if !obj.contains_key("kind") {
@@ -872,15 +874,7 @@ async fn run_git_trim(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn strip_remote_credentials(url: &str) -> String {
-    for scheme in ["https://", "http://"] {
-        if let Some(rest) = url.strip_prefix(scheme)
-            && let Some((authority, tail)) = rest.split_once('/')
-            && let Some((_, host)) = authority.rsplit_once('@')
-        {
-            return format!("{scheme}{host}/{tail}");
-        }
-    }
-    url.to_string()
+    af_desk_db::write::strip_remote_url_credentials(url)
 }
 
 fn parse_github_repo_from_remote(remote_url: &str, default_branch: Option<&str>) -> Option<Value> {
