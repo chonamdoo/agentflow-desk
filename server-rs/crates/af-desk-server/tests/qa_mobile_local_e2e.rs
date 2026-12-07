@@ -663,6 +663,24 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         .await;
     assert_eq!(ios_bad_bundle, StatusCode::BAD_REQUEST);
 
+    let (ios_input_status, ios_input) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/qa/mobile/devices/ios/{IOS_UDID}/input"),
+            Some(json!({"kind": "tap", "x": 100.0, "y": 200.0})),
+            true,
+        )
+        .await;
+    assert_eq!(ios_input_status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(ios_input["error"]["code"], "capability_unavailable");
+    assert_eq!(ios_input["error"]["capability"], "qa.ios_simulator_input");
+    assert_eq!(ios_input["error"]["reason"], "not_built");
+    assert!(
+        ios_input["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("터치"))
+    );
+
     let (ios_blocked_status, ios_blocked) = fixture
         .request(
             Method::POST,

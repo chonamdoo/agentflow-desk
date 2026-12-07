@@ -187,6 +187,8 @@ pub struct QaMobileDevice {
     pub state: String,
     #[serde(default)]
     pub can_touch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -714,7 +716,9 @@ mod tests {
             .unwrap();
         assert_eq!(serde_json::to_value(ios).unwrap(), ios_reply);
         assert!(matches!(
-            client.boot_mobile_device(QaPlatform::Android, "../escape").await,
+            client
+                .boot_mobile_device(QaPlatform::Android, "../escape")
+                .await,
             Err(DeskError::InvalidConfig(_))
         ));
         server.await.unwrap();
@@ -811,6 +815,40 @@ mod tests {
         assert!(!result.is_af_run_done);
         let device: QaMobileDevice = serde_json::from_value(json!({ "platform": "ios" })).unwrap();
         assert!(!device.can_touch);
+        assert_eq!(device.touch_blocked_reason, None);
+
+        let ios_payload = json!({
+            "platform": "ios",
+            "deviceId": "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+            "name": "iPhone 18 Pro",
+            "state": "Booted",
+            "canTouch": false,
+            "touchBlockedReason": "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+        });
+        let ios_device: QaMobileDevice = serde_json::from_value(ios_payload.clone()).unwrap();
+        assert!(!ios_device.can_touch);
+        assert_eq!(
+            ios_device.touch_blocked_reason.as_deref(),
+            Some(
+                "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+            )
+        );
+        assert_eq!(serde_json::to_value(&ios_device).unwrap(), ios_payload);
+
+        let android_payload = json!({
+            "platform": "android",
+            "deviceId": "emulator-5554",
+            "name": "Pixel 8",
+            "state": "device",
+            "canTouch": true
+        });
+        let android_device: QaMobileDevice =
+            serde_json::from_value(android_payload.clone()).unwrap();
+        assert!(android_device.can_touch);
+        assert_eq!(android_device.touch_blocked_reason, None);
+        let android_round_trip = serde_json::to_value(&android_device).unwrap();
+        assert_eq!(android_round_trip, android_payload);
+        assert!(android_round_trip.get("touchBlockedReason").is_none());
         for (preset, wire) in [
             (QaBrowserPreset::Desktop, "desktop"),
             (QaBrowserPreset::Iphone, "iphone"),

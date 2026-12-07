@@ -706,6 +706,7 @@ fn measure_qa_browser_and_diff(
             name: format!("Pixel / iPhone Device Long Name #{i}"),
             state: "booted".to_string(),
             can_touch: true,
+            touch_blocked_reason: None,
         })
         .collect();
     let sessions: Vec<QaBrowserSessionSummary> = (1..=6)
@@ -870,6 +871,7 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "Medium_Phone".to_string(),
                 state: "device".to_string(),
                 can_touch: true,
+                touch_blocked_reason: None,
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -877,6 +879,10 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "iPhone 18 Pro".to_string(),
                 state: "Booted".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .to_string(),
+                ),
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -884,6 +890,10 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "iPhone 17".to_string(),
                 state: "Booting".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .to_string(),
+                ),
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -891,6 +901,10 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 name: "AF-Chat-QA".to_string(),
                 state: "Shutdown".to_string(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .to_string(),
+                ),
             },
         ];
         panel.update(cx, |p, cx| {
@@ -1038,6 +1052,198 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                         px_f(l.size.height),
                     ));
                 }
+            }
+        }
+    }
+}
+
+fn measure_qa_ios_touch_blocked_banner(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let panel_w = DIFF_W;
+    let panel_h = 756.0;
+    let ios_reason = "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+    let mut banner_bounds: Vec<(ThemeMode, Bounds<Pixels>, Bounds<Pixels>)> = Vec::new();
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let probe = new_probe();
+        let req_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let req_capture = Arc::clone(&req_id);
+        let device_input_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let device_input_capture = Arc::clone(&device_input_count);
+        let panel = cx.new(|cx| {
+            let mut p = crate::features::qa::browser_panel::QaBrowserPanel::new(
+                Arc::new(move |id, cmd| {
+                    if let Ok(mut guard) = req_capture.lock() {
+                        *guard = Some(id);
+                    }
+                    if matches!(
+                        cmd,
+                        crate::features::qa::browser_backend::BrowserCommand::DeviceInput(..)
+                    ) {
+                        device_input_capture.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }),
+                cx,
+            );
+            p.layout_probe = Some(Arc::clone(&probe));
+            p.set_context(true, theme, Some("proj-1"), cx);
+            p
+        });
+        let captured_id = req_id.lock().ok().and_then(|g| *g).unwrap_or(1);
+        let devices = vec![
+            QaMobileDevice {
+                platform: QaPlatform::Android,
+                device_id: "emulator-5554".to_string(),
+                name: "Medium_Phone".to_string(),
+                state: "device".to_string(),
+                can_touch: true,
+                touch_blocked_reason: None,
+            },
+            QaMobileDevice {
+                platform: QaPlatform::Ios,
+                device_id: "ios-booted-1".to_string(),
+                name: "iPhone 18 Pro".to_string(),
+                state: "Booted".to_string(),
+                can_touch: false,
+                touch_blocked_reason: Some(ios_reason.to_string()),
+            },
+        ];
+        panel.update(cx, |p, cx| {
+            p.apply_update(
+                captured_id,
+                Ok(BrowserUpdate::Inventory {
+                    browsers: Ok(QaBrowserSessionsResponse {
+                        browser_available: true,
+                        browser_path: None,
+                        sessions: Vec::new(),
+                    }),
+                    devices: Ok(QaMobileDevicesResponse { devices }),
+                }),
+                cx,
+            );
+            p.focus_mobile_device(
+                Some("ios".to_string()),
+                Some("ios-booted-1".to_string()),
+                cx,
+            );
+            if p.status.is_some() {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): expected empty status before input attempt"
+                ));
+            }
+        });
+
+        let outer = prepaint_entity_in_window(panel.clone(), panel_w, panel_h, window, cx);
+        let bmap = probe.lock().expect("probe").clone();
+        let canvas_b = bmap.get("qa-browser-canvas").copied().unwrap_or_default();
+        let banner_b = bmap
+            .get("qa-browser-input-row")
+            .copied()
+            .unwrap_or_default();
+        if px_f(banner_b.size.width) <= 100.0 || px_f(banner_b.size.height) < 24.0 {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): notice banner too small ({:.1}x{:.1})",
+                px_f(banner_b.size.width),
+                px_f(banner_b.size.height),
+            ));
+        }
+        if right_of(banner_b) > right_of(outer) + EPS
+            || bottom_of(banner_b) > bottom_of(outer) + EPS
+        {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): notice banner overflows outer"
+            ));
+        }
+        if rects_overlap(canvas_b, banner_b) {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): notice banner overlaps canvas"
+            ));
+        }
+        if px_f(canvas_b.size.height) < 60.0 {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): canvas crushed to {:.1}px",
+                px_f(canvas_b.size.height)
+            ));
+        }
+
+        panel.update(cx, |p, cx| {
+            p.submit_text(cx);
+            if p.status.as_deref() != Some(ios_reason) {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): submit_text did not surface blocked reason: {:?}",
+                    p.status
+                ));
+            }
+            p.status = None;
+            p.handle_canvas_mouse_down(point(px(12.0), px(12.0)), None, window, cx);
+            if p.status.as_deref() != Some(ios_reason) {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): canvas click did not surface blocked reason after reset: {:?}",
+                    p.status
+                ));
+            }
+        });
+        if device_input_count.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): unexpected DeviceInput command dispatched for iOS"
+            ));
+        }
+
+        let outer_after = prepaint_entity_in_window(panel.clone(), panel_w, panel_h, window, cx);
+        let bmap_after = probe.lock().expect("probe").clone();
+        let banner_after = bmap_after
+            .get("qa-browser-input-row")
+            .copied()
+            .unwrap_or_default();
+        let canvas_after = bmap_after
+            .get("qa-browser-canvas")
+            .copied()
+            .unwrap_or_default();
+        if right_of(banner_after) > right_of(outer_after) + EPS
+            || bottom_of(banner_after) > bottom_of(outer_after) + EPS
+            || rects_overlap(canvas_after, banner_after)
+            || px_f(canvas_after.size.height) < 60.0
+        {
+            failures.push(format!(
+                "qa_ios_touch_blocked ({theme:?}): layout regressed after blocked input status"
+            ));
+        }
+        banner_bounds.push((theme, banner_b, banner_after));
+
+        panel.update(cx, |p, cx| {
+            p.focus_mobile_device(
+                Some("android".to_string()),
+                Some("emulator-5554".to_string()),
+                cx,
+            );
+            if p.status.is_some() {
+                failures.push(format!(
+                    "qa_ios_touch_blocked ({theme:?}): switching to Android did not clear status"
+                ));
+            }
+        });
+    }
+
+    if banner_bounds.len() == 2 {
+        let (_, d_before, d_after) = banner_bounds[0];
+        let (_, l_before, l_after) = banner_bounds[1];
+        for (tag, d, l) in [
+            ("initial", d_before, l_before),
+            ("after_status", d_after, l_after),
+        ] {
+            let dw = (px_f(d.size.width) - px_f(l.size.width)).abs();
+            let dh = (px_f(d.size.height) - px_f(l.size.height)).abs();
+            if dw > 1.5 || dh > 1.5 {
+                failures.push(format!(
+                    "qa_ios_touch_blocked symmetry ({tag}): dark=({:.1}x{:.1}) light=({:.1}x{:.1}) exceeds 1.5px",
+                    px_f(d.size.width),
+                    px_f(d.size.height),
+                    px_f(l.size.width),
+                    px_f(l.size.height),
+                ));
             }
         }
     }
@@ -6615,6 +6821,7 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
 
     if !thread_only {
         measure_qa_mobile_device_rows(window, cx, &mut failures);
+        measure_qa_ios_touch_blocked_banner(window, cx, &mut failures);
     }
     for theme in themes {
         if !thread_only {
