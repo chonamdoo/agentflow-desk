@@ -10754,6 +10754,7 @@ mod tests {
                 placeholder: "owner/repo".to_string(),
                 required: true,
                 field_type: None,
+                ..Default::default()
             },
             GenUiField {
                 id: "count".to_string(),
@@ -10762,6 +10763,7 @@ mod tests {
                 placeholder: String::new(),
                 required: false,
                 field_type: Some("integer".to_string()),
+                ..Default::default()
             },
         ];
 
