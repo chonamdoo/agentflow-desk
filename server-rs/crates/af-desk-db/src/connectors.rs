@@ -40,26 +40,6 @@ pub const CONNECTOR_STATES: [&str; 5] = [
 
 pub const OUTBOUND_APPROVAL_TTL_MS: i64 = 15 * 60_000;
 
-const SECRET_KEY_NAMES: [&str; 17] = [
-    "secrets",
-    "bottoken",
-    "apptoken",
-    "accesstoken",
-    "refreshtoken",
-    "clientsecret",
-    "password",
-    "appsecret",
-    "apikey",
-    "token",
-    "signingsecret",
-    "webhooksecret",
-    "privatekey",
-    "secret",
-    "authtoken",
-    "bearertoken",
-    "oauthsecret",
-];
-
 #[derive(Debug, Clone)]
 pub struct ConnectorRuntimeRecord {
     pub id: String,
@@ -252,12 +232,8 @@ pub fn default_transport_mode_for_kind(kind: &str) -> &'static str {
 }
 
 pub fn is_secret_key_name(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    SECRET_KEY_NAMES.contains(&normalized.as_str())
+    let dot_normalized = key.replace('.', "_");
+    af_redact::is_sensitive_key(key) || af_redact::is_sensitive_key(&dot_normalized)
 }
 
 pub fn scrub_secret_keys_from_value(value: &Value) -> Value {

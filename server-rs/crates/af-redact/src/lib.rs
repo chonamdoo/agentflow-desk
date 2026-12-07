@@ -23,6 +23,31 @@ pub use spans::{
 };
 pub use unicode::{is_bidi_or_invisible_control, strip_untrusted_control_and_bidi_chars};
 
+pub const KNOWN_PLAINTEXT_SECRET_PREFIXES: &[&str] = &[
+    "sk-ant-",
+    "sk-proj-",
+    "sk-live-",
+    "sk-test-",
+    "sk_live_",
+    "sk_test_",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "AIza",
+];
+
+pub fn contains_known_plaintext_secret_prefix(text: &str) -> bool {
+    KNOWN_PLAINTEXT_SECRET_PREFIXES
+        .iter()
+        .any(|prefix| text.contains(prefix))
+}
+
 pub(crate) const MAX_REDACT_DEPTH: usize = 8;
 const DEFAULT_PREVIEW_LIMIT: usize = 200;
 

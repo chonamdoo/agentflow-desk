@@ -1218,6 +1218,141 @@ async fn resolve_optional_project_dir(
     }
 }
 
+async fn resolve_agentflow_config_target(
+    rel: &str,
+    normalized_rel: String,
+    project_id: Option<&str>,
+    ctx: &Batch2Context<'_>,
+    forbidden_msg: &str,
+) -> Result<ResolvedAgentConfigTarget, Response<Full<Bytes>>> {
+    if normalized_rel != AGENTFLOW_INSTRUCTIONS_FILENAME {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Only INSTRUCTIONS.md is accessible under agentflow root",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
+    let target = if let Some((_, proj_dir)) = resolved_proj {
+        if is_symlink_path_flag(&proj_dir) {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Project directory cannot be a symlink",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let af_dir = proj_dir.join(".agent-flow");
+        if let Ok(meta) = fs::symlink_metadata(&af_dir) {
+            if meta.file_type().is_symlink() {
+                let resolved_sym = resolve_path_for_guard(&af_dir.join(&normalized_rel));
+                if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
+                    return Err(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_file",
+                        forbidden_msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Symlinked .agent-flow directory is not allowed",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    ".agent-flow path is not a directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let canon_proj = resolve_path_for_guard(&proj_dir);
+            let canon_af = resolve_path_for_guard(&af_dir);
+            if !canon_af.starts_with(&canon_proj) {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Path escapes project directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
+        project_instructions_path(&proj_dir)
+    } else {
+        if is_symlink_path_flag(ctx.data_dir) {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Data directory cannot be a symlink",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        global_instructions_path(ctx.data_dir)
+    };
+
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            let resolved_sym = resolve_path_for_guard(&target);
+            if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
+                return Err(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden_file",
+                    forbidden_msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Symlinked instructions file is not allowed",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        if meta.is_dir() {
+            return Err(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Target instructions path is a directory",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    }
+    let parent_dir = target.parent().unwrap_or(ctx.data_dir);
+    let canon_parent = resolve_path_for_guard(parent_dir);
+    let resolved_target = resolve_path_for_guard(&target);
+    if resolved_target != canon_parent.join(AGENTFLOW_INSTRUCTIONS_FILENAME) {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes instructions directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    Ok(ResolvedAgentConfigTarget {
+        root_name: "agentflow".to_string(),
+        rel_display: rel.to_string(),
+        normalized_rel,
+        target_path: target,
+        allow_create_parent: true,
+    })
+}
+
 async fn resolve_agent_config_file_target(
     root_name: &str,
     rel: &str,
@@ -1247,132 +1382,14 @@ async fn resolve_agent_config_file_target(
     }
 
     if root_name == "agentflow" {
-        if normalized_rel != AGENTFLOW_INSTRUCTIONS_FILENAME {
-            return Err(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "Only INSTRUCTIONS.md is accessible under agentflow root",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
-        let target = if let Some((_, proj_dir)) = resolved_proj {
-            if is_symlink_path_flag(&proj_dir) {
-                return Err(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_path",
-                    "Project directory cannot be a symlink",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            let af_dir = proj_dir.join(".agent-flow");
-            if let Ok(meta) = fs::symlink_metadata(&af_dir) {
-                if meta.file_type().is_symlink() {
-                    let resolved_sym = resolve_path_for_guard(&af_dir.join(&normalized_rel));
-                    if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
-                        return Err(json_error_opts(
-                            StatusCode::FORBIDDEN,
-                            "forbidden_file",
-                            forbidden_msg,
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                    return Err(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        "Symlinked .agent-flow directory is not allowed",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        ".agent-flow path is not a directory",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                let canon_proj = resolve_path_for_guard(&proj_dir);
-                let canon_af = resolve_path_for_guard(&af_dir);
-                if !canon_af.starts_with(&canon_proj) {
-                    return Err(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        "Path escapes project directory",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-            }
-            project_instructions_path(&proj_dir)
-        } else {
-            if is_symlink_path_flag(ctx.data_dir) {
-                return Err(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_path",
-                    "Data directory cannot be a symlink",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            global_instructions_path(ctx.data_dir)
-        };
-
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() {
-                let resolved_sym = resolve_path_for_guard(&target);
-                if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
-                    return Err(json_error_opts(
-                        StatusCode::FORBIDDEN,
-                        "forbidden_file",
-                        forbidden_msg,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                return Err(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_path",
-                    "Symlinked instructions file is not allowed",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            if meta.is_dir() {
-                return Err(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_path",
-                    "Target instructions path is a directory",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-        }
-        let parent_dir = target.parent().unwrap_or(ctx.data_dir);
-        let canon_parent = resolve_path_for_guard(parent_dir);
-        let resolved_target = resolve_path_for_guard(&target);
-        if resolved_target != canon_parent.join(AGENTFLOW_INSTRUCTIONS_FILENAME) {
-            return Err(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "Path escapes instructions directory",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-
-        return Ok(ResolvedAgentConfigTarget {
-            root_name: root_name.to_string(),
-            rel_display: rel.to_string(),
+        return resolve_agentflow_config_target(
+            rel,
             normalized_rel,
-            target_path: target,
-            allow_create_parent: true,
-        });
+            project_id,
+            ctx,
+            forbidden_msg,
+        )
+        .await;
     }
 
     let base = if root_name == "project" {
@@ -1446,75 +1463,10 @@ async fn resolve_agent_config_file_target(
         ));
     }
 
-    for comp in Path::new(&normalized_rel).components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "Path escapes root directory",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-    }
-
-    if let Err(msg) = ensure_no_symlink_components_under(&base, &normalized_rel) {
-        return Err(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            &msg,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
-    let canon_base = resolve_path_for_guard(&base);
-    let resolved_target = resolve_path_for_guard(&base.join(&normalized_rel));
-    if !resolved_target.starts_with(&canon_base) {
-        return Err(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "Path escapes root directory",
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
-    let target_path = if base.exists() {
-        if let Err((code, msg)) = resolve_contained_path(&base, &normalized_rel) {
-            return Err(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                code,
-                &msg,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        base.join(&normalized_rel)
-    } else if SupportedProvider::by_config_root(root_name).is_some() {
-        base.join(&normalized_rel)
-    } else {
-        return Err(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "folder_not_found",
-            &format!("Folder not found: {}", base.display()),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    };
-
-    if is_symlink_path_flag(&target_path) {
-        return Err(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "Symlinked target file is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
+    let target_path = finalize_contained_agent_config_target(&base, root_name, &normalized_rel)
+        .map_err(|(status, code, msg)| {
+            json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+        })?;
 
     Ok(ResolvedAgentConfigTarget {
         root_name: root_name.to_string(),
@@ -1523,6 +1475,64 @@ async fn resolve_agent_config_file_target(
         target_path,
         allow_create_parent: true,
     })
+}
+
+fn finalize_contained_agent_config_target(
+    base: &Path,
+    root_name: &str,
+    normalized_rel: &str,
+) -> Result<PathBuf, (StatusCode, &'static str, String)> {
+    for comp in Path::new(normalized_rel).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Path escapes root directory".to_string(),
+            ));
+        }
+    }
+
+    if let Err(msg) = ensure_no_symlink_components_under(base, normalized_rel) {
+        return Err((StatusCode::BAD_REQUEST, "invalid_path", msg));
+    }
+
+    let canon_base = resolve_path_for_guard(base);
+    let resolved_target = resolve_path_for_guard(&base.join(normalized_rel));
+    if !resolved_target.starts_with(&canon_base) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory".to_string(),
+        ));
+    }
+
+    let target_path = if base.exists() {
+        if let Err((code, msg)) = resolve_contained_path(base, normalized_rel) {
+            return Err((StatusCode::BAD_REQUEST, code, msg));
+        }
+        base.join(normalized_rel)
+    } else if SupportedProvider::by_config_root(root_name).is_some() {
+        base.join(normalized_rel)
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "folder_not_found",
+            format!("Folder not found: {}", base.display()),
+        ));
+    };
+
+    if is_symlink_path_flag(&target_path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Symlinked target file is not allowed".to_string(),
+        ));
+    }
+
+    Ok(target_path)
 }
 
 fn ensure_no_symlink_components_under(base: &Path, rel: &str) -> Result<(), String> {

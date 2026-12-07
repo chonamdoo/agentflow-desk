@@ -517,6 +517,10 @@ pub fn build_claude_session_isolation_settings_json_for_env(
     )
 }
 
+fn canonicalize_dir_or_clone(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
     synthetic_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
@@ -534,7 +538,7 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
     }
 
     if let Some(home) = synthetic_home {
-        let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        let canon_home = canonicalize_dir_or_clone(home);
         for &(subpath, is_dir) in CLAUDE_DENY_SENSITIVE_SUBPATHS {
             let full = canon_home.join(subpath);
             add_abs_deny_target(&mut deny_read, &mut perm_deny, &full, is_dir);
@@ -542,7 +546,7 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
     }
 
     if let Some(cfg_dir) = claude_config_dir {
-        let canon_cfg = fs::canonicalize(cfg_dir).unwrap_or_else(|_| cfg_dir.to_path_buf());
+        let canon_cfg = canonicalize_dir_or_clone(cfg_dir);
         let cred_file = canon_cfg.join(".credentials.json");
         add_abs_deny_target(&mut deny_read, &mut perm_deny, &cred_file, false);
     }

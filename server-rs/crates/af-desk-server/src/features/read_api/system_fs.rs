@@ -18,12 +18,12 @@ use sha2::{Digest, Sha256};
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
+use crate::provider_secrets_store::{
+    account_probe_status, account_secret_configured, has_configured_secret,
+};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
-};
-use crate::routes_batch2::providers_secrets::{
-    account_probe_status, account_secret_configured, has_configured_secret,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::setup_status::{SetupProbeEnv, find_executable};
