@@ -1,0 +1,519 @@
+use std::sync::Arc;
+
+use af_desk_db::DeskDb;
+use futures_util::{SinkExt, StreamExt};
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use uuid::Uuid;
+
+use crate::routes_batch1::{parse_query_map, run_db};
+
+use super::cdp::ScreencastFrame;
+use super::{LiveBrowserManager, WorkbenchBroadcast, WorkbenchSessionSlot, is_safe_browser_id};
+
+const DEFAULT_QUALITY: u32 = 75;
+const DEFAULT_MAX_WIDTH: u32 = 1280;
+const DEFAULT_MAX_HEIGHT: u32 = 800;
+const DEFAULT_MAX_FPS: u32 = 15;
+
+#[derive(Clone, Copy)]
+struct ViewerSettings {
+    quality: u32,
+    max_width: u32,
+    max_height: u32,
+    max_fps: u32,
+}
+
+struct ViewerLoopState {
+    session_id: String,
+    viewer_id: String,
+    wants_watch: bool,
+    watching: bool,
+    settings: ViewerSettings,
+}
+
+pub async fn serve_workbench_browser_ws(
+    upgraded: Upgraded,
+    db: Arc<DeskDb>,
+    manager: Option<Arc<LiveBrowserManager>>,
+    raw_query: Option<String>,
+) {
+    let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    let Some(manager) = manager else {
+        let _ = send_error(
+            &mut ws,
+            "browser_unavailable",
+            "Live browser manager unavailable",
+        )
+        .await;
+        let _ = ws.close(None).await;
+        return;
+    };
+    let query = parse_query_map(raw_query.as_deref());
+    let Some(session_id) = query
+        .get("sessionId")
+        .map(|s| s.trim())
+        .filter(|s| is_safe_browser_id(s))
+        .map(ToString::to_string)
+    else {
+        let _ = send_error(
+            &mut ws,
+            "invalid_session_id",
+            "Missing or invalid sessionId",
+        )
+        .await;
+        let _ = ws.close(None).await;
+        return;
+    };
+    let sid_check = session_id.clone();
+    if run_db(&db, move |d| d.get_session(&sid_check))
+        .await
+        .is_err()
+    {
+        let _ = send_error(&mut ws, "session_not_found", "Session not found").await;
+        let _ = ws.close(None).await;
+        return;
+    }
+
+    let open_on_connect = query.get("open").map(String::as_str) == Some("1");
+    let native = query.get("native").map(String::as_str) == Some("1");
+    let mut viewer = ViewerLoopState {
+        session_id: session_id.clone(),
+        viewer_id: format!("ui-{}", Uuid::new_v4()),
+        wants_watch: !native,
+        watching: false,
+        settings: ViewerSettings {
+            quality: parse_bounded_u32(query.get("quality"), 10, 100, DEFAULT_QUALITY),
+            max_width: parse_bounded_u32(query.get("maxWidth"), 100, 7680, DEFAULT_MAX_WIDTH),
+            max_height: parse_bounded_u32(query.get("maxHeight"), 100, 4320, DEFAULT_MAX_HEIGHT),
+            max_fps: parse_bounded_u32(query.get("maxFps"), 1, 60, DEFAULT_MAX_FPS),
+        },
+    };
+    let slot = manager.workbench_slot(&viewer.session_id).await;
+    slot.register_viewer(&viewer.viewer_id).await;
+    let mut rx = slot.subscribe();
+
+    if open_on_connect
+        && slot.active_cdp().await.is_none()
+        && let Err(err) = manager
+            .open_workbench_session(&viewer.session_id, None)
+            .await
+    {
+        let _ = send_error(&mut ws, err.code, &err.message).await;
+    }
+
+    if send_initial_snapshot(&mut ws, &slot, &mut viewer)
+        .await
+        .is_err()
+    {
+        slot.unregister_viewer(&viewer.viewer_id).await;
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            incoming = ws.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                            if send_error(&mut ws, "bad_message", "Invalid JSON message").await.is_err() {
+                                break;
+                            }
+                            continue;
+                        };
+                        if handle_client_message(&mut ws, &manager, &slot, &mut viewer, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if ws.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(broadcast_ev) => {
+                        if handle_broadcast(&mut ws, &slot, &mut viewer, broadcast_ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    slot.unregister_viewer(&viewer.viewer_id).await;
+}
+
+async fn send_initial_snapshot(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    slot: &WorkbenchSessionSlot,
+    viewer: &mut ViewerLoopState,
+) -> Result<(), ()> {
+    if let Some(cdp) = slot.active_cdp().await {
+        let tabs = cdp.list_tabs().await;
+        let dialogs = cdp.list_dialogs().await;
+        let vp = cdp.current_viewport().await;
+        let owner = slot.current_owner().await;
+        let initial_frame = if viewer.wants_watch {
+            viewer.watching = true;
+            slot.set_watching(
+                &viewer.viewer_id,
+                true,
+                viewer.settings.quality,
+                viewer.settings.max_width,
+                viewer.settings.max_height,
+                viewer.settings.max_fps,
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        send_json(
+            ws,
+            &json!({
+                "type": "state",
+                "viewerId": viewer.viewer_id,
+                "open": true,
+                "watching": viewer.watching,
+                "tabs": tabs,
+                "engine": "runner",
+            }),
+        )
+        .await?;
+        send_json(
+            ws,
+            &json!({
+                "type": "dialogs",
+                "dialogs": dialogs,
+            }),
+        )
+        .await?;
+        send_json(
+            ws,
+            &json!({
+                "type": "viewport",
+                "width": vp.width,
+                "height": vp.height,
+                "deviceScaleFactor": vp.device_scale_factor,
+                "mine": owner.as_deref() == Some(viewer.viewer_id.as_str()),
+            }),
+        )
+        .await?;
+        if let Some(frame) = initial_frame {
+            send_frame(ws, &frame).await?;
+        }
+    } else {
+        viewer.watching = false;
+        send_json(
+            ws,
+            &json!({
+                "type": "state",
+                "viewerId": viewer.viewer_id,
+                "open": false,
+                "watching": false,
+                "tabs": [],
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn handle_client_message(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    manager: &LiveBrowserManager,
+    slot: &WorkbenchSessionSlot,
+    viewer: &mut ViewerLoopState,
+    msg: &Value,
+) -> Result<(), ()> {
+    let Some(msg_type) = msg.get("type").and_then(Value::as_str) else {
+        return send_error(ws, "bad_message", "Missing message type").await;
+    };
+    match msg_type {
+        "open" => {
+            let url = msg
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match manager
+                .open_workbench_session(&viewer.session_id, url)
+                .await
+            {
+                Ok(_) => send_initial_snapshot(ws, slot, viewer).await,
+                Err(err) => send_error(ws, err.code, &err.message).await,
+            }
+        }
+        "watch" => {
+            viewer.wants_watch = true;
+            if let Some(s) = msg.get("settings") {
+                viewer.settings.quality =
+                    parse_json_u32(s.get("quality"), 10, 100, viewer.settings.quality);
+                viewer.settings.max_width =
+                    parse_json_u32(s.get("maxWidth"), 100, 7680, viewer.settings.max_width);
+                viewer.settings.max_height =
+                    parse_json_u32(s.get("maxHeight"), 100, 4320, viewer.settings.max_height);
+                viewer.settings.max_fps =
+                    parse_json_u32(s.get("maxFps"), 1, 60, viewer.settings.max_fps);
+            }
+            if slot.active_cdp().await.is_some() {
+                viewer.watching = true;
+                if let Ok(Some(frame)) = slot
+                    .set_watching(
+                        &viewer.viewer_id,
+                        true,
+                        viewer.settings.quality,
+                        viewer.settings.max_width,
+                        viewer.settings.max_height,
+                        viewer.settings.max_fps,
+                    )
+                    .await
+                {
+                    send_frame(ws, &frame).await?;
+                }
+            }
+            Ok(())
+        }
+        "unwatch" => {
+            viewer.wants_watch = false;
+            viewer.watching = false;
+            let _ = slot
+                .set_watching(
+                    &viewer.viewer_id,
+                    false,
+                    viewer.settings.quality,
+                    viewer.settings.max_width,
+                    viewer.settings.max_height,
+                    viewer.settings.max_fps,
+                )
+                .await;
+            Ok(())
+        }
+        "viewport" => {
+            let Some(width) = msg
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&w| (1..=16_384).contains(&w))
+            else {
+                return send_error(ws, "bad_message", "Invalid viewport width").await;
+            };
+            let Some(height) = msg
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&h| (1..=16_384).contains(&h))
+            else {
+                return send_error(ws, "bad_message", "Invalid viewport height").await;
+            };
+            let dpr = msg
+                .get("deviceScaleFactor")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && (0.25..=8.0).contains(v))
+                .unwrap_or(1.0);
+            let claim = msg.get("claim").and_then(Value::as_bool).unwrap_or(false);
+            if let Err(err) = slot
+                .report_viewport(&viewer.viewer_id, width, height, dpr, claim)
+                .await
+            {
+                return send_error(ws, err.code, &err.message).await;
+            }
+            Ok(())
+        }
+        "input" => {
+            let Some(input) = msg.get("input") else {
+                return send_error(ws, "bad_message", "Missing input payload").await;
+            };
+            let Some(cdp) = slot.active_cdp().await else {
+                return send_error(ws, "browser_not_open", "Session browser is not open").await;
+            };
+            if let Err(err) = cdp.dispatch_input(input).await {
+                return send_error(ws, err.code, &err.message).await;
+            }
+            Ok(())
+        }
+        "dialog" => {
+            let Some(dialog_id) = msg.get("dialogId").and_then(Value::as_str) else {
+                return send_error(ws, "bad_message", "Missing dialogId").await;
+            };
+            let Some(accept) = msg.get("accept").and_then(Value::as_bool) else {
+                return send_error(ws, "bad_message", "Missing accept flag").await;
+            };
+            let prompt_text = msg.get("promptText").and_then(Value::as_str);
+            if let Some(cdp) = slot.active_cdp().await
+                && let Err(err) = cdp.handle_dialog(dialog_id, accept, prompt_text).await
+            {
+                return send_error(ws, err.code, &err.message).await;
+            }
+            Ok(())
+        }
+        _ => send_error(ws, "bad_message", "Unsupported message type").await,
+    }
+}
+
+async fn handle_broadcast(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    slot: &WorkbenchSessionSlot,
+    viewer: &mut ViewerLoopState,
+    ev: WorkbenchBroadcast,
+) -> Result<(), ()> {
+    match ev {
+        WorkbenchBroadcast::State { open, tabs } => {
+            if !open {
+                viewer.watching = false;
+                return send_json(
+                    ws,
+                    &json!({
+                        "type": "state",
+                        "viewerId": viewer.viewer_id,
+                        "open": false,
+                        "watching": false,
+                        "tabs": [],
+                    }),
+                )
+                .await;
+            }
+            let frame = if viewer.wants_watch {
+                viewer.watching = true;
+                slot.set_watching(
+                    &viewer.viewer_id,
+                    true,
+                    viewer.settings.quality,
+                    viewer.settings.max_width,
+                    viewer.settings.max_height,
+                    viewer.settings.max_fps,
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            send_json(
+                ws,
+                &json!({
+                    "type": "state",
+                    "viewerId": viewer.viewer_id,
+                    "open": true,
+                    "watching": viewer.watching,
+                    "tabs": tabs,
+                    "engine": "runner",
+                }),
+            )
+            .await?;
+            if let Some(frame) = frame {
+                send_frame(ws, &frame).await?;
+            }
+            Ok(())
+        }
+        WorkbenchBroadcast::Tabs(tabs) => {
+            if tabs.is_empty() {
+                viewer.watching = false;
+                send_json(ws, &json!({ "type": "tabs", "tabs": [] })).await
+            } else {
+                send_json(
+                    ws,
+                    &json!({ "type": "tabs", "tabs": tabs, "engine": "runner" }),
+                )
+                .await
+            }
+        }
+        WorkbenchBroadcast::Dialogs { dialogs, closed } => {
+            let mut msg = json!({
+                "type": "dialogs",
+                "dialogs": dialogs,
+            });
+            if let Some(closed_val) = closed {
+                msg["closed"] = closed_val;
+            }
+            send_json(ws, &msg).await
+        }
+        WorkbenchBroadcast::Viewport { viewport, owner_id } => {
+            send_json(
+                ws,
+                &json!({
+                    "type": "viewport",
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "deviceScaleFactor": viewport.device_scale_factor,
+                    "mine": owner_id.as_deref() == Some(viewer.viewer_id.as_str()),
+                }),
+            )
+            .await
+        }
+        WorkbenchBroadcast::Frame(frame) => {
+            if viewer.watching {
+                send_frame(ws, &frame).await
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn send_frame(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    frame: &ScreencastFrame,
+) -> Result<(), ()> {
+    let mut payload = json!({
+        "type": "frame",
+        "mediaType": frame.media_type,
+        "data": frame.data,
+        "width": frame.width,
+        "height": frame.height,
+        "metadata": frame.metadata,
+    });
+    if let Some(tab_id) = &frame.tab_id {
+        payload["tabId"] = json!(tab_id);
+    }
+    send_json(ws, &payload).await
+}
+
+async fn send_error(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    code: &str,
+    message: &str,
+) -> Result<(), ()> {
+    send_json(
+        ws,
+        &json!({
+            "type": "error",
+            "code": code,
+            "message": message,
+        }),
+    )
+    .await
+}
+
+async fn send_json(ws: &mut WebSocketStream<TokioIo<Upgraded>>, value: &Value) -> Result<(), ()> {
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+fn parse_bounded_u32(raw: Option<&String>, min: u32, max: u32, default: u32) -> u32 {
+    raw.and_then(|s| s.parse::<u32>().ok())
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(default)
+}
+
+fn parse_json_u32(raw: Option<&Value>, min: u32, max: u32, default: u32) -> u32 {
+    raw.and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(default)
+}

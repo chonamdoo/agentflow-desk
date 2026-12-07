@@ -61,8 +61,9 @@ export interface BotBrowserCardProps {
 
 const MAX_BROWSER_STEPS = 12;
 const MAX_UNTRUSTED_EXTRACTS = 4;
-const UNTRUSTED_FENCE_OPEN_RE = /^<<<AF_UNTRUSTED_WEB[^>]*>>>\s*/gm;
-const UNTRUSTED_FENCE_CLOSE_RE = /\s*<<<END_AF_UNTRUSTED_WEB[^>]*>>>/gm;
+const MAX_FENCE_STRIP_PASSES = 16;
+const UNTRUSTED_FENCE_OPEN_RE = /<<<\s*AF_UNTRUSTED_WEB[^<>]*>>>\s*/gi;
+const UNTRUSTED_FENCE_CLOSE_RE = /\s*<<<\s*END_AF_UNTRUSTED_WEB[^<>]*>>>/gi;
 
 const STEP_KIND_LABELS: Record<BotBrowserStepKind, string> = {
   open: "열기",
@@ -92,11 +93,13 @@ export function createEmptyBotBrowserState(): BotBrowserActivityState {
 }
 
 function cleanUntrustedExtractText(raw: string): string {
-  const withoutFences = raw
-    .replace(UNTRUSTED_FENCE_OPEN_RE, "")
-    .replace(UNTRUSTED_FENCE_CLOSE_RE, "")
-    .trim();
-  return sanitizeBotSummaryDisplay(withoutFences);
+  let current = raw;
+  for (let pass = 0; pass < MAX_FENCE_STRIP_PASSES; pass += 1) {
+    const next = current.replace(UNTRUSTED_FENCE_OPEN_RE, "").replace(UNTRUSTED_FENCE_CLOSE_RE, "");
+    if (next === current) break;
+    current = next;
+  }
+  return sanitizeBotSummaryDisplay(current.replace(/<<</g, "").replace(/>>>/g, "").trim());
 }
 
 function buildBotBrowserScreenshotUrl(botId: string, artifactId: string): string {
