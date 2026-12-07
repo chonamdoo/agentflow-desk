@@ -296,7 +296,7 @@ export function ProviderAccountsSettings() {
                       {account.authMode === "api_key" && (
                         <span
                           className="inline-flex items-center px-1.5 text-xs text-muted-foreground"
-                          title="암호화 금고 저장"
+                          title="소유자 전용(0600) 시크릿 저장소에 보관"
                         >
                           <KeyRound className="size-3.5" />
                         </span>

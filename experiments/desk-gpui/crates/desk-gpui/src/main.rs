@@ -3613,6 +3613,7 @@ impl DeskApp {
         let backend_hs_refresh = backend.clone();
         let backend_hs_create = backend.clone();
         let backend_hs_decide = backend.clone();
+        let backend_hs_hill_climb = backend.clone();
         let health_studio_pane = cx.new(|cx| {
             HealthStudioPane::new(
                 ThemeMode::Dark,
@@ -3625,6 +3626,9 @@ impl DeskApp {
                     }),
                     on_decide_repro_plan: Arc::new(move |plan_id, decision| {
                         backend_hs_decide.decide_oncall_repro_plan(plan_id, decision);
+                    }),
+                    on_start_hill_climb: Arc::new(move |req| {
+                        backend_hs_hill_climb.start_hill_climb_run(req);
                     }),
                 },
                 cx,
@@ -6452,6 +6456,12 @@ impl DeskApp {
             BackendMsg::OncallReproPlanDecided(result) => {
                 self.health_studio_pane.update(cx, |pane, cx| {
                     pane.apply_plan_decided(result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::HillClimbRunStarted(result) => {
+                self.health_studio_pane.update(cx, |pane, cx| {
+                    pane.apply_hill_climb_started(result, cx);
                 });
                 cx.notify();
             }

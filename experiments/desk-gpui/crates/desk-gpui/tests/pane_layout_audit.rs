@@ -6067,6 +6067,7 @@ fn measure_all_secondary_screens(
                 on_refresh: Arc::new(|_, _| {}),
                 on_create_repro_plan: Arc::new(|_| {}),
                 on_decide_repro_plan: Arc::new(|_, _| {}),
+                on_start_hill_climb: Arc::new(|_| {}),
             },
             cx,
         );
@@ -6265,6 +6266,9 @@ fn measure_all_secondary_screens(
             }
             HealthStudioTab::HillClimb => {
                 req_tags.extend([
+                    "health-hill-form-rounds[0]",
+                    "health-hill-form-actions[0]",
+                    "health-hill-form-actions[1]",
                     "health-hill-stats[0]",
                     "health-hill-card-hdr[0]",
                     "health-hill-card-pills[0]",
@@ -6282,9 +6286,14 @@ fn measure_all_secondary_screens(
                 "health-window-row[",
                 "health-status-row[",
                 "health-repro-surfaces[",
+                "health-hill-form-rounds[",
                 "health-hill-card-pills[",
             ],
-            &["health-header[1]", "health-repro-create-actions[0]"],
+            &[
+                "health-header[1]",
+                "health-repro-create-actions[0]",
+                "health-hill-form-actions[0]",
+            ],
             failures,
         );
         if tab == HealthStudioTab::OncallRepro
@@ -6293,6 +6302,17 @@ fn measure_all_secondary_screens(
         {
             check_single_line_control_not_wrapped(
                 &format!("{scope}:health-repro-create-actions[1]"),
+                cta_b,
+                CTA_SINGLE_LINE_MAX_H_PX,
+                failures,
+            );
+        }
+        if tab == HealthStudioTab::HillClimb
+            && let Some(cta_b) =
+                require_probed_tag(&scope, &probed, "health-hill-form-actions[1]", failures)
+        {
+            check_single_line_control_not_wrapped(
+                &format!("{scope}:health-hill-form-actions[1]"),
                 cta_b,
                 CTA_SINGLE_LINE_MAX_H_PX,
                 failures,

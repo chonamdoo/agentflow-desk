@@ -960,4 +960,58 @@ describe("Provider accounts & quota failover Web UI", () => {
       }),
     ).toBe("CLAUDE_CONFIG_DIR='/tmp/a$b&c;d(e)'\\''f/dir' EMPTY_VAR='' claude login");
   });
+
+  it("uses honest 0600 secret storage copy and forwards apiKey on api_key account add (G-16)", async () => {
+    const accounts = makeAccountsFixture();
+    const apiKeyAccount = accounts[1];
+    if (!apiKeyAccount) throw new Error("expected api_key fixture account");
+    const createSpy = vi.fn(async () => apiKeyAccount);
+    const baseClient = createMockClient();
+    const client = {
+      ...baseClient,
+      providerAccounts: {
+        ...baseClient.providerAccounts,
+        list: async () => ({
+          accounts: [apiKeyAccount],
+          hostKind: "local_mac" as const,
+          isBOff: false,
+        }),
+        create: createSpy,
+      },
+    };
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={client}>
+          <Toaster />
+          <AddAccountDialog open onOpenChange={() => {}} hostKind="cloud_vm" onCreated={() => {}} />
+          <ProviderAccountsSettings />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const apiKeyOption = screen.getByRole("option", { name: /API 키/ });
+    expect(apiKeyOption.textContent).toContain("0600");
+    expect(apiKeyOption.textContent).not.toContain("암호화");
+
+    const badge = await screen.findByTitle("소유자 전용(0600) 시크릿 저장소에 보관");
+    expect(badge).toBeTruthy();
+    expect(screen.queryByTitle("암호화 금고 저장")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("계정 이름"), { target: { value: "Claude API" } });
+    fireEvent.click(screen.getByRole("button", { name: "추가" }));
+    expect(createSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("API 키"), { target: { value: "  sk-ant-test-123  " } });
+    fireEvent.click(screen.getByRole("button", { name: "추가" }));
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith({
+        providerKind: "claude",
+        label: "Claude API",
+        authMode: "api_key",
+        apiKey: "sk-ant-test-123",
+      });
+    });
+  });
 });
