@@ -34,7 +34,13 @@ fn noop_callbacks() -> SchedulePaneCallbacks {
     }
 }
 
-fn routine(id: &str, bot_name: &str, title: &str, status: &str, next_ms: i64) -> ScheduleRoutineItem {
+fn routine(
+    id: &str,
+    bot_name: &str,
+    title: &str,
+    status: &str,
+    next_ms: i64,
+) -> ScheduleRoutineItem {
     ScheduleRoutineItem {
         routine_id: id.to_string(),
         bot_id: format!("bot-{id}"),
@@ -51,7 +57,14 @@ fn routine(id: &str, bot_name: &str, title: &str, status: &str, next_ms: i64) ->
     }
 }
 
-fn occ(id: &str, routine_id: &str, bot_name: &str, title: &str, at_ms: i64, status: &str) -> ScheduleOccurrenceItem {
+fn occ(
+    id: &str,
+    routine_id: &str,
+    bot_name: &str,
+    title: &str,
+    at_ms: i64,
+    status: &str,
+) -> ScheduleOccurrenceItem {
     ScheduleOccurrenceItem {
         id: id.to_string(),
         routine_id: routine_id.to_string(),
@@ -107,9 +120,27 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         ScheduleViewMode::Week,
         ScheduleCalendarResponse {
             timezone: "Asia/Seoul".to_string(),
-            routines: vec![routine("r1", "PM 봇", "아침 스탠드업 요약", "active", BASE_UTC_MS)],
-            occurrences: vec![occ("occ-1", "r1", "PM 봇", "아침 스탠드업 요약", BASE_UTC_MS, "completed")],
-            upcoming: vec![upcoming("r1", "PM 봇", "아침 스탠드업 요약", BASE_UTC_MS + 86_400_000)],
+            routines: vec![routine(
+                "r1",
+                "PM 봇",
+                "아침 스탠드업 요약",
+                "active",
+                BASE_UTC_MS,
+            )],
+            occurrences: vec![occ(
+                "occ-1",
+                "r1",
+                "PM 봇",
+                "아침 스탠드업 요약",
+                BASE_UTC_MS,
+                "completed",
+            )],
+            upcoming: vec![upcoming(
+                "r1",
+                "PM 봇",
+                "아침 스탠드업 요약",
+                BASE_UTC_MS + 86_400_000,
+            )],
             ..Default::default()
         },
     )
@@ -138,17 +169,62 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             timezone: "Asia/Seoul".to_string(),
             routines: vec![
                 routine("r1", "PM 봇", "아침 스탠드업 요약", "active", BASE_UTC_MS),
-                routine("r2", "QA 봇", "야간 빌드 점검", "active", BASE_UTC_MS + 3_600_000),
-                routine("r3", "보안 봇", "의존성 취약점 감사", "paused", BASE_UTC_MS + 7_200_000),
+                routine(
+                    "r2",
+                    "QA 봇",
+                    "야간 빌드 점검",
+                    "active",
+                    BASE_UTC_MS + 3_600_000,
+                ),
+                routine(
+                    "r3",
+                    "보안 봇",
+                    "의존성 취약점 감사",
+                    "paused",
+                    BASE_UTC_MS + 7_200_000,
+                ),
             ],
             occurrences: vec![
-                occ("o1", "r1", "PM 봇", "아침 스탠드업 요약", BASE_UTC_MS, "completed"),
-                occ("o2", "r2", "QA 봇", "야간 빌드 점검", BASE_UTC_MS + 3_600_000, "running"),
-                occ("o3", "r3", "보안 봇", "의존성 취약점 감사", BASE_UTC_MS + 7_200_000, "failed"),
-                occ("o4", "r1", "PM 봇", "주간 이슈 정리", BASE_UTC_MS + 86_400_000, "upcoming"),
+                occ(
+                    "o1",
+                    "r1",
+                    "PM 봇",
+                    "아침 스탠드업 요약",
+                    BASE_UTC_MS,
+                    "completed",
+                ),
+                occ(
+                    "o2",
+                    "r2",
+                    "QA 봇",
+                    "야간 빌드 점검",
+                    BASE_UTC_MS + 3_600_000,
+                    "running",
+                ),
+                occ(
+                    "o3",
+                    "r3",
+                    "보안 봇",
+                    "의존성 취약점 감사",
+                    BASE_UTC_MS + 7_200_000,
+                    "failed",
+                ),
+                occ(
+                    "o4",
+                    "r1",
+                    "PM 봇",
+                    "주간 이슈 정리",
+                    BASE_UTC_MS + 86_400_000,
+                    "upcoming",
+                ),
             ],
             upcoming: vec![
-                upcoming("r1", "PM 봇", "아침 스탠드업 요약", BASE_UTC_MS + 86_400_000),
+                upcoming(
+                    "r1",
+                    "PM 봇",
+                    "아침 스탠드업 요약",
+                    BASE_UTC_MS + 86_400_000,
+                ),
                 upcoming("r2", "QA 봇", "야간 빌드 점검", BASE_UTC_MS + 90_000_000),
             ],
             ..Default::default()
@@ -177,9 +253,27 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         ScheduleViewMode::Day,
         ScheduleCalendarResponse {
             timezone: "Asia/Seoul".to_string(),
-            routines: vec![routine("r-long", "매우긴봇이름-릴리즈관리담당", LONG_TITLE, "active", BASE_UTC_MS)],
-            occurrences: vec![occ("o-long", "r-long", "매우긴봇이름-릴리즈관리담당", LONG_TITLE, BASE_UTC_MS, "upcoming")],
-            upcoming: vec![upcoming("r-long", "매우긴봇이름-릴리즈관리담당", LONG_TITLE, BASE_UTC_MS)],
+            routines: vec![routine(
+                "r-long",
+                "매우긴봇이름-릴리즈관리담당",
+                LONG_TITLE,
+                "active",
+                BASE_UTC_MS,
+            )],
+            occurrences: vec![occ(
+                "o-long",
+                "r-long",
+                "매우긴봇이름-릴리즈관리담당",
+                LONG_TITLE,
+                BASE_UTC_MS,
+                "upcoming",
+            )],
+            upcoming: vec![upcoming(
+                "r-long",
+                "매우긴봇이름-릴리즈관리담당",
+                LONG_TITLE,
+                BASE_UTC_MS,
+            )],
             ..Default::default()
         },
     )
