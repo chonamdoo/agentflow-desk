@@ -62,6 +62,8 @@ const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
 const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
+const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
+const CODEBASE_GARDENER_SKILL_VERSION: &str = "1.0.0";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -84,6 +86,16 @@ pub fn is_ui_design_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     template_match || normalized_slug == "ui-design" || normalized_slug.starts_with("ui-design-")
 }
 
+pub fn is_codebase_gardener_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    let template_match = origin_template_id
+        .map(str::trim)
+        .is_some_and(|tpl| matches!(tpl, "codebase-gardener" | "codebase_gardener"));
+    let normalized_slug = slug.trim();
+    template_match
+        || normalized_slug == "codebase-gardener"
+        || normalized_slug.starts_with("codebase-gardener-")
+}
+
 fn default_skill_spec_for_bot(
     slug: &str,
     origin_template_id: Option<&str>,
@@ -95,6 +107,8 @@ fn default_skill_spec_for_bot(
             MULTI_PLATFORM_UI_DESIGN_SKILL_ID,
             MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION,
         ))
+    } else if is_codebase_gardener_bot(slug, origin_template_id) {
+        Some((CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION))
     } else {
         None
     }
