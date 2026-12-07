@@ -15,7 +15,12 @@ import {
   RowSkeleton,
   StatCard,
 } from "@/components/ui/design-system";
-import type { BotHealthEntry, BotHealthStatus, BotSkillHealthSummary } from "./health-studio-api";
+import type {
+  BotHealthEntry,
+  BotHealthStatus,
+  BotSkillHealthSummary,
+  SkillHealthEntry,
+} from "./health-studio-api";
 
 type HealthFilter = "all" | BotHealthStatus;
 
@@ -56,6 +61,29 @@ function formatTokenCount(count: number): string {
 
 function botSuccessTone(bot: BotHealthEntry): DsStatusTone {
   return HEALTH_STATUS_META[bot.healthStatus].tone;
+}
+
+function resolveSkillSampleCount(skill: SkillHealthEntry): number {
+  return skill.sampleCount ?? skill.activationCount ?? 0;
+}
+
+function resolveSkillBadge(skill: SkillHealthEntry): {
+  readonly label: string;
+  readonly tone: DsStatusTone;
+} {
+  if (skill.failingBots > 0) {
+    return { label: `실패 ${skill.failingBots}`, tone: "failed" };
+  }
+  if (!skill.bundledPresent) {
+    return { label: "확인 필요", tone: "needs" };
+  }
+  if (resolveSkillSampleCount(skill) === 0) {
+    return { label: "미계측", tone: "idle" };
+  }
+  if (skill.healthyBots === 0) {
+    return { label: "확인 필요", tone: "needs" };
+  }
+  return { label: "안정", tone: "done" };
 }
 
 export interface BotHealthPanelProps {
@@ -274,8 +302,8 @@ export function BotHealthPanel({ summary, loading, error }: BotHealthPanelProps)
         ) : (
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2" data-testid="health-skill-list">
             {summary.skills.map((skill) => {
-              const skillTone: DsStatusTone =
-                skill.failingBots > 0 ? "failed" : !skill.bundledPresent ? "needs" : "done";
+              const sampleCount = resolveSkillSampleCount(skill);
+              const skillBadge = resolveSkillBadge(skill);
               return (
                 <Card
                   key={skill.skillId}
@@ -295,16 +323,11 @@ export function BotHealthPanel({ summary, loading, error }: BotHealthPanelProps)
                       </div>
                       <p className="text-2xs text-fg3">
                         연결 봇 {skill.pinnedBotCount}개 · 활성 {skill.activeBots.length}개 · 정상{" "}
-                        {skill.healthyBots}개 · 실패 {skill.failingBots}개
+                        {skill.healthyBots}개 · 실패 {skill.failingBots}개 ·{" "}
+                        {sampleCount > 0 ? `실행 표본 ${sampleCount}회` : "실행 표본 미계측"}
                       </p>
                     </div>
-                    <Badge tone={skillTone}>
-                      {skill.failingBots > 0
-                        ? `실패 ${skill.failingBots}`
-                        : skill.bundledPresent
-                          ? "안정"
-                          : "확인 필요"}
-                    </Badge>
+                    <Badge tone={skillBadge.tone}>{skillBadge.label}</Badge>
                   </CardContent>
                 </Card>
               );

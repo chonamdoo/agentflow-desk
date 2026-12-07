@@ -15,6 +15,9 @@ import {
   HEALTH_WINDOW_OPTIONS,
   type HealthWindowDays,
   type OncallReproPlan,
+  type StartHillClimbInput,
+  type StartHillClimbResponse,
+  startHillClimbRun,
 } from "./health-studio-api";
 import { HillClimbPanel } from "./hill-climb-panel";
 import { OncallReproPanel } from "./oncall-repro-panel";
@@ -41,8 +44,10 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const [windowDays, setWindowDays] = useState<HealthWindowDays>(DEFAULT_HEALTH_WINDOW_DAYS);
   const [reproCreateError, setReproCreateError] = useState<string | null>(null);
   const [reproDecisionError, setReproDecisionError] = useState<string | null>(null);
+  const [hillClimbStartError, setHillClimbStartError] = useState<string | null>(null);
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
+  const [startingHillClimb, setStartingHillClimb] = useState(false);
 
   const healthQuery = useQuery({
     queryKey: HEALTH_SUMMARY_KEY(windowDays),
@@ -65,12 +70,31 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const handleRefreshAll = useCallback(async () => {
     setReproCreateError(null);
     setReproDecisionError(null);
+    setHillClimbStartError(null);
     await Promise.allSettled([
       healthQuery.refetch(),
       reproQuery.refetch(),
       hillClimbQuery.refetch(),
     ]);
   }, [healthQuery, hillClimbQuery, reproQuery]);
+
+  const handleStartHillClimb = useCallback(
+    async (input: StartHillClimbInput): Promise<StartHillClimbResponse | null> => {
+      setStartingHillClimb(true);
+      setHillClimbStartError(null);
+      try {
+        const started = await startHillClimbRun(input);
+        await queryClient.invalidateQueries({ queryKey: HILL_CLIMB_RUNS_KEY });
+        return started;
+      } catch (err) {
+        setHillClimbStartError(errorMessage(err));
+        return null;
+      } finally {
+        setStartingHillClimb(false);
+      }
+    },
+    [queryClient],
+  );
 
   const handleCreatePlan = useCallback(
     async (input: CreateReproPlanInput): Promise<OncallReproPlan | null> => {
@@ -211,7 +235,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
             <OncallReproPanel
               data={reproRuns}
               loading={reproQuery.isPending}
-              error={reproCreateError ?? errorMessage(reproQuery.error)}
+              error={reproCreateError}
+              loadError={errorMessage(reproQuery.error)}
               decisionError={reproDecisionError}
               submitting={submittingPlan}
               decidingPlanId={decidingPlanId}
@@ -224,6 +249,9 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
               data={hillClimbRuns}
               loading={hillClimbQuery.isPending}
               error={errorMessage(hillClimbQuery.error)}
+              starting={startingHillClimb}
+              startError={hillClimbStartError}
+              onStartRun={handleStartHillClimb}
             />
           )}
         </div>
