@@ -16,6 +16,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod history_paging;
 pub mod migrate;
+pub mod mobile_push;
 pub mod models;
 pub mod project_brief_read;
 pub mod project_config;
