@@ -27,6 +27,6 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/sessions/*/checkpoints"),
             route(Verb::Post, "/api/sessions/*/restore"),
         ],
-        state: not_built,
+        state: available,
     },
 ];
