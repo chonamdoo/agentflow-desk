@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::tree::{Flow, LayoutNode, NodeKind, Rect, ancestors, nearest_id, nearest_source};
-use crate::theme::{SPACE_SCALE, TRAFFIC_LIGHT_INSET_PX, space};
+use crate::theme::{SPACE_SCALE, TRAFFIC_LIGHT_INSET_PX, TYPE_SCALE, space};
 
 pub const TOLERANCE: f32 = 0.5;
 pub const INSET_SYMMETRY_TOLERANCE: f32 = 1.5;
@@ -9,6 +9,11 @@ const TOKEN_MATCH_TOLERANCE: f32 = 0.01;
 const MAX_DIVIDER_THICKNESS: f32 = 2.0;
 const FULL_BLEED_VIEWPORT_MIN_HEIGHT: f32 = 120.0;
 const MAX_TRAFFIC_LIGHT_HEADER_HEIGHT: f32 = 72.0;
+const ROW_BASELINE_TOLERANCE: f32 = 1.0;
+const HIT_TARGET_MIN_PX: f32 = 20.0;
+const CONTRAST_MIN_NORMAL: f32 = 4.5;
+const CONTRAST_MIN_LARGE: f32 = 3.0;
+const LARGE_TEXT_MIN_PX: f32 = 24.0;
 pub const CRUSH_MAX_WIDTH: f32 = 28.0;
 pub const CRUSH_MIN_HEIGHT: f32 = 44.0;
 pub const CRUSH_MIN_CHARS: usize = 2;
@@ -19,14 +24,34 @@ pub enum Rule {
     WindowOverflow,
     TextCrush,
     TextClipped,
+    SiblingOverlap,
+    ChildOverflow,
+    OverlayFit,
+    SymmetricPadding,
+    TokenValue,
     SharedInset,
+    ScrollReach,
+    RowBaseline,
+    HitTarget,
+    EmptyBox,
+    Contrast,
 }
 
 pub const RULES: &[Rule] = &[
     Rule::WindowOverflow,
     Rule::TextCrush,
     Rule::TextClipped,
+    Rule::SiblingOverlap,
+    Rule::ChildOverflow,
+    Rule::OverlayFit,
+    Rule::SymmetricPadding,
+    Rule::TokenValue,
     Rule::SharedInset,
+    Rule::ScrollReach,
+    Rule::RowBaseline,
+    Rule::HitTarget,
+    Rule::EmptyBox,
+    Rule::Contrast,
 ];
 
 impl Rule {
@@ -35,7 +60,17 @@ impl Rule {
             Rule::WindowOverflow => "L01",
             Rule::TextCrush => "L02",
             Rule::TextClipped => "L03",
+            Rule::SiblingOverlap => "L04",
+            Rule::ChildOverflow => "L05",
+            Rule::OverlayFit => "L06",
+            Rule::SymmetricPadding => "L07",
+            Rule::TokenValue => "L08",
             Rule::SharedInset => "L09",
+            Rule::ScrollReach => "L10",
+            Rule::RowBaseline => "L11",
+            Rule::HitTarget => "L12",
+            Rule::EmptyBox => "L13",
+            Rule::Contrast => "L14",
         }
     }
 
@@ -44,7 +79,17 @@ impl Rule {
             Rule::WindowOverflow => "window-overflow",
             Rule::TextCrush => "text-crush",
             Rule::TextClipped => "text-clipped",
+            Rule::SiblingOverlap => "sibling-overlap",
+            Rule::ChildOverflow => "child-overflow",
+            Rule::OverlayFit => "overlay-fit",
+            Rule::SymmetricPadding => "symmetric-padding",
+            Rule::TokenValue => "token-value",
             Rule::SharedInset => "shared-inset",
+            Rule::ScrollReach => "scroll-reach",
+            Rule::RowBaseline => "row-baseline",
+            Rule::HitTarget => "hit-target",
+            Rule::EmptyBox => "empty-box",
+            Rule::Contrast => "contrast",
         }
     }
 
@@ -53,7 +98,17 @@ impl Rule {
             Rule::WindowOverflow => window_overflow(scene),
             Rule::TextCrush => text_crush(scene),
             Rule::TextClipped => text_clipped(scene),
+            Rule::SiblingOverlap => sibling_overlap(scene),
+            Rule::ChildOverflow => child_overflow(scene),
+            Rule::OverlayFit => overlay_fit(scene),
+            Rule::SymmetricPadding => symmetric_padding(scene),
+            Rule::TokenValue => token_value(scene),
             Rule::SharedInset => shared_inset(scene),
+            Rule::ScrollReach => scroll_reach(scene),
+            Rule::RowBaseline => row_baseline(scene),
+            Rule::HitTarget => hit_target(scene),
+            Rule::EmptyBox => empty_box(scene),
+            Rule::Contrast => contrast(scene),
         }
     }
 }
@@ -671,14 +726,19 @@ fn is_centered_or_right_aligned(
     false
 }
 
-fn shared_inset(scene: &Scene) -> Vec<Violation> {
-    let nodes = scene.nodes;
+fn children_by_parent(nodes: &[LayoutNode]) -> Vec<Vec<usize>> {
     let mut children = vec![Vec::new(); nodes.len()];
     for (idx, node) in nodes.iter().enumerate() {
         if let Some(parent) = node.parent_index() {
             children[parent].push(idx);
         }
     }
+    children
+}
+
+fn shared_inset(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let children = children_by_parent(nodes);
     let mut violations = Vec::new();
     for (container_idx, container) in nodes.iter().enumerate() {
         if container.kind != NodeKind::Div {
@@ -789,6 +849,483 @@ fn shared_inset(scene: &Scene) -> Vec<Violation> {
     violations
 }
 
+fn has_area(rect: &Rect) -> bool {
+    rect.w > 0.0 && rect.h > 0.0
+}
+
+fn rect_gap(a: &Rect, b: &Rect) -> f32 {
+    let dx = (a.x - b.right()).max(b.x - a.right()).max(0.0);
+    let dy = (a.y - b.bottom()).max(b.y - a.bottom()).max(0.0);
+    dx.max(dy)
+}
+
+fn sibling_overlap(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let children = children_by_parent(nodes);
+    let mut violations = Vec::new();
+    for kids in children {
+        let visible: Vec<usize> = kids
+            .into_iter()
+            .filter(|&idx| nodes[idx].flow == Flow::InFlow && has_area(&nodes[idx].bounds))
+            .collect();
+        for (pos, &a_idx) in visible.iter().enumerate() {
+            for &b_idx in &visible[pos + 1..] {
+                let ix = nodes[a_idx].bounds.intersect(&nodes[b_idx].bounds);
+                let over = ix.w.min(ix.h);
+                if over > TOLERANCE {
+                    violations.push(Violation {
+                        rule: Rule::SiblingOverlap,
+                        node: b_idx,
+                        over,
+                        allowed: Allowed::rect(&nodes[a_idx].bounds),
+                    });
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn child_overflow(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let mut violations = Vec::new();
+    for (idx, child) in nodes.iter().enumerate() {
+        if child.flow != Flow::InFlow || !has_area(&child.bounds) {
+            continue;
+        }
+        let Some(parent_idx) = child.parent_index() else {
+            continue;
+        };
+        let parent = &nodes[parent_idx];
+        if parent.mask.is_some() || !has_area(&parent.bounds) {
+            continue;
+        }
+        let x_over = if parent.scrolls_x() {
+            0.0
+        } else {
+            (parent.bounds.x - child.bounds.x)
+                .max(child.bounds.right() - parent.bounds.right())
+                .max(0.0)
+        };
+        let y_over = if parent.scrolls_y() {
+            0.0
+        } else {
+            (parent.bounds.y - child.bounds.y)
+                .max(child.bounds.bottom() - parent.bounds.bottom())
+                .max(0.0)
+        };
+        let over = x_over.max(y_over);
+        if over > TOLERANCE {
+            violations.push(Violation {
+                rule: Rule::ChildOverflow,
+                node: idx,
+                over,
+                allowed: Allowed::rect(&parent.bounds),
+            });
+        }
+    }
+    violations
+}
+
+fn overlay_fit(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let mut violations = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.flow != Flow::Overlay || !has_area(&node.bounds) {
+            continue;
+        }
+        if node
+            .parent_index()
+            .is_some_and(|p| nodes[p].flow == Flow::Overlay)
+        {
+            continue;
+        }
+        let frame_over = overflow(&node.bounds, &scene.frame);
+        let mut anchor_idx = node.parent_index();
+        while let Some(a) = anchor_idx {
+            if nodes[a].flow != Flow::Overlay {
+                break;
+            }
+            anchor_idx = nodes[a].parent_index();
+        }
+        let gap_over = anchor_idx
+            .filter(|&a| has_area(&nodes[a].bounds))
+            .map(|a| rect_gap(&node.bounds, &nodes[a].bounds) - space::S2U)
+            .unwrap_or(0.0);
+        let over = frame_over.max(gap_over);
+        if over > TOLERANCE {
+            let allowed = if frame_over >= gap_over {
+                Allowed::rect(&scene.frame)
+            } else if let Some(a) = anchor_idx {
+                Allowed::rect(&nodes[a].bounds.inset(-space::S2U))
+            } else {
+                Allowed::rect(&scene.frame)
+            };
+            violations.push(Violation {
+                rule: Rule::OverlayFit,
+                node: idx,
+                over,
+                allowed,
+            });
+        }
+    }
+    violations
+}
+
+fn symmetric_padding(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let children = children_by_parent(nodes);
+    let mut violations = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.scrolls_y()
+            || !has_area(&node.bounds)
+            || node.padding.top <= TOLERANCE
+            || (node.padding.top - node.padding.bottom).abs() > TOKEN_MATCH_TOLERANCE
+        {
+            continue;
+        }
+        let mut min_top = f32::INFINITY;
+        let mut max_bottom = f32::NEG_INFINITY;
+        for &kid_idx in &children[idx] {
+            let kid = &nodes[kid_idx];
+            if kid.flow != Flow::InFlow || !has_area(&kid.bounds) {
+                continue;
+            }
+            min_top = min_top.min(kid.bounds.y);
+            max_bottom = max_bottom.max(kid.bounds.bottom());
+        }
+        if !min_top.is_finite() {
+            continue;
+        }
+        let measured_top = min_top - (node.bounds.y + node.border.top);
+        let measured_bottom = (node.bounds.bottom() - node.border.bottom) - max_bottom;
+        if measured_top < -TOLERANCE || measured_bottom < -TOLERANCE {
+            continue;
+        }
+        let diff = (measured_top - measured_bottom).abs();
+        if diff > INSET_SYMMETRY_TOLERANCE {
+            violations.push(Violation {
+                rule: Rule::SymmetricPadding,
+                node: idx,
+                over: diff - INSET_SYMMETRY_TOLERANCE,
+                allowed: Allowed::spans(
+                    (node.bounds.x, node.bounds.right()),
+                    (
+                        node.bounds.y + node.border.top + node.padding.top,
+                        node.bounds.bottom() - node.border.bottom - node.padding.bottom,
+                    ),
+                ),
+            });
+        }
+    }
+    violations
+}
+
+fn nearest_delta(value: f32, table: impl Iterator<Item = f32>) -> f32 {
+    table
+        .map(|token| (value - token).abs())
+        .fold(f32::INFINITY, f32::min)
+}
+
+fn token_value(scene: &Scene) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for (idx, node) in scene.nodes.iter().enumerate() {
+        let mut max_over = 0.0_f32;
+        for edge in [
+            node.padding.top,
+            node.padding.right,
+            node.padding.bottom,
+            node.padding.left,
+        ] {
+            if edge.abs() > TOKEN_MATCH_TOLERANCE && !is_space_token(edge) {
+                max_over = max_over.max(nearest_delta(
+                    edge,
+                    std::iter::once(0.0).chain(SPACE_SCALE.iter().copied()),
+                ));
+            }
+        }
+        if let Some((gx, gy)) = node.gap {
+            for gap in [gx, gy] {
+                if gap.abs() > TOKEN_MATCH_TOLERANCE && !is_space_token(gap) {
+                    max_over = max_over.max(nearest_delta(
+                        gap,
+                        std::iter::once(0.0).chain(SPACE_SCALE.iter().copied()),
+                    ));
+                }
+            }
+        }
+        if let Some(text) = node.text.as_ref() {
+            if text.size > TOKEN_MATCH_TOLERANCE
+                && !TYPE_SCALE
+                    .iter()
+                    .any(|(sz, _)| (text.size - *sz).abs() <= TOKEN_MATCH_TOLERANCE)
+            {
+                max_over = max_over.max(nearest_delta(
+                    text.size,
+                    TYPE_SCALE.iter().map(|(sz, _)| *sz),
+                ));
+            }
+            if text.line_height > TOKEN_MATCH_TOLERANCE
+                && !TYPE_SCALE
+                    .iter()
+                    .any(|(_, lh)| (text.line_height - *lh).abs() <= TOKEN_MATCH_TOLERANCE)
+            {
+                max_over = max_over.max(nearest_delta(
+                    text.line_height,
+                    TYPE_SCALE.iter().map(|(_, lh)| *lh),
+                ));
+            }
+        }
+        if max_over > TOKEN_MATCH_TOLERANCE {
+            violations.push(Violation {
+                rule: Rule::TokenValue,
+                node: idx,
+                over: max_over,
+                allowed: Allowed::rect(&node.bounds),
+            });
+        }
+    }
+    violations
+}
+
+fn scroll_reach(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let children = children_by_parent(nodes);
+    let mut violations = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.scrolls_y() || node.mask.is_none() || !has_area(&node.bounds) {
+            continue;
+        }
+        let mut max_bottom = f32::NEG_INFINITY;
+        for &kid_idx in &children[idx] {
+            let kid = &nodes[kid_idx];
+            if kid.flow != Flow::InFlow || !has_area(&kid.bounds) {
+                continue;
+            }
+            max_bottom = max_bottom.max(kid.bounds.bottom());
+        }
+        if !max_bottom.is_finite() {
+            continue;
+        }
+        let viewport_bottom = node.bounds.bottom() - node.border.bottom - node.padding.bottom;
+        let over = max_bottom - viewport_bottom;
+        if over > TOLERANCE {
+            violations.push(Violation {
+                rule: Rule::ScrollReach,
+                node: idx,
+                over,
+                allowed: Allowed::spans(
+                    (node.bounds.x, node.bounds.right()),
+                    (node.bounds.y, viewport_bottom),
+                ),
+            });
+        }
+    }
+    violations
+}
+
+fn single_line_row_text(
+    nodes: &[LayoutNode],
+    children: &[Vec<usize>],
+    idx: usize,
+) -> Option<usize> {
+    let node = &nodes[idx];
+    if node.flow != Flow::InFlow || !has_area(&node.bounds) {
+        return None;
+    }
+    if node.kind == NodeKind::Text {
+        return node
+            .text
+            .as_ref()
+            .is_some_and(|t| t.lines == 1 && t.size > 0.0)
+            .then_some(idx);
+    }
+    let in_flow_kids: Vec<usize> = children[idx]
+        .iter()
+        .copied()
+        .filter(|&kid| nodes[kid].flow == Flow::InFlow && has_area(&nodes[kid].bounds))
+        .collect();
+    if in_flow_kids.len() != 1 {
+        return None;
+    }
+    let only_kid = in_flow_kids[0];
+    let kid = &nodes[only_kid];
+    (kid.kind == NodeKind::Text
+        && kid
+            .text
+            .as_ref()
+            .is_some_and(|t| t.lines == 1 && t.size > 0.0))
+    .then_some(only_kid)
+}
+
+fn row_baseline(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let children = children_by_parent(nodes);
+    let mut violations = Vec::new();
+    for kids in &children {
+        let text_kids: Vec<usize> = kids
+            .iter()
+            .filter_map(|&idx| single_line_row_text(nodes, &children, idx))
+            .collect();
+        for (pos, &a_idx) in text_kids.iter().enumerate() {
+            let a = &nodes[a_idx];
+            let a_size = a.text.as_ref().map_or(0.0, |t| t.size);
+            for &b_idx in &text_kids[pos + 1..] {
+                let b = &nodes[b_idx];
+                let b_size = b.text.as_ref().map_or(0.0, |t| t.size);
+                if (a_size - b_size).abs() > TOKEN_MATCH_TOLERANCE {
+                    continue;
+                }
+                let side_by_side = a.bounds.x >= b.bounds.right() - TOLERANCE
+                    || b.bounds.x >= a.bounds.right() - TOLERANCE;
+                let y_overlap =
+                    a.bounds.bottom().min(b.bounds.bottom()) - a.bounds.y.max(b.bounds.y);
+                if !side_by_side || y_overlap <= 0.0 {
+                    continue;
+                }
+                let a_center = a.bounds.y + a.bounds.h * 0.5;
+                let b_center = b.bounds.y + b.bounds.h * 0.5;
+                let diff = (a_center - b_center).abs();
+                if diff > ROW_BASELINE_TOLERANCE {
+                    violations.push(Violation {
+                        rule: Rule::RowBaseline,
+                        node: b_idx,
+                        over: diff - ROW_BASELINE_TOLERANCE,
+                        allowed: Allowed::spans(
+                            (b.bounds.x, b.bounds.right()),
+                            (a_center - b.bounds.h * 0.5, a_center + b.bounds.h * 0.5),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn hit_target(scene: &Scene) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for (idx, node) in scene.nodes.iter().enumerate() {
+        if !node.interactive || node.kind == NodeKind::Text {
+            continue;
+        }
+        let min_dim = node.bounds.w.min(node.bounds.h);
+        if min_dim < HIT_TARGET_MIN_PX - TOLERANCE {
+            violations.push(Violation {
+                rule: Rule::HitTarget,
+                node: idx,
+                over: HIT_TARGET_MIN_PX - min_dim,
+                allowed: Allowed::spans(
+                    (node.bounds.x, node.bounds.x + HIT_TARGET_MIN_PX),
+                    (node.bounds.y, node.bounds.y + HIT_TARGET_MIN_PX),
+                ),
+            });
+        }
+    }
+    violations
+}
+
+fn empty_box(scene: &Scene) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for (idx, node) in scene.nodes.iter().enumerate() {
+        let has_border = node.border.top > 0.0
+            || node.border.right > 0.0
+            || node.border.bottom > 0.0
+            || node.border.left > 0.0;
+        let has_bg = node.colors.is_some_and(|(_, bg)| (bg & 0xff) > 0);
+        if !(has_border || has_bg) {
+            continue;
+        }
+        if node.flow == Flow::Absolute
+            && (node.bounds.w > MAX_DIVIDER_THICKNESS || node.bounds.h > MAX_DIVIDER_THICKNESS)
+        {
+            continue;
+        }
+        let min_dim = node.bounds.w.min(node.bounds.h);
+        if min_dim < TOLERANCE {
+            violations.push(Violation {
+                rule: Rule::EmptyBox,
+                node: idx,
+                over: TOLERANCE - min_dim,
+                allowed: Allowed::spans(
+                    (node.bounds.x, node.bounds.x + TOLERANCE),
+                    (node.bounds.y, node.bounds.y + TOLERANCE),
+                ),
+            });
+        }
+    }
+    violations
+}
+
+fn rgba_channels(packed: u32) -> (f32, f32, f32, f32) {
+    let r = ((packed >> 24) & 0xff) as f32 / 255.0;
+    let g = ((packed >> 16) & 0xff) as f32 / 255.0;
+    let b = ((packed >> 8) & 0xff) as f32 / 255.0;
+    let a = (packed & 0xff) as f32 / 255.0;
+    (r, g, b, a)
+}
+
+fn channel_lin(v: f32) -> f32 {
+    if v <= 0.03928 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rel_luminance((r, g, b): (f32, f32, f32)) -> f32 {
+    0.2126 * channel_lin(r) + 0.7152 * channel_lin(g) + 0.0722 * channel_lin(b)
+}
+
+fn wcag_contrast_ratio(fg: u32, bg: u32) -> f32 {
+    let (fr, fg_c, fb, fa) = rgba_channels(fg);
+    let (br, bg_c, bb, _) = rgba_channels(bg);
+    let blended_fg = (
+        fr * fa + br * (1.0 - fa),
+        fg_c * fa + bg_c * (1.0 - fa),
+        fb * fa + bb * (1.0 - fa),
+    );
+    let lf = rel_luminance(blended_fg);
+    let lb = rel_luminance((br, bg_c, bb));
+    let (hi, lo) = if lf >= lb { (lf, lb) } else { (lb, lf) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn contrast(scene: &Scene) -> Vec<Violation> {
+    let nodes = scene.nodes;
+    let mut violations = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.kind != NodeKind::Text || !has_area(&node.bounds) {
+            continue;
+        }
+        let Some((fg, bg)) = node.colors else {
+            continue;
+        };
+        if (fg & 0xff) < 0x80 || (bg & 0xff) == 0 {
+            continue;
+        }
+        if nearest_id(nodes, idx).is_some_and(|id| id.contains("disabled")) {
+            continue;
+        }
+        let size = node.text.as_ref().map_or(0.0, |t| t.size);
+        let min_ratio = if size >= LARGE_TEXT_MIN_PX {
+            CONTRAST_MIN_LARGE
+        } else {
+            CONTRAST_MIN_NORMAL
+        };
+        let ratio = wcag_contrast_ratio(fg, bg);
+        if ratio + TOKEN_MATCH_TOLERANCE < min_ratio {
+            violations.push(Violation {
+                rule: Rule::Contrast,
+                node: idx,
+                over: min_ratio - ratio,
+                allowed: Allowed::rect(&node.bounds),
+            });
+        }
+    }
+    violations
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -862,7 +1399,12 @@ mod tests {
 
     fn found(nodes: &[LayoutNode], modal: Option<usize>) -> Vec<(Rule, usize)> {
         evaluate(
-            RULES,
+            &[
+                Rule::WindowOverflow,
+                Rule::TextCrush,
+                Rule::TextClipped,
+                Rule::SharedInset,
+            ],
             &Scene {
                 nodes,
                 frame: FRAME,
@@ -877,7 +1419,13 @@ mod tests {
     #[test]
     fn rule_codes_are_unique_and_ordered() {
         let codes: Vec<&str> = RULES.iter().map(|rule| rule.code()).collect();
-        assert_eq!(codes, ["L01", "L02", "L03", "L09"]);
+        assert_eq!(
+            codes,
+            [
+                "L01", "L02", "L03", "L04", "L05", "L06", "L07", "L08", "L09", "L10", "L11", "L12",
+                "L13", "L14",
+            ]
+        );
     }
 
     #[test]
@@ -1765,5 +2313,226 @@ mod tests {
         );
         assert!(!is_traffic_light_header(&tall_tl, &FRAME));
         assert!(!is_traffic_light_header(&symmetric_tl, &FRAME));
+    }
+
+    #[test]
+    fn sibling_overlap_skips_absolute_and_flags_inflow_overlap() {
+        let mut parent = div(None, rect(0.0, 0.0, 200.0, 100.0));
+        parent.flow = Flow::InFlow;
+        let a = div(Some(0), rect(0.0, 0.0, 60.0, 24.0));
+        let b_overlap = div(Some(0), rect(50.0, 10.0, 60.0, 24.0));
+        let mut c_abs = div(Some(0), rect(10.0, 5.0, 60.0, 24.0));
+        c_abs.flow = Flow::Absolute;
+        let nodes = [parent, a, b_overlap, c_abs];
+        let v = evaluate(
+            &[Rule::SiblingOverlap],
+            &Scene {
+                nodes: &nodes,
+                frame: FRAME,
+                modal: None,
+            },
+        );
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].node, 2);
+    }
+
+    #[test]
+    fn child_overflow_flags_unmasked_spilling_child_and_skips_masked() {
+        let parent = div(None, rect(0.0, 0.0, 100.0, 40.0));
+        let child = div(Some(0), rect(0.0, 0.0, 100.0, 64.0));
+        let unmasked = [parent.clone(), child.clone()];
+        assert_eq!(
+            evaluate(
+                &[Rule::ChildOverflow],
+                &Scene {
+                    nodes: &unmasked,
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+        let masked_parent = masked(parent);
+        let masked_nodes = [masked_parent, child];
+        assert!(
+            evaluate(
+                &[Rule::ChildOverflow],
+                &Scene {
+                    nodes: &masked_nodes,
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn overlay_fit_checks_gap_to_anchor_and_frame_bounds() {
+        let anchor = div(None, rect(20.0, 20.0, 80.0, 24.0));
+        let mut near = div(Some(0), rect(20.0, 50.0, 80.0, 40.0));
+        near.flow = Flow::Overlay;
+        let mut far = div(Some(0), rect(20.0, 80.0, 80.0, 40.0));
+        far.flow = Flow::Overlay;
+        let ok = [anchor.clone(), near];
+        let bad = [anchor, far];
+        assert!(
+            evaluate(
+                &[Rule::OverlayFit],
+                &Scene {
+                    nodes: &ok,
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            evaluate(
+                &[Rule::OverlayFit],
+                &Scene {
+                    nodes: &bad,
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn symmetric_padding_token_value_scroll_reach_and_row_baseline() {
+        let mut padded = div(None, rect(0.0, 0.0, 100.0, 40.0));
+        padded.padding = Edges {
+            top: 8.0,
+            right: 8.0,
+            bottom: 8.0,
+            left: 8.0,
+        };
+        let skewed_child = div(Some(0), rect(8.0, 14.0, 84.0, 16.0));
+        let nodes = [padded, skewed_child];
+        assert_eq!(
+            evaluate(
+                &[Rule::SymmetricPadding],
+                &Scene {
+                    nodes: &nodes,
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+
+        let mut odd_pad = div(None, rect(0.0, 0.0, 100.0, 40.0));
+        odd_pad.padding = Edges {
+            top: 7.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        };
+        assert_eq!(
+            evaluate(
+                &[Rule::TokenValue],
+                &Scene {
+                    nodes: &[odd_pad],
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+
+        let clipped_list = masked(div(None, rect(0.0, 0.0, 100.0, 40.0)));
+        let tall_item = div(Some(0), rect(0.0, 0.0, 100.0, 80.0));
+        assert_eq!(
+            evaluate(
+                &[Rule::ScrollReach],
+                &Scene {
+                    nodes: &[clipped_list, tall_item],
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+
+        let row = div(None, rect(0.0, 0.0, 200.0, 32.0));
+        let t1 = text(0, rect(0.0, 4.0, 40.0, 18.0), "A", false);
+        let t2 = text(0, rect(48.0, 8.0, 40.0, 18.0), "B", false);
+        assert_eq!(
+            evaluate(
+                &[Rule::RowBaseline],
+                &Scene {
+                    nodes: &[row, t1, t2],
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn hit_target_empty_box_and_contrast_rules() {
+        let mut small_btn = div(None, rect(0.0, 0.0, 16.0, 24.0));
+        small_btn.interactive = true;
+        assert_eq!(
+            evaluate(
+                &[Rule::HitTarget],
+                &Scene {
+                    nodes: &[small_btn],
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+
+        let mut zero_box = div(None, rect(0.0, 0.0, 0.0, 24.0));
+        zero_box.border = Edges {
+            top: 1.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        };
+        let mut abs_divider = zero_box.clone();
+        abs_divider.bounds = rect(0.0, 0.0, 200.0, 0.0);
+        abs_divider.flow = Flow::Absolute;
+        assert_eq!(
+            evaluate(
+                &[Rule::EmptyBox],
+                &Scene {
+                    nodes: &[zero_box, abs_divider],
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
+
+        let root = div(None, rect(0.0, 0.0, 200.0, 40.0));
+        let mut low_contrast = text(0, rect(0.0, 0.0, 80.0, 18.0), "hi", false);
+        low_contrast.text.as_mut().expect("text").size = 12.5;
+        low_contrast.colors = Some((0x3034_3aff, 0x2023_28ff));
+        assert_eq!(
+            evaluate(
+                &[Rule::Contrast],
+                &Scene {
+                    nodes: &[root, low_contrast],
+                    frame: FRAME,
+                    modal: None
+                }
+            )
+            .len(),
+            1
+        );
     }
 }
