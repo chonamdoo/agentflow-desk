@@ -40,6 +40,7 @@ pub struct ActiveTurnHandle {
 pub struct ActiveRoomRunHandle {
     pub run_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub activity_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 #[derive(Default)]

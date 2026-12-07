@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::room_runner::{
-    RoomReplyTarget, RoomRunRequest, cancel_active_room_run, has_active_room_run, spawn_room_run,
+    RoomReplyTarget, RoomRunRequest, cancel_active_room_run, has_blocking_active_room_run,
+    spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -237,7 +238,7 @@ async fn handle_summarize_new_chain(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    if has_active_room_run(ctx.state, room_id) && !stop_active {
+    if !stop_active && has_blocking_active_room_run(ctx.db, ctx.state, room_id).await {
         return ctx.err(
             StatusCode::CONFLICT,
             "room_turn_running",
