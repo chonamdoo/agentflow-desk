@@ -89,8 +89,8 @@ fn live_workspace_contract_parity_gate_passes() {
     let report = check_repo(&root, None);
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
     assert_eq!(report.checked_symbols, 24);
-    assert_eq!(report.drift_count, 2);
-    assert_eq!(report.pending_count, 2);
+    assert_eq!(report.drift_count, 0);
+    assert_eq!(report.pending_count, 0);
     assert!(report.unallowed_drifts.is_empty());
     assert!(report.stale_pending.is_empty());
 }
@@ -113,7 +113,7 @@ fn cli_json_and_bad_flags_handled() {
     let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["checkedSymbols"], 24);
-    assert_eq!(parsed["pendingCount"], 2);
+    assert_eq!(parsed["pendingCount"], 0);
 
     let mut help_out = Vec::new();
     let mut help_err = Vec::new();
@@ -241,16 +241,12 @@ fn disable_to_fail_missing_enum_variant_field_const_and_extra_field_fail() {
 fn disable_to_fail_stale_pending_entry_fails() {
     let tmp = TempDir::new("stale-g2");
     stage_live_copy(&tmp.path);
-    let cap_file = tmp.path.join(HAND_CONTRACTS_DIR).join("capabilities.ts");
-    let cap_orig = fs::read_to_string(&cap_file).expect("read cap");
+    let pending_file = tmp.path.join(PENDING_PATH);
     fs::write(
-        &cap_file,
-        cap_orig.replace(
-            "  \"af.gc_run\",\n",
-            "  \"af.gc_run\",\n  \"providers.agy_read_only\",\n",
-        ),
+        &pending_file,
+        "G2-001\tcapabilities.ts:CapabilityId:missing:providers.agy_read_only\thand_written_zod_missing_af_protocol_capability_id\n",
     )
-    .expect("fix G2-001 drift");
+    .expect("seed stale pending entry");
 
     let report = check_repo(&tmp.path, None);
     assert!(!report.ok);
@@ -281,6 +277,27 @@ fn disable_to_fail_shrink_only_and_base_ref_guard() {
 
     assert!(!check_repo(&tmp.path, Some("--upload-pack=evil")).ok);
 
+    let cap_file = tmp.path.join(HAND_CONTRACTS_DIR).join("capabilities.ts");
+    let cap_synced = fs::read_to_string(&cap_file).expect("read cap");
+    fs::write(
+        &cap_file,
+        cap_synced.replace("  \"providers.agy_read_only\",\n", ""),
+    )
+    .expect("introduce G2-001 drift");
+    let host_file = tmp.path.join(HAND_CONTRACTS_DIR).join("host-mode.ts");
+    let host_synced = fs::read_to_string(&host_file).expect("read host-mode");
+    fs::write(
+        &host_file,
+        host_synced.replace("  reason: z.string().optional(),\n", ""),
+    )
+    .expect("introduce G2-002 drift");
+    let pending_file = tmp.path.join(PENDING_PATH);
+    let baseline_pending = concat!(
+        "G2-001\tcapabilities.ts:CapabilityId:missing:providers.agy_read_only\tdemo\n",
+        "G2-002\thost-mode.ts:HostStatusResponse:missing_field:reason\tdemo\n",
+    );
+    fs::write(&pending_file, baseline_pending).expect("write baseline pending");
+
     git_ok(&tmp.path, &["add", "."]);
     git_ok(&tmp.path, &["commit", "-m", "g2-base"]);
 
@@ -291,11 +308,9 @@ fn disable_to_fail_shrink_only_and_base_ref_guard() {
         settings_orig.replace("\"ko\"", "\"ko\", \"ja\""),
     )
     .expect("add extra lang");
-    let pending_file = tmp.path.join(PENDING_PATH);
-    let pending_orig = fs::read_to_string(&pending_file).expect("read pending");
     fs::write(
         &pending_file,
-        format!("{pending_orig}G2-003\tsettings.ts:UiLanguage:extra:ja\tdemo\n"),
+        format!("{baseline_pending}G2-003\tsettings.ts:UiLanguage:extra:ja\tdemo\n"),
     )
     .expect("grow pending");
 
@@ -310,19 +325,10 @@ fn disable_to_fail_shrink_only_and_base_ref_guard() {
     );
 
     fs::write(&settings_file, &settings_orig).expect("restore settings");
-    let cap_file = tmp.path.join(HAND_CONTRACTS_DIR).join("capabilities.ts");
-    let cap_orig = fs::read_to_string(&cap_file).expect("read cap");
-    fs::write(
-        &cap_file,
-        cap_orig.replace(
-            "  \"af.gc_run\",\n",
-            "  \"af.gc_run\",\n  \"providers.agy_read_only\",\n",
-        ),
-    )
-    .expect("fix G2-001");
+    fs::write(&cap_file, &cap_synced).expect("fix G2-001");
     fs::write(
         &pending_file,
-        "G2-002\thost-mode.ts:HostStatusResponse:missing_field:reason\thand_written_zod_missing_af_protocol_optional_field\n",
+        "G2-002\thost-mode.ts:HostStatusResponse:missing_field:reason\tdemo\n",
     )
     .expect("shrink pending");
 
@@ -463,10 +469,12 @@ fn r1_checks_and_input_consts_plus_chain_arrow_and_pending_collision_rejected() 
     fs::write(&host_mode, hm_orig).expect("restore host-mode");
 
     let pending = tmp.path.join(PENDING_PATH);
-    let p_orig = fs::read_to_string(&pending).expect("read pending");
     fs::write(
         &pending,
-        format!("{p_orig}G2-0001\thost-mode.ts:HostMode:extra:x\tdup\n"),
+        concat!(
+            "G2-001\thost-mode.ts:HostMode:extra:a\tfirst\n",
+            "G2-0001\thost-mode.ts:HostMode:extra:x\tdup\n",
+        ),
     )
     .expect("write collision");
     let r_coll = check_repo(&tmp.path, None);

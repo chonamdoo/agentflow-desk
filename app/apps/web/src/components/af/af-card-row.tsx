@@ -31,6 +31,7 @@ import {
   pinnedTargetId,
   resolvePinnedAbortTarget,
 } from "./af-request-banner-state";
+import { AfRunReviewersView } from "./af-review-panel";
 import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
 
 export function cardStateBadgeClass(state: string): string {
@@ -362,6 +363,8 @@ export function AfCardRow({
             </span>
           ))}
       </div>
+
+      {matchingRun?.review && <AfRunReviewersView review={matchingRun.review} />}
 
       {attachBlocked && (
         <div

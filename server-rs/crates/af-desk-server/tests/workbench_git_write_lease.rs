@@ -496,6 +496,20 @@ async fn workbench_readonly_routes_ignore_write_lease_and_restore_stays_501() {
             .is_some_and(|s| s.contains("+modified"))
     );
 
+    let (st, cps_body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/checkpoints"),
+            None,
+        ),
+    )
+    .await
+    .expect("checkpoints list must not block on write lease");
+    assert_eq!(st, StatusCode::OK);
+    assert!(cps_body["checkpoints"].is_array());
+
     let (st, restore_body) = http_req(
         port,
         Method::POST,
@@ -503,8 +517,8 @@ async fn workbench_readonly_routes_ignore_write_lease_and_restore_stays_501() {
         Some(json!({ "checkpointId": "cp-1" })),
     )
     .await;
-    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(restore_body["error"]["code"], "capability_unavailable");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(restore_body["error"]["code"], "invalid_request");
 
     drop(lease);
 

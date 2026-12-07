@@ -148,9 +148,8 @@ pub struct ProvidersUpdatedEvent {
 }
 
 /// Async hook invoked after `ModelDiscoveryCache` persists an updated provider entry.
-pub type ProvidersUpdatedNotifier = Arc<
-    dyn Fn(ProvidersUpdatedEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
->;
+pub type ProvidersUpdatedNotifier =
+    Arc<dyn Fn(ProvidersUpdatedEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Thread-safe cache of zero-turn live CLI model discovery results backed by `provider-models-cache.json`.
 pub struct ModelDiscoveryCache {
@@ -188,9 +187,7 @@ impl ModelDiscoveryCache {
         path_override: Option<String>,
         live_discovery_disabled: bool,
     ) -> Self {
-        let initial = data_dir
-            .map(load_persisted_cache)
-            .unwrap_or_default();
+        let initial = data_dir.map(load_persisted_cache).unwrap_or_default();
         Self {
             entries: Mutex::new(initial),
             account_models: Mutex::default(),
@@ -208,6 +205,29 @@ impl ModelDiscoveryCache {
     pub fn is_live_discovery_disabled(&self) -> bool {
         self.live_discovery_disabled.load(Ordering::Relaxed)
             || std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
+    }
+
+    pub(crate) fn isolated_probe_env(
+        &self,
+        data_dir: &Path,
+    ) -> Option<crate::setup_status::SetupProbeEnv> {
+        if self.home_override.is_none() && self.path_override.is_none() {
+            return None;
+        }
+        let home = self
+            .home_override
+            .clone()
+            .unwrap_or_else(|| crate::agy_account::resolve_user_home_dir(data_dir));
+        let bin_dir = self
+            .path_override
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        Some(crate::setup_status::SetupProbeEnv::for_isolated_path(
+            bin_dir,
+            home,
+            crate::setup_status::DEFAULT_COMMAND_TIMEOUT,
+        ))
     }
 
     /// Registers an async callback invoked whenever live discovery updates a cached provider entry.
@@ -409,12 +429,7 @@ impl ModelDiscoveryCache {
             let needs_refresh = match self.get_cached(provider_id) {
                 Some(cached) => {
                     cached.fingerprint != fingerprint
-                        || is_entry_stale(
-                            &cached,
-                            now_utc,
-                            MODEL_CACHE_TTL,
-                            FAILED_RETRY_COOLDOWN,
-                        )
+                        || is_entry_stale(&cached, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN)
                 }
                 None => true,
             };
@@ -560,7 +575,8 @@ impl ModelDiscoveryCache {
                 })
                 .collect();
             let has_host_subscription = configured.iter().any(|account| {
-                account["authMode"] == "subscription_cli" && account["profileIsolation"] == "host_default"
+                account["authMode"] == "subscription_cli"
+                    && account["profileIsolation"] == "host_default"
             });
             if !has_host_subscription {
                 let id = format!("host:{provider_id}");
@@ -629,7 +645,9 @@ impl ModelDiscoveryCache {
         let Some(binary) = resolve_discovery_binary(provider, Some(&home), path.as_deref()) else {
             return Vec::new();
         };
-        let Some(child_env) = subscription_child_env(data_dir, &home, path.as_deref(), provider_id, account) else {
+        let Some(child_env) =
+            subscription_child_env(data_dir, &home, path.as_deref(), provider_id, account)
+        else {
             return Vec::new();
         };
         let agy_env = (provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
@@ -703,8 +721,7 @@ impl ModelDiscoveryCache {
                             .collect()
                     })
                     .unwrap_or_default();
-                let default_effort =
-                    non_empty_str(m.get("defaultEffort")).map(ToString::to_string);
+                let default_effort = non_empty_str(m.get("defaultEffort")).map(ToString::to_string);
                 let alias = m["id"]
                     .as_str()
                     .map(str::trim)
@@ -824,19 +841,9 @@ impl ModelDiscoveryCache {
             let (models, status, error, fetched_at) = match (cached, current_fp) {
                 (Some(entry), Some(fp)) if entry.fingerprint == fp => {
                     if entry.status == "live" {
-                        (
-                            entry.models,
-                            "live",
-                            None,
-                            entry.fetched_at,
-                        )
+                        (entry.models, "live", None, entry.fetched_at)
                     } else {
-                        (
-                            Vec::new(),
-                            "failed",
-                            entry.error,
-                            entry.fetched_at,
-                        )
+                        (Vec::new(), "failed", entry.error, entry.fetched_at)
                     }
                 }
                 _ => (Vec::new(), "pending", None, None),
@@ -855,7 +862,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
-                    "readOnly": provider != SupportedProvider::Agy,
+                    "readOnly": provider.descriptor().capabilities.read_only,
                     "reasoningEffort": desc.models.reasoning_effort,
                     "mcp": true,
                     "skills": true,
@@ -895,7 +902,9 @@ fn extract_live_model_ids(entry: &CachedProviderModels) -> Option<Vec<String>> {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty()
                     && !trimmed.eq_ignore_ascii_case("default")
-                    && !ids.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+                    && !ids
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
                 {
                     ids.push(trimmed.to_string());
                 }
@@ -907,7 +916,10 @@ fn extract_live_model_ids(entry: &CachedProviderModels) -> Option<Vec<String>> {
 
 fn merge_unique_model_ids(target: &mut Vec<String>, incoming: Vec<String>) {
     for id in incoming {
-        if !target.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
+        if !target
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&id))
+        {
             target.push(id);
         }
     }
@@ -934,10 +946,18 @@ fn configured_custom_model_ids(data_dir: &Path, provider: &str) -> Vec<String> {
     ids
 }
 
-pub(crate) fn load_live_model_ids_from_disk(data_dir: &Path, provider: &str) -> Option<Vec<String>> {
+pub(crate) fn load_live_model_ids_from_disk(
+    data_dir: &Path,
+    provider: &str,
+) -> Option<Vec<String>> {
     let persisted = load_persisted_cache(data_dir);
     let entry = persisted.get(provider)?;
-    if is_entry_stale(entry, chrono::Utc::now(), MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN) {
+    if is_entry_stale(
+        entry,
+        chrono::Utc::now(),
+        MODEL_CACHE_TTL,
+        FAILED_RETRY_COOLDOWN,
+    ) {
         return None;
     }
     extract_live_model_ids(entry)
@@ -968,7 +988,8 @@ pub(crate) fn is_model_supported_by_live_discovery(
     let Some(ids) = live_ids else {
         return true;
     };
-    ids.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+    ids.iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
 }
 
 pub(crate) fn sanitize_stale_pinned_model(
@@ -978,7 +999,8 @@ pub(crate) fn sanitize_stale_pinned_model(
     account_id: Option<&str>,
     model: Option<String>,
 ) -> Option<String> {
-    if is_model_supported_by_live_discovery(cache, data_dir, provider, account_id, model.as_deref()) {
+    if is_model_supported_by_live_discovery(cache, data_dir, provider, account_id, model.as_deref())
+    {
         model
     } else {
         None
@@ -1060,10 +1082,18 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
     }
 }
 
-pub(crate) fn subscription_child_env(data: &Path, home: &Path, path: Option<&str>, provider: &str, account: Option<&Value>) -> Option<ChildDiscoveryEnv> {
+pub(crate) fn subscription_child_env(
+    data: &Path,
+    home: &Path,
+    path: Option<&str>,
+    provider: &str,
+    account: Option<&Value>,
+) -> Option<ChildDiscoveryEnv> {
     let official = SupportedProvider::from_id(provider).ok()?;
     let isolated = account.is_some_and(|a| a["profileIsolation"] == "isolated_dir");
-    let profile = account.and_then(|a| a["profileDir"].as_str()).filter(|_| isolated);
+    let profile = account
+        .and_then(|a| a["profileDir"].as_str())
+        .filter(|_| isolated);
     if isolated && profile.is_none_or(|p| p.trim().is_empty()) {
         return None;
     }
@@ -1076,7 +1106,12 @@ pub(crate) fn subscription_child_env(data: &Path, home: &Path, path: Option<&str
 
 pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<String> {
     SupportedProvider::from_id(provider)
-        .map(|official| official.descriptor().account_env.subscription_removals(isolated))
+        .map(|official| {
+            official
+                .descriptor()
+                .account_env
+                .subscription_removals(isolated)
+        })
         .unwrap_or_default()
 }
 
@@ -1097,7 +1132,10 @@ pub(crate) fn resolve_discovery_binary(
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
-    let env_key = format!("AFDESK_TEST_DISCOVERY_BIN_{}", provider.id().to_ascii_uppercase());
+    let env_key = format!(
+        "AFDESK_TEST_DISCOVERY_BIN_{}",
+        provider.id().to_ascii_uppercase()
+    );
     if let Ok(raw) = std::env::var(&env_key) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -1119,8 +1157,12 @@ fn resolve_agy_env_if_needed(
     }
     let matched = select_active_account_for_provider(accounts, provider.id(), None);
     let env_agy_home = std::env::var("AGY_HOME").ok();
-    let resolved =
-        resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), matched.as_ref());
+    let resolved = resolve_agy_account_env(
+        data_dir,
+        home_dir,
+        env_agy_home.as_deref(),
+        matched.as_ref(),
+    );
     Some((resolved.agy_home, resolved.env))
 }
 
@@ -1479,6 +1521,17 @@ mod tests {
             .expect("agy before");
         assert_eq!(agy_before["capabilities"]["discoveryStatus"], "pending");
         assert_eq!(agy_before["capabilities"]["reasoningEffort"], false);
+        assert_eq!(agy_before["capabilities"]["readOnly"], false);
+        let claude_before = before_warmup
+            .iter()
+            .find(|p| p["id"] == "claude")
+            .expect("claude before");
+        assert_eq!(claude_before["capabilities"]["readOnly"], true);
+        let codex_before = before_warmup
+            .iter()
+            .find(|p| p["id"] == "codex")
+            .expect("codex before");
+        assert_eq!(codex_before["capabilities"]["readOnly"], true);
 
         cache.warmup(&data_dir, &[]).await;
         assert!(!agy_count.exists());
@@ -1629,7 +1682,10 @@ mod tests {
         );
         let pending = cache.snapshot_providers(&data_dir, &[]);
         assert!(!pending.iter().any(|p| p["id"] == "gemini"));
-        let claude_pending = pending.iter().find(|p| p["id"] == "claude").expect("claude");
+        let claude_pending = pending
+            .iter()
+            .find(|p| p["id"] == "claude")
+            .expect("claude");
         assert_eq!(claude_pending["capabilities"]["discoveryStatus"], "pending");
         assert_eq!(claude_pending["models"], json!([]));
 
@@ -1642,11 +1698,17 @@ mod tests {
             Some(bin_dir.display().to_string()),
         );
         let snap = reloaded.snapshot_providers(&data_dir, &[]);
-        let claude_live = snap.iter().find(|p| p["id"] == "claude").expect("claude live");
+        let claude_live = snap
+            .iter()
+            .find(|p| p["id"] == "claude")
+            .expect("claude live");
         assert_eq!(claude_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(claude_live["models"][0]["resolvedId"], "claude-live-1");
 
-        let codex_live = snap.iter().find(|p| p["id"] == "codex").expect("codex live");
+        let codex_live = snap
+            .iter()
+            .find(|p| p["id"] == "codex")
+            .expect("codex live");
         assert_eq!(codex_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(codex_live["models"].as_array().expect("models").len(), 2);
         assert_eq!(codex_live["models"][1]["id"], "gpt-live-2");
@@ -1666,7 +1728,10 @@ mod tests {
         assert_eq!(agy_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(agy_live["models"][0]["id"], "agy-live-1");
 
-        write_exec(&bin_dir.join("agy"), "#!/bin/sh\necho 'auth error' >&2\nexit 1\n");
+        write_exec(
+            &bin_dir.join("agy"),
+            "#!/bin/sh\necho 'auth error' >&2\nexit 1\n",
+        );
         let refreshed = reloaded.refresh_provider(&data_dir, "agy", &[]).await;
         assert_eq!(refreshed.status, "failed");
         assert!(refreshed.models.is_empty());
@@ -1692,15 +1757,24 @@ mod tests {
     #[tokio::test]
     async fn background_stale_refresh_excludes_agy_while_on_demand_refresh_keeps_agy() {
         assert_eq!(
-            crate::providers::SupportedProvider::Claude.descriptor().models.refresh,
+            crate::providers::SupportedProvider::Claude
+                .descriptor()
+                .models
+                .refresh,
             crate::providers::ModelRefreshPolicy::BackgroundStale
         );
         assert_eq!(
-            crate::providers::SupportedProvider::Codex.descriptor().models.refresh,
+            crate::providers::SupportedProvider::Codex
+                .descriptor()
+                .models
+                .refresh,
             crate::providers::ModelRefreshPolicy::BackgroundStale
         );
         assert_eq!(
-            crate::providers::SupportedProvider::Agy.descriptor().models.refresh,
+            crate::providers::SupportedProvider::Agy
+                .descriptor()
+                .models
+                .refresh,
             crate::providers::ModelRefreshPolicy::ManualOnly
         );
 
@@ -1744,11 +1818,17 @@ mod tests {
         ));
         cache.warmup(&data_dir, &[]).await;
         assert_eq!(
-            fs::read_to_string(&claude_log).expect("claude log").lines().count(),
+            fs::read_to_string(&claude_log)
+                .expect("claude log")
+                .lines()
+                .count(),
             1
         );
         assert_eq!(
-            fs::read_to_string(&codex_log).expect("codex log").lines().count(),
+            fs::read_to_string(&codex_log)
+                .expect("codex log")
+                .lines()
+                .count(),
             1
         );
         assert!(!agy_log.exists());
@@ -1807,7 +1887,10 @@ mod tests {
         assert_eq!(on_demand.models.len(), 1);
         assert_eq!(on_demand.models[0]["id"], "agy-live-1");
         assert_eq!(
-            fs::read_to_string(&agy_log).expect("agy log").lines().count(),
+            fs::read_to_string(&agy_log)
+                .expect("agy log")
+                .lines()
+                .count(),
             1
         );
 

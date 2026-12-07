@@ -25,15 +25,16 @@ use crate::bot_import_views::{
     render_import_tab,
 };
 use crate::composer::{
-    ComposerBuffer, CursorBlink, build_composer_text_runs, clamp_composer_scroll,
-    compute_wrapped_caret, paint_wrapped_selection,
+    ComposerBuffer, CursorBlink, MAX_MULTILINE_CANVAS_BYTES, MAX_SINGLE_LINE_CANVAS_BYTES,
+    build_composer_text_runs, clamp_composer_scroll, clamp_multiline_canvas_text,
+    clamp_single_line_canvas_text, compute_wrapped_caret, paint_wrapped_selection,
 };
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::selectable_text::selection_highlight_color;
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
-    type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
+    space, type_scale,
 };
 use crate::ui_components::render_bot_model_badge;
 
@@ -1401,9 +1402,18 @@ impl AddBotModalState {
 
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
+        let harness = self.selected_agent_harness.trim().to_string();
         if let Some(aid) = &self.selected_account_id
             && !self.accounts.iter().any(|a| {
-                a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid
+                a.account.enabled
+                    && a.account.archived_at.is_none()
+                    && &a.account.id == aid
+                    && (harness.is_empty()
+                        || provider_kind_matches_harness(
+                            &self.registry,
+                            &a.account.provider_kind,
+                            &harness,
+                        ))
             })
         {
             self.selected_account_id = None;
@@ -2045,10 +2055,20 @@ impl AddBotModalState {
     }
 
     pub fn cycle_account(&mut self) {
+        let harness = self.selected_agent_harness.trim().to_string();
         let active: Vec<String> = self
             .accounts
             .iter()
-            .filter(|a| a.account.enabled && a.account.archived_at.is_none())
+            .filter(|a| {
+                a.account.enabled
+                    && a.account.archived_at.is_none()
+                    && (harness.is_empty()
+                        || provider_kind_matches_harness(
+                            &self.registry,
+                            &a.account.provider_kind,
+                            &harness,
+                        ))
+            })
             .map(|a| a.account.id.clone())
             .collect();
         if active.is_empty() {
@@ -2157,6 +2177,7 @@ impl AddBotModalState {
             exec_host_id: Some(self.selected_host_id.clone()),
             agent_harness: (!self.selected_agent_harness.trim().is_empty())
                 .then(|| self.selected_agent_harness.clone()),
+            account_id: self.selected_account_id.clone(),
             capabilities,
             avatar_seed: Some(self.effective_avatar_seed()),
             subagent_config,
@@ -2374,6 +2395,8 @@ pub struct AddBotModal {
     field_caret_x: [Option<Pixels>; 14],
     instructions_layout: Option<Rc<InstructionsLayout>>,
     instructions_scroll: Option<Pixels>,
+    bundle_layout: Option<Rc<InstructionsLayout>>,
+    bundle_scroll: Option<Pixels>,
     on_save_instructions: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
     on_save_bot_patch: Option<Arc<dyn Fn(String, BotPatchRequest) + Send + Sync>>,
@@ -2405,6 +2428,8 @@ impl AddBotModal {
             field_caret_x: [None; 14],
             instructions_layout: None,
             instructions_scroll: None,
+            bundle_layout: None,
+            bundle_scroll: None,
             on_save_instructions: None,
             on_save_subagent_config: None,
             on_save_bot_patch: None,
@@ -2602,22 +2627,27 @@ impl AddBotModal {
         cx.notify();
     }
 
-    fn handle_instructions_shortcut(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn handle_multiline_shortcut(&mut self, key: &str, cx: &mut Context<Self>) {
+        let is_bundle = self.state.active_field == AddBotField::ImportBundleText;
         match key {
-            "a" => self.state.instructions_composer.select_all(),
+            "a" => self.state.active_composer_mut().select_all(),
             "c" | "x" => {
-                if let Some(text) = self.state.instructions_composer.selected_text() {
+                if let Some(text) = self.state.active_composer().selected_text() {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                     if key == "x" {
                         self.state
-                            .instructions_composer
+                            .active_composer_mut()
                             .replace_text_in_range(None, "");
                         self.handle_composer_changed();
                     }
                 }
             }
-            "enter" if self.state.mode == AddBotModalMode::EditInstructions => {
+            "enter" if self.state.mode == AddBotModalMode::EditInstructions && !is_bundle => {
                 self.save_instructions(cx);
+            }
+            "enter" if is_bundle => {
+                self.trigger_import_preview(None, cx);
+                return;
             }
             _ => return,
         }
@@ -2751,6 +2781,7 @@ impl AddBotModal {
                     .to_string();
                 if url.is_empty() {
                     self.state.import_state.preview_loading = false;
+                    self.state.import_state.active_preview = None;
                     self.state.import_state.error_message =
                         Some("가져올 링크 URL을 입력해 주세요.".to_string());
                     cx.notify();
@@ -2772,6 +2803,7 @@ impl AddBotModal {
                 let raw = self.state.import_state.bundle_composer.text().to_string();
                 if raw.trim().is_empty() {
                     self.state.import_state.preview_loading = false;
+                    self.state.import_state.active_preview = None;
                     self.state.import_state.error_message =
                         Some("YAML 또는 BOT.md 본문을 붙여넣어 주세요.".to_string());
                     cx.notify();
@@ -3012,6 +3044,16 @@ impl AddBotModal {
         if self.state.active_field == AddBotField::Instructions {
             self.instructions_scroll = None;
         }
+        if self.state.active_field == AddBotField::ImportBundleText {
+            self.bundle_scroll = None;
+        }
+        if matches!(
+            self.state.active_field,
+            AddBotField::ImportUrl | AddBotField::ImportSha256 | AddBotField::ImportBundleText
+        ) {
+            self.state.import_state.active_preview = None;
+            self.state.import_state.error_message = None;
+        }
         if self.state.active_field == AddBotField::Name {
             self.state.selected_preset = None;
         }
@@ -3023,25 +3065,38 @@ impl AddBotModal {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let instructions_active = self.state.active_field == AddBotField::Instructions;
-        if instructions_active && self.state.submitting {
+        let bundle_active = self.state.active_field == AddBotField::ImportBundleText;
+        let multiline_active = instructions_active || bundle_active;
+        if (instructions_active && self.state.submitting)
+            || (bundle_active && self.state.import_state.preview_loading)
+        {
             return;
         }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
-            if instructions_active && !self.state.instructions_composer.is_composing() {
-                self.handle_instructions_shortcut(&ks.key, cx);
+            if multiline_active && !self.state.active_composer().is_composing() {
+                self.handle_multiline_shortcut(&ks.key, cx);
             }
             return;
         }
-        if instructions_active && matches!(ks.key.as_str(), "up" | "down") {
-            if !self.state.instructions_composer.is_composing()
-                && let Some(layout) = &self.instructions_layout
+        if multiline_active && matches!(ks.key.as_str(), "up" | "down") {
+            let layout_opt = if instructions_active {
+                self.instructions_layout.as_ref()
+            } else {
+                self.bundle_layout.as_ref()
+            };
+            if !self.state.active_composer().is_composing()
+                && let Some(layout) = layout_opt
             {
                 let offset = if ks.key == "up" { -1.0 } else { 1.0 };
                 let target =
                     gpui::point(layout.caret.x, layout.caret.y + layout.line_height * offset);
                 let index = layout.index_at(target);
-                self.state.instructions_composer.set_cursor_utf8(index);
-                self.instructions_scroll = None;
+                self.state.active_composer_mut().set_cursor_utf8(index);
+                if instructions_active {
+                    self.instructions_scroll = None;
+                } else {
+                    self.bundle_scroll = None;
+                }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -3172,8 +3227,8 @@ impl AddBotModal {
                     return;
                 }
                 match self.state.mode {
-                    _ if instructions_active => {
-                        self.state.instructions_composer.insert_newline();
+                    _ if multiline_active => {
+                        self.state.active_composer_mut().insert_newline();
                         self.handle_composer_changed();
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     }
@@ -3252,6 +3307,8 @@ impl AddBotModal {
                 self.state.active_composer_mut().move_left();
                 if instructions_active {
                     self.instructions_scroll = None;
+                } else if bundle_active {
+                    self.bundle_scroll = None;
                 }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -3264,6 +3321,8 @@ impl AddBotModal {
                 self.state.active_composer_mut().move_right();
                 if instructions_active {
                     self.instructions_scroll = None;
+                } else if bundle_active {
+                    self.bundle_scroll = None;
                 }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -3276,6 +3335,8 @@ impl AddBotModal {
                 self.state.active_composer_mut().move_home();
                 if instructions_active {
                     self.instructions_scroll = None;
+                } else if bundle_active {
+                    self.bundle_scroll = None;
                 }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -3288,6 +3349,8 @@ impl AddBotModal {
                 self.state.active_composer_mut().move_end();
                 if instructions_active {
                     self.instructions_scroll = None;
+                } else if bundle_active {
+                    self.bundle_scroll = None;
                 }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -3299,8 +3362,14 @@ impl AddBotModal {
 
     fn on_paste(&mut self, _: &AddBotPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = if self.state.active_field == AddBotField::Instructions {
-                if self.state.submitting {
+            let text = if matches!(
+                self.state.active_field,
+                AddBotField::Instructions | AddBotField::ImportBundleText
+            ) {
+                if self.state.submitting
+                    || (self.state.active_field == AddBotField::ImportBundleText
+                        && self.state.import_state.preview_loading)
+                {
                     return;
                 }
                 text.replace("\r\n", "\n").replace('\r', "\n")
@@ -3408,7 +3477,14 @@ impl EntityInputHandler for AddBotModal {
             let layout = self.instructions_layout.as_ref()?;
             return Some(Bounds::new(
                 layout.caret,
-                size(px(12.0), layout.line_height),
+                size(px(space::S3U), layout.line_height),
+            ));
+        }
+        if self.state.active_field == AddBotField::ImportBundleText {
+            let layout = self.bundle_layout.as_ref()?;
+            return Some(Bounds::new(
+                layout.caret,
+                size(px(space::S3U), layout.line_height),
             ));
         }
         let idx = self.state.active_field.index();
@@ -3427,16 +3503,19 @@ impl EntityInputHandler for AddBotModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if self.state.active_field != AddBotField::Instructions {
-            return None;
-        }
-        let index = self.instructions_layout.as_ref()?.index_at(point);
-        Some(
-            self.state
-                .instructions_composer
-                .range_to_utf16(&(index..index))
-                .start,
-        )
+        let (layout, composer) = match self.state.active_field {
+            AddBotField::Instructions => (
+                self.instructions_layout.as_ref()?,
+                &self.state.instructions_composer,
+            ),
+            AddBotField::ImportBundleText => (
+                self.bundle_layout.as_ref()?,
+                &self.state.import_state.bundle_composer,
+            ),
+            _ => return None,
+        };
+        let index = layout.index_at(point);
+        Some(composer.range_to_utf16(&(index..index)).start)
     }
 }
 
@@ -3496,24 +3575,29 @@ impl gpui::Element for BotFieldInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let display_text: SharedString = if self.text.is_empty() {
+        let clamped = clamp_single_line_canvas_text(
+            &self.text,
+            self.selected.clone(),
+            self.marked.clone(),
+            MAX_SINGLE_LINE_CANVAS_BYTES,
+        );
+        let is_empty = clamped.text.is_empty();
+        let display_text: SharedString = if is_empty {
             self.placeholder.into()
         } else {
-            self.text.clone().into()
+            clamped.text.as_ref().to_string().into()
         };
-        let color = if self.text.is_empty() {
+        let color = if is_empty {
             rgb(self.palette.fg4)
         } else {
             rgb(self.palette.fg)
         };
         let mut style = window.text_style();
         style.color = color.into();
-        style.font_size = px(12.5).into();
+        style.font_size = px(type_scale::UI).into();
         let len = display_text.len();
         let mut runs = Vec::new();
-        if !self.text.is_empty()
-            && let Some(marked) = &self.marked
-        {
+        if !is_empty && let Some(marked) = &clamped.marked {
             let m_start = marked.start.min(len);
             let m_end = marked.end.min(len);
             if m_start > 0 {
@@ -3522,7 +3606,7 @@ impl gpui::Element for BotFieldInputHook {
             if m_end > m_start {
                 let mut m_style = style.clone();
                 m_style.underline = Some(UnderlineStyle {
-                    thickness: px(1.5),
+                    thickness: px(space::legacy::PX1_5),
                     color: Some(rgb(self.palette.ember).into()),
                     wavy: false,
                 });
@@ -3544,12 +3628,8 @@ impl gpui::Element for BotFieldInputHook {
         }
         let line = window
             .text_system()
-            .shape_line(display_text, px(12.5), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
-        } else {
-            self.selected.end.min(self.text.len())
-        };
+            .shape_line(display_text, px(type_scale::UI), &runs, None);
+        let cursor_utf8 = if is_empty { 0 } else { clamped.selected.end };
         let caret_x = bounds.left() + px(self.pad_x) + line.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| {
@@ -3577,21 +3657,31 @@ impl gpui::Element for BotFieldInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
+            let clamped = clamp_single_line_canvas_text(
+                &self.text,
+                self.selected.clone(),
+                self.marked.clone(),
+                MAX_SINGLE_LINE_CANVAS_BYTES,
+            );
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                 let origin = gpui::point(
                     bounds.left() + px(self.pad_x),
                     bounds.top() + px(self.pad_y),
                 );
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let line_height = px(type_scale::LH_UI);
+                let _ = line.paint(origin, line_height, window, cx);
                 if self.is_active && self.modal_focused {
-                    let cursor_utf8 = if self.text.is_empty() {
+                    let cursor_utf8 = if clamped.text.is_empty() {
                         0
                     } else {
-                        self.selected.end.min(self.text.len())
+                        clamped.selected.end
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(border::THICK), line_height),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -3632,16 +3722,46 @@ impl InstructionsLayout {
 }
 
 impl AddBotModal {
-    fn layout_instructions(
+    fn multiline_composer_parts(
         &self,
+        field: AddBotField,
+    ) -> (
+        &ComposerBuffer,
+        Option<&Rc<InstructionsLayout>>,
+        Option<Pixels>,
+    ) {
+        match field {
+            AddBotField::ImportBundleText => (
+                &self.state.import_state.bundle_composer,
+                self.bundle_layout.as_ref(),
+                self.bundle_scroll,
+            ),
+            _ => (
+                &self.state.instructions_composer,
+                self.instructions_layout.as_ref(),
+                self.instructions_scroll,
+            ),
+        }
+    }
+
+    fn layout_multiline_composer(
+        &self,
+        field: AddBotField,
+        placeholder: &str,
         bounds: Bounds<Pixels>,
         palette: &'static ThemePalette,
         window: &mut Window,
     ) -> InstructionsLayout {
-        let composer = &self.state.instructions_composer;
-        let text = composer.text();
+        let (composer, cached_layout, manual_scroll) = self.multiline_composer_parts(field);
+        let clamped = clamp_multiline_canvas_text(
+            composer.text(),
+            composer.selected_range(),
+            composer.marked_range(),
+            MAX_MULTILINE_CANVAS_BYTES,
+        );
+        let text = clamped.text.as_ref();
         let display: SharedString = if text.is_empty() {
-            "작업 방식이나 프롬프트를 입력하세요".into()
+            placeholder.to_string().into()
         } else {
             text.to_string().into()
         };
@@ -3651,14 +3771,14 @@ impl AddBotModal {
         let viewport = Bounds::new(
             gpui::point(bounds.left() + pad_x, bounds.top() + pad_y),
             size(
-                (bounds.size.width - pad_x * 2.0).max(px(1.0)),
-                bounds.size.height - pad_y * 2.0,
+                (bounds.size.width - pad_x - pad_x).max(px(border::HAIRLINE)),
+                bounds.size.height - pad_y - pad_y,
             ),
         );
         let runs = build_composer_text_runs(
             display.len(),
             text.is_empty(),
-            composer.marked_range().as_ref(),
+            clamped.marked.as_ref(),
             palette,
             false,
         );
@@ -3673,18 +3793,18 @@ impl AddBotModal {
             )
             .map(|lines| lines.into_iter().collect())
             .unwrap_or_default();
-        let content_height = lines.iter().fold(px(0.0), |height, line| {
+        let content_height = lines.iter().fold(gpui::Pixels::ZERO, |height, line| {
             height + line.size(line_height).height
         });
-        let max_scroll = (content_height - viewport.size.height).max(px(0.0));
+        let max_scroll = (content_height - viewport.size.height).max(gpui::Pixels::ZERO);
         let caret = compute_wrapped_caret(
             text,
-            composer.selected_range().end,
+            clamped.selected.end,
             &lines,
             viewport.origin,
             line_height,
         );
-        let scroll = self.instructions_scroll.map_or_else(
+        let scroll = manual_scroll.map_or_else(
             || {
                 clamp_composer_scroll(
                     caret.y,
@@ -3692,12 +3812,10 @@ impl AddBotModal {
                     viewport.top(),
                     viewport.bottom(),
                     line_height,
-                    self.instructions_layout
-                        .as_ref()
-                        .map_or(px(0.0), |layout| layout.scroll),
+                    cached_layout.map_or(gpui::Pixels::ZERO, |layout| layout.scroll),
                 )
             },
-            |scroll| scroll.clamp(px(0.0), max_scroll),
+            |scroll| scroll.clamp(gpui::Pixels::ZERO, max_scroll),
         );
         InstructionsLayout {
             lines,
@@ -3711,21 +3829,35 @@ impl AddBotModal {
         }
     }
 
-    fn render_instructions_input(
+    fn render_multiline_input(
         &self,
+        id: &'static str,
+        field: AddBotField,
+        placeholder: &'static str,
         caret_visible: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active = self.state.active_field == AddBotField::Instructions;
+        let active = self.state.active_field == field;
         let editable = active && !self.state.submitting;
         let modal = cx.entity();
         let paint_modal = modal.clone();
+        let is_bundle = field == AddBotField::ImportBundleText;
         let editor = gpui::canvas(
             move |bounds, window, cx| {
-                let layout = Rc::new(modal.read(cx).layout_instructions(bounds, palette, window));
+                let layout = Rc::new(modal.read(cx).layout_multiline_composer(
+                    field,
+                    placeholder,
+                    bounds,
+                    palette,
+                    window,
+                ));
                 modal.update(cx, |this, _| {
-                    this.instructions_layout = Some(layout.clone())
+                    if is_bundle {
+                        this.bundle_layout = Some(layout.clone());
+                    } else {
+                        this.instructions_layout = Some(layout.clone());
+                    }
                 });
                 layout
             },
@@ -3738,7 +3870,20 @@ impl AddBotModal {
                         cx,
                     );
                 }
-                let composer = paint_modal.read(cx).state.instructions_composer.clone();
+                let composer = {
+                    let modal_ref = paint_modal.read(cx);
+                    if is_bundle {
+                        modal_ref.state.import_state.bundle_composer.clone()
+                    } else {
+                        modal_ref.state.instructions_composer.clone()
+                    }
+                };
+                let clamped = clamp_multiline_canvas_text(
+                    composer.text(),
+                    composer.selected_range(),
+                    composer.marked_range(),
+                    MAX_MULTILINE_CANVAS_BYTES,
+                );
                 window.with_content_mask(
                     Some(gpui::ContentMask {
                         bounds: layout.viewport,
@@ -3746,8 +3891,8 @@ impl AddBotModal {
                     |window| {
                         if active && focus.is_focused(window) {
                             paint_wrapped_selection(
-                                composer.text(),
-                                &composer.selected_range(),
+                                clamped.text.as_ref(),
+                                &clamped.selected,
                                 &layout.lines,
                                 layout.origin.x,
                                 layout.origin.y,
@@ -3779,7 +3924,10 @@ impl AddBotModal {
                         }
                         if editable && caret_visible {
                             window.paint_quad(gpui::fill(
-                                Bounds::new(layout.caret, size(px(2.0), layout.line_height)),
+                                Bounds::new(
+                                    layout.caret,
+                                    size(px(border::THICK), layout.line_height),
+                                ),
                                 rgb(palette.term_cursor),
                             ));
                         }
@@ -3788,10 +3936,10 @@ impl AddBotModal {
             },
         )
         .w_full()
-        .h(px(type_scale::LH_UI * 6.0 + space::S2U * 2.0));
+        .h(px(space::S8U) + px(space::S8U) + px(space::S6U) + px(space::S1U));
 
         div()
-            .id("bot-instructions-input")
+            .id(id)
             .w_full()
             .flex_shrink_0()
             .rounded(px(radius::MD))
@@ -3805,32 +3953,85 @@ impl AddBotModal {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if this.state.submitting {
                         return;
                     }
-                    this.switch_field(AddBotField::Instructions, window, cx);
-                    if let Some(layout) = &this.instructions_layout {
-                        this.state
-                            .instructions_composer
-                            .set_cursor_utf8(layout.index_at(event.position));
+                    this.switch_field(field, window, cx);
+                    if is_bundle {
+                        if let Some(layout) = &this.bundle_layout {
+                            this.state
+                                .import_state
+                                .bundle_composer
+                                .set_cursor_utf8(layout.index_at(event.position));
+                        }
+                        this.bundle_scroll = None;
+                    } else {
+                        if let Some(layout) = &this.instructions_layout {
+                            this.state
+                                .instructions_composer
+                                .set_cursor_utf8(layout.index_at(event.position));
+                        }
+                        this.instructions_scroll = None;
                     }
-                    this.instructions_scroll = None;
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
-                if let Some(layout) = &this.instructions_layout {
-                    let next_scroll = (layout.scroll
-                        - event.delta.pixel_delta(layout.line_height).y)
-                        .clamp(px(0.0), layout.max_scroll);
-                    if next_scroll != layout.scroll {
-                        this.instructions_scroll = Some(next_scroll);
-                        cx.stop_propagation();
-                        cx.notify();
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    let current_layout = if is_bundle {
+                        &this.bundle_layout
+                    } else {
+                        &this.instructions_layout
+                    };
+                    if let Some(layout) = current_layout {
+                        let next_scroll = (layout.scroll
+                            - event.delta.pixel_delta(layout.line_height).y)
+                            .clamp(gpui::Pixels::ZERO, layout.max_scroll);
+                        if next_scroll != layout.scroll {
+                            if is_bundle {
+                                this.bundle_scroll = Some(next_scroll);
+                            } else {
+                                this.instructions_scroll = Some(next_scroll);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
                     }
-                }
-            }))
+                }),
+            )
             .child(editor)
+    }
+
+    fn render_instructions_input(
+        &self,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.render_multiline_input(
+            "bot-instructions-input",
+            AddBotField::Instructions,
+            "작업 방식이나 프롬프트를 입력하세요",
+            caret_visible,
+            palette,
+            cx,
+        )
+    }
+
+    pub(crate) fn render_bundle_input(
+        &self,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.render_multiline_input(
+            "import-bundle-input",
+            AddBotField::ImportBundleText,
+            "BOT.md, agents.yaml 또는 JSON 구성을 붙여 넣으세요",
+            caret_visible,
+            palette,
+            cx,
+        )
     }
 
     fn render_quick_preset(
@@ -5527,6 +5728,20 @@ impl AddBotModal {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.selected_agent_harness = harness.clone();
+                            if let Some(aid) = &this.state.selected_account_id
+                                && !this.state.accounts.iter().any(|a| {
+                                    a.account.enabled
+                                        && a.account.archived_at.is_none()
+                                        && &a.account.id == aid
+                                        && provider_kind_matches_harness(
+                                            &this.state.registry,
+                                            &a.account.provider_kind,
+                                            &harness,
+                                        )
+                                })
+                            {
+                                this.state.selected_account_id = None;
+                            }
                             cx.notify();
                         }))
                         .child(label),
@@ -8704,6 +8919,7 @@ mod tests {
                     routing_tools: false,
                     auto_fallback: true,
                     af_coding_delegation: true,
+                    read_only: true,
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
@@ -9409,6 +9625,7 @@ mod tests {
                     routing_tools: false,
                     auto_fallback,
                     af_coding_delegation: auto_fallback,
+                    read_only: true,
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
@@ -9532,6 +9749,8 @@ mod tests {
                     routing_tools: false,
                     auto_fallback,
                     af_coding_delegation: auto_fallback,
+                    read_only: !id.eq_ignore_ascii_case("agy")
+                        && !id.eq_ignore_ascii_case("antigravity"),
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
@@ -10232,5 +10451,65 @@ mod tests {
             resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    fn g42_and_g68_create_request_forwards_selected_account_filtered_by_harness_and_exec_host() {
+        let mut state = AddBotModalState::default();
+        let make_desc = |id: &str, display_name: &str, auto_fallback: bool| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: Vec::new(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback,
+                    af_coding_delegation: auto_fallback,
+                    read_only: true,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        state.set_registry(ProviderRegistry::new(vec![
+            make_desc("claude", "Claude", true),
+            make_desc("codex", "Codex", true),
+        ]));
+        state.sync_accounts(vec![
+            sample_provider_account("acct-codex-1", "codex", "Codex One", true),
+            sample_provider_account("acct-claude-1", "claude", "Claude One", true),
+        ]);
+        state.open_blank_form();
+        state
+            .name_composer
+            .replace_text_in_range(None, "계정 지정 봇");
+        state.selected_agent_harness = "claude".to_string();
+        state.cycle_account();
+        assert_eq!(state.selected_account_id.as_deref(), Some("acct-claude-1"));
+        state.cycle_account();
+        assert_eq!(state.selected_account_id, None);
+        state.cycle_account();
+        assert_eq!(state.selected_account_id.as_deref(), Some("acct-claude-1"));
+
+        state.selected_host_id = "local".to_string();
+        state.selected_avatar_preset = 5;
+        let req = state.build_request().expect("build request");
+        assert_eq!(req.agent_harness.as_deref(), Some("claude"));
+        assert_eq!(req.account_id.as_deref(), Some("acct-claude-1"));
+        assert_eq!(req.exec_host_id.as_deref(), Some("local"));
+        assert_eq!(req.avatar_seed.as_deref(), Some("preset:5"));
+        let json = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(json["accountId"], "acct-claude-1");
+        assert_eq!(json["execHostId"], "local");
+        assert_eq!(json["avatarSeed"], "preset:5");
     }
 }

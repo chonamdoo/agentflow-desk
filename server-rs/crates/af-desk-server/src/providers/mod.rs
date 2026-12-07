@@ -469,6 +469,7 @@ impl ProviderDescriptor {
                 },
                 auto_fallback: self.capabilities.auto_fallback,
                 af_coding_delegation: self.capabilities.af_coding_delegation,
+                read_only: self.capabilities.read_only,
             },
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
@@ -663,6 +664,7 @@ pub struct Capabilities {
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
+    pub read_only: bool,
     pub usage_mode: UsageMode,
 }
 
@@ -709,6 +711,7 @@ pub struct ProviderCapabilitiesDto {
     pub routing_tools: bool,
     pub auto_fallback: bool,
     pub af_coding_delegation: bool,
+    pub read_only: bool,
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -997,6 +1000,26 @@ impl EffectiveInstructions {
                 data_dir,
                 project_dir,
                 no_comment_policy,
+            ),
+        )
+    }
+
+    pub fn load_for_session(
+        data_dir: &Path,
+        project_dir: Option<&Path>,
+        no_comment_policy: bool,
+        outside_checkout: bool,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Self {
+        Self(
+            crate::agent_instructions::load_effective_instructions_for_session(
+                data_dir,
+                project_dir,
+                no_comment_policy,
+                outside_checkout,
+                role,
+                project_id,
             ),
         )
     }
@@ -1531,5 +1554,20 @@ mod tests {
             );
             assert!(!perm.is_workspace_writable());
         }
+    }
+
+    #[test]
+    fn provider_dtos_expose_read_only_capability() {
+        let dtos = all_provider_dtos(&[]);
+        let claude = dtos.iter().find(|d| d.id == "claude").expect("claude");
+        let codex = dtos.iter().find(|d| d.id == "codex").expect("codex");
+        let agy = dtos.iter().find(|d| d.id == "agy").expect("agy");
+        assert!(claude.capabilities.read_only);
+        assert!(codex.capabilities.read_only);
+        assert!(!agy.capabilities.read_only);
+        let agy_json = serde_json::to_value(agy).expect("serialize agy dto");
+        assert_eq!(agy_json["capabilities"]["readOnly"], false);
+        let claude_json = serde_json::to_value(claude).expect("serialize claude dto");
+        assert_eq!(claude_json["capabilities"]["readOnly"], true);
     }
 }

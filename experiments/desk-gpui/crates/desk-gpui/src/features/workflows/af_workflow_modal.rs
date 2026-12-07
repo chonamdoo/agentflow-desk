@@ -32,6 +32,7 @@ use super::af_workflow_codec::{
     normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
+use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
 
 const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
 const YAML_TEXT_PAD_X_PX: f32 = 10.0;
@@ -241,6 +242,7 @@ pub struct AfWorkflowModalState {
     pub conflict_remote_sha256: Option<String>,
     pub raw_diagnostic_detail: Option<String>,
     pub diagnostics_open: bool,
+    pub review: ReviewSlotsState,
 }
 
 impl AfWorkflowModalState {
@@ -1599,6 +1601,7 @@ pub struct AfWorkflowModal {
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub review_approvals_probe: Option<ReviewApprovalsProbe>,
     callbacks: AfWorkflowModalCallbacks,
+    review_callbacks: Option<ReviewPanelCallbacks>,
 }
 
 impl AfWorkflowModal {
@@ -1619,7 +1622,12 @@ impl AfWorkflowModal {
             layout_probe: None,
             review_approvals_probe: None,
             callbacks,
+            review_callbacks: None,
         }
+    }
+
+    pub fn set_review_callbacks(&mut self, callbacks: ReviewPanelCallbacks) {
+        self.review_callbacks = Some(callbacks);
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -4266,6 +4274,24 @@ impl AfWorkflowModal {
                                             StatusTone::Done,
                                         ))
                                     })
+                                    .when(node.kind == AfStageKind::Review, |d| {
+                                        if let Some(summary) = self.state.review.stage_summary_ko()
+                                        {
+                                            d.child(
+                                                div()
+                                                    .id("af-review-stage-summary")
+                                                    .flex_shrink_0()
+                                                    .child(status_pill(
+                                                        palette,
+                                                        "•",
+                                                        summary,
+                                                        StatusTone::Idle,
+                                                    )),
+                                            )
+                                        } else {
+                                            d
+                                        }
+                                    })
                                     .child({
                                         let eff = self.state.effective_step_model(&node.id);
                                         let saved_eff =
@@ -4601,6 +4627,15 @@ impl AfWorkflowModal {
                                 d.child(self.render_review_min_approvals_display(
                                     palette,
                                     sel.min_approvals,
+                                ))
+                                .child(render_review_panel(
+                                    &self.state.review,
+                                    self.state.connection,
+                                    self.state.project_id.clone(),
+                                    self.review_callbacks.as_ref(),
+                                    palette,
+                                    cx,
+                                    |this| &mut this.state.review,
                                 ))
                             }),
                     );

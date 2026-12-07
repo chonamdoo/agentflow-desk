@@ -6,6 +6,7 @@ import { TaskQaTab } from "@/components/qa/task-qa-tab";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { CardStateGlyph, cardStateBadgeClass } from "./af-card-list";
+import { AfRunReviewersView } from "./af-review-panel";
 
 type AfRunPanelTab = "overview" | "qa";
 
@@ -120,6 +121,8 @@ export function AfRunPanel({
               </>
             )}
           </dl>
+
+          <AfRunReviewersView review={run.review} />
 
           {hasCleanup && cleanup && (
             <div

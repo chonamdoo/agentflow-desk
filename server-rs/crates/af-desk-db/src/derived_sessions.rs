@@ -1,0 +1,237 @@
+use std::collections::HashSet;
+
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::migrate::{DbError, DeskDb};
+use crate::models::TurnRecord;
+use crate::read::{get_session_on_conn, row_to_turn};
+use crate::write::append_event_on_conn;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRecord {
+    pub session_id: String,
+    pub index: i64,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub commit: String,
+    pub turn_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedSourceSnapshot {
+    pub turns_count: i64,
+    pub has_active_turn: bool,
+    pub root_items: Vec<Value>,
+    pub last_turn: Option<TurnRecord>,
+    pub edited_paths: Vec<String>,
+}
+
+fn collect_edited_paths_from_item(item: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == "file_edit"
+        && let Some(changes) = item.get("changes").and_then(Value::as_array)
+    {
+        for change in changes {
+            if let Some(p) = change.get("path").and_then(Value::as_str)
+                && !p.trim().is_empty()
+                && seen.insert(p.to_string())
+            {
+                out.push(p.to_string());
+            }
+        }
+    }
+    if kind == "file_edit"
+        && let Some(p) = item.get("path").and_then(Value::as_str)
+        && !p.trim().is_empty()
+        && seen.insert(p.to_string())
+    {
+        out.push(p.to_string());
+    }
+}
+
+impl DeskDb {
+    pub fn list_session_checkpoints(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<CheckpointRecord>, DbError> {
+        self.with_conn(|conn| {
+            let _ = get_session_on_conn(conn, session_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT session_id, idx, ref, commit_sha, turn_id, created_at
+                 FROM checkpoints
+                 WHERE session_id = ?1
+                 ORDER BY idx ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |row| {
+                Ok(CheckpointRecord {
+                    session_id: row.get(0)?,
+                    index: row.get(1)?,
+                    ref_name: row.get(2)?,
+                    commit: row.get(3)?,
+                    turn_id: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn next_checkpoint_index(&self, session_id: &str) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            let _ = get_session_on_conn(conn, session_id)?;
+            let next: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(idx) + 1, 0) FROM checkpoints WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )?;
+            Ok(next)
+        })
+    }
+
+    pub fn insert_session_checkpoint(
+        &self,
+        session_id: &str,
+        index: i64,
+        ref_name: &str,
+        commit_sha: &str,
+        turn_id: Option<&str>,
+        created_at: &str,
+    ) -> Result<(CheckpointRecord, i64), DbError> {
+        self.with_write_tx(|tx| {
+            let _ = get_session_on_conn(tx, session_id)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO checkpoints
+                 (session_id, idx, ref, commit_sha, turn_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![session_id, index, ref_name, commit_sha, turn_id, created_at],
+            )?;
+            let rec = CheckpointRecord {
+                session_id: session_id.to_string(),
+                index,
+                ref_name: ref_name.to_string(),
+                commit: commit_sha.to_string(),
+                turn_id: turn_id.map(ToString::to_string),
+                created_at: created_at.to_string(),
+            };
+            let seq = append_event_on_conn(
+                tx,
+                Some(session_id),
+                "checkpoint.created",
+                &json!({ "checkpoint": rec }),
+            )?;
+            Ok((rec, seq))
+        })
+    }
+
+    pub fn load_derived_source_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<DerivedSourceSnapshot, DbError> {
+        self.with_conn(|conn| {
+            let session = get_session_on_conn(conn, session_id)?;
+            let turns_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [session_id],
+                |r| r.get(0),
+            )?;
+            let has_active_turn: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM turns
+                    WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued', 'waiting')
+                )",
+                [session_id],
+                |r| r.get(0),
+            )?;
+
+            let mut root_items = Vec::new();
+            let mut seen_paths = HashSet::new();
+            let mut edited_paths = Vec::new();
+            let last_turn = if let Some(ref tid) = session.root_thread_id {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM items
+                     WHERE session_id = ?1 AND thread_id = ?2
+                     ORDER BY position ASC",
+                )?;
+                let rows = stmt.query_map(params![session_id, tid], |row| row.get::<_, String>(0))?;
+                for raw in rows {
+                    if let Ok(item) = serde_json::from_str::<Value>(&raw?) {
+                        collect_edited_paths_from_item(&item, &mut seen_paths, &mut edited_paths);
+                        root_items.push(item);
+                    }
+                }
+                conn.query_row(
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+                     FROM turns
+                     WHERE session_id = ?1 AND thread_id = ?2
+                     ORDER BY started_at DESC, rowid DESC
+                     LIMIT 1",
+                    params![session_id, tid],
+                    row_to_turn,
+                )
+                .optional()?
+            } else {
+                None
+            };
+
+            Ok(DerivedSourceSnapshot {
+                turns_count,
+                has_active_turn,
+                root_items,
+                last_turn,
+                edited_paths,
+            })
+        })
+    }
+
+    pub fn load_conversation_messages_for_promote(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        self.with_conn(|conn| {
+            let _ = get_session_on_conn(conn, session_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT data FROM items
+                 WHERE session_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for raw in rows {
+                let Ok(item) = serde_json::from_str::<Value>(&raw?) else {
+                    continue;
+                };
+                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+                if kind == "user_message" {
+                    let text = item
+                        .get("input")
+                        .and_then(|v| v.get("text"))
+                        .or_else(|| item.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        out.push(("user".to_string(), text.to_string()));
+                    }
+                } else if kind == "assistant_message" {
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        out.push(("assistant".to_string(), text.to_string()));
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+}

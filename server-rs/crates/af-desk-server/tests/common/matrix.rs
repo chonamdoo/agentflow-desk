@@ -540,9 +540,10 @@ pub fn verify_production_enum_exhaustiveness() {
         DbRoomSendMode::Default,
         DbRoomSendMode::Steer,
         DbRoomSendMode::StopAndSend,
+        DbRoomSendMode::Queue,
     ] {
         let mapped = match mode {
-            DbRoomSendMode::Default => None,
+            DbRoomSendMode::Default | DbRoomSendMode::Queue => None,
             DbRoomSendMode::Steer => Some(RoomSendMode::Steer),
             DbRoomSendMode::StopAndSend => Some(RoomSendMode::StopAndSend),
         };
@@ -558,7 +559,7 @@ pub fn verify_production_enum_exhaustiveness() {
             RoomSendMode::StopAndSend => DbRoomSendMode::StopAndSend,
         };
         let back = match prod {
-            DbRoomSendMode::Default => None,
+            DbRoomSendMode::Default | DbRoomSendMode::Queue => None,
             DbRoomSendMode::Steer => Some(RoomSendMode::Steer),
             DbRoomSendMode::StopAndSend => Some(RoomSendMode::StopAndSend),
         };

@@ -9,7 +9,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use super::projects::{list_folder_tree, read_slash_commands};
+use super::projects::{list_folder_tree, read_slash_commands_for_context};
 use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
 };
@@ -159,28 +159,41 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let folder = match crate::session_runner::resolve_session_read_workspace_dir(
-                ctx.db,
-                ctx.data_dir,
-                &session,
-            )
-            .await
-            {
-                Ok(dir) => dir,
-                Err((code, msg)) => {
-                    return Some(json_error_opts(
-                        StatusCode::NOT_FOUND,
-                        code,
-                        &msg,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-            };
-            let folder_path = PathBuf::from(&folder);
-            let cmds = tokio::task::spawn_blocking(move || read_slash_commands(&folder_path))
+            let is_projectless_role = session.role.trim().eq_ignore_ascii_case("orchestrator")
+                || session.session_mode.is_some();
+            let data_dir = ctx.data_dir.to_path_buf();
+            let cmds = if is_projectless_role {
+                tokio::task::spawn_blocking(move || {
+                    read_slash_commands_for_context(None, Some(&data_dir), true)
+                })
                 .await
-                .unwrap_or_default();
+                .unwrap_or_default()
+            } else {
+                let folder = match crate::session_runner::resolve_session_read_workspace_dir(
+                    ctx.db,
+                    ctx.data_dir,
+                    &session,
+                )
+                .await
+                {
+                    Ok(dir) => dir,
+                    Err((code, msg)) => {
+                        return Some(json_error_opts(
+                            StatusCode::NOT_FOUND,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                let folder_path = PathBuf::from(&folder);
+                tokio::task::spawn_blocking(move || {
+                    read_slash_commands_for_context(Some(&folder_path), Some(&data_dir), false)
+                })
+                .await
+                .unwrap_or_default()
+            };
             Some(json_response_opts(
                 StatusCode::OK,
                 &cmds,
