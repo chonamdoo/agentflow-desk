@@ -354,7 +354,7 @@ fn verify_verified_entry(
         ));
     } else {
         match read_safe_repo_file(canon_root, repo_root, consumer_path) {
-            Ok((canon_rel, raw)) if is_test_source_path(&canon_rel) => errors.push(format!(
+            Ok((canon_rel, _)) if is_test_source_path(&canon_rel) => errors.push(format!(
                 "{REGISTRY_PATH}: canonical consumerPath `{canon_rel}` for `{}` is a test file",
                 entry.key
             )),
@@ -747,10 +747,9 @@ fn find_rust_cfg_test_extent(source: &str, bytes: &[u8], start: usize) -> Option
                 angle_depth += 1;
                 pos += 1;
             }
-            b'>' if !is_block_item_or_stmt
-                && angle_depth > 0
-                && !(pos > 0 && bytes[pos - 1] == b'-')
-                && !(pos > 0 && bytes[pos - 1] == b'=') =>
+            b'>' if !(is_block_item_or_stmt
+                || angle_depth == 0
+                || (pos > 0 && matches!(bytes[pos - 1], b'-' | b'='))) =>
             {
                 angle_depth -= 1;
                 pos += 1;
