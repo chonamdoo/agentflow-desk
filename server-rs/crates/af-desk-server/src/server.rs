@@ -688,6 +688,16 @@ impl ServerState {
                     Arc::clone(&power_gate),
                     shutdown_tx.subscribe(),
                 );
+                if std::env::var("AFDESK_DISABLE_AUTOMATION_SCHEDULER").as_deref() != Ok("1") {
+                    crate::automation_engine::spawn_automation_scheduler(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
+                        Arc::clone(&power_gate),
+                        shutdown_tx.subscribe(),
+                    );
+                }
             }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
