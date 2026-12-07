@@ -1,10 +1,10 @@
-use super::{Capability, Row, Verb, computer_control, not_built, route};
+use super::{Capability, Row, Verb, computer_control, live_browser_available, not_built, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::BotsBrowser,
         routes: &[route(Verb::Any, "/api/bots/*/browser/**")],
-        state: not_built,
+        state: live_browser_available,
     },
     Row {
         capability: Capability::BotsComputerControl,
