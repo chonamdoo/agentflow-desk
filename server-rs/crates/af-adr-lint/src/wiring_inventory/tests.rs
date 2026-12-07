@@ -55,6 +55,10 @@ mod tests {
         pairs.contains(&("GET", "/api/rooms/{param}/messages")),
         "{pairs:?}"
     );
+    assert!(
+        pairs.contains(&("GET", "/api/bots/rooms/{param}/messages")),
+        "{pairs:?}"
+    );
     assert!(!pairs.iter().any(|(_, p)| p.contains("test-only-ignored")));
 }
 
@@ -281,8 +285,30 @@ fn collect_rust_repo_calls_scans_desk_gpui() {
     for expected in [
         ("POST", "/api/bots/templates/link/preview"),
         ("POST", "/api/bots/import/bundle/preview"),
+        ("GET", "/api/rooms"),
+        ("GET", "/api/bots/rooms"),
+        ("POST", "/api/rooms"),
+        ("POST", "/api/bots/rooms"),
+        ("GET", "/api/rooms/{param}"),
+        ("GET", "/api/bots/rooms/{param}"),
         ("GET", "/api/bots/rooms/{param}/messages"),
         ("GET", "/api/rooms/{param}/messages"),
+        ("POST", "/api/rooms/{param}/messages"),
+        ("POST", "/api/bots/rooms/{param}/messages"),
+        ("POST", "/api/rooms/{param}/advance"),
+        ("POST", "/api/bots/rooms/{param}/advance"),
+        ("PATCH", "/api/rooms/{param}"),
+        ("PATCH", "/api/bots/rooms/{param}"),
+        ("POST", "/api/rooms/{param}/stop"),
+        ("POST", "/api/bots/rooms/{param}/stop"),
+        ("POST", "/api/rooms/{param}/halt"),
+        ("POST", "/api/bots/rooms/{param}/halt"),
+        ("POST", "/api/rooms/{param}/cards/{param}/commit"),
+        ("POST", "/api/bots/rooms/{param}/cards/{param}/commit"),
+        ("POST", "/api/rooms/{param}/cards/{param}/triangulate"),
+        ("POST", "/api/bots/rooms/{param}/cards/{param}/triangulate"),
+        ("POST", "/api/rooms/{param}/archive"),
+        ("POST", "/api/bots/rooms/{param}/archive"),
     ] {
         assert!(pairs.contains(&expected), "missing live call {expected:?}");
     }

@@ -822,18 +822,25 @@ impl RustFnVisitor {
                     mc.args.iter().nth(2),
                 ) {
                     let methods = self.resolve_methods(m_arg);
-                    let mut path = String::from("api/rooms");
+                    let mut suffix = String::new();
                     if !matches!(room_arg, Expr::Path(p) if p.path.is_ident("None")) {
-                        path.push_str("/{param}");
+                        suffix.push_str("/{param}");
                     }
                     if let Some(tail_segs) = extract_str_slice_literal(tail_arg) {
                         for seg in tail_segs {
-                            path.push('/');
-                            path.push_str(&seg);
+                            suffix.push('/');
+                            suffix.push_str(&seg);
                         }
                     }
                     if !methods.is_empty() {
-                        self.record_call(line, methods, vec![path]);
+                        self.record_call(
+                            line,
+                            methods,
+                            vec![
+                                format!("api/rooms{suffix}"),
+                                format!("api/bots/rooms{suffix}"),
+                            ],
+                        );
                     }
                 }
             }
