@@ -13,6 +13,7 @@ use http::{HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -610,6 +611,98 @@ async fn f1_readonly_session_disconnects_itself_but_nothing_else() {
     assert_eq!(revoked["id"], viewer.session_id.as_str());
     let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&viewer.token), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "viewer must be signed out");
+
+    server.stop().await;
+}
+
+async fn send_raw_ws_upgrade(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw ws");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write ws");
+    stream.flush().await.expect("flush ws");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read ws");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("missing HTTP separator in response: {text:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {head:?}"));
+    (status, head.to_string(), body.to_string())
+}
+
+#[tokio::test]
+async fn mobile_browser_ws_rejections_return_403_json_forbidden_body() {
+    let server = TestServer::start("browser-ws-403").await;
+    let port = server.port();
+    let readonly = pair_device_with_scope(port, "dev-ro-ws", None, "mobile:readonly").await;
+    let standard = pair_device_with_scope(port, "dev-std-ws", None, "mobile:standard").await;
+
+    for token in [&readonly.token, &standard.token] {
+        let (st, _) = send_http(port, "GET", "/api/snapshot", Some(token), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    for (path, token, label) in [
+        (
+            "/ws/browser",
+            readonly.token.as_str(),
+            "readonly /ws/browser",
+        ),
+        (
+            "/ws/browser-host",
+            readonly.token.as_str(),
+            "readonly /ws/browser-host",
+        ),
+        (
+            "/ws/browser-host",
+            standard.token.as_str(),
+            "standard /ws/browser-host",
+        ),
+    ] {
+        let (status, head, raw_body) = send_raw_ws_upgrade(port, "GET", path, token).await;
+        assert_eq!(status, 403, "{label}: {head}\n{raw_body}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "{label}: missing JSON content-type in {head}"
+        );
+        assert!(
+            !raw_body.trim().is_empty(),
+            "{label}: expected non-empty JSON body on 403 WS rejection"
+        );
+        let parsed: Value = serde_json::from_str(&raw_body)
+            .unwrap_or_else(|err| panic!("{label}: invalid JSON body {raw_body:?}: {err}"));
+        assert_eq!(parsed["error"]["code"], "forbidden", "{label}: {parsed}");
+    }
+
+    let (head_status, head_headers, head_body) =
+        send_raw_ws_upgrade(port, "HEAD", "/ws/browser", &readonly.token).await;
+    assert_eq!(head_status, 403, "HEAD /ws/browser: {head_headers}");
+    assert!(
+        head_body.is_empty(),
+        "HEAD /ws/browser must keep empty body, got: {head_body:?}"
+    );
+
+    let (std_status, std_head, std_body) =
+        send_raw_ws_upgrade(port, "GET", "/ws/browser", &standard.token).await;
+    assert_ne!(
+        std_status, 403,
+        "mobile:standard must not be forbidden on /ws/browser: {std_head}\n{std_body}"
+    );
 
     server.stop().await;
 }

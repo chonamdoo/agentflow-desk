@@ -148,6 +148,7 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
 }
 
 #[derive(Debug)]
@@ -1030,6 +1031,63 @@ fn permission_outcome_for_policy_with_context(
     select_permission(params, kinds)
 }
 
+fn extract_acp_tool_approval_fields(
+    request_id: &Value,
+    tool_call: &Value,
+) -> (String, String, Option<String>, Value) {
+    let tool_call_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let req_id_str = match request_id {
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string(),
+    };
+    let unique_req_id = if tool_call_id.is_empty() {
+        req_id_str
+    } else {
+        format!("{req_id_str}:{tool_call_id}")
+    };
+    let acp_kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mcp_tool = tool_call
+        .pointer("/_meta/mcp/tool")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tool_name = mcp_tool
+        .or(title)
+        .or(acp_kind.as_deref())
+        .unwrap_or("")
+        .to_string();
+    let mut input_obj = match tool_call.get("rawInput") {
+        Some(Value::Object(map)) => map.clone(),
+        Some(other) if !other.is_null() => {
+            let mut m = serde_json::Map::new();
+            m.insert("rawInput".to_string(), other.clone());
+            m
+        }
+        _ => serde_json::Map::new(),
+    };
+    if let Some(locs) = tool_call.get("locations")
+        && !locs.is_null()
+        && !input_obj.contains_key("locations")
+    {
+        input_obj.insert("locations".to_string(), locs.clone());
+    }
+    (unique_req_id, tool_name, acp_kind, Value::Object(input_obj))
+}
+
 /// Computes the non-interactive ACP `session/request_permission` response for `profile` and `policy`.
 pub fn permission_outcome_for_policy(
     profile: ToolProfile,
@@ -1465,6 +1523,7 @@ struct TurnState<F> {
     routing: Option<RoutingAttachment>,
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     skill_mcp: Option<SkillMcpAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
@@ -1518,6 +1577,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            tool_approval: None,
             skill_mcp: None,
             session_id: None,
             resumed_session: false,
@@ -1845,6 +1905,72 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if candidate.has_tokens() {
             self.record_evidence(|ev| ev.absorb_usage(&candidate));
         }
+    }
+
+    async fn answer_request_async(
+        &self,
+        request_id: &Value,
+        method: &str,
+        params: &Value,
+    ) -> String {
+        if method == "session/request_permission"
+            && self.permission_policy == TurnPermissionPolicy::Supervised
+            && !self.cancelling
+            && self.capture_updates
+            && self.matches_active_session(params)
+            && !self.is_routing_permission(params)
+            && !self.is_readonly_mcp_permission(params)
+            && !self.is_session_work_items_mcp_permission(params)
+            && !self.is_skill_mcp_permission(params)
+        {
+            self.record_evidence(|ev| {
+                ev.permission_requests = ev.permission_requests.saturating_add(1);
+            });
+            let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+            let outcome = if is_interaction_tool_call(tool_call) {
+                json!({ "outcome": "cancelled" })
+            } else if tool_call
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                select_permission(params, &REJECT_ONCE_ONLY)
+            } else if let Some(ctx) = &self.tool_approval {
+                let (req_id, tool_name, acp_kind, tool_input) =
+                    extract_acp_tool_approval_fields(request_id, tool_call);
+                match ctx
+                    .request_approval(
+                        crate::tool_approvals::LiveToolApprovalInput {
+                            request_id: &req_id,
+                            tool_name: &tool_name,
+                            acp_kind: acp_kind.as_deref(),
+                            tool_input: &tool_input,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    crate::tool_approvals::ToolApprovalVerdict::Allow => {
+                        select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
+                    }
+                    crate::tool_approvals::ToolApprovalVerdict::Deny { .. } => {
+                        select_permission(params, &REJECT_ONCE_ONLY)
+                    }
+                    crate::tool_approvals::ToolApprovalVerdict::Cancelled => {
+                        json!({ "outcome": "cancelled" })
+                    }
+                }
+            } else {
+                select_permission(params, &REJECT_ONCE_ONLY)
+            };
+            return json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": { "outcome": outcome },
+            })
+            .to_string();
+        }
+        self.answer_request(request_id, method, params)
     }
 
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
@@ -2337,8 +2463,10 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
                 match message.get("id").filter(|request_id| !request_id.is_null()) {
                     Some(request_id) => {
-                        let reply =
-                            state.answer_request(request_id, incoming_method, &incoming_params);
+                        let reply = state
+                            .answer_request_async(request_id, incoming_method, &incoming_params)
+                            .await;
+                        last_activity = tokio::time::Instant::now();
                         self.write_line(&reply).await?;
                     }
                     None => state.handle_notification(incoming_method, &incoming_params),
@@ -3260,6 +3388,7 @@ where
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
+    state.tool_approval = request.tool_approval.clone();
     state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = abs_cwd.display().to_string();
@@ -3280,6 +3409,9 @@ where
     match &outcome {
         Ok(_) => conn.close_session(&mut state).await,
         Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut) => {
+            if let Some(ctx) = &request.tool_approval {
+                ctx.expire_all_pending_for_turn("turn_cancelled").await;
+            }
             conn.cancel_session(&mut state, SESSION_CANCEL_GRACE).await;
             conn.close_session(&mut state).await;
         }
@@ -4812,6 +4944,7 @@ done
                 file_sink: None,
                 evidence_sink: None,
                 cancel_rx: Some(cancel_rx),
+                tool_approval: None,
             },
             |_| {},
         )
@@ -6506,6 +6639,7 @@ done
                 file_sink: None,
                 evidence_sink: None,
                 cancel_rx: None,
+                tool_approval: None,
             },
             |_| {},
         )
