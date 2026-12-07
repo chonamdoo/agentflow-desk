@@ -11,14 +11,18 @@ import {
   ACCOUNT_FAILOVER_PROVIDERS,
   type AccountFailoverPatchInput,
   type AccountFailoverProvider,
+  type AccountFailoverSyncState,
   accountQuotaSummary,
+  beginAccountFailoverPatch,
+  commitAccountFailoverPatch,
+  createAccountFailoverSyncState,
   defaultAccountFailoverSettings,
   failoverSettingsKey,
   isEligibleForAccountFailover,
   normalizeAccountFailoverProvider,
-  type PendingAccountFailoverPatch,
-  recomputeEffectiveAccountFailover,
+  rollbackAccountFailoverPatch,
   sortBackupCandidates,
+  syncAccountFailoverFromServer,
   useProviderAccountsList,
   useProviderFailoverSettings,
   useProviderUsageLimits,
@@ -76,8 +80,17 @@ export function FailoverChainEditor() {
   const { data: usageLimits } = useProviderUsageLimits();
   const providers = useEnabledProviders();
   const [selectedAccountId, setSelectedAccountId] = useState("");
-  const [pendingPatches, setPendingPatches] = useState<readonly PendingAccountFailoverPatch[]>([]);
-  const nextSeqRef = useRef(1);
+  const [syncState, setSyncState] = useState<AccountFailoverSyncState>(() =>
+    createAccountFailoverSyncState(
+      failoverSettings?.accountFailover ?? defaultAccountFailoverSettings(),
+    ),
+  );
+  const effectiveSyncState = failoverSettings?.accountFailover
+    ? syncAccountFailoverFromServer(syncState, failoverSettings.accountFailover)
+    : syncState;
+  const syncStateRef = useRef(effectiveSyncState);
+  syncStateRef.current = effectiveSyncState;
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
 
   const accounts = data?.accounts ?? [];
   const isBOff = data?.isBOff ?? false;
@@ -97,32 +110,39 @@ export function FailoverChainEditor() {
   const returnOnReset = hasSnapshot
     ? settings.providers.returnOnReset
     : (failoverSettings?.returnOnReset ?? settings.providers.returnOnReset);
-  const confirmedAccountFailover =
-    failoverSettings?.accountFailover ?? defaultAccountFailoverSettings();
-  const accountFailover = recomputeEffectiveAccountFailover(
-    confirmedAccountFailover,
-    pendingPatches,
-  );
+  const accountFailover = effectiveSyncState.effective;
 
   const patchAccountFailover = (
     provider: AccountFailoverProvider,
     patch: AccountFailoverPatchInput,
   ) => {
-    const seq = nextSeqRef.current;
-    nextSeqRef.current += 1;
-    setPendingPatches((prev) => [...prev, { seq, provider, patch }]);
-    void client.providerAccounts
-      .updateAccountFailover(provider, patch)
-      .then((updated) => {
-        queryClient.setQueryData(failoverSettingsKey, updated);
-        setPendingPatches((prev) => prev.filter((item) => item.seq !== seq));
-      })
-      .catch((error) => {
-        setPendingPatches((prev) => prev.filter((item) => item.seq !== seq));
+    const started = beginAccountFailoverPatch(syncStateRef.current, provider, patch);
+    syncStateRef.current = started.state;
+    setSyncState(started.state);
+    const seq = started.seq;
+    const run = async () => {
+      try {
+        const updated = await client.providerAccounts.updateAccountFailover(provider, patch);
+        const committed = commitAccountFailoverPatch(
+          syncStateRef.current,
+          seq,
+          updated.accountFailover,
+        );
+        syncStateRef.current = committed;
+        setSyncState(committed);
+        if (committed.pending.length === 0) {
+          queryClient.setQueryData(failoverSettingsKey, updated);
+        }
+      } catch (error) {
+        const rolledBack = rollbackAccountFailoverPatch(syncStateRef.current, seq);
+        syncStateRef.current = rolledBack;
+        setSyncState(rolledBack);
         toast.error(
           error instanceof Error ? error.message : "계정 자동 전환 설정을 저장하지 못했습니다.",
         );
-      });
+      }
+    };
+    queueRef.current = queueRef.current.then(run, run);
   };
 
   const resolveAccountLabel = (entry: ModelRef): string => {

@@ -27,11 +27,11 @@ import { AddAccountDialog } from "./add-account-dialog";
 import { SettingsSection } from "./settings-ui";
 
 function shellQuoteEnvValue(val: string): string {
-  if (val.includes("'")) {
-    return `'${val.replaceAll("'", "'\\''")}'`;
+  if (val.length === 0) {
+    return "''";
   }
-  if (/\s/.test(val)) {
-    return `'${val}'`;
+  if (/[^A-Za-z0-9_./:@%+=,-]/.test(val)) {
+    return `'${val.replaceAll("'", "'\\''")}'`;
   }
   return val;
 }

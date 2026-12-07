@@ -189,6 +189,7 @@ function normalizeQuotaSnapshotRecord(raw: unknown): Record<string, unknown> {
     return { windows: [], worstRemainingPercent: null, status: "ok", resetsAt: null };
   }
   const rawStatus = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
+  const isStaleOrExpired = rawStatus === "stale" || rawStatus === "expired";
   let status: "ok" | "warning" | "limited" = "ok";
   if (rawStatus === "warning") {
     status = "warning";
@@ -197,7 +198,9 @@ function normalizeQuotaSnapshotRecord(raw: unknown): Record<string, unknown> {
   }
   const windows = Array.isArray(raw.windows) ? raw.windows.map(normalizeRateLimitWindowRecord) : [];
   const worstRemainingPercent =
-    typeof raw.worstRemainingPercent === "number" && Number.isFinite(raw.worstRemainingPercent)
+    !isStaleOrExpired &&
+    typeof raw.worstRemainingPercent === "number" &&
+    Number.isFinite(raw.worstRemainingPercent)
       ? Math.max(0, Math.min(100, raw.worstRemainingPercent))
       : null;
   const resetsAt = typeof raw.resetsAt === "string" ? raw.resetsAt : null;
@@ -364,7 +367,7 @@ function applyAccountFailoverPatch(
   };
 }
 
-export function recomputeEffectiveAccountFailover(
+function recomputeEffectiveAccountFailover(
   confirmed: AccountFailoverSettings,
   pending: readonly PendingAccountFailoverPatch[],
 ): AccountFailoverSettings {

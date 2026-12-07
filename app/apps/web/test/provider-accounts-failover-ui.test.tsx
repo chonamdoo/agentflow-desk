@@ -20,6 +20,7 @@ import { ClientProvider } from "@/lib/api";
 import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  accountQuotaSummary,
   beginAccountFailoverPatch,
   commitAccountFailoverPatch,
   createAccountFailoverSyncState,
@@ -27,6 +28,8 @@ import {
   decodeFailoverSettings,
   defaultAccountFailoverSettings,
   defaultProviderFailoverSettingsState,
+  failoverSettingsKey,
+  type ProviderFailoverSettingsState,
   rollbackAccountFailoverPatch,
   sortBackupCandidates,
   syncAccountFailoverFromServer,
@@ -728,5 +731,207 @@ describe("Provider accounts & quota failover Web UI", () => {
     });
     expect(sync.pending).toHaveLength(0);
     expect(sync.effective.agy.backupAccountIds).toEqual(["a1"]);
+  });
+
+  it("serializes rapid back-to-back accountFailover patches without stale cache overwrite", async () => {
+    const baseClient = createMockClient();
+    const base = makeAccountsFixture();
+    let serverState = defaultProviderFailoverSettingsState();
+    const deferredResolvers: Array<() => void> = [];
+    const callOrder: string[] = [];
+
+    const updateFailoverSpy = vi.fn(
+      (
+        provider: "claude" | "codex" | "agy",
+        patch: { autoSwitchOnLimit?: boolean; backupAccountIds?: string[] },
+      ) => {
+        callOrder.push(provider);
+        return new Promise<ProviderFailoverSettingsState>((resolve) => {
+          deferredResolvers.push(() => {
+            serverState = {
+              ...serverState,
+              accountFailover: {
+                ...serverState.accountFailover,
+                [provider]: {
+                  autoSwitchOnLimit:
+                    patch.autoSwitchOnLimit ??
+                    serverState.accountFailover[provider].autoSwitchOnLimit,
+                  backupAccountIds:
+                    patch.backupAccountIds ??
+                    serverState.accountFailover[provider].backupAccountIds,
+                },
+              },
+            };
+            resolve({
+              ...serverState,
+              accountFailover: {
+                claude: { ...serverState.accountFailover.claude },
+                codex: { ...serverState.accountFailover.codex },
+                agy: { ...serverState.accountFailover.agy },
+              },
+            });
+          });
+        });
+      },
+    );
+
+    const client = {
+      ...baseClient,
+      providerAccounts: {
+        ...baseClient.providerAccounts,
+        list: async () => ({
+          accounts: base,
+          hostKind: "local_mac" as const,
+          isBOff: false,
+        }),
+        getFailoverSettings: async () => defaultProviderFailoverSettingsState(),
+        updateAccountFailover: updateFailoverSpy,
+      },
+    };
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["snapshot"], snapshot(1, []));
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={client}>
+          <Toaster />
+          <FailoverChainEditor />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const claudeToggle = (await screen.findByTestId(
+      "account-failover-toggle-claude",
+    )) as HTMLButtonElement;
+    const codexToggle = (await screen.findByTestId(
+      "account-failover-toggle-codex",
+    )) as HTMLButtonElement;
+
+    fireEvent.click(claudeToggle);
+    fireEvent.click(codexToggle);
+
+    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
+    expect(codexToggle.getAttribute("aria-checked")).toBe("true");
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(["claude"]);
+    });
+    expect(deferredResolvers).toHaveLength(1);
+
+    await act(async () => {
+      deferredResolvers[0]?.();
+    });
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(["claude", "codex"]);
+    });
+    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
+    expect(codexToggle.getAttribute("aria-checked")).toBe("true");
+    expect(
+      qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.claude
+        .autoSwitchOnLimit,
+    ).toBe(false);
+
+    await act(async () => {
+      deferredResolvers[1]?.();
+    });
+
+    await waitFor(() => {
+      const cached = qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey);
+      expect(cached?.accountFailover.claude.autoSwitchOnLimit).toBe(true);
+      expect(cached?.accountFailover.codex.autoSwitchOnLimit).toBe(true);
+    });
+    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
+    expect(codexToggle.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("clears worstRemainingPercent for stale/expired quotaSnapshot and quotes POSIX shell metacharacters", async () => {
+    const rawStaleBase = makeRawServerAccount(
+      "acct_stale_1",
+      "claude",
+      "Claude Stale",
+      "subscription_cli",
+      "isolated_dir",
+    );
+    const rawStale = {
+      ...rawStaleBase,
+      status: {
+        ...rawStaleBase.status,
+        quotaSnapshot: {
+          windows: [],
+          worstRemainingPercent: 42,
+          status: "stale",
+          resetsAt: null,
+        },
+      },
+    };
+    const rawExpiredBase = makeRawServerAccount(
+      "acct_expired_1",
+      "codex",
+      "Codex Expired",
+      "subscription_cli",
+      "isolated_dir",
+    );
+    const rawExpired = {
+      ...rawExpiredBase,
+      status: {
+        ...rawExpiredBase.status,
+        quotaSnapshot: {
+          windows: [],
+          worstRemainingPercent: 18,
+          status: "expired",
+          resetsAt: null,
+        },
+      },
+    };
+
+    const fetcher: Fetcher = {
+      async call(_method, _path, _body, parse) {
+        const raw = {
+          ok: true,
+          data: { accounts: [rawStale, rawExpired], hostKind: "local_mac", isBOff: false },
+        };
+        return parse ? parse(raw) : (raw as never);
+      },
+      get: (path, parse) => fetcher.call("GET", path, undefined, parse),
+      post: (path, body, parse) => fetcher.call("POST", path, body ?? {}, parse),
+      raw: async () => new Response(),
+    };
+
+    const api = createHttpProviderAccountsApi(fetcher);
+    const listed = await api.list();
+    const staleAcct = listed.accounts[0];
+    const expiredAcct = listed.accounts[1];
+    if (!staleAcct || !expiredAcct) throw new Error("expected decoded accounts");
+
+    expect(staleAcct.status.quotaSnapshot.status).toBe("ok");
+    expect(staleAcct.status.quotaSnapshot.worstRemainingPercent).toBeNull();
+    expect(accountQuotaSummary(staleAcct, [])).toEqual({
+      remainingPercent: null,
+      isLimited: false,
+    });
+
+    expect(expiredAcct.status.quotaSnapshot.status).toBe("ok");
+    expect(expiredAcct.status.quotaSnapshot.worstRemainingPercent).toBeNull();
+    expect(accountQuotaSummary(expiredAcct, [])).toEqual({
+      remainingPercent: null,
+      isLimited: false,
+    });
+
+    expect(
+      formatIsolatedLoginCommand({
+        accountId: "acct_meta",
+        command: "claude login",
+        argv: ["claude", "login"],
+        envKeys: ["CLAUDE_CONFIG_DIR", "EMPTY_VAR"],
+        env: {
+          CLAUDE_CONFIG_DIR: "/tmp/a$b&c;d(e)'f/dir",
+          EMPTY_VAR: "",
+        },
+        cwd: "/tmp",
+        profileDir: "/tmp",
+      }),
+    ).toBe("CLAUDE_CONFIG_DIR='/tmp/a$b&c;d(e)'\\''f/dir' EMPTY_VAR='' claude login");
   });
 });
