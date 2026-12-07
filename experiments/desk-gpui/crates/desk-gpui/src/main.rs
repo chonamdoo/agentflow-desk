@@ -8458,7 +8458,6 @@ impl DeskApp {
                 bot_id,
                 runs,
                 genui_blocks,
-                skills,
                 routines,
                 integrations,
                 automations,
@@ -8495,7 +8494,6 @@ impl DeskApp {
                         }
                     }
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
-                    pane.set_bot_skills(&bot_id, skills, cx);
                     pane.set_routines(&bot_id, routines, cx);
                     pane.set_bot_integrations_and_automations(
                         &bot_id,

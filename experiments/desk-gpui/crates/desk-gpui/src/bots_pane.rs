@@ -2205,7 +2205,6 @@ pub struct BotsPane {
     updating_execution_modes: HashSet<String>,
     upgrading_template_bot_ids: HashSet<String>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
-    bot_skills_by_bot: HashMap<String, Vec<BotSkillItem>>,
     browser_state_by_bot: HashMap<String, BotBrowserViewState>,
     routines_by_bot: HashMap<String, Vec<BotRoutineSummary>>,
     workflows_by_bot: HashMap<String, Vec<WorkflowDefinitionRecord>>,
@@ -2391,7 +2390,6 @@ impl BotsPane {
             updating_execution_modes: HashSet::new(),
             upgrading_template_bot_ids: HashSet::new(),
             genui_blocks_by_bot: HashMap::new(),
-            bot_skills_by_bot: HashMap::new(),
             browser_state_by_bot: HashMap::new(),
             routines_by_bot: HashMap::new(),
             workflows_by_bot: HashMap::new(),
@@ -2672,20 +2670,6 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub fn set_bot_skills(
-        &mut self,
-        bot_id: &str,
-        skills: Vec<BotSkillItem>,
-        cx: &mut Context<Self>,
-    ) {
-        let changed = self.bot_skills_by_bot.get(bot_id) != Some(&skills);
-        self.bot_skills_by_bot.insert(bot_id.to_string(), skills);
-        if changed && self.selected_bot_id.as_deref() == Some(bot_id) {
-            self.slash_skill_active_index = 0;
-            cx.notify();
-        }
-    }
-
     fn reset_slash_skill_nav(&mut self) {
         self.slash_skill_active_index = 0;
         self.slash_skill_dismissed_start = None;
@@ -2700,7 +2684,7 @@ impl BotsPane {
             return None;
         }
         let bot_id = self.selected_bot_id.as_deref()?;
-        let skills = self.bot_skills_by_bot.get(bot_id)?;
+        let skills = self.skills_by_bot.get(bot_id)?;
         if skills.is_empty() {
             return None;
         }
@@ -2853,7 +2837,6 @@ impl BotsPane {
         self.updating_execution_modes.remove(bot_id);
         self.upgrading_template_bot_ids.remove(bot_id);
         self.genui_blocks_by_bot.remove(bot_id);
-        self.bot_skills_by_bot.remove(bot_id);
         self.browser_state_by_bot.remove(bot_id);
         self.routines_by_bot.remove(bot_id);
         self.workflows_by_bot.remove(bot_id);
@@ -5178,6 +5161,11 @@ impl BotsPane {
         skills: Vec<BotSkillItem>,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_bot_id.as_deref() == Some(bot_id)
+            && self.skills_by_bot.get(bot_id) != Some(&skills)
+        {
+            self.slash_skill_active_index = 0;
+        }
         self.skills_by_bot.insert(bot_id.to_string(), skills);
         cx.notify();
     }
