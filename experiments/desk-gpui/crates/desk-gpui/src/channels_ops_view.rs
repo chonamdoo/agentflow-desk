@@ -1437,10 +1437,10 @@ impl ChannelsOpsView {
             .min_w(px(180.0))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg3))
                     .child(label),
@@ -1500,20 +1500,20 @@ impl ChannelsOpsView {
             root = root.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .border_color(palette.tint_border(palette.done))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.done))
                                     .child(format!("{label} 페어링 토큰 발급됨 (1회만 표시)")),
@@ -1533,12 +1533,12 @@ impl ChannelsOpsView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .px(px(10.0))
-                            .py(px(6.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s1))
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg))
                             .child(token.clone()),
                     ),
@@ -1564,8 +1564,8 @@ impl ChannelsOpsView {
                 div()
                     .id(("pair-scope", ix))
                     .flex_shrink_0()
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::S1U))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         palette.tint_bg(palette.ember)
@@ -1578,7 +1578,7 @@ impl ChannelsOpsView {
                     } else {
                         rgba(palette.line2)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if active {
                         rgb(palette.ember)
@@ -1601,25 +1601,25 @@ impl ChannelsOpsView {
 
         let request_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(icon_svg(IconName::Plus, 14.0, Hsla::from(rgb(palette.fg3))))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(type_scale::legacy::T13_5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("채널 페어링 요청"),
@@ -1642,7 +1642,7 @@ impl ChannelsOpsView {
                     .w_full()
                     .flex()
                     .flex_wrap()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
                             id: "pair-sender-input".into(),
@@ -1705,14 +1705,14 @@ impl ChannelsOpsView {
         if !self.pending_pairings().is_empty() {
             let mut pending_card = card_surface(palette)
                 .w_full()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .border_color(palette.needs_rim_border())
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(type_scale::legacy::T13_5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child(format!(
@@ -1727,22 +1727,22 @@ impl ChannelsOpsView {
                 pending_card = pending_card.child(
                     well_surface(palette)
                         .w_full()
-                        .p(px(12.0))
+                        .p(px(space::S3U))
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(200.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(space::legacy::PX3))
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(format!(
@@ -1755,7 +1755,7 @@ impl ChannelsOpsView {
                                 .child(
                                     div()
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(format!("스코프: {scopes} · ID: {pid}")),
                                 ),
@@ -1765,7 +1765,7 @@ impl ChannelsOpsView {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(div().w(px(channels_ops::CONFIRM_CODE_INPUT_W_PX)).child(
                                     self.render_input_field(
                                         ChannelFieldSpec {
@@ -1782,11 +1782,11 @@ impl ChannelsOpsView {
                                 .child(
                                     div()
                                         .id(("pair-confirm-btn", ix))
-                                        .px(px(11.0))
-                                        .py(px(7.0))
+                                        .px(px(space::legacy::PX11))
+                                        .py(px(space::legacy::PX7))
                                         .rounded(px(radius::MD))
                                         .bg(action_bg)
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(action_fg)
                                         .whitespace_nowrap()
@@ -1808,13 +1808,13 @@ impl ChannelsOpsView {
 
         let mut paired_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(type_scale::legacy::T13_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child(format!("페어링된 채널 ({})", self.pairings().len())),
@@ -1823,8 +1823,8 @@ impl ChannelsOpsView {
             paired_card = paired_card.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(12.0))
-                    .text_size(px(12.0))
+                    .p(px(space::S3U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 채널 페어링이 없습니다. 위에서 요청을 만든 뒤 로컬 승인하세요."),
             );
@@ -1844,28 +1844,28 @@ impl ChannelsOpsView {
                 paired_card = paired_card.child(
                     well_surface(palette)
                         .w_full()
-                        .p(px(12.0))
+                        .p(px(space::S3U))
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(200.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(space::S1_5U))
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
+                                                .text_size(px(type_scale::UI))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
                                                 .child(record.effective_display_name()),
@@ -1891,7 +1891,7 @@ impl ChannelsOpsView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(format!("스코프: {scopes} · {project_note}")),
                                 ),
@@ -1900,13 +1900,13 @@ impl ChannelsOpsView {
                             row.child(
                                 div()
                                     .id(("pair-revoke-btn", ix))
-                                    .px(px(10.0))
-                                    .py(px(5.5))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5_5))
                                     .rounded(px(radius::MD))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(danger_fg)
                                     .whitespace_nowrap()
@@ -1949,20 +1949,20 @@ impl ChannelsOpsView {
 
         let mut queue_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(tickets_queue_heading(
@@ -1985,18 +1985,18 @@ impl ChannelsOpsView {
             queue_card = queue_card.child(
                 well_surface(palette)
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .border_color(palette.tint_border(palette.done))
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg))
                             .child(format!("챌린지: {}", challenge.challenge)),
                     )
@@ -2057,7 +2057,7 @@ impl ChannelsOpsView {
                     div()
                         .id(("ticket-row", ix))
                         .w_full()
-                        .p(px(10.0))
+                        .p(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(if is_selected {
                             rgb(palette.s2)
@@ -2079,25 +2079,25 @@ impl ChannelsOpsView {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(180.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(space::legacy::PX3))
                                 .child(
                                     div()
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(ticket.action_id.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(format!(
                                             "{} · {}/{} · {}",
@@ -2124,20 +2124,20 @@ impl ChannelsOpsView {
             queue_card = queue_card.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format!("선택된 티켓 상세 · {}", ticket.action_id)),
@@ -2146,13 +2146,13 @@ impl ChannelsOpsView {
                                 row.child(
                                     div()
                                         .id("ticket-revoke-selected")
-                                        .px(px(10.0))
-                                        .py(px(5.0))
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::legacy::PX5))
                                         .rounded(px(radius::MD))
                                         .bg(danger_bg)
                                         .border_1()
                                         .border_color(danger_border)
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(danger_fg)
                                         .whitespace_nowrap()
                                         .when(!self.busy, |d| {
@@ -2169,7 +2169,7 @@ impl ChannelsOpsView {
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
                             .child(format!(
                                 "채널: {}:{} · 액션 키: {} · 명령: /approve {}",
@@ -2186,20 +2186,20 @@ impl ChannelsOpsView {
         let ticket_provider = PAIRING_PROVIDERS[self.ticket_provider_idx % PAIRING_PROVIDERS.len()];
         let issue_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("채널 ActionTicket 발급 및 전달"),
@@ -2209,7 +2209,7 @@ impl ChannelsOpsView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(render_small_pill(
                                 "ticket-provider-cycle",
                                 &format!("프로바이더: {ticket_provider}"),
@@ -2242,7 +2242,7 @@ impl ChannelsOpsView {
                     .w_full()
                     .flex()
                     .flex_wrap()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
                             id: "ticket-record-input".into(),
@@ -2319,10 +2319,10 @@ impl ChannelsOpsView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child("발급된 코드는 1회용이며 지정한 발신자만 쓸 수 있고 만료되면 자동 차단됩니다."),
                     )
@@ -2331,7 +2331,7 @@ impl ChannelsOpsView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_small_pill(
                                 "ticket-dispatch-btn",
                                 "봇 티켓 전달",
@@ -2344,12 +2344,12 @@ impl ChannelsOpsView {
                             .child(
                                 div()
                                     .id("ticket-issue-submit")
-                                    .px(px(13.0))
-                                    .py(px(7.0))
+                                    .px(px(space::legacy::PX13))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
                                     .shadow(palette.lift_1())
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
                                     .whitespace_nowrap()
@@ -2386,20 +2386,20 @@ impl ChannelsOpsView {
 
         let status_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("외부 수신 · 채널 상태"),
@@ -2409,7 +2409,7 @@ impl ChannelsOpsView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
                                 if ingress_ok { "✓" } else { "●" },
@@ -2442,7 +2442,7 @@ impl ChannelsOpsView {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child(format!(
                         "등록된 외부 채널 {}개 · 들어오는 이메일은 항상 읽기·초안 작성까지만 허용됩니다.",
@@ -2453,13 +2453,13 @@ impl ChannelsOpsView {
 
         let mut email_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(type_scale::legacy::T13_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child("수신 이메일 미리보기"),
@@ -2469,7 +2469,7 @@ impl ChannelsOpsView {
                     .w_full()
                     .flex()
                     .flex_wrap()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
                             id: "email-msg-id-input".into(),
@@ -2604,20 +2604,20 @@ impl ChannelsOpsView {
             INBOUND_PROVIDERS[self.inbound_provider_idx % INBOUND_PROVIDERS.len()];
         let mut tester_card = card_surface(palette)
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("수신 명령 허용 여부 테스트"),
@@ -2639,7 +2639,7 @@ impl ChannelsOpsView {
                     .w_full()
                     .flex()
                     .flex_wrap()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
                             id: "inbound-sender-input".into(),
@@ -2722,16 +2722,16 @@ impl ChannelsOpsView {
             tester_card = tester_card.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(status_pill(palette, "●", verdict_label, verdict_tone))
                             .when_some(test_res.sender_paired, |row, paired| {
                                 row.child(neutral_chip(
@@ -2747,7 +2747,7 @@ impl ChannelsOpsView {
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
                             .child(details),
                     ),
@@ -2775,13 +2775,13 @@ impl ChannelsOpsView {
                 div()
                     .w_full()
                     .max_w(px(860.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::S2_5U))
                     .rounded(px(radius::LG))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.to_string()),
             );
@@ -2792,13 +2792,13 @@ impl ChannelsOpsView {
                 div()
                     .w_full()
                     .max_w(px(860.0))
-                    .px(px(14.0))
-                    .py(px(9.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(palette.active_border())
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg))
                     .child(msg.to_string()),
             );
@@ -2942,14 +2942,14 @@ fn render_small_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
+        .px(px(space::S2_5U))
+        .py(px(space::legacy::PX5))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
         .border_1()
         .border_color(rgba(palette.line2))
-        .text_size(px(11.5))
+        .text_size(px(type_scale::legacy::T11_5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg2))
         .whitespace_nowrap()
