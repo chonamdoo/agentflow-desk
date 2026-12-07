@@ -229,7 +229,8 @@ pub struct DiffPane {
     viewer_md_scroll: ScrollHandle,
     callbacks: DiffPaneCallbacks,
     pub browser: Entity<QaBrowserPanel>,
-    workbench_git: Entity<WorkbenchGitPane>,
+    pub workbench_git: Entity<WorkbenchGitPane>,
+    workbench_git_dirty: bool,
     workbench_client: Option<desk_protocol::DeskClient>,
     inspector_visible: bool,
     browser_project: Option<String>,
@@ -257,7 +258,7 @@ impl DiffPane {
                 },
             )
         });
-        Self {
+        let pane = Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             session_id: None,
@@ -310,11 +311,20 @@ impl DiffPane {
             callbacks,
             browser,
             workbench_git,
+            workbench_git_dirty: false,
             workbench_client: None,
             inspector_visible: false,
             browser_project: None,
             layout_probe: None,
-        }
+        };
+        let self_entity = cx.entity();
+        cx.observe(&self_entity, |this, _, cx| {
+            if this.workbench_git_dirty {
+                this.sync_workbench_git(cx);
+            }
+        })
+        .detach();
+        pane
     }
 
     pub fn begin_session_load(&mut self, sid: &str) {
@@ -346,6 +356,7 @@ impl DiffPane {
             self.known_changed_paths.clear();
             self.highlighted_changed_paths.clear();
             self.changed_baseline_initialized = false;
+            self.workbench_git_dirty = true;
         }
         self.loading = true;
         self.files_loading = true;
@@ -386,6 +397,7 @@ impl DiffPane {
         self.known_changed_paths.clear();
         self.highlighted_changed_paths.clear();
         self.changed_baseline_initialized = false;
+        self.workbench_git_dirty = true;
     }
 
     pub fn is_no_workspace_state(&self) -> bool {
@@ -429,6 +441,7 @@ impl DiffPane {
     pub fn apply_git_status(&mut self, status: SessionGitStatusResponse) {
         self.git_status = Some(status);
         self.git_status_error = None;
+        self.workbench_git_dirty = true;
         self.reconcile_follow_changes();
     }
 
@@ -669,7 +682,8 @@ impl DiffPane {
         });
     }
 
-    fn sync_workbench_git(&self, cx: &mut Context<Self>) {
+    fn sync_workbench_git(&mut self, cx: &mut Context<Self>) {
+        self.workbench_git_dirty = false;
         let theme = self.theme_mode;
         let client = self.workbench_client.clone();
         let project = self.browser_project.clone();
@@ -752,7 +766,7 @@ impl DiffPane {
         self.known_changed_paths = current_paths;
     }
 
-    fn switch_scope(
+    pub fn switch_scope(
         &mut self,
         scope: DiffScopeChoice,
         turn_id: Option<String>,
@@ -1243,6 +1257,14 @@ fn expand_ancestors(expanded_dirs: &mut HashSet<String>, path: &str) {
         }
         current = parent;
     }
+}
+
+fn is_turn_pill_active(
+    scope: DiffScopeChoice,
+    selected_turn_id: Option<&str>,
+    turn_id: &str,
+) -> bool {
+    scope == DiffScopeChoice::Turn && selected_turn_id == Some(turn_id)
 }
 
 pub fn git_status_to_diff_change(code: &str) -> DiffChange {
@@ -1791,6 +1813,9 @@ fn split_file_path(path: &str) -> (Option<&str>, &str) {
 
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.workbench_git_dirty {
+            self.sync_workbench_git(cx);
+        }
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
         let body = self.active_tab.body(self.is_no_workspace_state());
@@ -3379,6 +3404,20 @@ impl DiffPane {
 
         if !self.turns.is_empty() {
             let mut turn_bar = div()
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(first) = children.first().copied()
+                        {
+                            map.insert("diff-turn-bar-pill-0", first);
+                        }
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(last) = children.last().copied()
+                        {
+                            map.insert("diff-turn-bar-pill-last", last);
+                        }
+                    })
+                })
                 .flex_shrink_0()
                 .w_full()
                 .min_w_0()
@@ -3393,8 +3432,8 @@ impl DiffPane {
                 .overflow_hidden();
             for turn in &self.turns {
                 let tid = turn.id.clone();
-                let active = self.scope == DiffScopeChoice::Turn
-                    && self.selected_turn_id.as_deref() == Some(tid.as_str());
+                let active =
+                    is_turn_pill_active(self.scope, self.selected_turn_id.as_deref(), tid.as_str());
                 turn_bar = turn_bar.child(
                     div()
                         .id(("diff-turn", turn.index as usize))
@@ -5059,5 +5098,57 @@ mod tests {
             assert_eq!(pair_style.size.height, Some(px(22.0).into()));
             assert_eq!(pair_style.overflow.x, Some(gpui::Overflow::Hidden));
         }
+    }
+
+    #[test]
+    fn session_git_status_json_preserves_ahead_behind_for_strip_summary() {
+        let status: SessionGitStatusResponse = serde_json::from_value(serde_json::json!({
+            "clean": false,
+            "branch": "agy/feature",
+            "baseBranch": "main",
+            "ahead": 4,
+            "behind": 2,
+            "files": [{"path": "src/lib.rs", "status": "M "}]
+        }))
+        .expect("deserialize git status");
+        assert_eq!(status.ahead, 4);
+        assert_eq!(status.behind, 2);
+        let summary = summarize_git_status(Some(&status), &[]);
+        assert!(summary.has_branch);
+        assert_eq!(summary.ahead, 4);
+        assert_eq!(summary.behind, 2);
+        assert_eq!(summary.staged_count, 1);
+    }
+
+    #[test]
+    fn diff_result_json_preserves_turns_and_turn_pill_selection_predicate() {
+        let result: DiffResult = serde_json::from_value(serde_json::json!({
+            "scope": {"kind": "uncommitted"},
+            "files": [],
+            "turns": [
+                {"id": "t1", "index": 1, "label": "1턴", "at": "2026-12-07T00:00:00Z"},
+                {"id": "t3", "index": 3, "label": "3턴", "at": "2026-12-07T00:02:00Z"}
+            ]
+        }))
+        .expect("deserialize diff result");
+        assert_eq!(result.turns.len(), 2);
+        assert_eq!(result.turns[0].id, "t1");
+        assert_eq!(result.turns[1].label, "3턴");
+        assert!(!is_turn_pill_active(
+            DiffScopeChoice::Uncommitted,
+            Some("t1"),
+            "t1"
+        ));
+        assert!(!is_turn_pill_active(
+            DiffScopeChoice::Session,
+            Some("t1"),
+            "t1"
+        ));
+        assert!(is_turn_pill_active(DiffScopeChoice::Turn, Some("t1"), "t1"));
+        assert!(!is_turn_pill_active(
+            DiffScopeChoice::Turn,
+            Some("t1"),
+            "t3"
+        ));
     }
 }
