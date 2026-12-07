@@ -201,7 +201,7 @@ fn row_to_thread(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
     })
 }
 
-fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
+pub(crate) fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
     Ok(TurnRecord {
         session_id: row.get(0)?,
         id: row.get(1)?,

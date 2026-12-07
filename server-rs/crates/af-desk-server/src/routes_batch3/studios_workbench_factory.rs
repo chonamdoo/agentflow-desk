@@ -757,7 +757,7 @@ async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process:
     run_git_with_optional_locks(workdir, args, true).await
 }
 
-fn is_safe_git_ref(raw: &str) -> bool {
+pub(crate) fn is_safe_git_ref(raw: &str) -> bool {
     !raw.is_empty()
         && !raw.starts_with('-')
         && raw.chars().all(|c| !c.is_control() && !c.is_whitespace())
