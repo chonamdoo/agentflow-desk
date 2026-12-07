@@ -821,6 +821,54 @@ pub struct BotUsageSummary {
     pub detector_alert: Option<String>,
 }
 
+/// Per-bot tone guidance file persisted via `/api/bots/:id/tone` (`Bot G-1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotToneFile {
+    pub file_name: String,
+    pub content: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: usize,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Request payload for `PUT`/`POST /api/bots/:id/tone` (`Bot G-1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadBotToneRequest {
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+}
+
+/// Response returned by `PUT`/`POST /api/bots/:id/tone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadBotToneResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    pub tone: BotToneFile,
+}
+
+/// Response returned by `DELETE /api/bots/:id/tone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveBotToneResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub removed: bool,
+}
+
 /// Full bot detail payload returned by `GET /api/bots/:id`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -832,6 +880,8 @@ pub struct BotDetail {
     pub provider_preference: Option<BotProviderPreference>,
     #[serde(default)]
     pub instructions_md: Option<String>,
+    #[serde(default)]
+    pub tone_file: Option<BotToneFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
     #[serde(default)]
@@ -1679,6 +1729,28 @@ impl DeskClient {
             .map(BotRoutineSummary::resolve_meta_fields)
             .collect();
         Ok(detail)
+    }
+
+    /// Calls `PUT /api/bots/:id/tone` to upload or replace a bot tone file (`Bot G-1`).
+    pub async fn upload_bot_tone(
+        &self,
+        bot_id: &str,
+        req: &UploadBotToneRequest,
+    ) -> Result<UploadBotToneResult, DeskError> {
+        if req.file_name.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "file_name must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("tone"))?;
+        self.bots_send_json(Method::PUT, url, Some(req)).await
+    }
+
+    /// Calls `DELETE /api/bots/:id/tone` to remove a bot tone file (`Bot G-1`).
+    pub async fn remove_bot_tone(&self, bot_id: &str) -> Result<RemoveBotToneResponse, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("tone"))?;
+        self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await
     }
 
     pub async fn list_bot_routines(
@@ -3411,5 +3483,37 @@ mod tests {
         };
         let v_none = serde_json::to_value(&without_conv).expect("serialize without conv");
         assert!(v_none.get("conversationId").is_none());
+    }
+
+    #[test]
+    fn bot_tone_dtos_roundtrip_camel_case() {
+        let tone_req = UploadBotToneRequest {
+            file_name: "voice.md".to_string(),
+            content: Some("짧고 분명하게 답하세요.".to_string()),
+            content_base64: None,
+        };
+        let encoded = serde_json::to_value(&tone_req).expect("encode tone req");
+        assert_eq!(
+            encoded.get("fileName").and_then(Value::as_str),
+            Some("voice.md")
+        );
+        assert!(encoded.get("contentBase64").is_none());
+
+        let tone_res_json = serde_json::json!({
+            "ok": true,
+            "botId": "bot-1",
+            "tone": {
+                "fileName": "voice.md",
+                "content": "짧고 분명하게 답하세요.",
+                "sha256": "deadbeef",
+                "bytes": 32,
+                "updatedAt": 1700000100
+            }
+        });
+        let tone_res: UploadBotToneResult =
+            serde_json::from_value(tone_res_json).expect("decode tone result");
+        assert!(tone_res.ok);
+        assert_eq!(tone_res.tone.file_name, "voice.md");
+        assert_eq!(tone_res.tone.bytes, 32);
     }
 }

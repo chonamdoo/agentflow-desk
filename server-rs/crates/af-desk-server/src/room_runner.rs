@@ -2221,7 +2221,7 @@ async fn execute_single_room_bot_cli(
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-        let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
         let mut skill_events = Vec::new();
         collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
         Ok((provider, model, account_id, instructions, skill_events))
@@ -2880,7 +2880,7 @@ async fn run_room_deep_drill_entry_pass1(
     let bot_id_for_db = bot_id.clone();
     let Ok((raw_provider, raw_model, account_id, instructions)) = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-        let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
         Ok((provider, model, account_id, instructions))
     })
     .await
