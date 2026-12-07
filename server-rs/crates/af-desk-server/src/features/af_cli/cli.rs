@@ -510,6 +510,18 @@ pub async fn handle(
             }
             return Some(af_result_response_with_extra(out, Some(&reg), ctx));
         }
+        if op == "start" {
+            return Some(match res {
+                Ok(out) => af_start_result_response(&out, ctx),
+                Err(err) => json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    err.code,
+                    &err.message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            });
+        }
         return Some(af_result_response(res, ctx));
     }
 
@@ -2205,6 +2217,139 @@ fn af_result_response_with_extra(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+fn parse_stdout_refusal_json(stdout: &str) -> Option<Value> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(|v| v.get("refused").and_then(Value::as_str).is_some())
+        })
+}
+
+fn extract_stderr_prefixed_refusal(stderr: &str, code: &str) -> Option<Option<String>> {
+    let prefix = format!("{code}:");
+    stderr.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        let body = trimmed
+            .strip_prefix("af:")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        body.strip_prefix(&prefix).map(|rest| {
+            let msg = rest.trim();
+            if msg.is_empty() {
+                None
+            } else {
+                Some(msg.to_string())
+            }
+        })
+    })
+}
+
+fn classify_af_start_refusal(out: &AfInvokeResult) -> Option<(StatusCode, Value)> {
+    if out.timed_out || is_secret_start_refusal(out.code, &out.stdout) {
+        return None;
+    }
+    let exit_code = out.code?;
+    let stdout_json = parse_stdout_refusal_json(&out.stdout);
+    let stdout_code = stdout_json
+        .as_ref()
+        .and_then(|v| v.get("refused").and_then(Value::as_str));
+    let stdout_msg = stdout_json
+        .as_ref()
+        .and_then(|v| v.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    match exit_code {
+        2 => {
+            let stderr_match = extract_stderr_prefixed_refusal(&out.stderr, "composition_invalid");
+            if stdout_code != Some("composition_invalid") && stderr_match.is_none() {
+                return None;
+            }
+            let message = stdout_msg
+                .or_else(|| stderr_match.flatten())
+                .unwrap_or_else(|| "Custom composition validation failed".to_string());
+            let mut diag = json!({
+                "code": "composition_invalid",
+                "exitCode": 2,
+                "message": message,
+            });
+            if let Some(errors) = stdout_json
+                .as_ref()
+                .and_then(|v| v.get("errors"))
+                .filter(|e| e.is_array())
+                && let Some(obj) = diag.as_object_mut()
+            {
+                obj.insert("errors".to_string(), errors.clone());
+            }
+            Some((StatusCode::UNPROCESSABLE_ENTITY, diag))
+        }
+        78 => {
+            for (refusal_code, default_msg) in [
+                (
+                    "kit_upgrade_blocked",
+                    "Project kit upgrade is blocked by active runs",
+                ),
+                (
+                    "kit_too_old",
+                    "Project kit version is too old for this workflow",
+                ),
+            ] {
+                let stderr_match = extract_stderr_prefixed_refusal(&out.stderr, refusal_code);
+                if stdout_code == Some(refusal_code) || stderr_match.is_some() {
+                    let message = stdout_msg
+                        .or_else(|| stderr_match.flatten())
+                        .unwrap_or_else(|| default_msg.to_string());
+                    return Some((
+                        StatusCode::CONFLICT,
+                        json!({
+                            "code": refusal_code,
+                            "exitCode": 78,
+                            "message": message,
+                        }),
+                    ));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn af_start_result_payload(out: &AfInvokeResult) -> (StatusCode, Value) {
+    let mut payload = json!({
+        "code": out.code,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+        "timedOut": out.timed_out,
+    });
+    if let Some((status, diagnostic)) = classify_af_start_refusal(out) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("diagnostic".to_string(), diagnostic);
+        }
+        return (status, payload);
+    }
+    let status = if out.timed_out {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::OK
+    };
+    (status, payload)
+}
+
+fn af_start_result_response(
+    out: &AfInvokeResult,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let (status, payload) = af_start_result_payload(out);
+    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
 fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &Batch2Context<'_>,
@@ -2917,5 +3062,113 @@ mod tests {
         assert_eq!(resolved, claude_bin);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_af_start_refusal_maps_structured_contract_and_preserves_other_failures() {
+        let make = |code: Option<i32>, stdout: &str, stderr: &str, timed_out: bool| {
+            super::AfInvokeResult {
+                code,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+                timed_out,
+                exe: "/usr/local/bin/af".to_string(),
+            }
+        };
+
+        let (comp_status, comp_body) = super::af_start_result_payload(&make(
+            Some(2),
+            r#"{"refused":"composition_invalid","message":"graph invalid","errors":[{"code":"V14","path":"nodes.work.rounds_max","message":"rounds_max 11 is outside 1..10"}]}"#,
+            "af: composition_invalid: graph invalid\n",
+            false,
+        ));
+        assert_eq!(comp_status, http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(comp_body["code"], 2);
+        assert_eq!(comp_body["timedOut"], false);
+        assert_eq!(
+            comp_body["stderr"],
+            "af: composition_invalid: graph invalid\n"
+        );
+        let comp_diag = &comp_body["diagnostic"];
+        assert_eq!(comp_diag["code"], "composition_invalid");
+        assert_eq!(comp_diag["exitCode"], 2);
+        assert_eq!(comp_diag["message"], "graph invalid");
+        assert_eq!(comp_diag["errors"][0]["code"], "V14");
+
+        let (old_status, old_body) = super::af_start_result_payload(&make(
+            Some(78),
+            r#"{"refused":"kit_too_old","message":"custom flow requires afdesk/5"}"#,
+            "af: kit_too_old: custom flow requires afdesk/5\n",
+            false,
+        ));
+        assert_eq!(old_status, http::StatusCode::CONFLICT);
+        assert_eq!(old_body["code"], 78);
+        let old_diag = &old_body["diagnostic"];
+        assert_eq!(old_diag["code"], "kit_too_old");
+        assert_eq!(old_diag["exitCode"], 78);
+        assert_eq!(old_diag["message"], "custom flow requires afdesk/5");
+
+        let (blocked_status, blocked_body) = super::af_start_result_payload(&make(
+            Some(78),
+            "",
+            "af: kit_upgrade_blocked: project has 1 unfinished run(s) running an older kit (run-1)\n",
+            false,
+        ));
+        assert_eq!(blocked_status, http::StatusCode::CONFLICT);
+        assert_eq!(blocked_body["code"], 78);
+        assert_eq!(blocked_body["stdout"], "");
+        assert_eq!(
+            blocked_body["stderr"],
+            "af: kit_upgrade_blocked: project has 1 unfinished run(s) running an older kit (run-1)\n"
+        );
+        let blocked_diag = &blocked_body["diagnostic"];
+        assert_eq!(blocked_diag["code"], "kit_upgrade_blocked");
+        assert_eq!(blocked_diag["exitCode"], 78);
+        assert_eq!(
+            blocked_diag["message"],
+            "project has 1 unfinished run(s) running an older kit (run-1)"
+        );
+
+        let (secret_status, secret_body) = super::af_start_result_payload(&make(
+            Some(2),
+            r#"{"refused":"secret_shaped","message":"secret detected"}"#,
+            "af: composition_invalid: spoofed\n",
+            false,
+        ));
+        assert_eq!(secret_status, http::StatusCode::OK);
+        assert!(secret_body.get("diagnostic").is_none());
+
+        let (missing_spec_status, missing_spec_body) = super::af_start_result_payload(&make(
+            Some(2),
+            r#"{"refused":"missing_spec","message":"spec missing"}"#,
+            "af: start: spec missing\n",
+            false,
+        ));
+        assert_eq!(missing_spec_status, http::StatusCode::OK);
+        assert!(missing_spec_body.get("diagnostic").is_none());
+
+        let (keeper_status, keeper_body) =
+            super::af_start_result_payload(&make(Some(78), "", "af: keeper is not ready\n", false));
+        assert_eq!(keeper_status, http::StatusCode::OK);
+        assert!(keeper_body.get("diagnostic").is_none());
+
+        let (ok_status, ok_body) = super::af_start_result_payload(&make(
+            Some(0),
+            r#"{"refused":"kit_upgrade_blocked"}"#,
+            "af: kit_upgrade_blocked: ignored\n",
+            false,
+        ));
+        assert_eq!(ok_status, http::StatusCode::OK);
+        assert!(ok_body.get("diagnostic").is_none());
+
+        let (timeout_status, timeout_body) = super::af_start_result_payload(&make(
+            None,
+            "",
+            "af: kit_upgrade_blocked: timed out\n",
+            true,
+        ));
+        assert_eq!(timeout_status, http::StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(timeout_body["timedOut"], true);
+        assert!(timeout_body.get("diagnostic").is_none());
     }
 }

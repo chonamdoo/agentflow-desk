@@ -1,66 +1,72 @@
 #![forbid(unsafe_code)]
 
-mod add_account_modal;
-mod add_bot_modal;
-mod add_project_modal;
-mod agent_config_pane;
-mod automations_pane;
+pub(crate) mod add_account_modal;
+pub(crate) mod add_bot_modal;
+pub(crate) mod add_project_modal;
+pub(crate) mod agent_config_pane;
+pub(crate) mod automations_pane;
+#[cfg(not(test))]
 mod backend;
-mod banners;
+#[cfg(test)]
+pub(crate) mod backend;
+pub(crate) mod banners;
 #[allow(dead_code)]
-mod bench;
-mod bot_avatars;
-mod bot_import_views;
-mod bots_pane;
-mod channels_ops_view;
-mod cli;
-mod composer;
-mod connect_wizard_modal;
-mod connections_pane;
-mod diff_pane;
-mod evidence_decision_card;
+pub(crate) mod bench;
+pub(crate) mod bot_avatars;
+pub(crate) mod bot_import_views;
+pub(crate) mod bots_pane;
+pub(crate) mod channels_ops_view;
+pub(crate) mod cli;
+pub(crate) mod composer;
+pub(crate) mod connect_wizard_modal;
+pub(crate) mod connections_pane;
+pub(crate) mod diff_pane;
+pub(crate) mod evidence_decision_card;
 #[cfg(test)]
 mod evidence_decision_card_tests;
-mod factory_incidents_pane;
-mod failover_toast;
-mod features;
+pub(crate) mod factory_incidents_pane;
+pub(crate) mod failover_toast;
+pub(crate) mod features;
 #[cfg(feature = "gallery")]
 mod gallery;
-mod genui_view;
-mod global_search_modal;
-mod health_studio;
-mod icons;
+pub(crate) mod genui_view;
+pub(crate) mod global_search_modal;
+pub(crate) mod health_studio;
+pub(crate) mod icons;
 #[allow(dead_code)]
-mod ime;
-mod inbox_pane;
-mod limit_switch_modal;
-mod mcp_install_modal;
-mod mcp_marketplace_pane;
-mod media_preview;
-mod mobile_pairing_view;
-mod model_picker;
-mod new_session_modal;
-mod project_header_bar;
+pub(crate) mod ime;
+pub(crate) mod inbox_pane;
+pub(crate) mod limit_switch_modal;
+pub(crate) mod mcp_install_modal;
+pub(crate) mod mcp_marketplace_pane;
+pub(crate) mod media_preview;
+pub(crate) mod mobile_pairing_view;
+pub(crate) mod model_picker;
+pub(crate) mod new_session_modal;
+pub(crate) mod project_header_bar;
 #[allow(dead_code)]
-mod provider_accounts_view;
+pub(crate) mod provider_accounts_view;
 #[cfg(test)]
 mod realtime_sync_regressions;
-mod remote_attach;
-mod reports_pane;
-mod routine_modal;
-mod schedule_pane;
-mod selectable_text;
-mod server_host;
-mod settings_pane;
-mod setup_view;
-mod studios_think_pane;
-mod surface_state;
-mod task_pane;
-mod theme;
-mod thread_pane;
+pub(crate) mod remote_attach;
+pub(crate) mod reports_pane;
+pub(crate) mod routine_modal;
+pub(crate) mod schedule_pane;
+pub(crate) mod selectable_text;
+pub(crate) mod server_host;
+pub(crate) mod settings_pane;
+pub(crate) mod setup_view;
+pub(crate) mod studios_think_pane;
+pub(crate) mod surface_state;
+pub(crate) mod task_pane;
+pub(crate) mod theme;
+pub(crate) mod thread_pane;
+#[cfg(not(test))]
 mod ui_components;
-mod workbench_git_pane;
-mod working_card;
+#[cfg(test)]
+pub(crate) mod ui_components;
+pub(crate) mod workbench_git_pane;
+pub(crate) mod working_card;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -222,7 +228,7 @@ actions!(
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CenterMode {
+pub enum CenterMode {
     Home,
     Setup,
     WorkspaceEmpty,
@@ -241,39 +247,39 @@ enum CenterMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProjectTab {
+pub enum ProjectTab {
     Chat,
     TasksPr,
     Qa,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ProjectTaskItem {
-    id: String,
-    session_id: Option<String>,
-    project_id: String,
-    project_name: String,
-    title: String,
-    origin: String,
-    status_key: String,
-    is_card_state: bool,
-    branch_or_worktree: Option<String>,
-    af_run: Option<String>,
-    af_request_id: Option<String>,
+pub(crate) struct ProjectTaskItem {
+    pub(crate) id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) project_id: String,
+    pub(crate) project_name: String,
+    pub(crate) title: String,
+    pub(crate) origin: String,
+    pub(crate) status_key: String,
+    pub(crate) is_card_state: bool,
+    pub(crate) branch_or_worktree: Option<String>,
+    pub(crate) af_run: Option<String>,
+    pub(crate) af_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ProjectOverview {
-    id: String,
-    name: String,
-    branch: Option<String>,
-    is_af_managed: bool,
-    held: bool,
-    working_count: usize,
-    merge_ready_count: usize,
-    pending_confirm_count: usize,
-    primary_session_id: Option<String>,
-    tasks: Vec<ProjectTaskItem>,
+pub(crate) struct ProjectOverview {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) is_af_managed: bool,
+    pub(crate) held: bool,
+    pub(crate) working_count: usize,
+    pub(crate) merge_ready_count: usize,
+    pub(crate) pending_confirm_count: usize,
+    pub(crate) primary_session_id: Option<String>,
+    pub(crate) tasks: Vec<ProjectTaskItem>,
 }
 
 const SIDEBAR_WIDTH_PX: f32 = 260.0;
@@ -1145,7 +1151,7 @@ impl Render for ProviderAccountSearchInput {
 type PendingProjectTaskSlot = Arc<Mutex<Option<(String, Option<String>)>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PendingDeleteConfirm {
+pub(crate) enum PendingDeleteConfirm {
     Project {
         project_id: String,
         project_name: String,
@@ -1230,15 +1236,15 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DeleteConfirmDialogCopy {
-    title: &'static str,
-    body: String,
-    secondary_body: Option<String>,
-    highlight_range: std::ops::Range<usize>,
-    confirm_label: &'static str,
+pub(crate) struct DeleteConfirmDialogCopy {
+    pub(crate) title: &'static str,
+    pub(crate) body: String,
+    pub(crate) secondary_body: Option<String>,
+    pub(crate) highlight_range: std::ops::Range<usize>,
+    pub(crate) confirm_label: &'static str,
 }
 
-fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDialogCopy {
+pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDialogCopy {
     const PREFIX: &str = "이 작업은 ";
     match confirm {
         PendingDeleteConfirm::Project {
@@ -1415,17 +1421,17 @@ fn resolve_account_id_for_provider(
 }
 
 #[derive(Debug, Clone)]
-struct SessionModelMeta {
-    role: String,
-    provider: String,
-    model: Option<String>,
-    effort: Option<String>,
-    account_id: Option<String>,
-    project_id: Option<String>,
-    cwd: String,
-    branch: Option<String>,
-    worktree_path: Option<String>,
-    status: String,
+pub(crate) struct SessionModelMeta {
+    pub(crate) role: String,
+    pub(crate) provider: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) account_id: Option<String>,
+    pub(crate) project_id: Option<String>,
+    pub(crate) cwd: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) worktree_path: Option<String>,
+    pub(crate) status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1461,11 +1467,14 @@ impl PendingSessionArchiveRollback {
     }
 }
 
-fn normalize_session_provider_id(registry: &desk_protocol::ProviderRegistry, id: &str) -> String {
+pub(crate) fn normalize_session_provider_id(
+    registry: &desk_protocol::ProviderRegistry,
+    id: &str,
+) -> String {
     registry.normalize_or_raw(id)
 }
 
-fn resolve_session_model_patch(
+pub(crate) fn resolve_session_model_patch(
     registry: &desk_protocol::ProviderRegistry,
     current_provider: Option<&str>,
     selection: &ModelSelection,
@@ -1681,16 +1690,16 @@ fn finish_session_archive(
 }
 
 #[derive(Clone)]
-struct ConfirmedSessionModelPatch<'a> {
-    session_id: &'a str,
-    patch_gen: u64,
-    provider: &'a str,
-    model: Option<String>,
-    effort: Option<String>,
-    account_id: Option<String>,
+pub(crate) struct ConfirmedSessionModelPatch<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) patch_gen: u64,
+    pub(crate) provider: &'a str,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) account_id: Option<String>,
 }
 
-fn apply_session_model_patch_confirmed(
+pub(crate) fn apply_session_model_patch_confirmed(
     registry: &desk_protocol::ProviderRegistry,
     pending: &mut HashMap<String, (u64, ModelSelection)>,
     sessions_meta: &mut HashMap<String, SessionModelMeta>,
@@ -1721,7 +1730,7 @@ fn apply_session_model_patch_confirmed(
     is_latest_gen
 }
 
-fn apply_session_model_patch_failed(
+pub(crate) fn apply_session_model_patch_failed(
     registry: &desk_protocol::ProviderRegistry,
     pending: &mut HashMap<String, (u64, ModelSelection)>,
     sessions_meta: &HashMap<String, SessionModelMeta>,
@@ -1749,7 +1758,7 @@ fn apply_session_model_patch_failed(
     true
 }
 
-fn home_start_fresh_button_label(starting_fresh: bool) -> &'static str {
+pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static str {
     if starting_fresh {
         "초기화 중…"
     } else {
@@ -1761,7 +1770,7 @@ fn studios_think_entry_visible() -> bool {
     false
 }
 
-fn resolve_active_session_selection(
+pub(crate) fn resolve_active_session_selection(
     registry: &desk_protocol::ProviderRegistry,
     meta: &SessionModelMeta,
     picker_providers: &[PickerProvider],
@@ -1816,7 +1825,7 @@ struct ProjectDefaultModel {
     effort: Option<String>,
 }
 
-struct DeskApp {
+pub struct DeskApp {
     args: Args,
     task_pane: Entity<TaskListPane>,
     thread_pane: Entity<ThreadPane>,
@@ -1859,8 +1868,8 @@ struct DeskApp {
     af_workflow_modal: Entity<AfWorkflowModal>,
     show_af_workflow_modal: bool,
     pending_af_workflow_focus: bool,
-    af_start_modal: Entity<AfStartTaskModal>,
-    show_af_start_modal: bool,
+    pub af_start_modal: Entity<AfStartTaskModal>,
+    pub show_af_start_modal: bool,
     pending_af_start_focus: bool,
     pending_af_start_open_tasks_pr: Arc<AtomicBool>,
     af_compositions_by_project: HashMap<String, desk_protocol::AfCompositionListResponse>,
@@ -1934,12 +1943,12 @@ struct DeskApp {
     file_content_gen: Arc<AtomicU64>,
     git_status_gen: Arc<AtomicU64>,
     last_active_session_was_running: bool,
-    center_mode: CenterMode,
+    pub center_mode: CenterMode,
     last_workspace_mode: CenterMode,
-    project_tab: ProjectTab,
+    pub project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
     archived_project_ids: HashSet<String>,
-    active_project_id: Option<String>,
+    pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
     ensured_orchestrator: bool,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
@@ -1989,8 +1998,12 @@ struct DeskApp {
 }
 
 impl DeskApp {
+    pub fn has_project(&self, id: &str) -> bool {
+        self.projects.iter().any(|p| p.id == id)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
         args: &Args,
@@ -15172,12 +15185,12 @@ fn cycle_project_id(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EmptyProjectSessionFallback {
+pub(crate) enum EmptyProjectSessionFallback {
     EnterWorkspaceEmpty,
     ClearSessionOnly,
 }
 
-fn resolve_empty_project_session_fallback(
+pub(crate) fn resolve_empty_project_session_fallback(
     center_mode: CenterMode,
     active_project_id: Option<&str>,
     target_project_id: Option<&str>,
@@ -15193,7 +15206,7 @@ fn resolve_empty_project_session_fallback(
     }
 }
 
-fn should_enter_workspace_empty_on_project_remove(
+pub(crate) fn should_enter_workspace_empty_on_project_remove(
     center_mode: CenterMode,
     removed_project_id: &str,
     active_project_id: Option<&str>,
@@ -15206,7 +15219,7 @@ fn should_enter_workspace_empty_on_project_remove(
             || (was_pending_remove && active_project_id.is_none()))
 }
 
-fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
+pub(crate) fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
     if has_projects {
         "시작하려면 사이드바에서 프로젝트를 선택하세요."
     } else {
@@ -15255,7 +15268,7 @@ fn render_shortcut_hint_row(
         .child(caps)
 }
 
-fn is_active_turn_status(status: &str) -> bool {
+pub(crate) fn is_active_turn_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
         "active" | "working" | "running" | "busy" | "starting" | "waiting" | "queued"
@@ -15831,7 +15844,7 @@ impl Render for DeskApp {
     }
 }
 
-fn build_app_keybindings() -> Vec<KeyBinding> {
+pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let base = vec![
         KeyBinding::new("secondary-1", FocusTasks, None),
         KeyBinding::new("secondary-2", FocusThread, None),
@@ -15937,7 +15950,7 @@ fn current_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     #[cfg(feature = "gallery")]
     if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
@@ -16136,7 +16149,7 @@ fn sidebar_task_sort_tier(task: &ProjectTaskItem) -> u8 {
     }
 }
 
-fn next_session_for_project(
+pub(crate) fn next_session_for_project(
     projects: &[ProjectOverview],
     project_id: &str,
     excluded_session_id: Option<&str>,
@@ -16158,7 +16171,7 @@ fn next_session_for_project(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ProjectSelectionTarget {
+pub(crate) enum ProjectSelectionTarget {
     OpenSession {
         session_id: String,
         force_reload_if_same: bool,
@@ -16169,7 +16182,7 @@ enum ProjectSelectionTarget {
     ShowTasksPrTab,
 }
 
-fn resolve_project_selection_target(
+pub(crate) fn resolve_project_selection_target(
     projects: &[ProjectOverview],
     project_id: &str,
     pending_task: Option<(String, Option<String>)>,
@@ -16235,7 +16248,7 @@ fn is_terminal_sidebar_card(task: &ProjectTaskItem) -> bool {
         )
 }
 
-fn build_sidebar_project_items(
+pub(crate) fn build_sidebar_project_items(
     projects: &[ProjectOverview],
     active_draft_project_id: Option<&str>,
 ) -> Vec<ProjectSidebarItem> {
