@@ -78,6 +78,27 @@ pub struct HillClimbContext<'a> {
     pub skip_csp: bool,
 }
 
+pub fn normalize_hill_climb_verdict(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "pass" => "PASS".to_string(),
+        "escalate_step_back" => "ESCALATE_STEP_BACK".to_string(),
+        "blocked_arch_or_ci_gap" | "blocked_arch_gap" => "BLOCKED_ARCH_GAP".to_string(),
+        "benchmark_tampered" => "BENCHMARK_TAMPERED".to_string(),
+        "budget_exceeded" => "BUDGET_EXCEEDED".to_string(),
+        "improved" => "IMPROVED".to_string(),
+        "discarded" => "DISCARDED".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn is_escalated_or_halted_verdict(verdict: &str) -> bool {
+    matches!(
+        verdict,
+        "ESCALATE_STEP_BACK" | "BLOCKED_ARCH_GAP" | "BENCHMARK_TAMPERED" | "BUDGET_EXCEEDED"
+    )
+}
+
 pub async fn try_handle_hill_climb_runs(
     method: &Method,
     decoded_path: &str,
@@ -87,11 +108,14 @@ pub async fn try_handle_hill_climb_runs(
     if clean != "/api/bots/hill-climb-runs" {
         return None;
     }
+    if *method == Method::POST {
+        return None;
+    }
     if !matches!(*method, Method::GET | Method::HEAD) {
         return Some(json_error_opts(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "GET is required for /api/bots/hill-climb-runs",
+            "GET or POST is required for /api/bots/hill-climb-runs",
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -112,13 +136,14 @@ pub async fn try_handle_hill_climb_runs(
     };
 
     let data_dir = ctx.data_dir.to_path_buf();
-    let load_res = tokio::task::spawn_blocking(move || load_hill_climb_runs(&data_dir, limit))
-        .await
-        .map_err(|err| err.to_string())
-        .and_then(|inner| inner);
+    let load_res =
+        tokio::task::spawn_blocking(move || load_hill_climb_runs_with_totals(&data_dir, limit))
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|inner| inner);
 
-    let runs = match load_res {
-        Ok(runs) => runs,
+    let (runs, total_runs, passing_runs, escalated_runs) = match load_res {
+        Ok(loaded) => loaded,
         Err(message) => {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -129,13 +154,6 @@ pub async fn try_handle_hill_climb_runs(
             ));
         }
     };
-
-    let total_runs = runs.len();
-    let passing_runs = runs.iter().filter(|r| r.verdict == "PASS").count();
-    let escalated_runs = runs
-        .iter()
-        .filter(|r| r.verdict == "ESCALATE_STEP_BACK" || r.verdict == "BLOCKED_ARCH_GAP")
-        .count();
 
     let payload = HillClimbRunsResponse {
         schema_version: HILL_CLIMB_SUMMARY_SCHEMA_VERSION.to_string(),
@@ -151,26 +169,37 @@ pub async fn try_handle_hill_climb_runs(
     encode_clean_hill_climb_response(&payload, ctx.csp_host, ctx.skip_csp)
 }
 
-fn encode_clean_hill_climb_response(
-    payload: &HillClimbRunsResponse,
+pub(crate) fn encode_clean_hill_climb_json<T: Serialize>(
+    status: StatusCode,
+    payload: &T,
     csp_host: Option<&str>,
     skip_csp: bool,
-) -> Option<Response<Full<Bytes>>> {
+) -> Response<Full<Bytes>> {
     match serde_json::to_string(payload) {
-        Ok(serialized) if inspect_text_clean(&serialized).is_ok() => Some(json_response_opts(
-            StatusCode::OK,
-            payload,
-            csp_host,
-            skip_csp,
-        )),
-        _ => Some(json_error_opts(
+        Ok(serialized) if inspect_text_clean(&serialized).is_ok() => {
+            json_response_opts(status, payload, csp_host, skip_csp)
+        }
+        _ => json_error_opts(
             StatusCode::UNPROCESSABLE_ENTITY,
             "secret_redaction_failed",
             "Refused to return hill-climb summaries containing unredacted secrets.",
             csp_host,
             skip_csp,
-        )),
+        ),
     }
+}
+
+fn encode_clean_hill_climb_response(
+    payload: &HillClimbRunsResponse,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Option<Response<Full<Bytes>>> {
+    Some(encode_clean_hill_climb_json(
+        StatusCode::OK,
+        payload,
+        csp_host,
+        skip_csp,
+    ))
 }
 
 fn parse_limit(raw: Option<&str>) -> Result<usize, String> {
@@ -208,10 +237,13 @@ fn round_score(val: f64) -> f64 {
     (val * 10_000.0).round() / 10_000.0
 }
 
-fn load_hill_climb_runs(data_dir: &Path, limit: usize) -> Result<Vec<HillClimbRunSummary>, String> {
+fn load_hill_climb_runs_with_totals(
+    data_dir: &Path,
+    limit: usize,
+) -> Result<(Vec<HillClimbRunSummary>, usize, usize, usize), String> {
     let eval_root = data_dir.join(SKILL_EVAL_SUBDIR);
     if !eval_root.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0, 0, 0));
     }
 
     let mut summaries = Vec::new();
@@ -254,19 +286,26 @@ fn load_hill_climb_runs(data_dir: &Path, limit: usize) -> Result<Vec<HillClimbRu
         append_ledger_only_summaries(&val, &mut summaries);
     }
 
+    let total_runs = summaries.len();
+    let passing_runs = summaries.iter().filter(|r| r.verdict == "PASS").count();
+    let escalated_runs = summaries
+        .iter()
+        .filter(|r| is_escalated_or_halted_verdict(&r.verdict))
+        .count();
+
     summaries.truncate(limit);
-    Ok(summaries)
+    Ok((summaries, total_runs, passing_runs, escalated_runs))
 }
 
-fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSummary> {
+pub(crate) fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSummary> {
     let obj = val.as_object()?;
     let verdict = obj
         .get("verdict")
         .and_then(Value::as_str)
-        .map(|s| redact_bound(s, 64))
+        .map(|s| normalize_hill_climb_verdict(&redact_bound(s, 64)))
         .filter(|s| !s.is_empty())?;
     let incumbent = obj.get("incumbent").and_then(Value::as_object);
-    let baseline = obj.get("baseline").and_then(Value::as_object).or(incumbent);
+    let baseline = obj.get("baseline").and_then(Value::as_object);
     let skill_id = incumbent
         .and_then(|m| m.get("skillId"))
         .or_else(|| obj.get("skillId"))
@@ -294,16 +333,16 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
         .unwrap_or_else(|| "1.0.0".to_string());
 
     let baseline_score = round_score(
-        baseline
-            .and_then(|m| m.get("score"))
-            .or_else(|| obj.get("baselineScore"))
+        obj.get("baselineScore")
+            .or_else(|| baseline.and_then(|m| m.get("score")))
+            .or_else(|| incumbent.and_then(|m| m.get("score")))
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
     );
     let best_score = round_score(
-        incumbent
-            .and_then(|m| m.get("score"))
+        obj.get("finalScore")
             .or_else(|| obj.get("bestScore"))
+            .or_else(|| incumbent.and_then(|m| m.get("score")))
             .and_then(Value::as_f64)
             .unwrap_or(baseline_score),
     );
@@ -385,7 +424,8 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("candidate_round_{round_number}"));
             let inc_score = round_score(
-                r.get("incumbentScore")
+                r.get("incumbentScoreBefore")
+                    .or_else(|| r.get("incumbentScore"))
                     .and_then(Value::as_f64)
                     .unwrap_or(baseline_score),
             );
@@ -395,7 +435,14 @@ fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSu
                     .and_then(Value::as_f64)
                     .unwrap_or(inc_score),
             );
-            let accepted = r.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+            let accepted = r
+                .get("accepted")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    r.get("decision")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| d.eq_ignore_ascii_case("keep"))
+                });
             let reason = r
                 .get("reason")
                 .and_then(Value::as_str)
@@ -484,7 +531,7 @@ fn append_ledger_only_summaries(val: &Value, summaries: &mut Vec<HillClimbRunSum
         let verdict = obj
             .get("lastVerdict")
             .and_then(Value::as_str)
-            .map(|s| redact_bound(s, 64))
+            .map(|s| normalize_hill_climb_verdict(&redact_bound(s, 64)))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "UNKNOWN".to_string());
         let short_key = sha256_short_hex(raw_key.as_bytes());

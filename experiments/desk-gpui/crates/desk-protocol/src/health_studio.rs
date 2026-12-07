@@ -260,6 +260,56 @@ pub struct HillClimbRunsResponseDto {
     pub runs: Vec<HillClimbRunSummaryDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartHillClimbRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub benchmark_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traces_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartHillClimbResponse {
+    pub run: HillClimbRunSummaryDto,
+    pub exit_code: i32,
+}
+
+pub fn normalize_hill_climb_verdict(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "pass" => "PASS".to_string(),
+        "escalate_step_back" => "ESCALATE_STEP_BACK".to_string(),
+        "blocked_arch_or_ci_gap" | "blocked_arch_gap" => "BLOCKED_ARCH_GAP".to_string(),
+        "benchmark_tampered" => "BENCHMARK_TAMPERED".to_string(),
+        "budget_exceeded" => "BUDGET_EXCEEDED".to_string(),
+        "improved" => "IMPROVED".to_string(),
+        "discarded" => "DISCARDED".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+impl HillClimbRunSummaryDto {
+    pub fn normalized_verdict(&self) -> String {
+        normalize_hill_climb_verdict(&self.verdict)
+    }
+
+    pub fn has_positive_lift(&self) -> bool {
+        self.skill_lift.is_finite() && self.skill_lift > 0.0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HealthStudioSnapshot {
     pub health_summary: Option<BotSkillHealthSummaryDto>,

@@ -223,8 +223,10 @@ pub fn severity_badge(severity: IncidentSeverityDto) -> (&'static str, &'static 
 }
 
 pub fn hill_climb_verdict_badge(verdict: &str) -> (&'static str, &'static str, StatusTone) {
-    match verdict {
+    match desk_protocol::health_studio::normalize_hill_climb_verdict(verdict).as_str() {
         "PASS" => ("●", "개선 통과", StatusTone::Done),
+        "IMPROVED" => ("●", "점수 개선됨", StatusTone::Done),
+        "DISCARDED" => ("○", "개선 보류", StatusTone::Idle),
         "ESCALATE_STEP_BACK" => ("▲", "상한 도달 · 재검토", StatusTone::Needs),
         "BLOCKED_ARCH_GAP" => ("✕", "구조 개선 필요", StatusTone::Failed),
         "BENCHMARK_TAMPERED" => ("✕", "봉인 검증 실패", StatusTone::Failed),
@@ -301,6 +303,34 @@ pub fn translate_error_ko(raw: &str) -> String {
         (
             "secret_redaction_failed",
             "민감 정보 보호 검사에 걸려 응답을 차단했습니다. 입력과 리포트를 확인해 주세요.",
+        ),
+        (
+            "skill_eval_runner_unavailable",
+            "오프라인 스킬 평가 실행 파일을 찾지 못했습니다. 서버 설치 구성을 확인해 주세요.",
+        ),
+        (
+            "missing_hill_climb_inputs",
+            "스킬 파일과 봉인된 기준 파일 경로를 모두 지정해야 시험을 실행할 수 있습니다.",
+        ),
+        (
+            "offline_layer_zero_required",
+            "스킬 자동 개선은 유료 호출이 없는 오프라인 기본 모드로만 실행할 수 있습니다.",
+        ),
+        (
+            "invalid_max_rounds",
+            "반복 횟수는 1회에서 3회 사이로만 지정할 수 있습니다.",
+        ),
+        (
+            "hill_climb_read_failed",
+            "스킬 개선 시험 기록을 읽지 못했습니다. 데이터 폴더 상태를 확인해 주세요.",
+        ),
+        (
+            "hill_climb_exec_failed",
+            "스킬 개선 시험 실행 중 오류가 발생했습니다. 입력 파일을 확인한 뒤 다시 시도해 주세요.",
+        ),
+        (
+            "path_escape",
+            "허용된 작업 폴더 바깥 경로에는 접근할 수 없습니다.",
         ),
     ];
     for (code, message) in CODE_MESSAGES {
@@ -1643,7 +1673,35 @@ impl HealthStudioPane {
             );
         }
 
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(neutral_chip(
+                    palette,
+                    if run.paid_llm_calls == 0 {
+                        "유료 호출 0회".to_string()
+                    } else {
+                        format!("유료 호출 {}회", run.paid_llm_calls)
+                    },
+                ))
+                .when(run.requires_owner_approval_to_swap_pin, |el| {
+                    el.child(neutral_chip(palette, "핀 교체: 소유자 승인 필요"))
+                }),
+        );
+
         if self.hill_climb_diagnostics_expanded {
+            let normalized = run.normalized_verdict();
+            let sha_hint = run
+                .benchmark_sha256
+                .as_deref()
+                .map(|s| {
+                    let prefix: String = s.chars().take(12).collect();
+                    format!(" · 기준 해시: {prefix}")
+                })
+                .unwrap_or_default();
             card = card.child(
                 well_surface(palette)
                     .p(px(9.0))
@@ -1651,8 +1709,8 @@ impl HealthStudioPane {
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
                     .child(format!(
-                        "실행 ID: {} · 원시 판정: {} · 유료 호출: {} · 배포 버전 교체: 소유자 승인 필수",
-                        run.run_id, run.verdict, run.paid_llm_calls
+                        "실행 ID: {} · 판정: {} ({}) · 유료 호출: {}{sha_hint}",
+                        run.run_id, normalized, run.verdict, run.paid_llm_calls
                     )),
             );
         }
@@ -1703,12 +1761,46 @@ impl HealthStudioPane {
                 .as_deref()
                 .map(translate_error_ko)
                 .unwrap_or_else(|| "스킬 자동 개선 시험 기록을 불러오는 중입니다…".to_string());
+            let (btn_bg, btn_fg) = primary_action_style(palette, !self.loading);
             return col.child(
                 well_surface(palette)
                     .p(px(14.0))
-                    .text_size(px(type_scale::UI))
-                    .text_color(rgb(palette.fg3))
-                    .child(msg),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                            .flex_1()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg3))
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .id("health-studio-hill-retry-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::MD))
+                            .bg(btn_bg)
+                            .text_color(btn_fg)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let req_gen = this.begin_loading(cx);
+                                    let on_refresh = this.callbacks.on_refresh.clone();
+                                    on_refresh(this.window_days, req_gen);
+                                }),
+                            )
+                            .child("다시 불러오기"),
+                    ),
             );
         };
 
@@ -1732,14 +1824,14 @@ impl HealthStudioPane {
                         "hill-climb-stat-passing",
                         "개선 성공",
                         data.passing_runs.to_string(),
-                        "점수 향상 확인",
+                        "기준 점수 통과",
                     ))
                     .child(Self::render_stat_card(
                         palette,
                         "hill-climb-stat-escalated",
                         "직접 검토 필요",
                         data.escalated_runs.to_string(),
-                        format!("{cap}회 제한 도달"),
+                        "상한·차단·보류",
                     ))
                     .child(Self::render_stat_card(
                         palette,
@@ -1752,12 +1844,13 @@ impl HealthStudioPane {
         );
 
         if data.runs.is_empty() {
+            let (btn_bg, btn_fg) = primary_action_style(palette, !self.loading);
             return col.child(
                 well_surface(palette)
                     .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1770,6 +1863,34 @@ impl HealthStudioPane {
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child("고정된 시험 기준으로 오프라인 스킬 개선을 실행하면 단계별 점수 변화와 승인 대기 결과가 이곳에 모입니다."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("health-studio-hill-empty-refresh-btn")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::MD))
+                                    .bg(btn_bg)
+                                    .text_color(btn_fg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let req_gen = this.begin_loading(cx);
+                                            let on_refresh = this.callbacks.on_refresh.clone();
+                                            on_refresh(this.window_days, req_gen);
+                                        }),
+                                    )
+                                    .child("기록 새로고침"),
+                            ),
                     ),
             );
         }
@@ -2309,6 +2430,57 @@ mod tests {
                 !prod_section.contains(forbidden),
                 "health_studio.rs production copy must not contain literal translation '{forbidden}'"
             );
+        }
+    }
+
+    #[test]
+    fn hill_climb_verdict_badge_normalizes_cli_and_server_verdicts() {
+        for (raw, expected_label, expected_tone) in [
+            ("pass", "개선 통과", StatusTone::Done),
+            ("PASS", "개선 통과", StatusTone::Done),
+            ("improved", "점수 개선됨", StatusTone::Done),
+            (
+                "escalate_step_back",
+                "상한 도달 · 재검토",
+                StatusTone::Needs,
+            ),
+            (
+                "ESCALATE_STEP_BACK",
+                "상한 도달 · 재검토",
+                StatusTone::Needs,
+            ),
+            (
+                "blocked_arch_or_ci_gap",
+                "구조 개선 필요",
+                StatusTone::Failed,
+            ),
+            ("BLOCKED_ARCH_GAP", "구조 개선 필요", StatusTone::Failed),
+            ("benchmark_tampered", "봉인 검증 실패", StatusTone::Failed),
+            ("BENCHMARK_TAMPERED", "봉인 검증 실패", StatusTone::Failed),
+            ("budget_exceeded", "예산 상한 도달", StatusTone::Refusal),
+            ("BUDGET_EXCEEDED", "예산 상한 도달", StatusTone::Refusal),
+            ("UNKNOWN_RAW_ENUM", "확인 필요", StatusTone::Idle),
+        ] {
+            let (_, label, tone) = hill_climb_verdict_badge(raw);
+            assert_eq!(label, expected_label, "verdict '{raw}'");
+            assert_eq!(tone, expected_tone, "tone '{raw}'");
+        }
+
+        for (code, expected_substr) in [
+            ("skill_eval_runner_unavailable", "실행 파일"),
+            ("missing_hill_climb_inputs", "스킬 파일"),
+            ("offline_layer_zero_required", "오프라인"),
+            ("invalid_max_rounds", "1회에서 3회"),
+            ("hill_climb_read_failed", "시험 기록"),
+            ("hill_climb_exec_failed", "시험 실행"),
+            ("path_escape", "작업 폴더"),
+        ] {
+            let msg = translate_error_ko(code);
+            assert!(
+                msg.contains(expected_substr),
+                "expected '{expected_substr}' in '{msg}' for '{code}'"
+            );
+            assert!(!msg.contains(code));
         }
     }
 }
