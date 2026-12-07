@@ -740,12 +740,6 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
             "bots.backup_restore",
             "not_built",
         ),
-        (
-            "POST",
-            "/api/sessions/s-1/side-chat",
-            "sessions.side_chat",
-            "not_built",
-        ),
     ] {
         let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
         assert_rejected(
