@@ -15382,6 +15382,20 @@ pub(crate) fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
     }
 }
 
+pub(crate) fn workspace_empty_shortcut_rows(
+    has_projects: bool,
+) -> Vec<(&'static str, Vec<&'static str>)> {
+    let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
+    let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
+    let mut rows = Vec::with_capacity(3);
+    if has_projects {
+        rows.push(("새 작업 만들기", vec![primary_mod, "N"]));
+    }
+    rows.push(("이전 프로젝트 선택", vec![primary_mod, shift_mod, "↑"]));
+    rows.push(("다음 프로젝트 선택", vec![primary_mod, shift_mod, "↓"]));
+    rows
+}
+
 pub(crate) fn render_workspace_empty_surface(
     has_projects: bool,
     palette: &'static ThemePalette,
@@ -15461,30 +15475,16 @@ pub(crate) fn render_workspace_empty_surface(
         );
     }
 
-    let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
-    let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
-    let shortcuts = div()
+    let mut shortcuts = div()
         .mt(px(space::S3U))
         .w_full()
         .max_w(px(crate::theme::workspace_empty::SHORTCUTS_MAX_WIDTH_PX))
         .flex()
         .flex_col()
-        .gap(px(space::S2U))
-        .child(render_shortcut_hint_row(
-            "새 작업 만들기",
-            &[primary_mod, "N"],
-            palette,
-        ))
-        .child(render_shortcut_hint_row(
-            "이전 프로젝트 선택",
-            &[primary_mod, shift_mod, "↑"],
-            palette,
-        ))
-        .child(render_shortcut_hint_row(
-            "다음 프로젝트 선택",
-            &[primary_mod, shift_mod, "↓"],
-            palette,
-        ));
+        .gap(px(space::S2U));
+    for (label, keys) in workspace_empty_shortcut_rows(has_projects) {
+        shortcuts = shortcuts.child(render_shortcut_hint_row(label, &keys, palette));
+    }
 
     div()
         .flex_1()
@@ -17909,6 +17909,19 @@ mod tests {
             workspace_empty_subtitle(false),
             "시작하려면 프로젝트를 추가하세요."
         );
+        let with_projects_rows = workspace_empty_shortcut_rows(true);
+        assert!(
+            with_projects_rows
+                .iter()
+                .any(|(label, keys)| *label == "새 작업 만들기" && keys.ends_with(&["N"]))
+        );
+        let empty_rows = workspace_empty_shortcut_rows(false);
+        assert!(
+            !empty_rows
+                .iter()
+                .any(|(label, _)| *label == "새 작업 만들기")
+        );
+        assert_eq!(empty_rows.len(), 2);
     }
 
     #[test]
