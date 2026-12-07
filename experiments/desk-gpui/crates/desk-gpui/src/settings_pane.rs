@@ -1931,7 +1931,7 @@ impl SettingsPane {
             .flex_shrink_0()
             .whitespace_nowrap()
             .px(px(space::S2_5U))
-            .py(px(4.5))
+            .py(px(space::legacy::PX4_5))
             .rounded(px(radius::MD))
             .bg(if active {
                 palette.tint_bg(palette.ember)
@@ -1976,7 +1976,7 @@ impl SettingsPane {
             .flex_shrink_0()
             .whitespace_nowrap()
             .px(px(space::legacy::PX11))
-            .py(px(5.5))
+            .py(px(space::legacy::PX5_5))
             .rounded(px(radius::MD))
             .bg(if primary {
                 p_bg
@@ -2206,7 +2206,7 @@ impl SettingsPane {
             .flex_shrink_0()
             .whitespace_nowrap()
             .px(px(space::legacy::PX11))
-            .py(px(5.5))
+            .py(px(space::legacy::PX5_5))
             .rounded(px(radius::MD))
             .bg(reset_bg)
             .border_1()
@@ -2369,7 +2369,7 @@ impl SettingsPane {
                         .border_1()
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::legacy::T11_5))
-                        .line_height(px(17.0))
+                        .line_height(px(type_scale::legacy::LH_17))
                         .text_color(rgb(palette.fg2))
                         .child(format!(
                             "{selected_desc} Claude · Codex · Antigravity에 공통 지침 (INSTRUCTIONS.md)과 함께 적용됩니다."
@@ -2468,7 +2468,12 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut col = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         let theme_label = match self.theme_mode {
             ThemeMode::Dark => "다크",
@@ -2940,7 +2945,7 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = div()
             .w_full()
-            .min_w_0()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(space::S3U));
@@ -3337,7 +3342,7 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = div()
             .w_full()
-            .min_w_0()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(space::S3U));
@@ -3846,7 +3851,7 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = div()
             .w_full()
-            .min_w_0()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(space::S3U));
@@ -4528,7 +4533,7 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = div()
             .w_full()
-            .min_w_0()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(space::S3U));
@@ -4922,7 +4927,7 @@ impl SettingsPane {
                     .border_1()
                     .border_color(rgba(palette.line))
                     .text_size(px(type_scale::legacy::T11_5))
-                    .line_height(px(17.5))
+                    .line_height(px(type_scale::legacy::LH_17_5))
                     .text_color(rgb(palette.fg3))
                     .child("연결된 원격 기기가 없습니다. 모바일 연결 화면에서 QR로 기기를 연결할 수 있습니다."),
             );
@@ -5008,7 +5013,7 @@ impl SettingsPane {
                                 .w_full()
                                 .min_w_0()
                                 .text_size(px(type_scale::XS2))
-                                .line_height(px(16.5))
+                                .line_height(px(type_scale::legacy::LH_16_5))
                                 .text_color(rgb(palette.fg3))
                                 .child(subtitle),
                         ),
@@ -5045,7 +5050,7 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = div()
             .w_full()
-            .min_w_0()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(space::S3U));

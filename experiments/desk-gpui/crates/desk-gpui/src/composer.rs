@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
-use crate::theme::{ThemePalette, radius};
+use crate::theme::{ThemePalette, radius, space, type_scale};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
@@ -1898,13 +1898,13 @@ pub fn render_attachment_chips(
     }
     let mut strip = div()
         .w_full()
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(2.0))
+        .px(px(space::S3U))
+        .pt(px(space::S2_5U))
+        .pb(px(space::S0_5U))
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0));
+        .gap(px(space::S1_5U));
 
     for (idx, att) in attachments.iter().enumerate() {
         let remove_path = att.path.clone();
@@ -1920,11 +1920,11 @@ pub fn render_attachment_chips(
             };
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.5))
+                .px(px(space::legacy::PX5))
+                .py(px(space::legacy::PX1_5))
                 .rounded(px(radius::XS))
                 .bg(palette.tint_bg(accent))
-                .text_size(px(9.5))
+                .text_size(px(type_scale::legacy::T9_5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(accent))
                 .child(badge_label)
@@ -1946,22 +1946,22 @@ pub fn render_attachment_chips(
             .min_w(px(crate::theme::space::S8U))
             .max_w(px(260.0))
             .overflow_hidden()
-            .px(px(8.0))
-            .py(px(4.5))
+            .px(px(space::S2U))
+            .py(px(space::legacy::PX4_5))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(kind_badge)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(crate::theme::type_scale::legacy::T11_5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -1971,7 +1971,7 @@ pub fn render_attachment_chips(
                 div()
                     .flex_shrink_0()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg4))
                     .whitespace_nowrap()
                     .child(format_attachment_size(att.size_bytes)),
@@ -2018,16 +2018,16 @@ pub fn render_attach_button(
     let shortcut = crate::theme::SHORTCUT_ATTACH_HINT;
     let mut btn = div()
         .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
+        .px(px(space::S2U))
+        .py(px(space::legacy::PX3))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line2))
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .text_size(px(11.0))
+        .gap(px(space::legacy::PX5))
+        .text_size(px(type_scale::XS2))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if disabled {
             rgb(palette.fg4)
@@ -2044,7 +2044,7 @@ pub fn render_attach_button(
         .child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(9.5))
+                .text_size(px(type_scale::legacy::T9_5))
                 .text_color(rgb(palette.fg4))
                 .child(shortcut),
         );
