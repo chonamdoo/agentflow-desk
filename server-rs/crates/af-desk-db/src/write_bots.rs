@@ -2213,8 +2213,15 @@ impl DeskDb {
                             }
                         }
                     }
-                    if trigger_source.as_deref() == Some("first_chat") {
-                        mark_first_chat_triggered_on_conn(tx, &bid, canonical_rid, now)?;
+                    if trigger_source.as_deref() == Some("first_chat")
+                        && !mark_first_chat_triggered_on_conn(tx, &bid, canonical_rid, now)?
+                    {
+                        return Err(DbError::Conflict {
+                            code: "first_chat_already_triggered",
+                            message: format!(
+                                "Routine {canonical_rid} first_chat already triggered"
+                            ),
+                        });
                     }
                 }
                 tx.execute(
@@ -8097,7 +8104,7 @@ fn mark_first_chat_triggered_on_conn(
     let next_wm = serde_json::to_string(&wm)?;
     let changed = conn.execute(
         "UPDATE bot_watch_cursors SET baseline_recorded = 1, watermark_json = ?3, updated_at = ?4 \
-         WHERE bot_id = ?1 AND routine_id = ?2",
+         WHERE bot_id = ?1 AND routine_id = ?2 AND baseline_recorded = 0",
         params![bot_id, canonical_rid, next_wm, triggered_at_ms],
     )?;
     Ok(changed > 0)
@@ -9692,19 +9699,37 @@ mod bot_name_dedup_tests {
             db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
                 .expect("user chat arms first_chat")
         );
-        db.create_bot_run(
+        let fc_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": fc_rid,
+                    "triggerSource": "first_chat"
+                }),
+            )
+            .expect("trigger first_chat run");
+        assert!(
+            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
+                .expect("first_chat must not fire twice")
+        );
+        db.finish_bot_run(fc_run["runId"].as_str().expect("fc runId"), "DONE", None)
+            .expect("finish first_chat run");
+        let dup_fc = db.create_bot_run(
             &bot_id,
             &json!({
                 "domain": "custom",
                 "routineId": fc_rid,
                 "triggerSource": "first_chat"
             }),
-        )
-        .expect("trigger first_chat run");
-        assert!(
-            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
-                .expect("first_chat must not fire twice")
         );
+        assert!(matches!(
+            dup_fc,
+            Err(crate::DbError::Conflict {
+                code: "first_chat_already_triggered",
+                ..
+            })
+        ));
 
         db.patch_bot_routine(
             &bot_id,

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1642,7 +1642,6 @@ pub async fn handle_parse_schedule_route(
 pub struct RoutineSchedulerState {
     pub last_tick_ms: i64,
     pub last_dispatched_slot_ms: HashMap<(String, String), i64>,
-    pub first_chat_dispatched: HashSet<(String, String)>,
 }
 
 impl RoutineSchedulerState {
@@ -1651,7 +1650,6 @@ impl RoutineSchedulerState {
         Self {
             last_tick_ms: now_ms,
             last_dispatched_slot_ms: HashMap::new(),
-            first_chat_dispatched: HashSet::new(),
         }
     }
 }
@@ -1775,9 +1773,6 @@ pub fn collect_due_routine_slots(
         let default_offset =
             resolve_timezone_offset(meta.get("timezone").and_then(Value::as_str), 0);
         if schedule_mode == "first_chat" {
-            if state.first_chat_dispatched.contains(&cursor_key) {
-                continue;
-            }
             if !db.has_pending_first_chat_trigger(bot_id, routine_id)? {
                 continue;
             }
@@ -1801,7 +1796,6 @@ pub fn collect_due_routine_slots(
                 workflow_id,
                 trigger_source: "first_chat".to_string(),
             });
-            state.first_chat_dispatched.insert(cursor_key);
             continue;
         }
         let since_ms = state
@@ -2727,6 +2721,13 @@ async fn finish_routine_run(
     routine_queue_notify().notify_waiters();
 }
 
+enum QueuedPromotionStep {
+    Promoted,
+    Waiting,
+    NotQueued,
+    Cancel(&'static str, String),
+}
+
 async fn wait_for_queued_routine_promotion(
     spec: &DispatchedRoutineRun,
 ) -> Result<bool, (&'static str, String)> {
@@ -2736,6 +2737,9 @@ async fn wait_for_queued_routine_promotion(
         {
             return Err(("CANCELLED", format!("power_gate_deferred:{reason}")));
         }
+        let notified = routine_queue_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let db = Arc::clone(&spec.runtime.db);
         let bid = spec.bot_id.clone();
         let rid = spec.routine_id.clone();
@@ -2743,25 +2747,61 @@ async fn wait_for_queued_routine_promotion(
         let step = run_db(&db, move |d| {
             let promoted = d.try_promote_queued_bot_run(&bid, &rid, &run_id)?;
             if promoted {
-                return Ok((true, Some("RUNNING".to_string()), true));
+                return Ok(QueuedPromotionStep::Promoted);
             }
             let cur_state = d.get_bot_run_state(&run_id)?;
-            let routine_exists = find_owned_bot_routine(d, &bid, &rid).is_ok();
-            Ok((false, cur_state, routine_exists))
+            if cur_state.as_deref() != Some("QUEUED") {
+                return Ok(QueuedPromotionStep::NotQueued);
+            }
+            let bot = d.get_bot(&bid)?;
+            let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
+            if bot_state == "estopped" {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "ESTOPPED",
+                    "bot_estopped".to_string(),
+                ));
+            }
+            if bot_state == "archived" {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "bot_archived".to_string(),
+                ));
+            }
+            let Ok(routine) = find_owned_bot_routine(d, &bid, &rid) else {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "routine_deleted".to_string(),
+                ));
+            };
+            let paused = routine
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || routine
+                    .get("watchDisabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || routine.get("state").and_then(Value::as_str) == Some("paused");
+            if paused {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "routine_paused".to_string(),
+                ));
+            }
+            Ok(QueuedPromotionStep::Waiting)
         })
         .await;
         match step {
-            Ok((true, _, _)) => {
+            Ok(QueuedPromotionStep::Promoted) => {
                 sync_db_events_and_notify(&spec.runtime.db, &spec.runtime.realtime).await;
                 return Ok(true);
             }
-            Ok((false, Some(st), routine_exists)) if st == "QUEUED" => {
-                if !routine_exists {
-                    return Err(("CANCELLED", "routine_deleted".to_string()));
-                }
-            }
-            Ok((false, _, _)) => {
+            Ok(QueuedPromotionStep::Waiting) => {}
+            Ok(QueuedPromotionStep::NotQueued) => {
                 return Ok(false);
+            }
+            Ok(QueuedPromotionStep::Cancel(terminal, reason)) => {
+                return Err((terminal, reason));
             }
             Err(err) => {
                 let terminal = if matches!(
@@ -2779,8 +2819,8 @@ async fn wait_for_queued_routine_promotion(
             }
         }
         tokio::select! {
-            _ = routine_queue_notify().notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            _ = notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
         }
     }
 }
@@ -4418,6 +4458,37 @@ mod tests {
                 .is_empty()
         );
 
+        db.patch_bot_routine(
+            &bot_id,
+            "fc-unit",
+            &json!({ "scheduleMode": "daily", "timeOfDay": "09:00" }),
+        )
+        .expect("switch first_chat to daily");
+        db.patch_bot_routine(&bot_id, "fc-unit", &json!({ "scheduleMode": "first_chat" }))
+            .expect("re-arm first_chat");
+        db.upsert_bot_chat_turn_with_initial_content(
+            &bot_id,
+            &json!({ "conversationId": "conv-fc-rearm", "content": "hi again" }),
+            Some("ok"),
+        )
+        .expect("second user chat after re-arm");
+        db.set_estop(true).expect("estop on");
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 5_000).expect("estop tick"),
+            0
+        );
+        db.set_estop(false).expect("estop off");
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 6_000)
+                .expect("same scheduler state must fire re-armed first_chat after estop recovery"),
+            1
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut fc_state, at_quiet_slot + 7_000)
+                .expect("re-armed first_chat must not fire twice"),
+            0
+        );
+
         db.create_bot_routine(
             &bot_id,
             &json!({
@@ -4465,6 +4536,149 @@ mod tests {
                 .as_deref(),
             Some("RUNNING")
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn queued_routine_cancels_and_releases_awake_hold_when_paused_or_archived() {
+        use std::fs;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use af_desk_db::DeskDb;
+
+        use super::{BotChatRuntime, DispatchedRoutineRun, execute_dispatched_routine_run};
+        use crate::event_hub::Batch4State;
+        use crate::power_gate::{
+            BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
+        };
+        use crate::routes_batch3::Batch3State;
+
+        let dir = std::env::temp_dir().join(format!("sched-q-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Queue Cancel Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-pause-cancel",
+                "title": "Pause Cancel",
+                "scheduleMode": "interval",
+                "intervalMinutes": 5,
+                "overlapPolicy": "queue",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let rid = format!("{bot_id}:rt-pause-cancel");
+        let r1 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+            )
+            .expect("run 1");
+        let r2 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+            )
+            .expect("run 2 queued");
+        assert_eq!(r1["state"], "RUNNING");
+        assert_eq!(r2["state"], "QUEUED");
+        let r2_id = r2["runId"].as_str().expect("r2 id").to_string();
+
+        let fake = FakePowerStateProvider::new(false, true, 1);
+        let power_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&fake) as Arc<dyn PowerStateProvider>
+        ));
+        let lease = power_gate.power().begin_run("queued-pause").expect("lease");
+        assert_eq!(fake.stats().active_holds, 1);
+
+        db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": true }))
+            .expect("pause routine");
+
+        execute_dispatched_routine_run(DispatchedRoutineRun {
+            runtime: BotChatRuntime {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: dir.clone(),
+            },
+            bot_id: bot_id.clone(),
+            routine_id: rid.clone(),
+            run_id: r2_id.clone(),
+            prompt: "queued".to_string(),
+            deep_drill: false,
+            workflow_id: None,
+            workflow_run_id: None,
+            initially_queued: true,
+            gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
+        })
+        .await;
+
+        assert_eq!(
+            db.get_bot_run_state(&r2_id).expect("r2 state").as_deref(),
+            Some("CANCELLED")
+        );
+        assert_eq!(fake.stats().active_holds, 0);
+
+        db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": false }))
+            .expect("resume routine");
+        let r3 = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+            )
+            .expect("run 3 queued");
+        assert_eq!(r3["state"], "QUEUED");
+        let r3_id = r3["runId"].as_str().expect("r3 id").to_string();
+
+        let lease2 = power_gate
+            .power()
+            .begin_run("queued-archive")
+            .expect("lease2");
+        assert_eq!(fake.stats().active_holds, 1);
+        db.archive_bot(&bot_id).expect("archive bot");
+
+        let wait_fut = execute_dispatched_routine_run(DispatchedRoutineRun {
+            runtime: BotChatRuntime {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: dir.clone(),
+            },
+            bot_id: bot_id.clone(),
+            routine_id: rid,
+            run_id: r3_id.clone(),
+            prompt: "queued".to_string(),
+            deep_drill: false,
+            workflow_id: None,
+            workflow_run_id: None,
+            initially_queued: true,
+            gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease2)),
+        });
+        tokio::time::timeout(Duration::from_secs(2), wait_fut)
+            .await
+            .expect("archived bot queued run must cancel immediately");
+
+        assert_eq!(
+            db.get_bot_run_state(&r3_id).expect("r3 state").as_deref(),
+            Some("CANCELLED")
+        );
+        assert_eq!(fake.stats().active_holds, 0);
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
