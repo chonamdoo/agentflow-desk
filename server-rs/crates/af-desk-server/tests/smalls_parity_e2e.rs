@@ -879,6 +879,7 @@ async fn studios_bot_command_enforces_mobile_readonly_and_bot_self_approval_guar
         host_state: &srv_state.host_state,
         ingress_mode: &af_desk_server::auth::IngressMode::Local,
         actor: "mobile:readonly",
+        bearer_token: None,
         install_token: "tok",
         version: "0.1.0",
         port: 0,
