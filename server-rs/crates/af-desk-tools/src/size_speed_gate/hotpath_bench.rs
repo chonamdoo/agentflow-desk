@@ -30,7 +30,7 @@ pub const HOTPATH_KEYS: [&str; 4] = [
     "verify_skill_manifest",
 ];
 pub const DEFAULT_HOTPATH_ITERATIONS: usize = 500;
-const HOTPATH_JS_SAMPLES: usize = 3;
+const HOTPATH_SAMPLES: usize = 3;
 
 static HOTPATH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -114,11 +114,11 @@ const SANITIZE_EXTRA_ENV: [(&str, &str); 2] = [
 const SANITIZE_SANDBOX_ROOT: &str = "/tmp/af-bench-sandbox";
 
 const JS_HOTPATH_HARNESS_MJS: &str = r##"import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { lstat, open, readdir, readFile } from "node:fs/promises";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const iters = Number(process.env.AF_BENCH_ITERS);
+const numSamples = Number(process.env.AF_BENCH_SAMPLES || "3");
 const repoRoot = process.env.AF_BENCH_REPO_ROOT;
 const lockPath = process.env.AF_BENCH_LOCK_PATH;
 const skillDir = process.env.AF_BENCH_SKILL_DIR;
@@ -174,16 +174,6 @@ function cmpAscii(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function sortJson(v) {
-  if (Array.isArray(v)) return v.map(sortJson);
-  if (v && typeof v === "object") {
-    const out = {};
-    for (const k of Object.keys(v).sort(cmpAscii)) out[k] = sortJson(v[k]);
-    return out;
-  }
-  return v;
-}
-
 function sha256Hex(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
@@ -211,8 +201,12 @@ function sanitizeEnvOnce() {
   out.set("XDG_DATA_HOME", `${sandboxRoot}/home/.local/share`);
   for (const [k, v] of FIXED_SERVER_ENV) out.set(k, v);
   for (const k of PROXY_KEYS) out.set(k, "http://127.0.0.1:1");
+  return out;
+}
+
+function summarizeSanitizeEnv(map) {
   const sorted = {};
-  for (const k of Array.from(out.keys()).sort(cmpAscii)) sorted[k] = out.get(k);
+  for (const k of Array.from(map.keys()).sort(cmpAscii)) sorted[k] = map.get(k);
   return JSON.stringify(sorted);
 }
 
@@ -264,9 +258,9 @@ function dispatchRpc(req) {
   };
 }
 
-function frameRpcStream(rawStream) {
+function frameRpcStream(rawBytes) {
+  const rawStream = rawBytes.toString("utf8");
   let out = "";
-  let lineCount = 0;
   for (const rawLine of rawStream.split("\n")) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     const trimmed = line.trim();
@@ -279,11 +273,18 @@ function frameRpcStream(rawStream) {
       resp = { error: { code: -32700, message: `Parse: ${String(e)}` }, id: null, jsonrpc: "2.0" };
     }
     if (resp !== null) {
-      out += JSON.stringify(sortJson(resp)) + "\n";
-      lineCount += 1;
+      out += JSON.stringify(resp) + "\n";
     }
   }
-  return `${sha256Hex(Buffer.from(out, "utf8"))}|lines=${lineCount}`;
+  return Buffer.from(out, "utf8");
+}
+
+function summarizeFrameRpc(buf) {
+  let lineCount = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0a) lineCount += 1;
+  }
+  return `${sha256Hex(buf)}|lines=${lineCount}`;
 }
 
 function classifySkillRole(relPath) {
@@ -365,7 +366,7 @@ function parseSkillMd(bytes) {
   }
   if (!SKILL_NAME_RE.test(name) || !description || !license || !version) throw new Error("missing frontmatter fields");
   const bodyBuf = Buffer.from(body, "utf8");
-  return { name, version, body_sha256: sha256Hex(bodyBuf), body_bytes: bodyBuf.length };
+  return { name, version, license, body_sha256: sha256Hex(bodyBuf), body_bytes: bodyBuf.length };
 }
 
 function parseManifestYaml(skillName, bytes, releasePaths) {
@@ -460,14 +461,18 @@ function verifySkillManifestOnce(files, expectedSkillName) {
   const summary = manifestBytes ? parseManifestYaml(expectedSkillName, manifestBytes, paths) : { inject: [] };
   const treeEntries = files.map(([rel, bytes]) => [rel, bytes.length, sha256Hex(bytes)]);
   const treeSha = computeDeskTreeV1(treeEntries);
-  return JSON.stringify({
+  return {
     body_bytes: parsed.body_bytes,
     body_sha256: parsed.body_sha256,
     inject: summary.inject,
     name: parsed.name,
     tree_sha256: treeSha,
     version: parsed.version,
-  });
+  };
+}
+
+function summarizeSkillManifest(summary) {
+  return JSON.stringify(summary);
 }
 
 function validateLockStructure(lock) {
@@ -483,41 +488,42 @@ function validateLockStructure(lock) {
         throw new Error("bad release coords");
       }
       if (rel.body.algo !== "desk-body-v1" || !HEX64_RE.test(rel.body.sha256)) throw new Error("bad release body");
+      if (rel.source.path !== `skills/desk/${entry.id}/${rel.version}`) throw new Error("bad source path");
     }
   }
 }
 
-async function readOpenedRegularNoFollowAsync(filePath, maxBytes) {
+function readOpenedRegularNoFollowSync(filePath, maxBytes) {
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
-  const fh = await open(filePath, flags);
+  const fd = openSync(filePath, flags);
   try {
-    const st = await fh.stat();
+    const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`non-regular ${filePath}`);
     if (st.size > maxBytes) throw new Error(`too large ${filePath}`);
-    const data = await fh.readFile();
+    const data = readFileSync(fd);
     if (data.length > maxBytes) throw new Error(`too large ${filePath}`);
     return data;
   } finally {
-    await fh.close();
+    closeSync(fd);
   }
 }
 
-async function openDirNoFollowAsync(dirPath) {
+function openDirNoFollowSync(dirPath) {
   const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY || 0) | (fsConstants.O_NOFOLLOW || 0);
-  const fh = await open(dirPath, flags);
+  const fd = openSync(dirPath, flags);
   try {
-    const st = await fh.stat();
+    const st = fstatSync(fd);
     if (!st.isDirectory()) throw new Error(`not directory ${dirPath}`);
   } finally {
-    await fh.close();
+    closeSync(fd);
   }
 }
 
-async function walkExistingDirNoFollowAsync(base, relDir) {
+function walkExistingDirNoFollowSync(base, relDir) {
   if (!relDir || relDir.startsWith("/") || relDir.includes("\\") || relDir.includes("\0")) {
     throw new Error(`unsafe rel dir ${relDir}`);
   }
-  const rootSt = await lstat(base);
+  const rootSt = lstatSync(base);
   if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) throw new Error("invalid base dir");
   let cur = base;
   for (const seg of relDir.split("/")) {
@@ -525,56 +531,60 @@ async function walkExistingDirNoFollowAsync(base, relDir) {
       throw new Error(`forbidden seg ${seg}`);
     }
     cur = join(cur, seg);
-    const st = await lstat(cur);
+    const st = lstatSync(cur);
     if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`invalid segment ${cur}`);
   }
   return cur;
 }
 
-async function readSkillTreeNoFollowAsync(dir) {
-  const st = await lstat(dir);
+function readSkillTreeNoFollowSync(dir) {
+  const MAX_SKILL_TREE_DEPTH = 16;
+  const MAX_FILES = 512;
+  const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+  const st = lstatSync(dir);
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("invalid skill dir");
   const out = [];
   let totalBytes = 0;
-  async function walk(cur, prefix) {
-    await openDirNoFollowAsync(cur);
-    const names = (await readdir(cur)).sort(cmpAscii);
+  function walk(cur, prefix, depth) {
+    if (depth > MAX_SKILL_TREE_DEPTH) throw new Error("skill tree depth exceeded");
+    openDirNoFollowSync(cur);
+    const names = readdirSync(cur).sort(cmpAscii);
     for (const name of names) {
       if (!name || name === "." || name === ".." || name.startsWith(".") || FORBIDDEN_PATH_SEGMENTS.has(name.toLowerCase())) {
         throw new Error(`disallowed entry ${name}`);
       }
       const child = join(cur, name);
-      const mst = await lstat(child);
+      const mst = lstatSync(child);
       if (mst.isSymbolicLink()) throw new Error(`symlink rejected ${child}`);
       const rel = prefix ? `${prefix}/${name}` : name;
       if (mst.isDirectory()) {
-        await walk(child, rel);
+        walk(child, rel, depth + 1);
       } else if (mst.isFile()) {
-        const cap = rel === "SKILL.md" ? 65536 : 262144;
-        const data = await readOpenedRegularNoFollowAsync(child, cap);
+        if (out.length >= MAX_FILES) throw new Error("too many files");
+        const cap = rel === "SKILL.md" ? 65536 : 100000;
+        const data = readOpenedRegularNoFollowSync(child, cap);
         totalBytes += data.length;
-        if (totalBytes > 2097152) throw new Error("release too large");
+        if (totalBytes > MAX_TOTAL_BYTES) throw new Error("release too large");
         out.push([rel, data]);
       } else {
         throw new Error(`non-regular ${child}`);
       }
     }
   }
-  await walk(dir, "");
+  walk(dir, "", 0);
   out.sort((a, b) => cmpAscii(a[0], b[0]));
   return out;
 }
 
-async function verifyLockOnce(root, file) {
-  const lock = JSON.parse(await readFile(file, "utf8"));
+function verifyLockOnce(root, file) {
+  const lock = JSON.parse(readFileSync(file, "utf8"));
   validateLockStructure(lock);
-  const releases = [];
   for (const entry of lock.skills) {
     for (const rel of entry.releases) {
       if (rel.purged) throw new Error("unexpected purged release");
       if (rel.revoked) throw new Error("unexpected revoked release");
-      const dir = await walkExistingDirNoFollowAsync(root, rel.source.path);
-      const files = await readSkillTreeNoFollowAsync(dir);
+      const dir = walkExistingDirNoFollowSync(root, rel.source.path);
+      const files = readSkillTreeNoFollowSync(dir);
       const byPath = new Map(files);
       const paths = new Set(byPath.keys());
       const treeEntries = [];
@@ -591,14 +601,26 @@ async function verifyLockOnce(root, file) {
       const manifestBytes = byPath.get("manifest.yaml");
       if (manifestBytes) parseManifestYaml(entry.id, manifestBytes, paths);
       const parsed = parseSkillMd(byPath.get("SKILL.md"));
+      if (parsed.name !== entry.id || parsed.version !== rel.version || parsed.license !== rel.license) {
+        throw new Error("skill identity mismatch");
+      }
       if (parsed.body_sha256 !== rel.body.sha256 || parsed.body_bytes !== rel.body.bytes) {
         throw new Error("body mismatch");
       }
+    }
+  }
+  return lock;
+}
+
+function summarizeSkillLock(lock) {
+  const releases = [];
+  for (const entry of lock.skills) {
+    for (const rel of entry.releases) {
       releases.push({
-        body_sha256: parsed.body_sha256,
-        file_count: files.length,
+        body_sha256: rel.body.sha256,
+        file_count: rel.files.length,
         id: entry.id,
-        tree_sha256: treeSha,
+        tree_sha256: rel.tree.sha256,
         version: rel.version,
       });
     }
@@ -606,45 +628,47 @@ async function verifyLockOnce(root, file) {
   return JSON.stringify({ releases, schema: lock.schema });
 }
 
-function bench(fn) {
-  let out = "";
+function bench(fn, summarize) {
+  let last;
   const warmup = Math.min(5, iters);
-  for (let w = 0; w < warmup; w++) out = fn();
-  const t0 = performance.now();
-  for (let i = 0; i < iters; i++) out = fn();
-  return { ms: performance.now() - t0, out };
+  for (let w = 0; w < warmup; w++) last = fn();
+  const samples = [];
+  for (let s = 0; s < numSamples; s++) {
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i++) last = fn();
+    samples.push(performance.now() - t0);
+  }
+  const out = summarize(last);
+  return { samples, out };
 }
 
-async function benchAsync(fn) {
-  let out = "";
-  const warmup = Math.min(5, iters);
-  for (let w = 0; w < warmup; w++) out = await fn();
-  const t0 = performance.now();
-  for (let i = 0; i < iters; i++) out = await fn();
-  return { ms: performance.now() - t0, out };
-}
-
-const rpcStream = RPC_BLOCK.repeat(iters);
-function benchFrameRpc(stream) {
-  let out = "";
+const rpcWarmBytes = Buffer.from(RPC_BLOCK, "utf8");
+const rpcStreamBytes = Buffer.from(RPC_BLOCK.repeat(iters), "utf8");
+function benchFrameRpc(streamBytes, summarize) {
+  let last = Buffer.alloc(0);
   const warmup = Math.min(3, Math.max(1, Math.floor(iters / 100)));
-  for (let w = 0; w < warmup; w++) out = frameRpcStream(RPC_BLOCK);
-  const t0 = performance.now();
-  out = frameRpcStream(stream);
-  return { ms: performance.now() - t0, out };
+  for (let w = 0; w < warmup; w++) last = frameRpcStream(rpcWarmBytes);
+  const samples = [];
+  for (let s = 0; s < numSamples; s++) {
+    const t0 = performance.now();
+    last = frameRpcStream(streamBytes);
+    samples.push(performance.now() - t0);
+  }
+  const out = summarize(last);
+  return { samples, out };
 }
 
-const rEnv = bench(sanitizeEnvOnce);
-const rRpc = benchFrameRpc(rpcStream);
-const rLock = await benchAsync(() => verifyLockOnce(repoRoot, lockPath));
-const rSkill = await benchAsync(async () => verifySkillManifestOnce(await readSkillTreeNoFollowAsync(skillDir), "bench-skill"));
+const rEnv = bench(sanitizeEnvOnce, summarizeSanitizeEnv);
+const rRpc = benchFrameRpc(rpcStreamBytes, summarizeFrameRpc);
+const rLock = bench(() => verifyLockOnce(repoRoot, lockPath), summarizeSkillLock);
+const rSkill = bench(() => verifySkillManifestOnce(readSkillTreeNoFollowSync(skillDir), "bench-skill"), summarizeSkillManifest);
 
 console.log(JSON.stringify({
-  timings: {
-    sanitize_env: rEnv.ms,
-    frame_rpc: rRpc.ms,
-    verify_lock: rLock.ms,
-    verify_skill_manifest: rSkill.ms,
+  samples: {
+    sanitize_env: rEnv.samples,
+    frame_rpc: rRpc.samples,
+    verify_lock: rLock.samples,
+    verify_skill_manifest: rSkill.samples,
   },
   outputs: {
     sanitize_env: rEnv.out,
@@ -654,6 +678,10 @@ console.log(JSON.stringify({
   },
 }));
 "##;
+
+pub fn js_hotpath_harness_source() -> &'static str {
+    JS_HOTPATH_HARNESS_MJS
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct HotpathTimings {
@@ -833,7 +861,7 @@ impl Drop for TempHotpathFixture {
     }
 }
 
-fn probe_leader_mcp_version(state: &LeaderBridgeState) -> Result<String, String> {
+pub fn probe_leader_mcp_version(state: &LeaderBridgeState) -> Result<String, String> {
     let init_req = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
 "#;
     let mut out = Vec::new();
@@ -869,7 +897,7 @@ fn measure_rust_sanitize_env(iterations: usize) -> Result<(f64, String), String>
         black_box(map.len());
     }
     let mut last_map = BTreeMap::new();
-    let mut samples = [0.0f64; 3];
+    let mut samples = [0.0f64; HOTPATH_SAMPLES];
     for slot in &mut samples {
         let t0 = Instant::now();
         for _ in 0..iterations {
@@ -904,7 +932,7 @@ fn measure_rust_frame_rpc(
     }
 
     let mut last_out = Vec::with_capacity(stream_bytes.len());
-    let mut samples = [0.0f64; 3];
+    let mut samples = [0.0f64; HOTPATH_SAMPLES];
     for slot in &mut samples {
         last_out.clear();
         let t0 = Instant::now();
@@ -951,7 +979,7 @@ fn measure_rust_verify_lock(
             .map_err(|e| format!("verify_lock warmup check: {e}"))?;
     }
     let mut last_lock = None;
-    let mut samples = [0.0f64; 3];
+    let mut samples = [0.0f64; HOTPATH_SAMPLES];
     for slot in &mut samples {
         let t0 = Instant::now();
         for _ in 0..iterations {
@@ -1032,7 +1060,7 @@ fn measure_rust_verify_skill_manifest(
         black_box(out);
     }
     let mut last_out = None;
-    let mut samples = [0.0f64; 3];
+    let mut samples = [0.0f64; HOTPATH_SAMPLES];
     for slot in &mut samples {
         let t0 = Instant::now();
         for _ in 0..iterations {
@@ -1108,6 +1136,42 @@ fn require_valid_timing(obj: &Map<String, Value>, key: &str, runtime: &str) -> R
     Ok(val)
 }
 
+fn require_valid_timing_or_samples(val: &Value, key: &str, runtime: &str) -> Result<f64, String> {
+    if let Some(samples_obj) = val.get("samples").and_then(Value::as_object) {
+        let arr = samples_obj
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!("hotpath-gate FAIL: {runtime} output missing samples for {key}")
+            })?;
+        if arr.len() != HOTPATH_SAMPLES {
+            return Err(format!(
+                "hotpath-gate FAIL: {runtime} unexpected sample count for {key}: {}",
+                arr.len()
+            ));
+        }
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            let v = item.as_f64().ok_or_else(|| {
+                format!("hotpath-gate FAIL: {runtime} non-numeric sample for {key}")
+            })?;
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!(
+                    "hotpath-gate FAIL: {runtime} invalid timing for {key}: {v}"
+                ));
+            }
+            parsed.push(v);
+        }
+        return percentile_ms(&parsed, 0.50)
+            .ok_or_else(|| format!("hotpath-gate FAIL: {runtime} empty samples for {key}"));
+    }
+    let timings = val
+        .get("timings")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("hotpath-gate FAIL: {runtime} missing timings object"))?;
+    require_valid_timing(timings, key, runtime)
+}
+
 pub fn parse_js_hotpath_output(
     stdout: &[u8],
     expected: &HotpathOutputs,
@@ -1121,10 +1185,6 @@ pub fn parse_js_hotpath_output(
         .ok_or_else(|| format!("hotpath-gate FAIL: {runtime} produced empty output"))?;
     let val: Value = serde_json::from_str(last_line.trim())
         .map_err(|e| format!("hotpath-gate FAIL: {runtime} invalid JSON: {e}"))?;
-    let timings = val
-        .get("timings")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("hotpath-gate FAIL: {runtime} missing timings object"))?;
     let outputs = val
         .get("outputs")
         .and_then(Value::as_object)
@@ -1148,10 +1208,14 @@ pub fn parse_js_hotpath_output(
     }
 
     Ok(HotpathTimings {
-        sanitize_env_ms: require_valid_timing(timings, "sanitize_env", runtime)?,
-        frame_rpc_ms: require_valid_timing(timings, "frame_rpc", runtime)?,
-        verify_lock_ms: require_valid_timing(timings, "verify_lock", runtime)?,
-        verify_skill_manifest_ms: require_valid_timing(timings, "verify_skill_manifest", runtime)?,
+        sanitize_env_ms: require_valid_timing_or_samples(&val, "sanitize_env", runtime)?,
+        frame_rpc_ms: require_valid_timing_or_samples(&val, "frame_rpc", runtime)?,
+        verify_lock_ms: require_valid_timing_or_samples(&val, "verify_lock", runtime)?,
+        verify_skill_manifest_ms: require_valid_timing_or_samples(
+            &val,
+            "verify_skill_manifest",
+            runtime,
+        )?,
     })
 }
 
@@ -1203,7 +1267,11 @@ pub fn validate_rust_hotpaths_faster_than_js(
     Ok(summary)
 }
 
-fn measure_js_hotpaths_via_process(
+pub fn sanitized_js_bench_env() -> BTreeMap<String, String> {
+    sanitized_js_env()
+}
+
+pub fn measure_js_hotpaths_via_process(
     program: &str,
     fixture: &TempHotpathFixture,
     expected: &HotpathOutputs,
@@ -1212,6 +1280,7 @@ fn measure_js_hotpaths_via_process(
 ) -> Result<Option<HotpathTimings>, String> {
     let mut child_env = base_env.clone();
     child_env.insert("AF_BENCH_ITERS".to_string(), iterations.to_string());
+    child_env.insert("AF_BENCH_SAMPLES".to_string(), HOTPATH_SAMPLES.to_string());
     child_env.insert(
         "AF_BENCH_REPO_ROOT".to_string(),
         fixture.repo_root.display().to_string(),
@@ -1235,47 +1304,23 @@ fn measure_js_hotpaths_via_process(
     let script_arg = fixture.js_script_path.display().to_string();
     let args = [script_arg.as_str()];
 
-    let mut env_samples = [0.0f64; HOTPATH_JS_SAMPLES];
-    let mut rpc_samples = [0.0f64; HOTPATH_JS_SAMPLES];
-    let mut lock_samples = [0.0f64; HOTPATH_JS_SAMPLES];
-    let mut skill_samples = [0.0f64; HOTPATH_JS_SAMPLES];
-
-    for idx in 0..HOTPATH_JS_SAMPLES {
-        match run_command_with_timeout(program, &args, &child_env, JS_BENCH_TIMEOUT) {
-            TimedCommandOutcome::Missing if idx == 0 => return Ok(None),
-            TimedCommandOutcome::Missing => {
-                return Err(format!("hotpath-gate FAIL: {program} disappeared mid-run"));
-            }
-            TimedCommandOutcome::TimedOut => {
+    match run_command_with_timeout(program, &args, &child_env, JS_BENCH_TIMEOUT) {
+        TimedCommandOutcome::Missing => Ok(None),
+        TimedCommandOutcome::TimedOut => Err(format!(
+            "hotpath-gate FAIL: {program} hotpath bench timed out"
+        )),
+        TimedCommandOutcome::SpawnFailed(e) => {
+            Err(format!("hotpath-gate FAIL: {program} spawn failed: {e}"))
+        }
+        TimedCommandOutcome::Completed { status, stdout } => {
+            if !status.success() {
                 return Err(format!(
-                    "hotpath-gate FAIL: {program} hotpath bench timed out"
+                    "hotpath-gate FAIL: {program} exited with status {status}"
                 ));
             }
-            TimedCommandOutcome::SpawnFailed(e) => {
-                return Err(format!("hotpath-gate FAIL: {program} spawn failed: {e}"));
-            }
-            TimedCommandOutcome::Completed { status, stdout } => {
-                if !status.success() {
-                    return Err(format!(
-                        "hotpath-gate FAIL: {program} exited with status {status}"
-                    ));
-                }
-                let parsed = parse_js_hotpath_output(&stdout, expected, program)?;
-                env_samples[idx] = parsed.sanitize_env_ms;
-                rpc_samples[idx] = parsed.frame_rpc_ms;
-                lock_samples[idx] = parsed.verify_lock_ms;
-                skill_samples[idx] = parsed.verify_skill_manifest_ms;
-            }
+            parse_js_hotpath_output(&stdout, expected, program).map(Some)
         }
     }
-
-    Ok(Some(HotpathTimings {
-        sanitize_env_ms: percentile_ms(&env_samples, 0.50).ok_or("no sanitize_env js samples")?,
-        frame_rpc_ms: percentile_ms(&rpc_samples, 0.50).ok_or("no frame_rpc js samples")?,
-        verify_lock_ms: percentile_ms(&lock_samples, 0.50).ok_or("no verify_lock js samples")?,
-        verify_skill_manifest_ms: percentile_ms(&skill_samples, 0.50)
-            .ok_or("no verify_skill_manifest js samples")?,
-    }))
 }
 
 pub fn check_js_hotpaths_gate_with<F>(
