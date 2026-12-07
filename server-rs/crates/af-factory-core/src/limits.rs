@@ -60,6 +60,8 @@ pub struct FactoryLimits {
     pub main_ci_watch_seconds: u64,
     #[serde(default)]
     pub auto_merge: bool,
+    #[serde(default)]
+    pub spec_approval: bool,
 }
 
 impl Default for FactoryLimits {
@@ -78,6 +80,7 @@ impl Default for FactoryLimits {
             ci_grace_seconds: default_ci_grace_seconds(),
             main_ci_watch_seconds: default_main_ci_watch_seconds(),
             auto_merge: false,
+            spec_approval: false,
         }
     }
 }

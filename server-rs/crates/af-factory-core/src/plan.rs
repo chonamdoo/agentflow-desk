@@ -179,6 +179,7 @@ pub enum InboxKind {
     ReadyToMerge,
     Held { reason: HeldReason },
     LoopPaused { reason: PauseReason },
+    SpecApproval,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -212,6 +213,9 @@ pub enum Effect {
         priority: InboxPriority,
     },
     ResolveInbox {
+        item_id: String,
+    },
+    RequestSpec {
         item_id: String,
     },
 }
@@ -297,19 +301,28 @@ pub fn plan(
                 && can_start_new_build(loop_state, limits)
                 && obs.board_run.is_none()
             {
-                effects.push(Effect::AfStart {
-                    item_id: item.id.clone(),
-                    origin: item.origin(),
-                    request_id: request_id.clone(),
-                    title: item.issue.title.clone(),
-                });
+                if limits.spec_approval && !item.is_spec_approved() {
+                    effects.push(Effect::RequestSpec {
+                        item_id: item.id.clone(),
+                    });
+                } else {
+                    effects.push(Effect::AfStart {
+                        item_id: item.id.clone(),
+                        origin: item.origin(),
+                        request_id: request_id.clone(),
+                        title: item.issue.title.clone(),
+                    });
+                }
             }
         }
         StageData::Building {
             request_id,
             run: None,
         } => {
-            if obs.board_run.is_none() && can_recover_initiated_build(loop_state, limits) {
+            if !item.is_spec_blocking_build()
+                && obs.board_run.is_none()
+                && can_recover_initiated_build(loop_state, limits)
+            {
                 effects.push(Effect::AfStart {
                     item_id: item.id.clone(),
                     origin: item.origin(),
@@ -355,6 +368,9 @@ pub fn plan(
 }
 
 fn desired_inbox(item: &ItemState) -> Option<(InboxKind, InboxPriority)> {
+    if item.is_spec_pending() {
+        return Some((InboxKind::SpecApproval, InboxPriority::Normal));
+    }
     match &item.data {
         StageData::Ready { .. } => Some((InboxKind::ReadyToMerge, InboxPriority::Normal)),
         StageData::Held { reason, .. } => {

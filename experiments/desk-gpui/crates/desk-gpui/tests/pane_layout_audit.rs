@@ -6360,6 +6360,7 @@ fn measure_all_secondary_screens(
         dimension: desk_protocol::UsageBreakdownDimension::Provider,
         metric: ReportChartMetric::Cost,
         selected_project_id: None,
+        selected_day: None,
         projects: &report_projects,
         report: &report,
         buckets: &report.by_provider,
