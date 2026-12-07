@@ -788,10 +788,10 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
 
     let body = sections.join("\n\n");
     let room = BRIEF_MAX
-        .saturating_sub(head.len())
-        .saturating_sub(tail.len())
+        .saturating_sub(head.chars().count())
+        .saturating_sub(tail.chars().count())
         .saturating_sub(4);
-    let fitted = if body.len() <= room {
+    let fitted = if body.chars().count() <= room {
         body
     } else {
         format!(
@@ -1107,7 +1107,7 @@ async fn run_handoff_or_review(
         source_branch: &source_branch,
         base_branch: &base_branch,
         source_workdir: &source_workdir,
-        restored: had_live_changes || latest_cp.is_some(),
+        restored: had_live_changes,
         root_items: &snapshot.root_items,
         last_turn: snapshot.last_turn.as_ref(),
         edited_paths: &snapshot.edited_paths,

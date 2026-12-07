@@ -319,6 +319,15 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         .expect("turn1 id")
         .to_string();
 
+    let (st, restore_t1) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "turnId": t1_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restore_t1}");
+
     fs::write(
         harness.repo_dir.join("src/lib.rs"),
         "pub fn v() -> i32 { 2 }\n",
@@ -499,6 +508,26 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_promote}");
     assert_eq!(bad_promote["error"]["code"], "invalid_session_mode");
 
+    let (st, missing_cp_idx) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 999 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_cp_idx}");
+    assert_eq!(missing_cp_idx["error"]["code"], "checkpoint_not_found");
+
+    let (st, missing_cp_turn) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "turnId": "no-such-turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_cp_turn}");
+    assert_eq!(missing_cp_turn["error"]["code"], "checkpoint_not_found");
+
     harness.shutdown().await;
 }
 
@@ -654,6 +683,54 @@ exit 1
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{af_refusal}");
     assert_eq!(af_refusal["error"]["code"], "af_session_unsupported");
+
+    let (st, ev_restore_refusal) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/restore"),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ev_restore_refusal}");
+    assert_eq!(
+        ev_restore_refusal["error"]["code"],
+        "everyday_session_no_git"
+    );
+
+    let non_git_dir = harness.root.join("plain-dir-restore");
+    fs::create_dir_all(&non_git_dir).expect("create non-git dir");
+    let db_solo = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
+    let non_git_c = non_git_dir.clone();
+    let solo_cp_sess = tokio::task::spawn_blocking(move || {
+        let (s2, _) = db_solo.create_session(&json!({
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "Solo turn without baseline",
+            "cwd": non_git_c,
+        }))?;
+        db_solo.insert_session_checkpoint(
+            &s2.id,
+            0,
+            "refs/codeden/checkpoints/solo/0",
+            "0000000000000000000000000000000000000000",
+            Some("solo-turn-0"),
+            "2026-01-01T00:00:00Z",
+        )?;
+        Ok::<_, af_desk_db::DbError>(s2)
+    })
+    .await
+    .expect("join")
+    .expect("create solo cp session");
+
+    let (st, no_base_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{}/restore", solo_cp_sess.id),
+            Some(json!({ "turnId": "solo-turn-0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{no_base_err}");
+    assert_eq!(no_base_err["error"]["code"], "no_baseline");
 
     let (st, bad_proj_path) = harness
         .call(
