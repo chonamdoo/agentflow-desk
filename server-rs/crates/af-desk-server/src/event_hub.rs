@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::computer_use::ComputerUseManager;
-use crate::features::realtime::pty_session::PtySessionRegistry;
+use crate::pty_registry::PtySessionRegistry;
 use crate::routes_batch1::run_db;
 
 pub const EVENT_DRAIN_PAGE_SIZE: usize = 500;
