@@ -4,7 +4,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsSideChat,
         routes: &[route(Verb::Post, "/api/sessions/*/side-chat")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::SessionsReview,
