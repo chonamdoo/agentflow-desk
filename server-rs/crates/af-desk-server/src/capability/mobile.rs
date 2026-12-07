@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, available, not_built, route};
+use super::{Capability, Row, Verb, available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -12,6 +12,6 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::MobilePush,
         routes: &[route(Verb::Any, "/api/mobile/push-token")],
-        state: not_built,
+        state: available,
     },
 ];

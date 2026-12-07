@@ -119,6 +119,7 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/bots/tickets/biometric-challenge",
         "mobile.biometric",
     ),
+    ("POST", "/api/mobile/push-token", "mobile.push"),
     ("GET", "/api/bots/library", "bots.library_index"),
     ("POST", "/api/automations/import", "automations.import"),
     (
@@ -172,7 +173,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "bots.backup_restore",
         "not_built",
     ),
-    ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
     (
         "POST",
         "/api/sessions/s-1/restore",
@@ -760,7 +760,6 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
             "bots.backup_restore",
             "not_built",
         ),
-        ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
     ] {
         let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
         assert_rejected(
