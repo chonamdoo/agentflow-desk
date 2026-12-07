@@ -68,8 +68,6 @@ import type {
   StartFreshRoleResponse,
   SttQuery,
   SttResponse,
-  TriageIssueRequest,
-  TriageIssueResult,
   TtsRequest,
   UserInputInit,
   VoiceListResponse,
@@ -267,9 +265,4 @@ export interface GithubApi {
   prDiff(prId: string): Promise<GithubPrDiff>;
   merge(prId: string, req?: Partial<MergePrRequest>): Promise<MergePrResponse>;
   session(sessionId: string): Promise<SessionGithubResponse>;
-  triage(
-    projectId: string,
-    number: number,
-    req: Pick<TriageIssueRequest, "decision"> & Partial<TriageIssueRequest>,
-  ): Promise<TriageIssueResult>;
 }

@@ -1,6 +1,5 @@
 import type { SessionSnapshot, TranscriptMessage } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TranscriptWatchMessage } from "@/lib/api/client";
 import { rankMentions } from "@/lib/api/http-client";
 import { RealtimeSocket } from "@/lib/api/realtime-socket";
 import { openTerminalSocket } from "@/lib/api/terminal-channel";
@@ -53,27 +52,20 @@ afterEach(() => {
 });
 
 describe("RealtimeSocket", () => {
-  it("subscribes without agent events, watches sessions, and resumes from the last seq", () => {
+  it("subscribes, applies events, and resumes from the last seq", () => {
     const socket = new RealtimeSocket("ws://127.0.0.1:1/ws");
     const global: unknown[] = [];
-    const watched: TranscriptWatchMessage[] = [];
     socket.subscribe(5, (m) => global.push(m));
-    socket.watch("s1", 7, (m) => watched.push(m));
     const ws = FakeSocket.instances[0];
     if (!ws) throw new Error("no socket");
     ws.open();
-    expect(ws.sent).toEqual([
-      { type: "subscribe", fromSeq: 5, agentEvents: false },
-      { type: "watch_session", sessionId: "s1", fromSeq: 7 },
-    ]);
+    expect(ws.sent).toEqual([{ type: "subscribe", fromSeq: 5, agentEvents: false }]);
 
     ws.push({
       type: "events",
       events: [{ seq: 9, sessionId: null, type: "x.unknown", payload: {}, ts }],
     });
-    ws.push({ type: "transcript", sessionId: "s1", seq: 12, threads: [], turns: [], items: [] });
     expect(global).toHaveLength(1);
-    expect(watched).toHaveLength(1);
 
     const resync = { type: "resync", reason: "gap", seq: 14 };
     ws.push(resync);
@@ -84,25 +76,7 @@ describe("RealtimeSocket", () => {
     const again = FakeSocket.instances[1];
     if (!again) throw new Error("no reconnect");
     again.open();
-    expect(again.sent).toEqual([
-      { type: "subscribe", fromSeq: 9, agentEvents: false },
-      { type: "watch_session", sessionId: "s1", fromSeq: 12 },
-    ]);
-  });
-
-  it("unwatches when the last listener leaves", () => {
-    const socket = new RealtimeSocket("ws://x/ws");
-    socket.subscribe(0, () => {});
-    const a = socket.watch("s1", 0, () => {});
-    const b = socket.watch("s1", 0, () => {});
-    const ws = FakeSocket.instances[0];
-    if (!ws) throw new Error("no socket");
-    ws.open();
-    ws.sent = [];
-    a();
-    expect(ws.sent).toEqual([]);
-    b();
-    expect(ws.sent).toEqual([{ type: "unwatch_session", sessionId: "s1" }]);
+    expect(again.sent).toEqual([{ type: "subscribe", fromSeq: 9, agentEvents: false }]);
   });
 
   it("stops reconnecting and invokes onAuthRevoked on close code 4001", () => {

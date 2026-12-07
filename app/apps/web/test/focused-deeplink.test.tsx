@@ -1,11 +1,12 @@
-import type { SessionSnapshot, TranscriptMessage } from "@codeden/contracts";
+import type { SessionSnapshot, UiServerMessage } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
 import { emptyTranscript, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { createAppRouter } from "@/router";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -170,16 +171,17 @@ describe("older item deep-links under live events", () => {
         ],
       },
     };
-    const watchListeners: Array<(msg: TranscriptMessage) => void> = [];
+    const liveListeners: Array<(msg: UiServerMessage) => void> = [];
     const client = Object.assign(base, {
-      getSnapshot: vi.fn(async () => ({ ...baseSnapshot, sessions: [session] })),
+      getSnapshot: vi.fn(async () => ({ ...baseSnapshot, seq: 10, sessions: [session] })),
       getSessionSnapshot: vi.fn(async () => focusedSnapshot),
-      watchSession: vi.fn((_sessionId, _seq, onMessage) => {
-        watchListeners.push(onMessage);
+      subscribe: vi.fn((_fromSeq, onMessage) => {
+        liveListeners.push(onMessage);
         return () => {};
       }),
     });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(client, queryClient);
     const router = createAppRouter(
       createMemoryHistory({ initialEntries: ["/sessions/s-deep?item=c2-msg-2"] }),
     );
@@ -197,38 +199,54 @@ describe("older item deep-links under live events", () => {
     await screen.findByText("Earlier turn");
     expect(await screen.findByText("First older child message")).toBeTruthy();
     expect(screen.getByText("Focused older child message")).toBeTruthy();
+    await waitFor(() => expect(liveListeners.length).toBeGreaterThan(0));
 
     await act(async () => {
       const focused = focusedSnapshot.focused;
       const parentItem = focused?.items[0];
       if (!focused || !parentItem) throw new Error("missing focused turn fixture");
-      for (const listener of watchListeners) {
+      for (const listener of liveListeners) {
         listener({
-          type: "transcript",
-          sessionId: "s-deep",
-          seq: 11,
-          threads: [childThread],
-          turns: focused.turns,
-          items: [
-            parentItem,
+          type: "events",
+          events: [
             {
+              seq: 11,
               sessionId: "s-deep",
-              threadId: "c-old",
-              turnId: "c-old-turn",
-              position: 1,
-              item: {
-                id: "c2-msg-2",
-                kind: "assistant_message",
-                status: "completed",
-                text: "Focused older child message updated",
+              type: "agent.thread.started",
+              payload: {
+                type: "thread.started",
+                thread: {
+                  id: childThread.id,
+                  parentThreadId: childThread.parentThreadId ?? undefined,
+                  parentItemId: childThread.parentItemId ?? undefined,
+                  title: childThread.title ?? undefined,
+                  agentType: childThread.agentType ?? undefined,
+                },
               },
-              createdAt: "2026-11-21T00:02:10.000Z",
-              updatedAt: "2026-11-21T00:20:05.000Z",
+              ts: "2026-11-21T00:20:05.000Z",
+            },
+            {
+              seq: 12,
+              sessionId: "s-deep",
+              type: "agent.item.completed",
+              payload: {
+                type: "item.completed",
+                threadId: "c-old",
+                turnId: "c-old-turn",
+                item: {
+                  id: "c2-msg-2",
+                  kind: "assistant_message",
+                  status: "completed",
+                  text: "Focused older child message updated",
+                },
+              },
+              ts: "2026-11-21T00:20:05.000Z",
             },
           ],
         });
       }
     });
+    stopRealtime();
 
     expect(screen.getByText("Earlier turn")).toBeTruthy();
     expect(screen.getByText("First older child message")).toBeTruthy();
