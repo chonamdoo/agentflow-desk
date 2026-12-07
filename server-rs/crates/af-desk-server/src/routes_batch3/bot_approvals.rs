@@ -43,7 +43,7 @@ fn reject_readonly_actor(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>
     if ctx.actor == "mobile:readonly" {
         return Some(ctx.err(
             StatusCode::FORBIDDEN,
-            "mobile_readonly_forbidden",
+            "forbidden",
             "Read-only mobile session cannot decide approvals",
         ));
     }
