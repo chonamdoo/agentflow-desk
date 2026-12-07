@@ -1443,12 +1443,44 @@ fn audit_other_modals(
             failures,
         );
 
+        new_sess.update(cx, |m, _| {
+            m.state.select_model(crate::model_picker::ModelSelection {
+                provider: "claude".to_string(),
+                model: None,
+                effort: None,
+            });
+            m.state.error_message = Some("테스트 오류 배너".to_string());
+        });
         let b8 = measure_scrim_modal(window, cx, win_w, win_h, palette, new_sess.clone());
         check_scrim_fit(
             &format!("new_session[{mode_label}]"),
             win_w,
             win_h,
             b8,
+            failures,
+        );
+        new_sess.update(cx, |m, _| {
+            m.state.set_registry(audit_provider_registry(3));
+            m.state.sync_options(
+                vec![ProjectOption {
+                    id: "p1".to_string(),
+                    name: "매우긴프로젝트이름테스트저장소".to_string(),
+                }],
+                vec!["claude".to_string(), "codex".to_string(), "agy".to_string()],
+            );
+            m.state.error_message = None;
+            m.state.select_model(crate::model_picker::ModelSelection {
+                provider: "agy".to_string(),
+                model: None,
+                effort: None,
+            });
+        });
+        let b8_agy = measure_scrim_modal(window, cx, win_w, win_h, palette, new_sess.clone());
+        check_scrim_fit(
+            &format!("new_session[{mode_label}]:agy_ro_guard"),
+            win_w,
+            win_h,
+            b8_agy,
             failures,
         );
 
@@ -1620,6 +1652,7 @@ fn audit_provider_registry(count: usize) -> desk_protocol::ProviderRegistry {
                 routing_tools: !delegation,
                 auto_fallback: delegation,
                 af_coding_delegation: delegation,
+                read_only: delegation,
             },
             cli_sync_supported: true,
             cli_sync_path: Some(format!(".{id}/AGENTS.md")),

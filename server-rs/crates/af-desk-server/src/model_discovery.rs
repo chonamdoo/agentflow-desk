@@ -862,7 +862,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
-                    "readOnly": provider != SupportedProvider::Agy,
+                    "readOnly": provider.descriptor().capabilities.read_only,
                     "reasoningEffort": desc.models.reasoning_effort,
                     "mcp": true,
                     "skills": true,
@@ -1521,6 +1521,17 @@ mod tests {
             .expect("agy before");
         assert_eq!(agy_before["capabilities"]["discoveryStatus"], "pending");
         assert_eq!(agy_before["capabilities"]["reasoningEffort"], false);
+        assert_eq!(agy_before["capabilities"]["readOnly"], false);
+        let claude_before = before_warmup
+            .iter()
+            .find(|p| p["id"] == "claude")
+            .expect("claude before");
+        assert_eq!(claude_before["capabilities"]["readOnly"], true);
+        let codex_before = before_warmup
+            .iter()
+            .find(|p| p["id"] == "codex")
+            .expect("codex before");
+        assert_eq!(codex_before["capabilities"]["readOnly"], true);
 
         cache.warmup(&data_dir, &[]).await;
         assert!(!agy_count.exists());

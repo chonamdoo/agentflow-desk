@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -12,19 +13,20 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
-    ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
-    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
-    render_model_picker_popover, render_model_picker_trigger,
+    ModelSelection, PickerProvider, READ_ONLY_UNSUPPORTED_BADGE_KO, READ_ONLY_UNSUPPORTED_INFO_KO,
+    format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::provider_accounts_view::is_provider_in_disabled_list;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    radius, status_badge,
+    radius, space, status_badge, type_scale,
 };
 
 actions!(desk_new_session, [NewSessionPaste]);
 
 pub const NEW_SESSION_SUBTITLE_KO: &str = "선택한 프로젝트 작업 폴더에서 새 대화를 시작합니다.";
+pub const AGY_READ_ONLY_GUARD_KO: &str = "Antigravity(agy)는 읽기 전용(read_only) 및 프로젝트 PM·무인 잠금 모드를 지원하지 않습니다. Claude 또는 Codex를 선택해 주세요.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectOption {
@@ -60,6 +62,8 @@ pub struct NewSessionState {
     pub composer: ComposerBuffer,
     pub submitting: bool,
     pub error_message: Option<String>,
+    pub global_autonomy_read_only: bool,
+    pub read_only_project_ids: HashSet<String>,
 }
 
 impl NewSessionState {
@@ -67,6 +71,48 @@ impl NewSessionState {
         self.registry = registry;
         self.rebuild_providers();
         self.rebuild_picker_providers();
+        self.clear_stale_read_only_guard_error();
+    }
+
+    pub fn sync_read_only_context(
+        &mut self,
+        global_autonomy_read_only: bool,
+        read_only_project_ids: HashSet<String>,
+    ) {
+        self.global_autonomy_read_only = global_autonomy_read_only;
+        self.read_only_project_ids = read_only_project_ids;
+        self.clear_stale_read_only_guard_error();
+    }
+
+    pub fn selected_provider_supports_read_only(&self) -> bool {
+        self.selected_provider_id
+            .as_deref()
+            .is_none_or(|pid| self.registry.supports_read_only(pid))
+    }
+
+    pub fn selected_context_requires_read_only(&self) -> bool {
+        if let Some(pid) = self.selected_project_id.as_deref() {
+            let _ = self.read_only_project_ids.contains(pid);
+            return true;
+        }
+        self.global_autonomy_read_only
+    }
+
+    pub fn read_only_guard_reason(&self) -> Option<&'static str> {
+        if !self.selected_provider_supports_read_only()
+            && self.selected_context_requires_read_only()
+        {
+            return Some(AGY_READ_ONLY_GUARD_KO);
+        }
+        None
+    }
+
+    fn clear_stale_read_only_guard_error(&mut self) {
+        if self.error_message.as_deref() == Some(AGY_READ_ONLY_GUARD_KO)
+            && self.read_only_guard_reason().is_none()
+        {
+            self.error_message = None;
+        }
     }
 
     fn rebuild_providers(&mut self) {
@@ -141,12 +187,14 @@ impl NewSessionState {
         }
         self.available_providers = providers;
         self.rebuild_providers();
+        self.clear_stale_read_only_guard_error();
     }
 
     pub fn sync_disabled_providers(&mut self, disabled: Vec<String>) {
         self.disabled_providers = disabled;
         self.rebuild_providers();
         self.rebuild_picker_providers();
+        self.clear_stale_read_only_guard_error();
     }
 
     pub fn sync_picker_providers(&mut self, providers: Vec<PickerProvider>) {
@@ -161,6 +209,7 @@ impl NewSessionState {
             self.selected_model_id = None;
             self.selected_effort = None;
             self.selected_account_id = None;
+            self.clear_stale_read_only_guard_error();
             return;
         }
         if is_provider_in_disabled_list(&self.registry, trimmed, &self.disabled_providers) {
@@ -179,6 +228,7 @@ impl NewSessionState {
         if provider_changed {
             self.selected_account_id = None;
         }
+        self.clear_stale_read_only_guard_error();
     }
 
     pub fn current_model_selection(&self) -> Option<ModelSelection> {
@@ -201,6 +251,7 @@ impl NewSessionState {
             .unwrap_or(0);
         let next = (cur + 1) % self.projects.len();
         self.selected_project_id = Some(self.projects[next].id.clone());
+        self.clear_stale_read_only_guard_error();
     }
 
     pub fn cycle_provider(&mut self) {
@@ -238,6 +289,7 @@ impl NewSessionState {
             }
         }
         self.selected_account_id = None;
+        self.clear_stale_read_only_guard_error();
     }
 
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
@@ -311,6 +363,9 @@ impl NewSessionState {
     }
 
     pub fn build_submit(&mut self) -> Option<NewSessionSubmit> {
+        if self.read_only_guard_reason().is_some() {
+            return None;
+        }
         let text = self.composer.clone_for_send()?;
         Some(NewSessionSubmit {
             project_id: self.selected_project().map(|p| p.id.clone()),
@@ -465,6 +520,12 @@ impl NewSessionModal {
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
+            return;
+        }
+        if let Some(reason) = self.state.read_only_guard_reason() {
+            self.model_picker_open = false;
+            self.state.error_message = Some(reason.to_string());
+            cx.notify();
             return;
         }
         if let Some(payload) = self.state.build_submit() {
@@ -880,8 +941,11 @@ impl Render for NewSessionModal {
         let has_accounts = !self.state.accounts_for_selected_provider().is_empty();
         let account_label = self.state.selected_account_label();
         let submitting = self.state.submitting;
+        let read_only_unsupported = !self.state.selected_provider_supports_read_only();
+        let read_only_guard = self.state.read_only_guard_reason();
         let on_close = self.on_close.clone();
-        let (action_bg, action_fg) = primary_action_style(palette, !submitting);
+        let (action_bg, action_fg) =
+            primary_action_style(palette, !submitting && read_only_guard.is_none());
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut card = div()
@@ -1010,6 +1074,21 @@ impl Render for NewSessionModal {
                             }))
                             .child(format!("프로바이더: {provider_label}")),
                     )
+                    .when(read_only_unsupported, |row| {
+                        row.child(
+                            div()
+                                .id("new-session-read-only-badge")
+                                .flex_shrink_0()
+                                .child(status_badge(
+                                    palette,
+                                    StatusBadgeSpec {
+                                        glyph: "!",
+                                        label: READ_ONLY_UNSUPPORTED_BADGE_KO,
+                                        tone: StatusTone::Needs,
+                                    },
+                                )),
+                        )
+                    })
                     .when(
                         !self.state.picker_providers.is_empty()
                             || self.state.selected_model_id.is_some(),
@@ -1116,6 +1195,36 @@ impl Render for NewSessionModal {
                     .text_xs()
                     .text_color(danger_fg)
                     .child(err.clone()),
+            );
+        } else if let Some(guard_msg) = read_only_guard {
+            card = card.child(
+                div()
+                    .id("new-session-read-only-guard")
+                    .flex_shrink_0()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::LG))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(guard_msg),
+            );
+        } else if read_only_unsupported {
+            card = card.child(
+                div()
+                    .id("new-session-read-only-info")
+                    .flex_shrink_0()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(READ_ONLY_UNSUPPORTED_INFO_KO),
             );
         }
 
@@ -1416,5 +1525,88 @@ mod tests {
             "선택한 프로젝트 작업 폴더에서 새 대화를 시작합니다."
         );
         assert!(!NEW_SESSION_SUBTITLE_KO.contains("워크트리"));
+    }
+
+    #[test]
+    fn agy_read_only_badge_and_guard_enforce_capability_boundaries() {
+        use desk_protocol::{
+            ModelRefreshDto, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderRegistry,
+        };
+
+        let registry = ProviderRegistry::new(vec![
+            ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                enabled: true,
+                model_refresh: ModelRefreshDto::Background,
+                capabilities: ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback: true,
+                    af_coding_delegation: true,
+                    read_only: true,
+                },
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                aliases: vec!["antigravity".to_string()],
+                enabled: true,
+                model_refresh: ModelRefreshDto::Manual,
+                capabilities: ProviderCapabilitiesDto {
+                    reasoning_effort: false,
+                    routing_tools: true,
+                    auto_fallback: false,
+                    af_coding_delegation: false,
+                    read_only: false,
+                },
+                ..Default::default()
+            },
+        ]);
+
+        let mut state = NewSessionState::default();
+        state.set_registry(registry);
+        state.sync_options(
+            vec![ProjectOption {
+                id: "p1".to_string(),
+                name: "Alpha".to_string(),
+            }],
+            vec!["claude".to_string(), "agy".to_string()],
+        );
+        state.select_model(ModelSelection {
+            provider: "agy".to_string(),
+            model: None,
+            effort: None,
+        });
+        assert!(!state.selected_provider_supports_read_only());
+        assert_eq!(state.read_only_guard_reason(), Some(AGY_READ_ONLY_GUARD_KO));
+        state.composer.replace_text_in_range(None, "테스트 작업");
+        assert!(state.build_submit().is_none());
+
+        state.select_model(ModelSelection {
+            provider: "claude".to_string(),
+            model: None,
+            effort: None,
+        });
+        assert!(state.selected_provider_supports_read_only());
+        assert_eq!(state.read_only_guard_reason(), None);
+        assert!(state.build_submit().is_some());
+
+        state.sync_options(Vec::new(), vec!["claude".to_string(), "agy".to_string()]);
+        state.select_model(ModelSelection {
+            provider: "agy".to_string(),
+            model: None,
+            effort: None,
+        });
+        assert!(!state.selected_provider_supports_read_only());
+        assert_eq!(state.read_only_guard_reason(), None);
+        assert!(state.build_submit().is_some());
+
+        let mut ro_projects = HashSet::new();
+        ro_projects.insert("p-ro".to_string());
+        state.sync_read_only_context(true, ro_projects);
+        assert_eq!(state.read_only_guard_reason(), Some(AGY_READ_ONLY_GUARD_KO));
+        assert!(state.build_submit().is_none());
     }
 }

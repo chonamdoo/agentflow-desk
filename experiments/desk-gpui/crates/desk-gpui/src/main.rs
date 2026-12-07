@@ -4927,7 +4927,9 @@ impl DeskApp {
         if !is_active_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
+        let thread_registry = self.provider_registry.clone();
         self.thread_pane.update(cx, |pane, cx| {
+            pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(enabled_providers, selection, false, cx);
         });
     }
@@ -11231,6 +11233,38 @@ impl DeskApp {
                 }
             }
             let snap_registry = self.provider_registry.clone();
+            let global_autonomy_read_only = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    let doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+                    matches!(
+                        doc.autonomy.default.trim().to_ascii_lowercase().as_str(),
+                        "read_only" | "readonly" | "read-only"
+                    )
+                })
+                .unwrap_or(false);
+            let read_only_project_ids: std::collections::HashSet<String> = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.projects
+                        .iter()
+                        .filter(|p| {
+                            p.autonomy
+                                .as_deref()
+                                .map(|raw| {
+                                    matches!(
+                                        raw.trim().to_ascii_lowercase().as_str(),
+                                        "read_only" | "readonly" | "read-only"
+                                    )
+                                })
+                                .unwrap_or(global_autonomy_read_only)
+                        })
+                        .map(|p| p.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             self.global_search_modal.update(cx, |modal, cx| {
                 modal.set_registry(snap_registry.clone());
                 modal.set_snapshot_context(search_projects, search_sessions, cx);
@@ -11241,6 +11275,9 @@ impl DeskApp {
             });
             self.new_session_modal.update(cx, |modal, cx| {
                 modal.state.set_registry(snap_registry);
+                modal
+                    .state
+                    .sync_read_only_context(global_autonomy_read_only, read_only_project_ids);
                 modal.state.sync_disabled_providers(disabled_providers);
                 modal
                     .state

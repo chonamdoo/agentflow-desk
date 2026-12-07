@@ -187,6 +187,7 @@ impl ProviderAdapter for CodexAdapter {
             af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
+            read_only: true,
             usage_mode: UsageMode::CumulativeThread,
         },
     };
