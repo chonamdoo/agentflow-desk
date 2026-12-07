@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod contract_parity_gate;
 pub mod eval_golden;
 pub mod feature_map;
 pub mod journey;
