@@ -95,14 +95,4 @@ impl DeskDb {
             Ok((rec, seq))
         })
     }
-
-    pub fn delete_session_checkpoints(&self, session_id: &str) -> Result<usize, DbError> {
-        self.with_write_tx(|tx| {
-            let count = tx.execute(
-                "DELETE FROM checkpoints WHERE session_id = ?1",
-                [session_id],
-            )?;
-            Ok(count)
-        })
-    }
 }

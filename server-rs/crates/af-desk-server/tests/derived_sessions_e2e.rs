@@ -110,15 +110,30 @@ impl DerivedHarness {
 
     fn install_provider(&self, provider: SupportedProvider) {
         let bin_path = self.bin_dir.join(provider.descriptor().binary_name);
-        let script = r#"#!/bin/sh
+        let root_str = self.root.display();
+        let script = format!(
+            r#"#!/bin/sh
 set -eu
-if [ "${1:-}" = "exec" ] || [ "${2:-}" = "exec" ]; then
-  printf '%s\n' '{"type":"thread.started","thread_id":"codex-th-1"}'
-  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"conformance ok"}}'
+last=""
+for arg do last="$arg"; done
+case "$last" in
+  *"HOLD_RESTORE_TEST"*)
+    printf '%s\n' "holding" > "{root_str}/holding"
+    i=0
+    while [ ! -f "{root_str}/release" ] && [ "$i" -lt 80 ]; do
+      /bin/sleep 0.05
+      i=$((i + 1))
+    done
+    ;;
+esac
+if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
+  printf '%s\n' '{{"type":"thread.started","thread_id":"codex-th-1"}}'
+  printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"conformance ok"}}}}'
   exit 0
 fi
-printf '%s\n' '{"type":"result","result":"conformance ok","session_id":"claude-s-1"}'
-"#;
+printf '%s\n' '{{"type":"result","result":"conformance ok","session_id":"claude-s-1"}}'
+"#
+        );
         fs::write(&bin_path, script).expect("write fake cli");
         fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cli");
     }
@@ -316,6 +331,8 @@ async fn checkpoints_and_restore_real_server_journey() {
     )
     .expect("modify lib.rs");
     fs::write(harness.repo_dir.join("added_after_t1.txt"), "new file\n").expect("create file");
+    std::os::unix::fs::symlink("src/lib.rs", harness.repo_dir.join("added_symlink"))
+        .expect("create symlink");
 
     let (st, msg2) = harness
         .call(
@@ -374,6 +391,40 @@ async fn checkpoints_and_restore_real_server_journey() {
         !harness.repo_dir.join("should_be_deleted.txt").exists(),
         "dirty untracked file should be deleted"
     );
+    assert!(
+        fs::symlink_metadata(harness.repo_dir.join("added_symlink")).is_err(),
+        "symlink added before turn 2 should be unlinked when restoring before turn 2"
+    );
+
+    let (st, hold_msg) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "HOLD_RESTORE_TEST active guard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{hold_msg}");
+    let hold_flag = harness.root.join("holding");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hold_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("provider started holding");
+
+    let (st, running_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{running_err}");
+    assert_eq!(running_err["error"]["code"], "turn_running");
+
+    fs::write(harness.root.join("release"), b"go").expect("release hold");
+    let _ = wait_for_session_idle(&harness, &sid).await;
     assert_eq!(
         fs::read_to_string(harness.repo_dir.join("src/lib.rs")).expect("read lib.rs"),
         "pub fn v() -> i32 { 1 }\n"

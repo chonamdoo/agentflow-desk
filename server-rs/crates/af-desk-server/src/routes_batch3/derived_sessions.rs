@@ -393,7 +393,7 @@ pub(crate) async fn restore_commit_into_workdir(
     for rel in &deleted {
         let candidate = top.join(rel);
         if let Ok(meta) = fs::symlink_metadata(&candidate)
-            && !meta.file_type().is_symlink()
+            && !meta.file_type().is_dir()
             && let Some(parent) = candidate.parent()
             && fs::canonicalize(parent).is_ok_and(|cp| cp.starts_with(&canon_top))
         {
@@ -553,6 +553,22 @@ async fn run_restore(
             ));
         }
     };
+
+    let lock = ctx.state.session_lock(sid);
+    let _session_guard = lock.lock().await;
+    if ctx
+        .state
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains_key(sid))
+    {
+        return Err(RouteErr::json(
+            StatusCode::CONFLICT,
+            "turn_running",
+            "Stop or wait for the active turn before restoring files",
+        ));
+    }
 
     let sid_owned = sid.to_string();
     let (session, checkpoints) = run_db(ctx.db, move |db| {
