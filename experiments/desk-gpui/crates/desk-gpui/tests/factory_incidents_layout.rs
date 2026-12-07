@@ -1669,6 +1669,8 @@ struct ProbeRoot {
     done: Rc<Cell<bool>>,
     measure_pane: Rc<RefCell<Option<Entity<FactoryIncidentsPane>>>>,
     measure_done: Arc<AtomicBool>,
+    incidents_measure_ready: Arc<AtomicBool>,
+    incidents_measure_done: Arc<AtomicBool>,
     server_guard: Arc<Mutex<Option<ChildGuard>>>,
     tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
 }
@@ -1679,6 +1681,8 @@ impl Render for ProbeRoot {
         let done = Rc::clone(&self.done);
         let measure_pane = Rc::clone(&self.measure_pane);
         let measure_done = Arc::clone(&self.measure_done);
+        let incidents_measure_ready = Arc::clone(&self.incidents_measure_ready);
+        let incidents_measure_done = Arc::clone(&self.incidents_measure_done);
         let server_guard = Arc::clone(&self.server_guard);
         let tmp_guard = Arc::clone(&self.tmp_guard);
         canvas(
@@ -1743,6 +1747,35 @@ impl Render for ProbeRoot {
                         panic!("layout failures: {failures:?}");
                     }
                     measure_done.store(true, Ordering::Release);
+                }
+                if let Some(pane) = measure_pane.borrow().as_ref().cloned()
+                    && incidents_measure_ready.load(Ordering::Acquire)
+                    && !incidents_measure_done.load(Ordering::Acquire)
+                {
+                    let mut failures = Vec::new();
+                    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                        let palette = ThemePalette::for_mode(theme);
+                        let inc_div =
+                            pane.update(cx, |p, cx| p.render_incidents_tab(window, palette, cx));
+                        let (inc_outer, inc_children) =
+                            measure_direct_children(inc_div, 960.0, window, cx);
+                        check_horizontal_bounds(
+                            &format!("real_server_incidents_tab/{theme:?}"),
+                            inc_outer,
+                            960.0,
+                            &mut failures,
+                        );
+                        for (ix, child) in inc_children.iter().enumerate() {
+                            let tag = format!("real_server_incidents_child[{ix}]/{theme:?}");
+                            check_horizontal_bounds(&tag, *child, 960.0, &mut failures);
+                            check_vertical_crush(&tag, *child, &mut failures);
+                        }
+                    }
+                    if !failures.is_empty() {
+                        cleanup_isolated_guards(&server_guard, &tmp_guard);
+                        panic!("real-server incidents tab layout failures: {failures:?}");
+                    }
+                    incidents_measure_done.store(true, Ordering::Release);
                 }
             },
             |_, _, _, _| {},
@@ -1850,6 +1883,94 @@ fn main() {
             Some(22.5),
             "real server did not expose spendToday=22.5 via GET /api/projects/:id/factory"
         );
+
+        let reported = client
+            .post_incident_action(
+                "report",
+                &json!({
+                    "summary": "실서버 장애 초안 요약 보존 점검",
+                    "title": "Inc Title",
+                    "projectId": project_id
+                }),
+            )
+            .await
+            .expect("post incident report");
+        let inc_id = reported.id.clone();
+        assert!(!inc_id.is_empty(), "report must return incident id");
+
+        for (ix, action) in [
+            "forward-diagnostic",
+            "reassign",
+            "merge",
+            "split",
+            "link",
+            "publish-config",
+            "approve",
+            "publish",
+            "evaluate-reopen",
+            "tracking",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut payload = json!({
+                "id": inc_id,
+                "draftId": inc_id,
+                "projectId": project_id
+            });
+            if ix == 1 {
+                payload["target"] = json!("owner/repo#42");
+            }
+            let ack = client
+                .post_incident_action(action, &payload)
+                .await
+                .expect("post follow-up incident action");
+            assert_eq!(ack.id, inc_id, "{action} changed incident id");
+            let store = client
+                .get_incidents_store()
+                .await
+                .expect("get_incidents_store");
+            let draft = store
+                .drafts
+                .get(&inc_id)
+                .unwrap_or_else(|| panic!("{action}: missing draft {inc_id}"));
+            assert_eq!(draft.action, action, "{action}: draft action mismatch");
+            assert_eq!(
+                draft.data.get("summary").and_then(Value::as_str),
+                Some("실서버 장애 초안 요약 보존 점검"),
+                "{action}: wiped data.summary (got {:?})",
+                draft.data
+            );
+            assert_eq!(
+                draft.data.get("title").and_then(Value::as_str),
+                Some("Inc Title"),
+                "{action}: wiped data.title"
+            );
+            if ix >= 1 {
+                assert_eq!(
+                    draft.data.get("target").and_then(Value::as_str),
+                    Some("owner/repo#42"),
+                    "{action}: wiped prior data.target"
+                );
+            }
+            assert!(
+                store
+                    .incidents
+                    .iter()
+                    .any(|item| item.get("id").and_then(Value::as_str) == Some(inc_id.as_str())),
+                "{action}: store.incidents remained empty or missing {inc_id}: {:?}",
+                store.incidents
+            );
+            let single = client
+                .get_incident_draft(&inc_id)
+                .await
+                .expect("get_incident_draft");
+            assert_eq!(
+                single["data"]["summary"].as_str(),
+                Some("실서버 장애 초안 요약 보존 점검"),
+                "{action}: single draft lost summary"
+            );
+        }
     });
 
     Application::new().run(move |cx: &mut App| {
@@ -1858,11 +1979,15 @@ fn main() {
         let measure_pane: Rc<RefCell<Option<Entity<FactoryIncidentsPane>>>> =
             Rc::new(RefCell::new(None));
         let measure_done = Arc::new(AtomicBool::new(false));
+        let incidents_measure_ready = Arc::new(AtomicBool::new(false));
+        let incidents_measure_done = Arc::new(AtomicBool::new(false));
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         let win_started = Rc::clone(&checks_started);
         let win_done = Rc::clone(&checks_done);
         let win_measure_pane = Rc::clone(&measure_pane);
         let win_measure_done = Arc::clone(&measure_done);
+        let win_inc_ready = Arc::clone(&incidents_measure_ready);
+        let win_inc_done = Arc::clone(&incidents_measure_done);
         let win_server_guard = Arc::clone(&server_guard);
         let win_tmp_guard = Arc::clone(&tmp_guard);
         let win = cx
@@ -1879,6 +2004,8 @@ fn main() {
                         done: win_done,
                         measure_pane: win_measure_pane,
                         measure_done: win_measure_done,
+                        incidents_measure_ready: win_inc_ready,
+                        incidents_measure_done: win_inc_done,
                         server_guard: win_server_guard,
                         tmp_guard: win_tmp_guard,
                     })
@@ -2062,12 +2189,67 @@ fn main() {
                     Some("오늘 사용 $24.00 / $40.00")
                 );
                 assert!(!p.is_daily_budget_exceeded());
+                let entries = p.incident_entries();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].action, "tracking");
+                assert_eq!(
+                    entries[0].resolved_summary(),
+                    Some("실서버 장애 초안 요약 보존 점검")
+                );
+                assert_eq!(entries[0].resolved_target(), Some("owner/repo#42"));
+                assert_eq!(
+                    FactoryIncidentsPane::incident_row_summary_text(&entries[0]),
+                    "실서버 장애 초안 요약 보존 점검 · owner/repo#42"
+                );
             })
-            .expect("assert cleared spendToday=24.0 / 40.0");
+            .expect("assert cleared spendToday=24.0 / 40.0 and preserved incident summary");
+
+            let pane_inc_id = pane
+                .read_with(cx, |p, _| p.incident_entries()[0].id.clone())
+                .expect("read incident id");
+            pane.update(cx, |p, cx| {
+                p.set_tab(FactoryIncidentsTab::Incidents, cx);
+                p.submit_incident_action("approve", Some(pane_inc_id.clone()), cx);
+            })
+            .expect("submit follow-up approve action from FactoryIncidentsPane");
+
+            let deadline4 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let approved = pane
+                    .read_with(cx, |p, _| {
+                        p.incident_entries().first().is_some_and(|e| {
+                            e.id == pane_inc_id
+                                && e.action == "approve"
+                                && e.resolved_summary()
+                                    == Some("실서버 장애 초안 요약 보존 점검")
+                                && e.resolved_target() == Some("owner/repo#42")
+                        })
+                    })
+                    .expect("poll pane incident approve update");
+                if approved {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline4,
+                    "FactoryIncidentsPane lost incident summary or failed to reload approve action"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            incidents_measure_ready.store(true, Ordering::Release);
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("measure real-server incidents tab layout");
+            assert!(
+                incidents_measure_done.load(Ordering::Acquire),
+                "real-server incidents tab layout check did not run during window.draw"
+            );
 
             cleanup_isolated_guards(&server_guard_exit, &tmp_guard_exit);
             println!(
-                "factory_incidents_layout: real isolated af-desk-server spendToday round-trip PASSED"
+                "factory_incidents_layout: real isolated af-desk-server spendToday & incidents round-trip PASSED"
             );
             std::process::exit(0);
         })
