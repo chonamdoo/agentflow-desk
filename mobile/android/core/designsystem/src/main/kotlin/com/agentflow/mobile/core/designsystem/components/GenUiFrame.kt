@@ -43,11 +43,12 @@ import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiFormField
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiLayout
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 
 /** Values of a form block, hoisted so the keyboard-anchored 보내기 bar and a bottom sheet can share them. */
 @Composable
-fun rememberGenUiFormValues(blockId: String, fields: List<GenUiFormField>): SnapshotStateMap<String, String> =
+fun rememberGenUiFormValues(blockId: String, fields: ImmutableList<GenUiFormField>): SnapshotStateMap<String, String> =
     remember(blockId) {
         mutableStateMapOf<String, String>().apply { fields.forEach { put(it.id, it.value) } }
     }
@@ -115,7 +116,7 @@ fun BandedFrame(
 
 @Composable
 fun GenUiFormFields(
-    fields: List<GenUiFormField>,
+    fields: ImmutableList<GenUiFormField>,
     values: SnapshotStateMap<String, String>,
     modifier: Modifier = Modifier,
     lastImeDone: Boolean = true,

@@ -584,6 +584,39 @@ impl DeskClient {
         self.connector_send_json(Method::POST, "api/bots/tickets/dispatch", Some(&body))
             .await
     }
+
+    pub async fn deny_bot_approval(
+        &self,
+        bot_id: Option<&str>,
+        approval_id: &str,
+        expected_payload_sha256: Option<&str>,
+        expected_policy_epoch: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<Value, DeskError> {
+        let encoded_aid = urlencoding(approval_id.trim());
+        let path = match bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(bid) => format!("api/bots/{}/approvals/{encoded_aid}/deny", urlencoding(bid)),
+            None => format!("api/bots/approvals/{encoded_aid}/deny"),
+        };
+        let mut body = serde_json::Map::new();
+        if let Some(sha) = expected_payload_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert(
+                "expectedPayloadSha256".to_string(),
+                Value::String(sha.to_string()),
+            );
+        }
+        if let Some(ep) = expected_policy_epoch {
+            body.insert("expectedPolicyEpoch".to_string(), Value::from(ep));
+        }
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("reason".to_string(), Value::String(r.to_string()));
+        }
+        self.connector_send_json(Method::POST, &path, Some(&Value::Object(body)))
+            .await
+    }
 }
 
 pub fn build_issue_ticket_body(

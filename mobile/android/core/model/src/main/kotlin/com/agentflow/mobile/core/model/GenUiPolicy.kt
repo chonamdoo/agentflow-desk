@@ -1,3 +1,5 @@
+@file:UseSerializers(ImmutableListSerializer::class)
+
 package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
@@ -5,7 +7,27 @@ import androidx.compose.runtime.Stable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.UseSerializers
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+
+internal class ImmutableListSerializer<T>(
+    elementSerializer: KSerializer<T>,
+) : KSerializer<ImmutableList<T>> {
+    private val listSerializer = ListSerializer(elementSerializer)
+    override val descriptor: SerialDescriptor = listSerializer.descriptor
+
+    override fun serialize(encoder: Encoder, value: ImmutableList<T>) {
+        listSerializer.serialize(encoder, value)
+    }
+
+    override fun deserialize(decoder: Decoder): ImmutableList<T> =
+        listSerializer.deserialize(decoder).toImmutableList()
+}
 
 @Serializable
 enum class GenUiAllowedKind(val wireType: String, val labelKo: String) {
@@ -57,6 +79,7 @@ enum class GenUiForbiddenKind(val wireType: String, val reasonKo: String) {
     }
 }
 
+@Immutable
 @Serializable
 data class GenUiFormField(
     val id: String,
@@ -80,6 +103,7 @@ data class GenUiSelectOption(
         get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
 }
 
+@Immutable
 @Serializable
 data class GenUiProgressItem(
     val label: String,
@@ -87,6 +111,7 @@ data class GenUiProgressItem(
     val fraction: Float,
 )
 
+@Immutable
 @Serializable
 data class GenUiToggleItem(
     val id: String,
@@ -98,16 +123,16 @@ data class GenUiToggleItem(
 @Immutable
 @Serializable
 data class GenUiPayload(
-    val fields: List<GenUiFormField> = emptyList(),
+    val fields: ImmutableList<GenUiFormField> = persistentListOf(),
     val options: ImmutableList<GenUiSelectOption> = persistentListOf(),
-    val progressItems: List<GenUiProgressItem> = emptyList(),
-    val tableHeaders: List<String> = emptyList(),
-    val tableRows: List<List<String>> = emptyList(),
+    val progressItems: ImmutableList<GenUiProgressItem> = persistentListOf(),
+    val tableHeaders: ImmutableList<String> = persistentListOf(),
+    val tableRows: ImmutableList<ImmutableList<String>> = persistentListOf(),
     val previewTitle: String? = null,
     val previewSubtitle: String? = null,
     val previewUrl: String? = null,
     val previewLive: Boolean = false,
-    val toggles: List<GenUiToggleItem> = emptyList(),
+    val toggles: ImmutableList<GenUiToggleItem> = persistentListOf(),
     val fallbackText: String = "",
     val impact: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
     val pros: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
@@ -652,7 +677,7 @@ object A2UiSurfaceValidator {
                 kind = GenUiAllowedKind.FORM,
                 title = title.ifBlank { "폼" },
                 submitLabel = submitLabel,
-                payload = GenUiPayload(fields = fields, fallbackText = fallbackText),
+                payload = GenUiPayload(fields = fields.toImmutableList(), fallbackText = fallbackText),
             ),
             fallbackText,
         )
@@ -678,13 +703,13 @@ object A2UiSurfaceValidator {
             }
         }
         if (headerRows.size != 1) return null
-        fun cells(row: A2UiComponentNode): List<String>? {
+        fun cells(row: A2UiComponentNode): ImmutableList<String>? {
             val c = childrenOf(row, byId)
             if (c.isEmpty() || c.any { it.component != "Text" }) return null
-            return c.map { nodeText(it, model) }
+            return c.map { nodeText(it, model) }.toImmutableList()
         }
         val headers = cells(headerRows[0]) ?: return null
-        val rows = mutableListOf<List<String>>()
+        val rows = mutableListOf<ImmutableList<String>>()
         for (i in (divIdx + 1) until kids.size) {
             if (kids[i].component != "Row") return null
             rows.add(cells(kids[i]) ?: return null)
@@ -693,7 +718,7 @@ object A2UiSurfaceValidator {
             kind = GenUiAllowedKind.DATA_TABLE,
             title = title.ifBlank { "표" },
             submitLabel = null,
-            payload = GenUiPayload(tableHeaders = headers, tableRows = rows, fallbackText = fallbackText),
+            payload = GenUiPayload(tableHeaders = headers, tableRows = rows.toImmutableList(), fallbackText = fallbackText),
         )
     }
 
@@ -768,7 +793,7 @@ object A2UiSurfaceValidator {
             kind = GenUiAllowedKind.TOGGLE_GROUP,
             title = title.ifBlank { "토글 묶음" },
             submitLabel = null,
-            payload = GenUiPayload(toggles = toggles, fallbackText = fallbackText),
+            payload = GenUiPayload(toggles = toggles.toImmutableList(), fallbackText = fallbackText),
         )
     }
 
@@ -836,7 +861,7 @@ object A2UiSurfaceValidator {
             kind = GenUiAllowedKind.PROGRESS_GROUP,
             title = title.ifBlank { "진행 상황" },
             submitLabel = null,
-            payload = GenUiPayload(progressItems = items, fallbackText = fallbackText),
+            payload = GenUiPayload(progressItems = items.toImmutableList(), fallbackText = fallbackText),
         )
     }
 
