@@ -19,8 +19,8 @@ use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill,
+    StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
+    space, status_pill, type_scale,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -255,28 +255,28 @@ impl ConnectionsPane {
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
-                .px(px(16.0))
-                .py(px(12.0))
+                .px(px(space::S4U))
+                .py(px(space::S3U))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(icon_svg(IconName::Shield, 15.0, Hsla::from(danger_fg)))
                 .child(
                     div()
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(space::S0_5U))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(type_scale::UI))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(danger_fg)
                                 .child("외부 채널 연결이 안전 잠금 상태입니다"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(reason),
                         ),
@@ -326,32 +326,32 @@ impl ConnectionsPane {
             .border_1()
             .border_color(rgba(palette.line))
             .shadow(palette.lift_1())
-            .px(px(16.0))
-            .py(px(13.0))
+            .px(px(space::S4U))
+            .py(px(space::legacy::PX13))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(space::S2U))
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
+                                            .text_size(px(type_scale::legacy::T13_5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(format!(
@@ -364,7 +364,7 @@ impl ConnectionsPane {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child(meta_parts.join(" · ")),
                             ),
@@ -373,7 +373,7 @@ impl ConnectionsPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .flex_shrink_0()
                             .when(can_sync, |row| {
                                 row.child(render_action_pill(
@@ -401,13 +401,13 @@ impl ConnectionsPane {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("conn-del-{ix}")))
-                                    .px(px(9.0))
-                                    .py(px(5.0))
+                                    .px(px(space::legacy::PX9))
+                                    .py(px(space::legacy::PX5))
                                     .rounded(px(radius::MD))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(danger_fg)
                                     .when(controls_enabled, |d| {
@@ -423,13 +423,13 @@ impl ConnectionsPane {
         if let Some(err) = item.last_error.as_deref().filter(|s| !s.is_empty()) {
             card = card.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(danger_fg)
                     .child(format!("최근 오류: {err}")),
             );
@@ -454,7 +454,7 @@ impl ConnectionsPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -462,24 +462,24 @@ impl ConnectionsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(200.0))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(title),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child(subtitle),
                             ),
@@ -488,12 +488,12 @@ impl ConnectionsPane {
                         div()
                             .id(SharedString::from(format!("conn-add-{title}")))
                             .flex_shrink_0()
-                            .px(px(11.0))
-                            .py(px(6.0))
+                            .px(px(space::legacy::PX11))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .shadow(palette.lift_1())
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .whitespace_nowrap()
@@ -513,9 +513,9 @@ impl ConnectionsPane {
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .text_size(px(12.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S3_5U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("연결된 계정이 없습니다. 상단 '+ 연결하기'를 눌러 외부 포트를 열지 않고 안전하게 연결하세요."),
             );
@@ -539,14 +539,14 @@ fn render_action_pill(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(5.0))
+        .px(px(space::S2_5U))
+        .py(px(space::legacy::PX5))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
         .border_1()
         .border_color(rgba(palette.line2))
-        .text_size(px(11.5))
+        .text_size(px(type_scale::legacy::T11_5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg2))
         .when(enabled, |d| {
@@ -594,14 +594,14 @@ impl Render for ConnectionsPane {
                 .flex_wrap()
                 .items_start()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(220.0))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .text_size(px(18.0))
@@ -611,7 +611,7 @@ impl Render for ConnectionsPane {
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
                                 .child("메신저·이메일·소셜 계정을 아웃바운드 전용 연결로 안전하게 관리합니다. 외부 발송은 항상 소유자 미리보기 승인 후에만 실행됩니다."),
                         ),
@@ -622,7 +622,7 @@ impl Render for ConnectionsPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(render_action_pill(
                             SharedString::from("connections-mobile-pairing"),
                             "모바일 기기 연결",
@@ -633,14 +633,14 @@ impl Render for ConnectionsPane {
                         .child(
                             div()
                                 .id("connections-refresh")
-                                .px(px(10.0))
-                                .py(px(5.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg2))
                                 .whitespace_nowrap()
@@ -657,12 +657,12 @@ impl Render for ConnectionsPane {
                         .child(
                             div()
                                 .id("connections-new-wizard")
-                                .px(px(13.0))
-                                .py(px(7.0))
+                                .px(px(space::legacy::PX13))
+                                .py(px(space::legacy::PX7))
                                 .rounded(px(radius::MD))
                                 .bg(action_bg)
                                 .shadow(palette.lift_1())
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .whitespace_nowrap()
@@ -681,7 +681,7 @@ impl Render for ConnectionsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .border_b_1()
             .border_color(rgba(palette.line));
         for (ix, tab) in ConnectionsTab::ALL.iter().enumerate() {
@@ -691,15 +691,15 @@ impl Render for ConnectionsPane {
                 div()
                     .id(("connections-tab", ix))
                     .flex_shrink_0()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_b_2()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .border_b(px(border::THICK))
                     .border_color(if selected {
                         Hsla::from(rgb(palette.ember))
                     } else {
                         Hsla::transparent_black()
                     })
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .font_weight(if selected {
                         FontWeight::BOLD
                     } else {
@@ -744,11 +744,11 @@ impl Render for ConnectionsPane {
         let mut body_col = div()
             .w_full()
             .max_w(px(960.0))
-            .px(px(24.0))
-            .py(px(22.0))
+            .px(px(space::S6U))
+            .py(px(space::legacy::PX22))
             .flex()
             .flex_col()
-            .gap(px(18.0))
+            .gap(px(space::legacy::PX18))
             .child(header)
             .child(self.probe_children("connections-tabs", tab_strip));
 
@@ -786,13 +786,13 @@ impl Render for ConnectionsPane {
                 div()
                     .w_full()
                     .max_w(px(860.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::S2_5U))
                     .rounded(px(radius::LG))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.to_string()),
             );
@@ -803,13 +803,13 @@ impl Render for ConnectionsPane {
                 div()
                     .w_full()
                     .max_w(px(860.0))
-                    .px(px(14.0))
-                    .py(px(9.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(palette.active_border())
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg))
                     .child(msg.to_string()),
             );
@@ -838,10 +838,10 @@ impl Render for ConnectionsPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(type_scale::BODY))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child("앱 커넥터 (MCP)"),
@@ -854,9 +854,9 @@ impl Render for ConnectionsPane {
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .text_size(px(12.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S3U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("봇별 MCP 커넥터가 아직 연결되지 않았습니다. 비밀 헤더는 시크릿에 암호화되어 보관됩니다."),
             );
@@ -869,8 +869,8 @@ impl Render for ConnectionsPane {
                         .bg(rgb(palette.s1))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .px(px(16.0))
-                        .py(px(12.0))
+                        .px(px(space::S4U))
+                        .py(px(space::S3U))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -878,10 +878,10 @@ impl Render for ConnectionsPane {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(space::S0_5U))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(px(type_scale::legacy::T13))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(format!(
@@ -892,7 +892,7 @@ impl Render for ConnectionsPane {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(format!(
                                             "봇 {} · {}",
@@ -913,30 +913,30 @@ impl Render for ConnectionsPane {
             .border_1()
             .border_color(rgba(palette.line))
             .shadow(palette.lift_1())
-            .px(px(16.0))
-            .py(px(14.0))
+            .px(px(space::S4U))
+            .py(px(space::S3_5U))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(220.0))
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(space::legacy::PX3))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("모바일 기기 · 원격 연결"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg3))
                             .child("QR 코드 스캔, Tailscale HTTPS, 페어링된 모바일 기기 목록 및 연결 해제를 관리합니다."),
                     ),

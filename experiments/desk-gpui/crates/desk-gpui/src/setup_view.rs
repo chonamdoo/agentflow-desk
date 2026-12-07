@@ -16,7 +16,7 @@ use crate::bots_pane::LayoutProbe;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, card_surface, danger_pill_colors,
-    primary_action_style, radius, status_pill, type_scale, well_surface,
+    primary_action_style, radius, space, status_pill, type_scale, well_surface,
 };
 use crate::ui_components::render_centered_block_scroll_viewport;
 
@@ -444,8 +444,8 @@ fn secondary_btn(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(5.0))
+        .px(px(space::S2_5U))
+        .py(px(space::legacy::PX5))
         .rounded(px(radius::MD))
         .bg(rgb(palette.surface_elevated))
         .border_1()
@@ -566,7 +566,7 @@ fn render_setup_tool_row(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .when_some(probe.clone(), |el, p| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
@@ -587,13 +587,13 @@ fn render_setup_tool_row(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(13.5))
-                        .line_height(px(19.0))
+                        .text_size(px(type_scale::legacy::T13_5))
+                        .line_height(px(type_scale::legacy::LH_19))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
                         .child(spec.display_name.clone()),
@@ -616,7 +616,7 @@ fn render_setup_tool_row(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(header_row);
     if let Some(meta) = meta_chip {
         header_section = header_section.child(
@@ -625,7 +625,7 @@ fn render_setup_tool_row(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .when_some(probe.clone(), |el, p| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = p.lock()
@@ -639,8 +639,8 @@ fn render_setup_tool_row(
                     div()
                         .flex_shrink_0()
                         .max_w_full()
-                        .px(px(6.0))
-                        .py(px(1.5))
+                        .px(px(space::S1_5U))
+                        .py(px(space::legacy::PX1_5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s3))
                         .text_size(px(type_scale::XS3))
@@ -660,13 +660,13 @@ fn render_setup_tool_row(
 
     let cmd_well = well_surface(palette)
         .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
+        .px(px(space::S2_5U))
+        .py(px(space::S2U))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .when_some(probe.clone(), |el, p| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
@@ -684,8 +684,8 @@ fn render_setup_tool_row(
                 .min_w(px(140.0))
                 .flex_1()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(11.5))
-                .line_height(px(16.0))
+                .text_size(px(type_scale::legacy::T11_5))
+                .line_height(px(type_scale::legacy::LH_16))
                 .text_color(rgb(palette.fg))
                 .child(command.clone()),
         )
@@ -695,7 +695,7 @@ fn render_setup_tool_row(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(secondary_btn(
                     palette,
                     ("setup-copy-cmd", idx),
@@ -730,14 +730,14 @@ fn render_setup_tool_row(
     let show_details = has_details && check.is_some() && details_open;
     let mut row = div()
         .w_full()
-        .p(px(12.0))
+        .p(px(space::S3U))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .when_some(probe.clone(), |el, p| {
             let has_cmd = !command.trim().is_empty();
             let details_child_idx = if has_cmd { 4 } else { 3 };
@@ -775,7 +775,7 @@ fn render_setup_tool_row(
                 .w_full()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .cursor_pointer()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
@@ -799,10 +799,10 @@ fn render_setup_tool_row(
         if details_open {
             let mut details_col = well_surface(palette)
                 .w_full()
-                .p(px(8.0))
+                .p(px(space::S2U))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .when_some(probe, |el, p| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = p.lock() {
@@ -890,7 +890,7 @@ pub fn render_setup_body_observed(
         .flex_wrap()
         .items_start()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .when_some(probe.clone(), |el, p| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
@@ -910,13 +910,13 @@ pub fn render_setup_body_observed(
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(icon_svg(
                             IconName::Terminal,
                             16.0,
@@ -952,9 +952,9 @@ pub fn render_setup_body_observed(
                 .whitespace_nowrap()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(6.0))
+                .gap(px(space::S1_5U))
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.surface_elevated))
                 .border_1()
@@ -992,10 +992,10 @@ pub fn render_setup_body_observed(
     let has_notice = state.notice_message.is_some();
     let mut card = card_surface(palette)
         .w_full()
-        .p(px(20.0))
+        .p(px(space::S5U))
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(space::S3_5U))
         .when_some(probe.clone(), |el, p| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
@@ -1020,8 +1020,8 @@ pub fn render_setup_body_observed(
         card = card.child(
             div()
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
+                .px(px(space::S2_5U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
@@ -1038,8 +1038,8 @@ pub fn render_setup_body_observed(
         card = card.child(
             div()
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
+                .px(px(space::S2_5U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(bg)
                 .border_1()
@@ -1052,7 +1052,7 @@ pub fn render_setup_body_observed(
     }
 
     let specs = state.setup_tool_specs();
-    let mut list = div().w_full().flex().flex_col().gap(px(10.0));
+    let mut list = div().w_full().flex().flex_col().gap(px(space::S2_5U));
     if specs.is_empty() {
         let empty_copy = if state.loading {
             "프로바이더 목록과 설치 상태를 불러오고 있습니다."
@@ -1062,7 +1062,7 @@ pub fn render_setup_body_observed(
         list = list.child(
             div()
                 .w_full()
-                .p(px(14.0))
+                .p(px(space::S3_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -1095,14 +1095,14 @@ pub fn render_setup_body_observed(
     let complete_cb = on_action;
     let footer = div()
         .w_full()
-        .pt(px(6.0))
+        .pt(px(space::S1_5U))
         .border_t_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .when_some(probe.clone(), |el, p| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
@@ -1130,7 +1130,7 @@ pub fn render_setup_body_observed(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(secondary_btn(
                     palette,
                     "setup-skip-btn",
@@ -1143,8 +1143,8 @@ pub fn render_setup_body_observed(
                         .id("setup-start-btn")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(14.0))
-                        .py(px(6.0))
+                        .px(px(space::S3_5U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::MD))
                         .bg(primary_bg)
                         .text_size(px(type_scale::UI))
