@@ -1095,15 +1095,20 @@ impl Render for RoutineModal {
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
 
-        let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        let mut presets_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         for (idx, preset) in SchedulePresetMode::ALL.iter().copied().enumerate() {
             let active = self.state.mode == preset;
             presets_row = presets_row.child(
                 div()
                     .id(("routine-preset", idx))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_lg()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(if active {
                         rgb(palette.s3)
                     } else {
@@ -1115,7 +1120,7 @@ impl Render for RoutineModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1146,7 +1151,12 @@ impl Render for RoutineModal {
             );
         }
 
-        let mut missed_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
+        let mut missed_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         for (idx, pol) in MissedPolicyOption::ALL.iter().copied().enumerate() {
             let active = self.state.missed_policy == pol;
             missed_row = missed_row.child(
@@ -1154,9 +1164,9 @@ impl Render for RoutineModal {
                     .id(("routine-missed-pol", idx))
                     .flex_1()
                     .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(if active {
                         rgb(palette.s3)
                     } else {
@@ -1168,7 +1178,7 @@ impl Render for RoutineModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_center()
                     .text_color(if active {
                         rgb(palette.fg)
@@ -1186,7 +1196,12 @@ impl Render for RoutineModal {
             );
         }
 
-        let mut overlap_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
+        let mut overlap_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         for (idx, pol) in OverlapPolicyOption::ALL.iter().copied().enumerate() {
             let active = self.state.overlap_policy == pol;
             overlap_row = overlap_row.child(
@@ -1194,9 +1209,9 @@ impl Render for RoutineModal {
                     .id(("routine-overlap-pol", idx))
                     .flex_1()
                     .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(if active {
                         rgb(palette.s3)
                     } else {
@@ -1208,7 +1223,7 @@ impl Render for RoutineModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_center()
                     .text_color(if active {
                         rgb(palette.fg)
@@ -1274,10 +1289,10 @@ impl Render for RoutineModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
@@ -1286,7 +1301,7 @@ impl Render for RoutineModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(if is_editing {
@@ -1298,14 +1313,14 @@ impl Render for RoutineModal {
                     .child(
                         div()
                             .id("routine-modal-close")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_header())
@@ -1329,13 +1344,13 @@ impl Render for RoutineModal {
             form_scroll = form_scroll.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
                     .border_color(palette.tint_border(palette.needs))
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.needs))
                     .child(reason),
             );
@@ -1346,10 +1361,10 @@ impl Render for RoutineModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("스케줄 이름"),
@@ -1360,7 +1375,7 @@ impl Render for RoutineModal {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if title_active && is_focused {
@@ -1392,10 +1407,10 @@ impl Render for RoutineModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("주기 프리셋"),
@@ -1407,7 +1422,7 @@ impl Render for RoutineModal {
                     .w_full()
                     .min_w_0()
                     .flex()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .items_center()
                     .child(
                         div()
@@ -1415,7 +1430,7 @@ impl Render for RoutineModal {
                             .min_w_0()
                             .overflow_hidden()
                             .id("routine-arg-field")
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if arg_active && is_focused {
@@ -1446,14 +1461,14 @@ impl Render for RoutineModal {
                         div()
                             .id("routine-tz-cycle")
                             .flex_shrink_0()
-                            .px_3()
-                            .py_2()
-                            .rounded_xl()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -1467,14 +1482,14 @@ impl Render for RoutineModal {
             )
             .child(
                 div()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child(format!("계산된 Cron: {cron_preview}")),
             )
@@ -1482,10 +1497,10 @@ impl Render for RoutineModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("실행 지시사항"),
@@ -1493,7 +1508,7 @@ impl Render for RoutineModal {
                     .child(
                         div()
                             .id("routine-prompt-field")
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if prompt_active && is_focused {
@@ -1529,13 +1544,13 @@ impl Render for RoutineModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("routine-quiet-toggle")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R8))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(if self.state.quiet_hours_enabled {
@@ -1543,7 +1558,7 @@ impl Render for RoutineModal {
                             } else {
                                 rgba(palette.line)
                             })
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1691,13 +1706,13 @@ impl Render for RoutineModal {
                     .child(
                         div()
                             .id("routine-paused-toggle")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R8))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1722,13 +1737,13 @@ impl Render for RoutineModal {
                                 .id("routine-workflow-cycle")
                                 .max_w_full()
                                 .truncate()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_lg()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1769,13 +1784,13 @@ impl Render for RoutineModal {
             form_scroll = form_scroll.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1795,28 +1810,28 @@ impl Render for RoutineModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .pt_1()
+                .gap(px(space::S2U))
+                .pt(px(space::S1U))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .when(is_editing && !confirm_delete, |d| {
                             d.child(
                                 div()
                                     .id("routine-modal-delete")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_lg()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::legacy::R8))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(danger_bg))
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(danger_fg)
                                     .cursor_pointer()
@@ -1833,13 +1848,13 @@ impl Render for RoutineModal {
                                     .id("routine-modal-delete-confirm")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_lg()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::legacy::R8))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(danger_fg)
                                     .cursor_pointer()
@@ -1863,14 +1878,14 @@ impl Render for RoutineModal {
                                     .id("routine-modal-delete-cancel")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .rounded_lg()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::legacy::R8))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1884,7 +1899,7 @@ impl Render for RoutineModal {
                             div()
                                 .min_w(px(140.0))
                                 .max_w_full()
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg4))
                                 .child(if confirm_delete {
                                     "삭제하면 예약이 영구 중단되며 되돌릴 수 없습니다."
@@ -1898,20 +1913,20 @@ impl Render for RoutineModal {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .id("routine-modal-cancel")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_lg()
+                                .px(px(space::S3U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_close_footer())
@@ -1922,11 +1937,11 @@ impl Render for RoutineModal {
                                 .id("routine-modal-submit")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px_3p5()
-                                .py_1p5()
-                                .rounded_lg()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(action_bg)
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .cursor_pointer()

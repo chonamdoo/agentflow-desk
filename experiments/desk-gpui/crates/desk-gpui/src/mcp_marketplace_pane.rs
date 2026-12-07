@@ -15,8 +15,8 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill,
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 
 actions!(desk_mcp_marketplace, [McpMarketplaceSearchPaste]);
@@ -419,8 +419,8 @@ impl McpMarketplacePane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
             .border_1()
@@ -433,7 +433,7 @@ impl McpMarketplacePane {
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -454,13 +454,13 @@ impl McpMarketplacePane {
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .min_w(px(120.0))
                                     .max_w_full()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(install.title_ko.clone()),
@@ -484,20 +484,20 @@ impl McpMarketplacePane {
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("mcp-test-{install_id}")))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s3))
                                     .hover(|s| s.bg(rgb(palette.s1)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
@@ -513,14 +513,14 @@ impl McpMarketplacePane {
                                     .id(SharedString::from(format!("mcp-toggle-{install_id}")))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s3))
                                     .hover(|s| s.bg(rgb(palette.s1)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
@@ -537,14 +537,14 @@ impl McpMarketplacePane {
                                         .id(SharedString::from(format!("mcp-edit-{install_id}")))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX3))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
                                         .hover(|s| s.bg(rgb(palette.s1)))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg2))
                                         .cursor_pointer()
@@ -562,13 +562,13 @@ impl McpMarketplacePane {
                                     .id(SharedString::from(format!("mcp-remove-{install_id}")))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
                                     .rounded(px(radius::SM))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(danger_fg)
                                     .cursor_pointer()
@@ -588,9 +588,9 @@ impl McpMarketplacePane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child(install.pinned_version.clone())
                     .child("·")
@@ -600,7 +600,7 @@ impl McpMarketplacePane {
         if let Some(err) = &install.last_test_error {
             row = row.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.failed))
                     .child(err.clone()),
             );
@@ -619,7 +619,7 @@ impl McpMarketplacePane {
 
         div()
             .relative()
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -628,14 +628,14 @@ impl McpMarketplacePane {
             .flex()
             .flex_col()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .w_full()
@@ -643,19 +643,19 @@ impl McpMarketplacePane {
                             .flex()
                             .items_start()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .child(
                                         div()
                                             .min_w_0()
                                             .flex_1()
-                                            .text_size(px(13.0))
+                                            .text_size(px(type_scale::legacy::T13))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(card.title_ko),
@@ -663,14 +663,14 @@ impl McpMarketplacePane {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
+                                            .px(px(space::S1_5U))
+                                            .py(px(space::legacy::PX1))
                                             .rounded(px(radius::PILL))
                                             .bg(rgb(palette.s2))
                                             .border_1()
                                             .border_color(rgba(palette.line))
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                                            .text_size(px(10.0))
+                                            .text_size(px(type_scale::XS3))
                                             .text_color(rgb(palette.fg3))
                                             .child(card.transport_label),
                                     ),
@@ -689,7 +689,7 @@ impl McpMarketplacePane {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .child(card.summary_ko),
                     )
@@ -700,7 +700,7 @@ impl McpMarketplacePane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
                                 "•",
@@ -719,13 +719,13 @@ impl McpMarketplacePane {
                             ))
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::legacy::PX1))
                                     .rounded(px(radius::PILL))
                                     .bg(rgb(palette.sunk))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg3))
                                     .child(card.secret_badge),
                             ),
@@ -740,13 +740,13 @@ impl McpMarketplacePane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(card.publisher),
                     )
@@ -755,8 +755,8 @@ impl McpMarketplacePane {
                             .id(card.cta_id)
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(10.0))
-                            .py(px(4.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::MD))
                             .bg(if card.cta_secondary {
                                 rgb(palette.s2)
@@ -769,7 +769,7 @@ impl McpMarketplacePane {
                             } else {
                                 cta_bg
                             })
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if card.cta_secondary {
                                 rgb(palette.fg)
@@ -1247,8 +1247,8 @@ impl Render for McpMarketplacePane {
                              active: bool| {
             div()
                 .id(id)
-                .px(px(10.0))
-                .py(px(4.0))
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
                 .rounded(px(radius::PILL))
                 .bg(if active {
                     rgb(palette.s3)
@@ -1261,7 +1261,7 @@ impl Render for McpMarketplacePane {
                 } else {
                     rgba(palette.line)
                 })
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if active {
                     rgb(palette.fg)
@@ -1282,7 +1282,7 @@ impl Render for McpMarketplacePane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(category_chip(
                 ElementId::from("mcp-cat-all"),
                 "전체",
@@ -1319,7 +1319,7 @@ impl Render for McpMarketplacePane {
             .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
             .border_1()
@@ -1327,7 +1327,7 @@ impl Render for McpMarketplacePane {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .absolute()
@@ -1345,7 +1345,7 @@ impl Render for McpMarketplacePane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex_1()
@@ -1353,17 +1353,17 @@ impl Render for McpMarketplacePane {
                             .max_w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(MARKETPLACE_HEADING_KO),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child(MARKETPLACE_SUBTITLE_KO),
                             ),
@@ -1373,14 +1373,14 @@ impl Render for McpMarketplacePane {
                             .id("mcp-marketplace-refresh")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
@@ -1400,12 +1400,12 @@ impl Render for McpMarketplacePane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(palette.danger_bg())
                     .border_1()
                     .border_color(palette.danger_border())
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.failed))
                     .child(err.clone()),
             );
@@ -1416,12 +1416,12 @@ impl Render for McpMarketplacePane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg2))
                     .child(status.clone()),
             );
@@ -1433,10 +1433,10 @@ impl Render for McpMarketplacePane {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg2))
                         .child(format!("설치된 MCP 서버 ({})", self.installs.len())),
@@ -1502,12 +1502,12 @@ impl Render for McpMarketplacePane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child(if all_entries.is_empty() && query.trim().is_empty() {
                         "카탈로그를 불러오려면 새로고침을 눌러 주세요."
@@ -1516,14 +1516,14 @@ impl Render for McpMarketplacePane {
                     }),
             );
         } else if cols >= 2 {
-            let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
+            let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(space::S2_5U));
             let mut iter = rendered_cards.into_iter();
             while let Some(left) = iter.next() {
                 let mut row = div()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(left.flex_1().min_w_0());
                 if let Some(right) = iter.next() {
                     row = row.child(right.flex_1().min_w_0());
@@ -1534,7 +1534,7 @@ impl Render for McpMarketplacePane {
             }
             card = card.child(grid);
         } else {
-            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
+            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(space::S2_5U));
             for item in rendered_cards {
                 list = list.child(item.w_full().flex_shrink_0());
             }

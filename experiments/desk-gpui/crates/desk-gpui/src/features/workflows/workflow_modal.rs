@@ -893,15 +893,20 @@ impl Render for WorkflowModal {
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
 
-        let mut triggers_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        let mut triggers_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         for (idx, choice) in WorkflowTriggerChoice::ALL.iter().copied().enumerate() {
             let active = self.state.trigger_choice == choice;
             triggers_row = triggers_row.child(
                 div()
                     .id(("wf-trigger-choice", idx))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_lg()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(if active {
                         rgb(palette.s3)
                     } else {
@@ -913,7 +918,7 @@ impl Render for WorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -928,15 +933,20 @@ impl Render for WorkflowModal {
             );
         }
 
-        let mut skills_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        let mut skills_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1_5U));
         for (idx, skill_id) in WORKFLOW_SKILL_CANDIDATES.iter().copied().enumerate() {
             let selected = self.state.skill_ids.iter().any(|s| s == skill_id);
             skills_row = skills_row.child(
                 div()
                     .id(("wf-skill-chip", idx))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(if selected {
                         rgb(palette.s3)
                     } else {
@@ -949,7 +959,7 @@ impl Render for WorkflowModal {
                         rgba(palette.line)
                     })
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(if selected {
                         rgb(palette.fg)
                     } else {
@@ -965,7 +975,7 @@ impl Render for WorkflowModal {
         }
 
         let step_count = self.state.steps.len();
-        let mut steps_list = div().flex().flex_col().gap_1p5();
+        let mut steps_list = div().flex().flex_col().gap(px(space::S1_5U));
         for (idx, step) in self.state.steps.iter().enumerate() {
             let kind = step
                 .get("kind")
@@ -984,8 +994,8 @@ impl Render for WorkflowModal {
             steps_list = steps_list.child(
                 div()
                     .id(("wf-step-row", idx))
-                    .p_2()
-                    .rounded_lg()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(if selected {
                         rgb(palette.s2)
                     } else {
@@ -1000,7 +1010,7 @@ impl Render for WorkflowModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.apply_step_note_to_selected();
@@ -1014,7 +1024,7 @@ impl Render for WorkflowModal {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .w_full()
@@ -1022,14 +1032,14 @@ impl Render for WorkflowModal {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap(px(space::S1_5U))
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .max_w_full()
                                             .truncate()
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                                            .text_xs()
+                                            .text_size(px(type_scale::legacy::T12))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(format!("{}. {step_name} [{kind}]", idx + 1)),
@@ -1038,9 +1048,9 @@ impl Render for WorkflowModal {
                                         d.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_md()
+                                                .px(px(space::S1_5U))
+                                                .py(px(space::S0_5U))
+                                                .rounded(px(radius::legacy::R6))
                                                 .bg(palette.tint_bg(palette.needs))
                                                 .border_1()
                                                 .border_color(palette.tint_border(palette.needs))
@@ -1057,7 +1067,7 @@ impl Render for WorkflowModal {
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg3))
                                         .truncate()
                                         .child(summary),
@@ -1069,17 +1079,17 @@ impl Render for WorkflowModal {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .when(idx > 0, |d| {
                                 d.child(
                                     div()
                                         .id(("wf-step-up", idx))
                                         .flex_shrink_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::legacy::R6))
                                         .bg(rgb(palette.s3))
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg2))
                                         .whitespace_nowrap()
                                         .cursor_pointer()
@@ -1095,11 +1105,11 @@ impl Render for WorkflowModal {
                                     div()
                                         .id(("wf-step-down", idx))
                                         .flex_shrink_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::legacy::R6))
                                         .bg(rgb(palette.s3))
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg2))
                                         .whitespace_nowrap()
                                         .cursor_pointer()
@@ -1115,11 +1125,11 @@ impl Render for WorkflowModal {
                                     div()
                                         .id(("wf-step-del", idx))
                                         .flex_shrink_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::legacy::R6))
                                         .bg(danger_bg)
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(danger_fg)
                                         .whitespace_nowrap()
                                         .cursor_pointer()
@@ -1134,14 +1144,19 @@ impl Render for WorkflowModal {
             );
         }
 
-        let mut add_step_palette = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1();
+        let mut add_step_palette = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1U));
         for (idx, kind) in WorkflowStepKind::ALL.iter().copied().enumerate() {
             add_step_palette = add_step_palette.child(
                 div()
                     .id(("wf-add-kind", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
@@ -1183,23 +1198,23 @@ impl Render for WorkflowModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(if is_editing {
@@ -1212,14 +1227,14 @@ impl Render for WorkflowModal {
                         div()
                             .id("workflow-modal-close")
                             .flex_shrink_0()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -1244,13 +1259,13 @@ impl Render for WorkflowModal {
             form_scroll = form_scroll.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
                     .border_color(palette.tint_border(palette.needs))
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.needs))
                     .child(reason),
             );
@@ -1263,14 +1278,14 @@ impl Render for WorkflowModal {
                     .min_w_0()
                     .flex()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .id("wf-name-field")
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if name_active && is_focused {
@@ -1303,7 +1318,7 @@ impl Render for WorkflowModal {
                             .min_w_0()
                             .overflow_hidden()
                             .id("wf-desc-field")
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if desc_active && is_focused {
@@ -1341,7 +1356,7 @@ impl Render for WorkflowModal {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if cron_active && is_focused {
@@ -1376,10 +1391,10 @@ impl Render for WorkflowModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child(format!(
@@ -1393,7 +1408,7 @@ impl Render for WorkflowModal {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if note_active && is_focused {
@@ -1427,13 +1442,13 @@ impl Render for WorkflowModal {
             form_scroll = form_scroll.child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1452,14 +1467,14 @@ impl Render for WorkflowModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .pt_1()
+                .gap(px(space::S2U))
+                .pt(px(space::S1U))
                 .child(
                     div()
                         .min_w(px(140.0))
                         .max_w_full()
                         .flex_1()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg4))
                         .child("Tab 칸 이동 · Enter 저장 · Esc 닫기"),
                 )
@@ -1468,19 +1483,19 @@ impl Render for WorkflowModal {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .id("workflow-modal-cancel")
                                 .flex_shrink_0()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_lg()
+                                .px(px(space::S3U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg2))
                                 .whitespace_nowrap()
                                 .cursor_pointer()
@@ -1491,11 +1506,11 @@ impl Render for WorkflowModal {
                             div()
                                 .id("workflow-modal-submit")
                                 .flex_shrink_0()
-                                .px_3p5()
-                                .py_1p5()
-                                .rounded_lg()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(action_bg)
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .whitespace_nowrap()

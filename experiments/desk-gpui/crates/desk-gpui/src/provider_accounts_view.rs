@@ -1148,7 +1148,7 @@ fn render_provider_accounts_settings_observed_internal(
         .w_full()
         .max_w(px(760.0))
         .flex_shrink_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -1156,7 +1156,7 @@ fn render_provider_accounts_settings_observed_internal(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .child(
             div()
                 .w_full()
@@ -1165,7 +1165,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .min_w(px(160.0))
@@ -1173,17 +1173,17 @@ fn render_provider_accounts_settings_observed_internal(
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(px(type_scale::legacy::T13_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
                                 .child("프로바이더 및 계정"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(if state.host_kind == HostDeploymentKind::CloudVm {
                                     "클라우드 호스트에서는 API 키 계정을 우선 권장합니다."
@@ -1201,11 +1201,11 @@ fn render_provider_accounts_settings_observed_internal(
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .when(state.busy, |row| {
                             row.child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.text_tertiary))
                                     .child("동기화 중…"),
                             )
@@ -1221,11 +1221,11 @@ fn render_provider_accounts_settings_observed_internal(
                                 .id("settings-add-account-btn")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(12.0))
-                                .py(px(6.0))
+                                .px(px(space::S3U))
+                                .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
                                 .bg(action_bg)
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .cursor_pointer()
@@ -1240,13 +1240,13 @@ fn render_provider_accounts_settings_observed_internal(
     if let Some(err) = &state.error_message {
         accounts_card = accounts_card.child(
             div()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(danger_fg)
                 .child(err.clone()),
         );
@@ -1263,8 +1263,8 @@ fn render_provider_accounts_settings_observed_internal(
             .id("provider-accounts-search-bar")
             .w_full()
             .min_w_0()
-            .px(px(10.0))
-            .py(px(7.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX7))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
@@ -1277,7 +1277,7 @@ fn render_provider_accounts_settings_observed_internal(
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .when_some(search_click, |el, cb| {
                 el.cursor_text().on_click(move |_, _, _| {
                     cb(ProviderAccountSearchAction::FocusSearch);
@@ -1289,7 +1289,7 @@ fn render_provider_accounts_settings_observed_internal(
                     .flex_1()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(icon_svg(
                         IconName::Search,
                         13.0,
@@ -1300,7 +1300,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .min_w(px(100.0))
                             .flex_1()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(if is_filtering {
                                 palette.text_primary
                             } else {
@@ -1318,16 +1318,16 @@ fn render_provider_accounts_settings_observed_internal(
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(px(space::S1_5U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::PILL))
                     .bg(rgb(palette.s3))
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.text_secondary))
                     .child(count_text),
             );
@@ -1348,7 +1348,7 @@ fn render_provider_accounts_settings_observed_internal(
     if state.accounts.is_empty() {
         accounts_card = accounts_card.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.text_tertiary))
                 .child("등록된 프로바이더 계정이 없습니다."),
         );
@@ -1356,7 +1356,7 @@ fn render_provider_accounts_settings_observed_internal(
         let mut empty_row = div()
             .w_full()
             .min_w_0()
-            .p(px(12.0))
+            .p(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
             .border_1()
@@ -1365,12 +1365,12 @@ fn render_provider_accounts_settings_observed_internal(
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .min_w(px(160.0))
                     .flex_1()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
                     .child("검색 조건에 맞는 계정이 없습니다."),
             );
@@ -1419,7 +1419,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .id(("provider-acct-row", idx))
                 .w_full()
                 .min_w_0()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -1432,7 +1432,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .min_w(px(180.0))
@@ -1440,7 +1440,7 @@ fn render_provider_accounts_settings_observed_internal(
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .w_full()
@@ -1448,13 +1448,13 @@ fn render_provider_accounts_settings_observed_internal(
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .min_w(px(120.0))
                                         .max_w_full()
-                                        .text_size(px(12.5))
-                                        .line_height(px(17.5))
+                                        .text_size(px(type_scale::UI))
+                                        .line_height(px(type_scale::legacy::LH_17_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
                                         .child(acct.label.clone()),
@@ -1463,11 +1463,11 @@ fn render_provider_accounts_settings_observed_internal(
                                     div()
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::legacy::PX1_5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.text_secondary))
                                         .child(format!(
                                             "{} · {}",
@@ -1497,7 +1497,7 @@ fn render_provider_accounts_settings_observed_internal(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(
                                     match (
@@ -1552,7 +1552,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
             if !is_filtering
                 && let Some(reordered) = state.reorder_accounts_ids(idx, -1)
             {
@@ -1660,14 +1660,14 @@ fn render_provider_accounts_settings_observed_internal(
         let has_notice = state.login_command_notice.is_some();
         let mut login_box = div()
             .w_full()
-            .p(px(12.0))
+            .p(px(space::S3U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .when_some(probe.clone(), |el, p| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = p.lock() {
@@ -1698,7 +1698,7 @@ fn render_provider_accounts_settings_observed_internal(
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .when_some(probe.clone(), |el, p| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = p.lock() {
@@ -1715,7 +1715,7 @@ fn render_provider_accounts_settings_observed_internal(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
                             .child("격리 프로필 로그인 명령"),
@@ -1727,7 +1727,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(small_btn(palette, "acct-login-copy", "명령 복사", move || {
                                 copy_cb(ProviderSettingsAction::CopyLoginCommand(
                                     copy_payload.clone(),
@@ -1768,14 +1768,14 @@ fn render_provider_accounts_settings_observed_internal(
                 div()
                     .w_full()
                     .min_w(px(160.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
                     .child(full_command),
             );
@@ -1786,7 +1786,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .when_some(probe.clone(), |el, p| {
                     el.on_children_prepainted(move |children, _, _| {
                         const ENV_CHIP_KEYS: [&str; 4] = [
@@ -1809,7 +1809,7 @@ fn render_provider_accounts_settings_observed_internal(
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.text_tertiary))
                         .child("격리 환경 변수"),
@@ -1823,14 +1823,14 @@ fn render_provider_accounts_settings_observed_internal(
                     div()
                         .flex_shrink_0()
                         .max_w_full()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.text_secondary))
                         .child(text),
                 );
@@ -1843,13 +1843,13 @@ fn render_provider_accounts_settings_observed_internal(
             login_box = login_box.child(
                 div()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::SM))
                     .bg(bg)
                     .border_1()
                     .border_color(border)
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(fg)
                     .child(notice.clone()),
             );
@@ -2191,7 +2191,7 @@ fn render_provider_accounts_settings_observed_internal(
         .w_full()
         .max_w(px(760.0))
         .flex_shrink_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -2199,22 +2199,22 @@ fn render_provider_accounts_settings_observed_internal(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(space::legacy::PX3))
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(type_scale::legacy::T13_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
                         .child("설치된 프로바이더"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.text_tertiary))
                         .child("새 작업과 자동 선택에 사용할 프로바이더를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
                 ),
@@ -2225,7 +2225,7 @@ fn render_provider_accounts_settings_observed_internal(
             .id(("provider-toggle-row", idx))
             .w_full()
             .min_w_0()
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
             .border_1()
@@ -2234,7 +2234,7 @@ fn render_provider_accounts_settings_observed_internal(
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .min_w(px(160.0))
@@ -2243,10 +2243,10 @@ fn render_provider_accounts_settings_observed_internal(
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if item.is_disabled {
                                 palette.text_disabled
@@ -2257,11 +2257,11 @@ fn render_provider_accounts_settings_observed_internal(
                     )
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
+                            .px(px(space::S1_5U))
+                            .py(px(space::legacy::PX1_5))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s3))
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.text_secondary))
                             .child(if item.model_count > 0 {
                                 format!("{} · 모델 {}개", item.id, item.model_count)
@@ -2319,7 +2319,7 @@ fn render_provider_accounts_settings_observed_internal(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(space::S3_5U))
         .child(providers_card)
         .child(accounts_card)
         .child(failover_card)
@@ -2335,14 +2335,14 @@ fn small_btn(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(8.0))
-        .py(px(4.0))
+        .px(px(space::S2U))
+        .py(px(space::S1U))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s3))
         .hover(|s| s.bg(rgb(palette.s1)))
         .border_1()
         .border_color(rgba(palette.line2))
-        .text_size(px(10.5))
+        .text_size(px(type_scale::legacy::T10_5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.text_primary))
         .cursor_pointer()
@@ -2374,13 +2374,13 @@ fn toggle_chip(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(9.0))
-        .py(px(4.0))
+        .px(px(space::legacy::PX9))
+        .py(px(space::S1U))
         .rounded(px(radius::PILL))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(10.5))
+        .text_size(px(type_scale::legacy::T10_5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(text)
         .cursor_pointer()

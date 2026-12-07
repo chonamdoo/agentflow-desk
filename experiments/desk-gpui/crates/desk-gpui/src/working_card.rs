@@ -10,8 +10,8 @@ use gpui::{
 use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, radius, type_scale,
-    with_alpha,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, danger_pill_colors, radius, space,
+    type_scale, with_alpha,
 };
 
 pub const WORKING_CARD_MAX_WIDTH_PX: f32 = 620.0;
@@ -691,7 +691,7 @@ fn render_header_action_button(
                 div()
                     .id(btn_id)
                     .min_h(px(28.0))
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(bg)
                     .border_1()
@@ -705,7 +705,7 @@ fn render_header_action_button(
                     })
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_XS2))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -727,7 +727,7 @@ fn render_header_action_button(
                 div()
                     .id(btn_id)
                     .min_h(px(28.0))
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -735,7 +735,7 @@ fn render_header_action_button(
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_XS2))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -766,7 +766,7 @@ fn render_header_action_button(
                 div()
                     .id(btn_id)
                     .min_h(px(28.0))
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -774,7 +774,7 @@ fn render_header_action_button(
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(space::legacy::PX5))
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_XS2))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -811,9 +811,9 @@ fn render_working_header(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .px(px(2.0))
-        .py(px(4.0));
+        .gap(px(space::S2U))
+        .px(px(space::S0_5U))
+        .py(px(space::S1U));
 
     if let WorkingHeaderKind::Bot(bot) = &data.header {
         let pip_hex = data.visual_state.bot_pip_hex(palette);
@@ -906,8 +906,8 @@ fn render_step_row(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .py(px(3.0))
+        .gap(px(space::S2U))
+        .py(px(space::legacy::PX3))
         .when(opacity < 1.0, |d| d.opacity(opacity))
         .child(div().flex_shrink_0().child(leading))
         .child(
@@ -953,17 +953,17 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .py(px(4.0))
+        .py(px(space::S1U))
         .flex()
         .items_end()
-        .gap(px(3.0))
+        .gap(px(space::legacy::PX3))
         .child(
             div()
                 .flex_1()
                 .min_w(px(120.0))
                 .max_w_full()
                 .text_size(px(type_scale::BODY))
-                .line_height(px(24.0))
+                .line_height(px(type_scale::legacy::LH_24))
                 .text_color(rgb(palette.fg2))
                 .child(prose.to_string()),
         )
@@ -971,7 +971,7 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
             div()
                 .w(px(2.0))
                 .h(px(15.0))
-                .mb(px(4.0))
+                .mb(px(space::S1U))
                 .rounded(px(2.0))
                 .flex_shrink_0()
                 .bg(rgb(palette.ember)),
@@ -986,15 +986,15 @@ fn render_note_bar(
     let icon_color = note.kind.color_hex(palette);
     let icon_el: gpui::AnyElement = match note.kind {
         WorkingNoteKind::Warn => icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(icon_color)))
-            .mt(px(1.0))
+            .mt(px(space::legacy::PX1))
             .into_any_element(),
         WorkingNoteKind::Bad => icon_svg(IconName::Close, 15.0, Hsla::from(rgb(icon_color)))
-            .mt(px(1.0))
+            .mt(px(space::legacy::PX1))
             .into_any_element(),
         WorkingNoteKind::Info => div()
-            .text_size(px(13.0))
-            .line_height(px(15.0))
-            .mt(px(1.0))
+            .text_size(px(type_scale::legacy::T13))
+            .line_height(px(type_scale::LH_XS2))
+            .mt(px(space::legacy::PX1))
             .text_color(rgb(icon_color))
             .flex_shrink_0()
             .child(note.kind.glyph())
@@ -1008,9 +1008,9 @@ fn render_note_bar(
         .max_w_full()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(space::S0_5U))
         .text_size(px(type_scale::XS2))
-        .line_height(px(18.0))
+        .line_height(px(type_scale::LH_UI))
         .text_color(rgb(palette.fg3))
         .when_some(probe, |el, probe| {
             el.on_children_prepainted(move |children, _, _| {
@@ -1055,8 +1055,8 @@ fn render_note_bar(
         .flex_shrink_0()
         .flex()
         .items_start()
-        .gap(px(8.0))
-        .py(px(4.0))
+        .gap(px(space::S2U))
+        .py(px(space::S1U))
         .child(div().flex_shrink_0().child(icon_el))
         .child(text_col)
 }
@@ -1067,7 +1067,7 @@ fn render_detail_section_label(text: impl Into<SharedString>, palette: &'static 
         .line_height(px(type_scale::LH_XS3))
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(palette.fg4))
-        .mb(px(7.0))
+        .mb(px(space::legacy::PX7))
         .child(text.into())
 }
 
@@ -1084,8 +1084,8 @@ fn render_expanded_details(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .py(px(4.0));
+        .gap(px(space::S2_5U))
+        .py(px(space::S1U));
 
     if !details.commands.is_empty() {
         let mut cmds_col = div()
@@ -1093,7 +1093,7 @@ fn render_expanded_details(
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(render_detail_section_label("실행한 명령 — 전체", palette));
 
         for (ix, cmd) in details.commands.iter().enumerate() {
@@ -1102,9 +1102,9 @@ fn render_expanded_details(
                 .min_w_0()
                 .flex()
                 .items_start()
-                .gap(px(10.0))
-                .px(px(13.0))
-                .py(px(11.0))
+                .gap(px(space::S2_5U))
+                .px(px(space::legacy::PX13))
+                .py(px(space::legacy::PX11))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.sunk))
                 .border_1()
@@ -1115,7 +1115,7 @@ fn render_expanded_details(
                         .min_w_0()
                         .font_family(MONO_FONT_FAMILY)
                         .text_size(px(type_scale::XS3))
-                        .line_height(px(17.0))
+                        .line_height(px(type_scale::legacy::LH_17))
                         .text_color(rgb(palette.fg2))
                         .child(cmd.clone()),
                 );
@@ -1127,7 +1127,7 @@ fn render_expanded_details(
                     div()
                         .id(copy_id)
                         .min_h(px(28.0))
-                        .px(px(10.0))
+                        .px(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .border_1()
@@ -1161,7 +1161,7 @@ fn render_expanded_details(
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(render_detail_section_label(
                 format!("읽은 파일 {}개", details.files.len()),
                 palette,
@@ -1173,7 +1173,7 @@ fn render_expanded_details(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(space::legacy::PX9))
                 .child(icon_svg(
                     IconName::Folder,
                     14.0,
@@ -1228,11 +1228,11 @@ fn render_expanded_details(
 
         let mut legend = div()
             .w_full()
-            .mt(px(9.0))
+            .mt(px(space::legacy::PX9))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .text_size(px(type_scale::XS3))
             .text_color(rgb(palette.fg4));
 
@@ -1246,7 +1246,7 @@ fn render_expanded_details(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(color))
                     .child(format!("{label} {}", format_elapsed_ko(ms, true))),
             );
@@ -1314,13 +1314,13 @@ fn render_working_card_observed(
             .min_w_0()
             .max_w_full()
             .flex_shrink_0()
-            .pl(px(18.0))
-            .mt(px(4.0))
-            .border_l_2()
+            .pl(px(space::legacy::PX18))
+            .mt(px(space::S1U))
+            .border_l(px(border::THICK))
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
 
         if data.shows_steps() {
             let mut steps_wrap = div()
@@ -1329,7 +1329,7 @@ fn render_working_card_observed(
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.0));
+                .gap(px(space::S1U));
             for (ix, step) in data.steps.iter().enumerate() {
                 steps_wrap = steps_wrap.child(render_step_row(&data.id, ix, step, palette));
             }
@@ -1386,9 +1386,9 @@ pub fn render_working_room_observed(
         .overflow_hidden()
         .flex()
         .items_center()
-        .gap(px(10.0))
-        .px(px(16.0))
-        .py(px(12.0))
+        .gap(px(space::S2_5U))
+        .px(px(space::S4U))
+        .py(px(space::S3U))
         .rounded_t(px(radius::XL - 1.0))
         .bg(rgb(palette.s1))
         .border_b_1()
@@ -1425,9 +1425,9 @@ pub fn render_working_room_observed(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .px(px(10.0))
-                .py(px(2.0))
+                .gap(px(space::legacy::PX7))
+                .px(px(space::S2_5U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::PILL))
                 .bg(with_alpha(palette.running, ROOM_PILL_BG_ALPHA))
                 .border_1()
@@ -1452,7 +1452,7 @@ pub fn render_working_room_observed(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .min_h(px(28.0))
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -1460,7 +1460,7 @@ pub fn render_working_room_observed(
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1482,10 +1482,10 @@ pub fn render_working_room_observed(
         .min_w_0()
         .max_w_full()
         .flex_shrink_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .flex()
         .flex_col()
-        .gap(px(14.0));
+        .gap(px(space::S3_5U));
 
     for entry in &room.entries {
         body = body.child(render_working_card_observed(
