@@ -22,10 +22,11 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_skill_reminder,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, SkillDeliveryMode,
+    ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
-    resolve_workspace_auto_skills_injection_with_class_b_off, skill_receipt_set_fingerprint,
+    resolve_workspace_auto_skills_injection_with_mode, skill_receipt_set_fingerprint,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -4056,6 +4057,7 @@ pub struct PreparedSessionTurnContext {
     pub persist_loaded_receipt: bool,
     pub turn_context_delivery: Option<PendingTurnContextDelivery>,
     pub project_path: Option<PathBuf>,
+    pub staged_skills_dir: Option<PathBuf>,
     pub skill_mcp: Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
 }
 
@@ -4204,6 +4206,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: false,
             turn_context_delivery: None,
             project_path: None,
+            staged_skills_dir: None,
             skill_mcp: None,
         };
     };
@@ -4246,24 +4249,45 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
-    let auto_injection = if options.auto_skills_class_b_off {
-        None
+    let allows_staged_skills_index = !options.auto_skills_class_b_off
+        && options.skill_mcp_permission.is_none_or(|perm| {
+            perm.profile() != ToolProfile::NoTools
+                && perm.policy() != TurnPermissionPolicy::UnattendedReject
+        });
+    let (auto_injection, mut staged_skills_dir) = if options.auto_skills_class_b_off {
+        (None, None)
     } else if let Some(dir) = project_meta.skill_scan_dir.clone() {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
         tokio::task::spawn_blocking(move || {
-            resolve_workspace_auto_skills_injection_with_class_b_off(
+            let (delivery_mode, staged_dir) = if allows_staged_skills_index {
+                match ensure_readonly_staged_skills_dir(&data_dir_owned) {
+                    Ok(skills_root) => (
+                        SkillDeliveryMode::StagedIndex {
+                            skills_root: skills_root.clone(),
+                        },
+                        Some(skills_root),
+                    ),
+                    Err(_) => (SkillDeliveryMode::InlineBody, None),
+                }
+            } else {
+                (SkillDeliveryMode::InlineBody, None)
+            };
+            let injection = resolve_workspace_auto_skills_injection_with_mode(
                 &data_dir_owned,
                 &dir,
                 &turn_policy,
                 false,
-            )
+                &delivery_mode,
+            );
+            let active_staged_dir = injection.is_some().then_some(staged_dir).flatten();
+            (injection, active_staged_dir)
         })
         .await
-        .unwrap_or(None)
+        .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
 
     let orchestrator_projects: Vec<(String, String)> = if role_lower == "orchestrator" {
@@ -4369,6 +4393,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: false,
             turn_context_delivery,
             project_path,
+            staged_skills_dir: None,
             skill_mcp: None,
         };
     };
@@ -4405,10 +4430,11 @@ async fn prepare_session_turn_context_with_options(
                 crate::agent_instructions::format_auto_skills_mcp_compact_section(
                     &injection.resolution,
                     &injection.loaded_receipt,
-                    injection.resolution.byte_budget,
+                    MAX_AUTO_SKILLS_PROMPT_BYTES,
                 );
             if !compact_section.is_empty() {
                 injection.prompt_section = compact_section;
+                staged_skills_dir = None;
                 Some(Arc::new(active))
             } else {
                 None
@@ -4450,6 +4476,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             project_path,
+            staged_skills_dir,
             skill_mcp,
         };
     }
@@ -4462,6 +4489,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             project_path,
+            staged_skills_dir,
             skill_mcp,
         }
     } else {
@@ -4489,6 +4517,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             project_path,
+            staged_skills_dir,
             skill_mcp,
         }
     }
@@ -6311,6 +6340,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
                 .into_iter()
                 .collect();
+        if let Some(staged_dir) = prepared_turn.staged_skills_dir.as_ref()
+            && !extra_readable_dirs
+                .iter()
+                .any(|existing| existing == staged_dir)
+        {
+            extra_readable_dirs.push(staged_dir.clone());
+        }
         if (permission.profile() == ToolProfile::ReadOnlyExplorer
             || is_pm_or_orchestrator_role(&session.role))
             && let Some(project_dir) = prepared_project_path.as_ref()
@@ -7604,6 +7640,14 @@ async fn execute_session_failover_attempt(
     )
     .await;
     let backup_skill_mcp = prepared.skill_mcp.clone();
+    let mut backup_extra_readable_dirs: Vec<PathBuf> = ctx.extra_readable_dirs.to_vec();
+    if let Some(staged_dir) = prepared.staged_skills_dir.as_ref()
+        && !backup_extra_readable_dirs
+            .iter()
+            .any(|existing| existing == staged_dir)
+    {
+        backup_extra_readable_dirs.push(staged_dir.clone());
+    }
     let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
     let (work_items_block, backup_work_items_delivery) =
         crate::work_items::build_open_work_items_block(
@@ -7655,7 +7699,7 @@ async fn execute_session_failover_attempt(
             .as_ref()
             .map(|active| active.attachment.clone()),
         attachments: ctx.attachments,
-        extra_readable_dirs: ctx.extra_readable_dirs,
+        extra_readable_dirs: &backup_extra_readable_dirs,
         cwd: Some(ctx.cli.cwd.as_path()),
     }) {
         Ok(t) => t.with_trace(ctx.trace),
