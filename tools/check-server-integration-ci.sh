@@ -85,8 +85,16 @@ function tokenizeShellLine(line) {
         quote = null;
       } else if (ch === "`") {
         return null;
-      } else if (ch === "$" && line[i + 1] === "(") {
-        return null;
+      } else if (ch === "$") {
+        if (line.slice(i).startsWith("$REPO_ROOT") && !/[A-Za-z0-9_]/.test(line[i + 10] || "")) {
+          cur += "$REPO_ROOT";
+          i += 9;
+        } else if (line.slice(i).startsWith("${REPO_ROOT}")) {
+          cur += "${REPO_ROOT}";
+          i += 11;
+        } else {
+          return null;
+        }
       } else if (ch === "\\" && i + 1 < line.length && "\"\\$`".includes(line[i + 1])) {
         cur += line[++i];
       } else {
@@ -102,7 +110,7 @@ function tokenizeShellLine(line) {
       }
       continue;
     }
-    if ("|&;<>()`".includes(ch) || (ch === "$" && line[i + 1] === "(")) {
+    if ("|&;<>()`$*?[{".includes(ch)) {
       return null;
     }
     inTok = true;
@@ -165,6 +173,7 @@ function parseCi1CargoTestLine(line) {
   const manifests = [];
   const packages = [];
   const testTargets = [];
+  const features = new Set();
 
   for (let i = 0; i < cargoArgs.length; i++) {
     const tok = cargoArgs[i];
@@ -186,9 +195,24 @@ function parseCi1CargoTestLine(line) {
       return null;
     }
 
-    if (flag === "--manifest-path") manifests.push(normalizeManifestArg(val));
-    else if (flag === "-p" || flag === "--package") packages.push(val);
-    else if (flag === "--test") testTargets.push(val);
+    if (flag === "--color" && !["auto", "always", "never"].includes(val)) return null;
+    if ((flag === "--jobs" || flag === "-j") && !/^[1-9][0-9]*$/.test(val)) return null;
+    if (flag === "--profile" && !/^[A-Za-z0-9_-]+$/.test(val)) return null;
+    if (flag === "--target-dir" && /[\s*?\[\]{}$`]/.test(val)) return null;
+    if (flag === "--manifest-path") {
+      if (/[\s*?\[\]{}`]/.test(val)) return null;
+      manifests.push(normalizeManifestArg(val));
+    } else if (flag === "-p" || flag === "--package") {
+      if (!/^[A-Za-z0-9_-]+$/.test(val)) return null;
+      packages.push(val);
+    } else if (flag === "--test") {
+      if (!/^[A-Za-z0-9_-]+$/.test(val)) return null;
+      testTargets.push(val);
+    } else if (flag === "--features") {
+      const parts = val.split(/[\s,]+/);
+      if (parts.some((p) => !/^[A-Za-z0-9_-]+$/.test(p))) return null;
+      for (const p of parts) features.add(p);
+    }
   }
 
   for (let i = 0; i < harnessArgs.length; i++) {
@@ -222,6 +246,7 @@ function parseCi1CargoTestLine(line) {
     manifest: manifests[0],
     pkg: packages[0],
     testName: testTargets.length === 1 ? testTargets[0] : null,
+    features,
   };
 }
 
@@ -235,8 +260,14 @@ const ci1Commands = fs.readFileSync(adrCiScript, "utf8")
   .map(parseCi1CargoTestLine)
   .filter(Boolean);
 
-function hasCi1Command(manifest, pkg, testName) {
-  return ci1Commands.some((cmd) => cmd.manifest === manifest && cmd.pkg === pkg && cmd.testName === testName);
+function hasCi1Command(manifest, pkg, testName, requiredFeatures) {
+  return ci1Commands.some(
+    (cmd) =>
+      cmd.manifest === manifest &&
+      cmd.pkg === pkg &&
+      cmd.testName === testName &&
+      requiredFeatures.every((rf) => cmd.features.has(rf))
+  );
 }
 
 const ci1Allowed = new Map([
@@ -275,18 +306,29 @@ for (let i = 0; i < rawLines.length; i++) {
     errors.push(`stale target '${key}' in ${bucket} is absent from cargo metadata`);
     continue;
   }
-  const declaredFeatures = featuresCol === "-" ? [] : featuresCol.split(",").filter(Boolean).sort();
-  for (const rf of live.get(key)) {
-    if (!declaredFeatures.includes(rf)) {
-      errors.push(`target '${key}' requires feature '${rf}' not declared in ${shardsFile}:${i + 1}`);
+  const requiredFeatures = live.get(key);
+  let declaredFeatures = [];
+  if (featuresCol !== "-") {
+    const parts = featuresCol.split(",");
+    if (parts.some((p) => !p) || new Set(parts).size !== parts.length) {
+      errors.push(`target '${key}' has malformed features column '${featuresCol}' in ${shardsFile}:${i + 1}`);
+      continue;
     }
+    declaredFeatures = parts.slice().sort();
+  }
+  const featsExact =
+    declaredFeatures.length === requiredFeatures.length &&
+    requiredFeatures.every((rf, idx) => rf === declaredFeatures[idx]);
+  if (!featsExact) {
+    const want = requiredFeatures.length ? requiredFeatures.join(",") : "-";
+    errors.push(`target '${key}' requires features '${want}' in ${shardsFile}:${i + 1} (got '${featuresCol}')`);
   }
   if (bucket === "ci-1") {
     const pkgKey = `${manifest}\t${pkg}`;
     const hasExact = ci1Allowed.has(key);
     const hasPkg = ci1Allowed.has(pkgKey);
     const testReq = hasExact ? ci1Allowed.get(key) : null;
-    if ((!hasExact && !hasPkg) || !hasCi1Command(manifest, pkg, testReq)) {
+    if ((!hasExact && !hasPkg) || !hasCi1Command(manifest, pkg, testReq, requiredFeatures)) {
       errors.push(`ci-1 target '${key}' is not executed by an active integration cargo test command in ${adrCiScript}`);
     }
   }

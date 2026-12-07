@@ -42,7 +42,11 @@ RC_STALE="$(run_fail stale "stale target" --shards-file "${STALE_SHARDS}")"
 
 NOFEAT_SHARDS="${TMP_DIR}/shards-nofeat.txt"
 sed 's/\tskills-sync$/\t-/' "${SHARDS_FILE}" > "${NOFEAT_SHARDS}"
-RC_NOFEAT="$(run_fail nofeat "requires feature 'skills-sync'" --shards-file "${NOFEAT_SHARDS}")"
+RC_NOFEAT="$(run_fail nofeat "requires features 'skills-sync'" --shards-file "${NOFEAT_SHARDS}")"
+
+BOGUS_FEAT_SHARDS="${TMP_DIR}/shards-bogusfeat.txt"
+sed 's/\thost_cli\t-$/\thost_cli\tnonexistent-bogus-feature/' "${SHARDS_FILE}" > "${BOGUS_FEAT_SHARDS}"
+RC_BOGUS_FEAT="$(run_fail bogus_feat "requires features '-'" --shards-file "${BOGUS_FEAT_SHARDS}")"
 
 EMPTY_SHARDS="${TMP_DIR}/shards-empty.txt"
 sed 's/^shard-2\t/shard-1\t/' "${SHARDS_FILE}" > "${EMPTY_SHARDS}"
@@ -96,4 +100,8 @@ CI1_EXACT="${TMP_DIR}/adr-ci-exact.sh"
 sed 's/\(cargo test.*-p af-adr-lint\)/\1 -- --exact/' "${ADR_SCRIPT}" > "${CI1_EXACT}"
 RC_CI1_EXACT="$(run_fail ci1_exact "not executed by an active integration cargo test" --adr-ci-script "${CI1_EXACT}")"
 
-echo "ci76-s3-v2-smoke PASS: positive=ok mutations=17/17 (missing=${RC_MISSING}, dup=${RC_DUP}, stale=${RC_STALE}, nofeat=${RC_NOFEAT}, empty=${RC_EMPTY}, ci1_drop=${RC_CI1_DROP}, ci1_lib=${RC_CI1_LIB}, ci1_manifest=${RC_CI1_MANIFEST}, ci1_narrow=${RC_CI1_NARROW}, pos_filter=${RC_CI1_POS_FILTER}, dash_filter=${RC_CI1_DASH_FILTER}, skip=${RC_CI1_SKIP}, skip_eq=${RC_CI1_SKIP_EQ}, ignored=${RC_CI1_IGNORED}, include_ignored=${RC_CI1_INCLUDE_IGNORED}, list=${RC_CI1_LIST}, exact=${RC_CI1_EXACT})"
+CI1_ENV_EXP="${TMP_DIR}/adr-ci-env-exp.sh"
+sed 's/\(cargo test.*-p af-adr-lint\)/\1 --color $EXTRA/' "${ADR_SCRIPT}" > "${CI1_ENV_EXP}"
+RC_CI1_ENV_EXP="$(run_fail ci1_env_exp "not executed by an active integration cargo test" --adr-ci-script "${CI1_ENV_EXP}")"
+
+echo "ci76-s3-v2-smoke PASS: positive=ok mutations=19/19 (missing=${RC_MISSING}, dup=${RC_DUP}, stale=${RC_STALE}, nofeat=${RC_NOFEAT}, bogus_feat=${RC_BOGUS_FEAT}, empty=${RC_EMPTY}, ci1_drop=${RC_CI1_DROP}, ci1_lib=${RC_CI1_LIB}, ci1_manifest=${RC_CI1_MANIFEST}, ci1_narrow=${RC_CI1_NARROW}, pos_filter=${RC_CI1_POS_FILTER}, dash_filter=${RC_CI1_DASH_FILTER}, skip=${RC_CI1_SKIP}, skip_eq=${RC_CI1_SKIP_EQ}, ignored=${RC_CI1_IGNORED}, include_ignored=${RC_CI1_INCLUDE_IGNORED}, list=${RC_CI1_LIST}, exact=${RC_CI1_EXACT}, env_exp=${RC_CI1_ENV_EXP})"
