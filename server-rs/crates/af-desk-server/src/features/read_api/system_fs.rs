@@ -1,8 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::DbError;
+use af_desk_db::{
+    DbError, is_provider_disabled, normalize_provider_id, read_disabled_providers,
+    read_settings_json,
+};
 use bytes::Bytes;
+use chrono::{DateTime, Local};
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
@@ -14,11 +19,14 @@ use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
 use crate::providers::SupportedProvider;
-
 use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
 };
+use crate::routes_batch2::providers_secrets::{
+    account_probe_status, account_secret_configured, has_configured_secret,
+};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
@@ -185,12 +193,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/images/engines" {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "engines": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(handle_image_engines(ctx).await);
     }
 
     if path == "/af/retro/incidents" {
@@ -263,6 +266,281 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     None
+}
+
+struct ImageEngineDescriptor {
+    id: &'static str,
+    label: &'static str,
+    available: bool,
+    reason: Option<String>,
+    requires_api_key: bool,
+    reference_images: bool,
+    exact_size: bool,
+    default_model: &'static str,
+}
+
+impl ImageEngineDescriptor {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "label": self.label,
+            "available": self.available,
+            "reason": self.reason,
+            "requiresApiKey": self.requires_api_key,
+            "referenceImages": self.reference_images,
+            "exactSize": self.exact_size,
+            "defaultModel": self.default_model,
+        })
+    }
+}
+
+fn artifact_local_date(created_at: &str) -> Option<String> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(created_at.trim()) {
+        return Some(dt.with_timezone(&Local).format("%Y-%m-%d").to_string());
+    }
+    let prefix = created_at.trim().get(..10)?;
+    if prefix.len() == 10 && prefix.as_bytes()[4] == b'-' && prefix.as_bytes()[7] == b'-' {
+        Some(prefix.to_string())
+    } else {
+        None
+    }
+}
+
+fn evaluate_codex_image_engine(
+    data_dir: &Path,
+    probe_env: &SetupProbeEnv,
+    disabled_providers: &[String],
+    accounts: &[Value],
+) -> (bool, Option<String>) {
+    if is_provider_disabled(SupportedProvider::Codex.id(), disabled_providers) {
+        return (
+            false,
+            Some("Settings -> Providers에서 Codex가 비활성화됨".to_string()),
+        );
+    }
+
+    let codex_accounts: Vec<&Value> = accounts
+        .iter()
+        .filter(|acc| {
+            acc.get("enabled").and_then(Value::as_bool) == Some(true)
+                && acc["archivedAt"].is_null()
+                && acc
+                    .get("providerKind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pk| normalize_provider_id(pk) == SupportedProvider::Codex.id())
+        })
+        .collect();
+
+    let mut first_probe_failure: Option<String> = None;
+    for acc in &codex_accounts {
+        let auth_mode = acc
+            .get("authMode")
+            .and_then(Value::as_str)
+            .unwrap_or("subscription_cli");
+        if auth_mode == "api_key" && account_secret_configured(data_dir, acc) {
+            return (true, Some("Codex API 키 계정 연결됨".to_string()));
+        }
+        if let Some(acc_id) = acc.get("id").and_then(Value::as_str)
+            && let Some((auth_state, err_msg)) = account_probe_status(data_dir, acc_id)
+        {
+            if matches!(auth_state.as_str(), "ready" | "expiring" | "unknown") {
+                return (true, Some("Codex 계정 연결됨".to_string()));
+            }
+            if first_probe_failure.is_none() {
+                first_probe_failure =
+                    err_msg.or_else(|| Some("Codex 로그인이 필요합니다".to_string()));
+            }
+        }
+    }
+
+    let cli_found = find_executable("codex", probe_env).is_some();
+    if !codex_accounts.is_empty() {
+        if let Some(reason) = first_probe_failure {
+            return (false, Some(reason));
+        }
+        if cli_found {
+            return (true, Some("Codex CLI 감지됨".to_string()));
+        }
+        return (false, Some("Codex CLI가 설치되지 않았습니다".to_string()));
+    }
+
+    if !cli_found {
+        return (false, Some("Codex CLI가 설치되지 않았습니다".to_string()));
+    }
+    if has_configured_secret(data_dir, &["openai.apiKey", "OPENAI_API_KEY"]) {
+        return (true, Some("Codex CLI · OpenAI 키 감지됨".to_string()));
+    }
+    if probe_env.use_enriched_home_dirs && probe_env.home.join(".codex").is_dir() {
+        return (true, Some("Codex CLI 감지됨".to_string()));
+    }
+    (false, Some("Codex 로그인이 필요합니다".to_string()))
+}
+
+async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
+    let q = parse_query_map(ctx.raw_query);
+    let project_id = q
+        .get("projectId")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (accounts, artifacts) = match run_db(ctx.db, |db| {
+        let accounts = db.list_provider_accounts()?;
+        let artifacts = db.list_artifacts(None, None)?;
+        Ok((accounts, artifacts))
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return db_error_response(err, ctx),
+    };
+
+    let settings = read_settings_json(ctx.data_dir);
+    let disabled_providers = read_disabled_providers(ctx.data_dir);
+    let ig = settings.get("imageGeneration").and_then(Value::as_object);
+    let proj_ig = project_id.as_deref().and_then(|pid| {
+        ig.and_then(|m| m.get("projects"))
+            .and_then(Value::as_object)
+            .and_then(|projects| projects.get(pid))
+            .and_then(Value::as_object)
+    });
+
+    let configured_engine = proj_ig
+        .and_then(|o| o.get("engine"))
+        .and_then(Value::as_str)
+        .or_else(|| ig.and_then(|m| m.get("engine")).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+
+    let daily_cap = proj_ig
+        .and_then(|o| o.get("dailyCap"))
+        .and_then(Value::as_u64)
+        .or_else(|| ig.and_then(|m| m.get("dailyCap")).and_then(Value::as_u64))
+        .unwrap_or(50);
+
+    let probe_env = ctx
+        .model_discovery
+        .and_then(|cache| cache.isolated_probe_env(ctx.data_dir))
+        .unwrap_or_else(|| SetupProbeEnv::for_production(ctx.data_dir));
+    let (codex_avail, codex_reason) =
+        evaluate_codex_image_engine(ctx.data_dir, &probe_env, &disabled_providers, &accounts);
+    let (gemini_avail, gemini_reason) = if is_provider_disabled("gemini", &disabled_providers) {
+        (
+            false,
+            Some("Settings -> Providers에서 Gemini가 비활성화됨".to_string()),
+        )
+    } else if has_configured_secret(
+        ctx.data_dir,
+        &["gemini.apiKey", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    ) {
+        (true, Some("Google AI API 키 설정됨".to_string()))
+    } else {
+        (
+            false,
+            Some("Google AI API 키를 추가하세요 (gemini.apiKey)".to_string()),
+        )
+    };
+    let (openai_avail, openai_reason) =
+        if has_configured_secret(ctx.data_dir, &["openai.apiKey", "OPENAI_API_KEY"]) {
+            (true, Some("OpenAI API 키 설정됨".to_string()))
+        } else {
+            (
+                false,
+                Some("OpenAI API 키를 추가하세요 (openai.apiKey)".to_string()),
+            )
+        };
+
+    let engines = [
+        ImageEngineDescriptor {
+            id: SupportedProvider::Codex.id(),
+            label: "Codex",
+            available: codex_avail,
+            reason: codex_reason,
+            requires_api_key: false,
+            reference_images: true,
+            exact_size: false,
+            default_model: "gpt-image-1",
+        },
+        ImageEngineDescriptor {
+            id: "gemini",
+            label: "Gemini",
+            available: gemini_avail,
+            reason: gemini_reason,
+            requires_api_key: true,
+            reference_images: true,
+            exact_size: false,
+            default_model: "gemini-2.5-flash-image",
+        },
+        ImageEngineDescriptor {
+            id: "openai",
+            label: "OpenAI Images",
+            available: openai_avail,
+            reason: openai_reason,
+            requires_api_key: true,
+            reference_images: true,
+            exact_size: true,
+            default_model: "gpt-image-1",
+        },
+    ];
+
+    let normalized_engine = configured_engine.to_ascii_lowercase();
+    let active = if normalized_engine == "none" {
+        json!({
+            "engine": Value::Null,
+            "reason": "이미지 생성이 꺼져 있습니다",
+        })
+    } else if normalized_engine == SupportedProvider::Codex.id()
+        || normalized_engine == "gemini"
+        || normalized_engine == "openai"
+    {
+        if let Some(eng) = engines.iter().find(|e| e.id == normalized_engine) {
+            if eng.available {
+                json!({ "engine": eng.id })
+            } else {
+                json!({ "engine": Value::Null, "reason": eng.reason })
+            }
+        } else {
+            json!({ "engine": Value::Null })
+        }
+    } else if let Some(eng) = engines.iter().find(|e| e.available) {
+        json!({ "engine": eng.id })
+    } else {
+        json!({
+            "engine": Value::Null,
+            "reason": "사용 가능한 이미지 엔진이 없습니다 (Codex 로그인 또는 Gemini/OpenAI API 키 필요)",
+        })
+    };
+
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let mut total: u64 = 0;
+    let mut by_project: BTreeMap<String, u64> = BTreeMap::new();
+    for art in artifacts {
+        if art.kind.eq_ignore_ascii_case("image")
+            && artifact_local_date(&art.created_at).as_deref() == Some(today.as_str())
+        {
+            total = total.saturating_add(1);
+            if let Some(pid) = art
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *by_project.entry(pid.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let payload = json!({
+        "engines": engines.iter().map(ImageEngineDescriptor::to_json).collect::<Vec<_>>(),
+        "active": active,
+        "usage": {
+            "date": today,
+            "total": total,
+            "byProject": by_project,
+        },
+        "dailyCap": daily_cap,
+    });
+    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 fn serve_artifact_file(
@@ -766,6 +1044,71 @@ mod tests {
                 .expect("restore perms");
             assert_eq!(err.unwrap_err().1, "folder_unreadable");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_image_engine_evaluates_disabled_accounts_and_probes() {
+        let root = std::env::temp_dir().join(format!(
+            "af-img-eng-unit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+
+        let probe_env = SetupProbeEnv::for_isolated_path(
+            root.join("bin"),
+            root.join("home"),
+            crate::setup_status::DEFAULT_COMMAND_TIMEOUT,
+        );
+        let (avail_disabled, reason_disabled) =
+            super::evaluate_codex_image_engine(&data_dir, &probe_env, &["codex".to_string()], &[]);
+        assert!(!avail_disabled);
+        assert!(reason_disabled.unwrap_or_default().contains("비활성화"));
+
+        let api_acc = json!({
+            "id": "acc-codex-api",
+            "providerKind": "codex",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:openai.apiKey",
+            "enabled": true,
+            "archivedAt": Value::Null,
+        });
+        fs::write(
+            data_dir.join("secrets.json"),
+            r#"{"openai.apiKey":"sk-test-123"}"#,
+        )
+        .expect("write secrets");
+        let (avail_api, _) =
+            super::evaluate_codex_image_engine(&data_dir, &probe_env, &[], &[api_acc]);
+        assert!(avail_api);
+
+        let sub_acc = json!({
+            "id": "acc-codex-sub",
+            "providerKind": "codex",
+            "authMode": "subscription_cli",
+            "enabled": true,
+            "archivedAt": Value::Null,
+        });
+        fs::write(
+            data_dir.join("provider-account-probes.json"),
+            r#"{"acc-codex-sub":{"authState":"ready","lastCheckedAt":"2026-12-07T00:00:00Z"}}"#,
+        )
+        .expect("write probes");
+        let (avail_sub, _) =
+            super::evaluate_codex_image_engine(&data_dir, &probe_env, &[], &[sub_acc]);
+        assert!(avail_sub);
+
+        assert_eq!(
+            super::artifact_local_date("2026-12-07T00:00:00Z")
+                .as_deref()
+                .map(str::len),
+            Some(10)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -563,8 +563,10 @@ export async function listBotWorkflowDefinitions(
   const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows`, {
     credentials: "include",
   });
-  const payload = await readJsonPayload<{ readonly workflows: WorkflowDefinitionRecordWeb[] }>(res);
-  return payload.workflows;
+  const payload = await readJsonPayload<{ readonly workflows?: WorkflowDefinitionRecordWeb[] }>(
+    res,
+  );
+  return Array.isArray(payload?.workflows) ? payload.workflows : [];
 }
 
 export async function createBotWorkflowDefinition(
@@ -674,8 +676,8 @@ export async function listBotWorkflowRuns(botId?: string): Promise<WorkflowRunRe
   const res = await fetch(`${serverOrigin}/api/bots/workflows${qs}`, {
     credentials: "include",
   });
-  const payload = await readJsonPayload<{ readonly workflows: WorkflowRunRecordWeb[] }>(res);
-  return payload.workflows;
+  const payload = await readJsonPayload<{ readonly workflows?: WorkflowRunRecordWeb[] }>(res);
+  return Array.isArray(payload?.workflows) ? payload.workflows : [];
 }
 
 export async function getBotWorkflowRunSteps(runId: string): Promise<{
