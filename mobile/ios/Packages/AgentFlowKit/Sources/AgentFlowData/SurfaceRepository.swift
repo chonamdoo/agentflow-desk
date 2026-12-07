@@ -75,7 +75,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         let (profile, token) = try await activeContext()
         let dto: IncidentsOverviewDTO = try await apiClient.get(
             baseURL: profile.baseURL,
-            path: "/api/af/incidents/",
+            path: "/api/af/incidents",
             bearerToken: token
         )
         return SurfaceMapper.incidents(dto)

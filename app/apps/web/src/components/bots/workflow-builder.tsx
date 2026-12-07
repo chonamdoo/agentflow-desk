@@ -177,9 +177,11 @@ export function WorkflowBuilder({
         listBotWorkflowDefinitions(botId),
         listBotWorkflowRuns(botId),
       ]);
-      setDefinitions(defs);
-      setRuns(runList);
-      onDefinitionsChanged?.(defs);
+      const nextDefs = Array.isArray(defs) ? defs : [];
+      const nextRuns = Array.isArray(runList) ? runList : [];
+      setDefinitions(nextDefs);
+      setRuns(nextRuns);
+      onDefinitionsChanged?.(nextDefs);
     } catch {
       setDefinitions([]);
     }

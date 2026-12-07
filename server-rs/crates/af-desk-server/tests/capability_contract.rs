@@ -724,7 +724,7 @@ async fn t5_other_error_envelopes_keep_their_shape() {
     );
     let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/updates").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.get("error").is_none(), "{body}");
+    assert!(body.get("error") == Some(&Value::Null), "{body}");
     h.shutdown().await;
 }
 

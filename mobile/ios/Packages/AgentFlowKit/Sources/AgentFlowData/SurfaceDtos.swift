@@ -144,14 +144,95 @@ public struct IncidentsOverviewDTO: Decodable, Sendable {
         public let status: String
         public let ownerRepo: String
         public let uniqueOccurrenceCount: Int
+        public let linkedIssue: String?
+        public let isPrivateFlag: Bool
 
-        enum CodingKeys: String, CodingKey {
+        private enum CodingKeys: String, CodingKey {
             case draftId = "draft_id"
+            case draftIdCamel = "draftId"
+            case id
             case contractId = "contract_id"
+            case contractIdCamel = "contractId"
             case reasonCode = "reason_code"
+            case reasonCodeCamel = "reasonCode"
+            case title
+            case summary
             case status
+            case action
             case ownerRepo = "owner_repo"
+            case ownerRepoCamel = "ownerRepo"
             case uniqueOccurrenceCount = "unique_occurrence_count"
+            case uniqueOccurrenceCountCamel = "uniqueOccurrenceCount"
+            case linkedIssue = "linked_issue"
+            case linkedIssueCamel = "linkedIssue"
+            case isPrivate = "is_private"
+            case isPrivateCamel = "isPrivate"
+            case priv = "private"
+            case data
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let nested = try c.decodeIfPresent([String: JsonValue].self, forKey: .data)
+            func nestedStr(_ key: String) -> String? {
+                if case .string(let s) = nested?[key] { return s }
+                return nil
+            }
+            func nestedInt(_ key: String) -> Int? {
+                switch nested?[key] {
+                case .int(let n): return Int(n)
+                case .double(let d): return Int(d)
+                default: return nil
+                }
+            }
+            func nestedBool(_ key: String) -> Bool? {
+                if case .bool(let b) = nested?[key] { return b }
+                return nil
+            }
+
+            draftId = try c.decodeIfPresent(String.self, forKey: .draftId)
+                ?? c.decodeIfPresent(String.self, forKey: .draftIdCamel)
+                ?? c.decodeIfPresent(String.self, forKey: .id)
+                ?? nestedStr("draft_id")
+                ?? nestedStr("draftId")
+                ?? ""
+            contractId = try c.decodeIfPresent(String.self, forKey: .contractId)
+                ?? c.decodeIfPresent(String.self, forKey: .contractIdCamel)
+                ?? nestedStr("contract_id")
+                ?? nestedStr("contractId")
+                ?? "-"
+            reasonCode = try c.decodeIfPresent(String.self, forKey: .reasonCode)
+                ?? c.decodeIfPresent(String.self, forKey: .reasonCodeCamel)
+                ?? c.decodeIfPresent(String.self, forKey: .title)
+                ?? c.decodeIfPresent(String.self, forKey: .summary)
+                ?? nestedStr("reason_code")
+                ?? nestedStr("reasonCode")
+                ?? "-"
+            status = try c.decodeIfPresent(String.self, forKey: .status)
+                ?? c.decodeIfPresent(String.self, forKey: .action)
+                ?? nestedStr("status")
+                ?? "draft"
+            ownerRepo = try c.decodeIfPresent(String.self, forKey: .ownerRepo)
+                ?? c.decodeIfPresent(String.self, forKey: .ownerRepoCamel)
+                ?? nestedStr("owner_repo")
+                ?? nestedStr("ownerRepo")
+                ?? ""
+            uniqueOccurrenceCount = try c.decodeIfPresent(Int.self, forKey: .uniqueOccurrenceCount)
+                ?? c.decodeIfPresent(Int.self, forKey: .uniqueOccurrenceCountCamel)
+                ?? nestedInt("unique_occurrence_count")
+                ?? nestedInt("uniqueOccurrenceCount")
+                ?? 1
+            linkedIssue = try c.decodeIfPresent(String.self, forKey: .linkedIssue)
+                ?? c.decodeIfPresent(String.self, forKey: .linkedIssueCamel)
+                ?? nestedStr("linked_issue")
+                ?? nestedStr("linkedIssue")
+            isPrivateFlag = try c.decodeIfPresent(Bool.self, forKey: .isPrivate)
+                ?? c.decodeIfPresent(Bool.self, forKey: .isPrivateCamel)
+                ?? c.decodeIfPresent(Bool.self, forKey: .priv)
+                ?? nestedBool("is_private")
+                ?? nestedBool("isPrivate")
+                ?? nestedBool("private")
+                ?? false
         }
     }
 
@@ -167,6 +248,45 @@ public struct IncidentsOverviewDTO: Decodable, Sendable {
     public let privateDrafts: [Draft]
     public let unobserved: [NonDefect]
     public let envOnly: [NonDefect]
+    public let publishSupported: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case drafts, privateDrafts, unobserved, envOnly, incidents, publishSupported
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let explicitPrivate = try c.decodeIfPresent([Draft].self, forKey: .privateDrafts) ?? []
+        var shared: [Draft] = []
+        var priv: [Draft] = explicitPrivate
+
+        if let arr = try? c.decodeIfPresent([Draft].self, forKey: .drafts) {
+            shared = arr
+        } else if let dict = try? c.decodeIfPresent([String: Draft].self, forKey: .drafts) {
+            for (_, item) in dict.sorted(by: { $0.key < $1.key }) {
+                if item.isPrivateFlag {
+                    priv.append(item)
+                } else {
+                    shared.append(item)
+                }
+            }
+        }
+        if shared.isEmpty && priv.isEmpty,
+           let storeIncidents = try? c.decodeIfPresent([Draft].self, forKey: .incidents) {
+            for item in storeIncidents {
+                if item.isPrivateFlag {
+                    priv.append(item)
+                } else {
+                    shared.append(item)
+                }
+            }
+        }
+        drafts = shared
+        privateDrafts = priv
+        unobserved = try c.decodeIfPresent([NonDefect].self, forKey: .unobserved) ?? []
+        envOnly = try c.decodeIfPresent([NonDefect].self, forKey: .envOnly) ?? []
+        publishSupported = try c.decodeIfPresent(Bool.self, forKey: .publishSupported) ?? false
+    }
 }
 
 // MARK: - Rooms, network devices, evidence
@@ -968,7 +1088,9 @@ enum SurfaceMapper {
                 reasonCode: draft.reasonCode,
                 status: draft.status,
                 ownerRepo: draft.ownerRepo,
+                ownerRepoLabel: IncidentDraftRow.formatOwnerRepo(draft.ownerRepo),
                 occurrenceCount: draft.uniqueOccurrenceCount,
+                linkedIssue: draft.linkedIssue,
                 isPrivate: isPrivate
             )
         }
@@ -976,7 +1098,8 @@ enum SurfaceMapper {
             sharedDrafts: dto.drafts.map { row($0, isPrivate: false) },
             privateDrafts: dto.privateDrafts.map { row($0, isPrivate: true) },
             unobservedCount: dto.unobserved.count,
-            envOnlyCount: dto.envOnly.count
+            envOnlyCount: dto.envOnly.count,
+            publishSupported: dto.publishSupported
         )
     }
 
