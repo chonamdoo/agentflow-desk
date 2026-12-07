@@ -153,7 +153,8 @@ fi
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/af-g6-smoke.XXXXXX")
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-mkdir -p "$TMP_DIR/repo/app" "$TMP_DIR/repo/server-rs" "$TMP_DIR/repo/experiments/desk-gpui" "$TMP_DIR/repo/mobile" "$TMP_DIR/repo/design/SPEC" "$TMP_DIR/repo/docs/adr" "$TMP_DIR/repo/docs/qa" "$TMP_DIR/repo/tools" "$TMP_DIR/repo/design/model" "$TMP_DIR/repo/crates/af-provider-exec"
+BASE_FIXTURE="$TMP_DIR/base"
+mkdir -p "$BASE_FIXTURE/app" "$BASE_FIXTURE/server-rs" "$BASE_FIXTURE/experiments/desk-gpui" "$BASE_FIXTURE/mobile" "$BASE_FIXTURE/design/SPEC" "$BASE_FIXTURE/docs/adr" "$BASE_FIXTURE/docs/qa" "$BASE_FIXTURE/tools" "$BASE_FIXTURE/design/model" "$BASE_FIXTURE/crates/af-provider-exec"
 for f in \
   AGENTS.md CLAUDE.md REVIEW.md Cargo.toml \
   app/AGENTS.md app/CLAUDE.md \
@@ -172,49 +173,69 @@ for f in \
   docs/adr/0026-gpui-screen-gallery-and-layout-gate.md \
   docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md \
   docs/adr/0029-end-to-end-wiring-gates.md; do
-  cp "$REPO_ROOT/$f" "$TMP_DIR/repo/$f"
+  cp "$REPO_ROOT/$f" "$BASE_FIXTURE/$f"
 done
 
-if ! run_checks "$TMP_DIR/repo" >/dev/null; then
+if ! run_checks "$BASE_FIXTURE" >/dev/null; then
   echo "FAIL: isolated positive fixture rejected" >&2
   exit 1
 fi
 
-cp "$TMP_DIR/repo/AGENTS.md" "$TMP_DIR/AGENTS.md.orig"
+prepare_fresh_case() {
+  case_dir="$TMP_DIR/case-$1"
+  rm -rf "$case_dir"
+  cp -R "$BASE_FIXTURE" "$case_dir"
+  if ! run_checks "$case_dir" >/dev/null; then
+    echo "FAIL: pre-mutation positive check failed for case-$1" >&2
+    exit 1
+  fi
+}
+
+assert_fails_with() {
+  case_dir="$1"
+  expected_substr="$2"
+  label="$3"
+  set +e
+  OUT=$(run_checks "$case_dir" 2>&1)
+  RC=$?
+  set -e
+  if [ "$RC" -eq 0 ]; then
+    echo "FAIL: $label passed unexpectedly" >&2
+    exit 1
+  fi
+  case "$OUT" in
+    *"$expected_substr"* ) ;;
+    * )
+      echo "FAIL: $label failed with unexpected reason: $OUT" >&2
+      exit 1
+      ;;
+  esac
+}
+
+prepare_fresh_case anchor
 node -e '
 const fs = require("node:fs");
 const p = process.argv[1];
 fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace("run.done", "REMOVED"));
-' "$TMP_DIR/repo/AGENTS.md"
-if run_checks "$TMP_DIR/repo" >/dev/null 2>&1; then
-  echo "FAIL: missing mandatory anchor passed unexpectedly" >&2
-  exit 1
-fi
-cp "$TMP_DIR/AGENTS.md.orig" "$TMP_DIR/repo/AGENTS.md"
+' "$TMP_DIR/case-anchor/AGENTS.md"
+assert_fails_with "$TMP_DIR/case-anchor" "missing mandatory anchor: run.done" "missing mandatory anchor"
 
-printf 'wrong\n' > "$TMP_DIR/repo/server-rs/CLAUDE.md"
-if run_checks "$TMP_DIR/repo" >/dev/null 2>&1; then
-  echo "FAIL: broken CLAUDE.md @AGENTS.md delegation passed unexpectedly" >&2
-  exit 1
-fi
-printf '@AGENTS.md\n' > "$TMP_DIR/repo/server-rs/CLAUDE.md"
+prepare_fresh_case delegate
+printf 'wrong\n' > "$TMP_DIR/case-delegate/server-rs/CLAUDE.md"
+assert_fails_with "$TMP_DIR/case-delegate" "server-rs/CLAUDE.md must delegate via @AGENTS.md" "broken CLAUDE.md @AGENTS.md delegation"
 
+prepare_fresh_case section28
 node -e '
 const fs = require("node:fs");
 const p = process.argv[1];
 fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace(/^## 28\. /m, "## 999. "));
-' "$TMP_DIR/repo/design/SPEC/CONTRACTS.md"
-if run_checks "$TMP_DIR/repo" >/dev/null 2>&1; then
-  echo "FAIL: missing CONTRACTS section §28 passed unexpectedly" >&2
-  exit 1
-fi
+' "$TMP_DIR/case-section28/design/SPEC/CONTRACTS.md"
+assert_fails_with "$TMP_DIR/case-section28" "CONTRACTS.md missing section §28" "missing CONTRACTS section §28"
 
+prepare_fresh_case symlink
 printf 'outside\n' > "$TMP_DIR/outside.md"
-rm "$TMP_DIR/repo/design/SPEC/M0.md"
-ln -s "$TMP_DIR/outside.md" "$TMP_DIR/repo/design/SPEC/M0.md"
-if run_checks "$TMP_DIR/repo" >/dev/null 2>&1; then
-  echo "FAIL: symlink escaping repo passed unexpectedly" >&2
-  exit 1
-fi
+rm "$TMP_DIR/case-symlink/design/SPEC/M0.md"
+ln -s "$TMP_DIR/outside.md" "$TMP_DIR/case-symlink/design/SPEC/M0.md"
+assert_fails_with "$TMP_DIR/case-symlink" "escapes repo via symlink or path traversal" "symlink escaping repo"
 
-echo "g6-docs-smoke PASS (positive + 4 disable-to-fail cases)"
+echo "g6-docs-smoke PASS (positive + 4 isolated disable-to-fail cases)"
