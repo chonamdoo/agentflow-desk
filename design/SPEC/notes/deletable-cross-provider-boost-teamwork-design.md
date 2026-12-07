@@ -1,5 +1,11 @@
 # 삭제 가능한 크로스-프로바이더 `/boost` · `/teamwork` 동등 하네스 아키텍처 설계서
 
+> **상태: 미출시·폐기된 제안 (Unshipped / Retired Proposal) — 현재 구현 지침이 아닙니다.**
+>
+> - 이 문서는 과거 초안(`2026-11-27`, `c02613f7` 기준)으로 **제품에 출시되지 않고 폐기된 제안**이며, 현재 저장소의 구현 지침이나 아키텍처 기준으로 사용하지 마십시오(`Refs #403`).
+> - 본 초안이 전제한 대상 표면(`app/apps/server`, Python 형식 검증 스크립트, `BoundedHarnessPort` 확장 흐름)은 TS 서버 은퇴(`1c2b7368e`) 및 [`ADR-0023`](../../../docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md) Unship 규율에 따라 구현·채택되지 않았습니다.
+> - 원문 본문, 파일 경로, 및 [`ADR-0007` 부록 기록](../../../docs/adr/0007-openbot-custom-workflow-evaluation.md#L467)은 역사적 기록 보존을 위해 그대로 유지합니다. `P5-DELETABLE-HARNESS-RUST.md`, `ADR-0002`, `extensions/ext-mcp-*`, `crates/af-provider-exec/`는 이번 문서 표시 범위 밖이며 `#397` 이후 `#360` Stage 2에서 별도 재평가합니다.
+
 - **작성일:** 2026-11-27
 - **기준 커밋:** `c02613f7` (`main`)
 - **결정 기준:** **Option A — 계약 무변경 출발점 (Zero Contract Change)**
