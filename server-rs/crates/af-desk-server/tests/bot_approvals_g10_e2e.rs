@@ -634,5 +634,45 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
     assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_still_400}");
     assert_eq!(blank_still_400["error"]["code"], "empty_message");
 
+    let (st, pair_code) = req_json(
+        p,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pair_code}");
+    let (st, ro_auth) = send_raw(
+        p,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[],
+        Some(json!({
+            "code": pair_code["code"],
+            "env": pair_code["environmentId"],
+            "deviceId": "dev-ro-g10",
+            "deviceName": "dev-ro-g10",
+            "platform": "ios"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_auth}");
+    let ro_token = ro_auth["accessToken"]
+        .as_str()
+        .or_else(|| ro_auth["token"].as_str())
+        .expect("ro token");
+    let (st, ro_denied) = send_raw(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals/any-aid/deny"),
+        Some(ro_token),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
+    assert_eq!(ro_denied["error"]["code"], "mobile_readonly_forbidden");
+
     h.shutdown().await;
 }

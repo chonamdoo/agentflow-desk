@@ -95,10 +95,7 @@ impl InboxItemView {
     }
 
     pub fn is_approval(&self) -> bool {
-        matches!(
-            self.kind.trim().to_ascii_lowercase().as_str(),
-            "approval" | "spec_approval" | "question"
-        )
+        self.kind == "approval"
     }
 
     pub fn can_approve_deny(&self) -> bool {
@@ -138,7 +135,6 @@ pub type ApproveHandler = Arc<dyn Fn(InboxItemView, bool) + Send + Sync>;
 pub type DismissHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type JumpSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type BotApprovalDecideHandler = Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>;
-pub type BotQuestionAnswerHandler = Arc<dyn Fn(BotApprovalCard, String) + Send + Sync>;
 pub type AttachRetryHandler = Arc<dyn Fn(String, AfAttachRetryRequest) + Send + Sync>;
 
 #[derive(Debug, Default)]
@@ -188,7 +184,6 @@ pub struct InboxPane {
     pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
-    pub selected_bot_question_options: HashMap<String, String>,
     pub attach_retry: AttachRetryState,
     pub active_filter: InboxFilter,
     pub selected_item_id: Option<String>,
@@ -204,7 +199,6 @@ pub struct InboxPane {
     on_dismiss: DismissHandler,
     on_jump_session: JumpSessionHandler,
     on_decide_bot_approval: BotApprovalDecideHandler,
-    on_answer_bot_question: BotQuestionAnswerHandler,
     on_attach_retry: AttachRetryHandler,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
@@ -222,7 +216,6 @@ impl InboxPane {
             theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
-            selected_bot_question_options: HashMap::new(),
             attach_retry: AttachRetryState::default(),
             active_filter: InboxFilter::All,
             selected_item_id: None,
@@ -238,7 +231,6 @@ impl InboxPane {
             on_dismiss,
             on_jump_session,
             on_decide_bot_approval,
-            on_answer_bot_question: Arc::new(|_, _| {}),
             on_attach_retry: Arc::new(|_, _| {}),
             layout_probe: None,
         }
@@ -247,23 +239,6 @@ impl InboxPane {
     pub fn with_attach_retry_handler(mut self, handler: AttachRetryHandler) -> Self {
         self.on_attach_retry = handler;
         self
-    }
-
-    pub fn with_bot_question_answer_handler(mut self, handler: BotQuestionAnswerHandler) -> Self {
-        self.on_answer_bot_question = handler;
-        self
-    }
-
-    pub fn select_bot_question_option(
-        &mut self,
-        card_id: impl Into<String>,
-        option: impl Into<String>,
-    ) {
-        let cid = card_id.into();
-        let opt = option.into();
-        if !cid.trim().is_empty() && !opt.trim().is_empty() {
-            self.selected_bot_question_options.insert(cid, opt);
-        }
     }
 
     pub fn set_attach_retry_targets(&mut self, targets: HashMap<String, AfAttachRetryRequest>) {
@@ -333,7 +308,6 @@ impl InboxPane {
     }
 
     pub fn set_bot_approvals(&mut self, cards: Vec<BotApprovalCard>) {
-        prune_selected_bot_question_options(&mut self.selected_bot_question_options, &cards);
         self.bot_approvals = cards;
     }
 
@@ -658,7 +632,7 @@ impl Render for InboxPane {
                         .w_full()
                         .min_w_0()
                         .pb(px(10.0))
-                        .child(render_bot_approval_inbox_card(ix, card, self, palette, cx)),
+                        .child(render_bot_approval_inbox_card(ix, card, self, palette)),
                 );
             }
             for (ix, item) in filtered.iter().enumerate() {
@@ -1714,62 +1688,15 @@ fn collect_bot_approval_context_rows(card: &BotApprovalCard) -> Vec<(&'static st
     rows
 }
 
-fn prune_selected_bot_question_options(
-    selected: &mut HashMap<String, String>,
-    cards: &[BotApprovalCard],
-) {
-    selected.retain(|cid, choice| {
-        cards.iter().any(|card| {
-            &card.card_id == cid
-                && card
-                    .question_options
-                    .iter()
-                    .take(6)
-                    .any(|opt| opt.trim() == choice.as_str())
-        })
-    });
-}
-
-fn bot_approval_primary_submit_state(
-    selected: &HashMap<String, String>,
-    card: &BotApprovalCard,
-    gate_blocked: bool,
-    bot_action_busy: bool,
-) -> (Vec<String>, Option<String>, bool) {
-    let question_options: Vec<String> = card
-        .question_options
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .take(6)
-        .map(ToString::to_string)
-        .collect();
-    let selected_option = selected
-        .get(&card.card_id)
-        .cloned()
-        .filter(|sel| question_options.iter().any(|opt| opt == sel));
-    let can_submit = !(gate_blocked || bot_action_busy)
-        && (question_options.is_empty() || selected_option.is_some());
-    (question_options, selected_option, can_submit)
-}
-
 fn render_bot_approval_inbox_card(
     ix: usize,
     card: BotApprovalCard,
     pane: &InboxPane,
     palette: &'static ThemePalette,
-    cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let gate_blocked = pane.gate_blocked || pane.bot_action_busy;
-    let controls_disabled = gate_blocked;
-    let (question_options, selected_option, can_primary_submit) = bot_approval_primary_submit_state(
-        &pane.selected_bot_question_options,
-        &card,
-        pane.gate_blocked,
-        pane.bot_action_busy,
-    );
-    let has_question_options = !question_options.is_empty();
-    let (action_bg, action_fg) = primary_action_style(palette, can_primary_submit);
+    let controls_disabled = pane.gate_blocked || pane.bot_action_busy;
+    let (action_bg, action_fg) = primary_action_style(palette, !controls_disabled);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let bot_label = if card.bot_name.trim().is_empty() {
         "봇".to_string()
@@ -1784,14 +1711,11 @@ fn render_bot_approval_inbox_card(
         .map(|p| p.body_preview.trim().to_string())
         .filter(|s| !s.is_empty());
     let has_context_panel =
-        !context_rows.is_empty() || preview_body.is_some() || has_question_options;
+        !context_rows.is_empty() || preview_body.is_some() || !card.question_options.is_empty();
 
     let approve_card = card.clone();
-    let missing_question_choice = has_question_options && selected_option.is_none();
-    let answer_card = card.clone();
     let deny_card = card.clone();
     let on_decide_approve = pane.on_decide_bot_approval.clone();
-    let on_answer_question = pane.on_answer_bot_question.clone();
     let on_decide_deny = pane.on_decide_bot_approval.clone();
     let (badge_glyph, badge_text, badge_tone) = bot_approval_badge_spec(&card);
 
@@ -1887,7 +1811,7 @@ fn render_bot_approval_inbox_card(
                     .child(render_inbox_body_or_diff_preview(&body, palette)),
             );
         }
-        if has_question_options {
+        if !card.question_options.is_empty() {
             let mut opts_row = div()
                 .w_full()
                 .min_w_0()
@@ -1896,70 +1820,16 @@ fn render_bot_approval_inbox_card(
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0));
-            for (opt_ix, opt_label) in question_options.iter().enumerate() {
-                let is_selected = selected_option.as_deref() == Some(opt_label.as_str());
-                let card_id_for_opt = card.card_id.clone();
-                let opt_for_click = opt_label.clone();
-                let pill_bg = if controls_disabled {
-                    palette.s1
-                } else if is_selected {
-                    palette.s2
-                } else {
-                    palette.s1
-                };
-                let pill_border = if controls_disabled {
-                    rgba(palette.line)
-                } else if is_selected {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line2)
-                };
-                let pill_fg = if controls_disabled {
-                    rgb(palette.fg4)
-                } else if is_selected {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                };
-                let mut pill = div()
-                    .id(("inbox-bot-qopt", ix * 16 + opt_ix))
-                    .flex_shrink_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(pill_bg))
-                    .border_1()
-                    .border_color(pill_border)
-                    .shadow(palette.lift_1())
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(if is_selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(pill_fg)
-                    .whitespace_nowrap();
-                if !controls_disabled {
-                    pill = pill
-                        .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_bot_question_option(
-                                card_id_for_opt.clone(),
-                                opt_for_click.clone(),
-                            );
-                            cx.notify();
-                        }));
-                } else {
-                    pill = pill.cursor_default();
+            for opt in card.question_options.iter().take(6) {
+                let trimmed = opt.trim();
+                if !trimmed.is_empty() {
+                    opts_row = opts_row.child(status_pill(
+                        palette,
+                        "•",
+                        trimmed.to_string(),
+                        StatusTone::Idle,
+                    ));
                 }
-                opts_row = opts_row.child(
-                    pill.child(if is_selected { "◉" } else { "○" })
-                        .child(opt_label.clone()),
-                );
             }
             context_panel = context_panel.child(opts_row);
         }
@@ -1992,10 +1862,13 @@ fn render_bot_approval_inbox_card(
                             .px(px(12.0))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
-                            .when(can_primary_submit, |s| {
-                                s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                            .hover(|s| {
+                                if gate_blocked {
+                                    s
+                                } else {
+                                    s.shadow(palette.lift_2())
+                                }
                             })
-                            .when(!can_primary_submit, |s| s.cursor_default())
                             .shadow(palette.lift_1())
                             .flex()
                             .items_center()
@@ -2004,20 +1877,14 @@ fn render_bot_approval_inbox_card(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .whitespace_nowrap()
+                            .cursor_pointer()
                             .on_click(move |_, _, _| {
-                                if !can_primary_submit {
-                                    return;
-                                }
-                                if let Some(chosen) = selected_option.clone() {
-                                    (on_answer_question)(answer_card.clone(), chosen);
-                                } else if !has_question_options {
+                                if !gate_blocked {
                                     (on_decide_approve)(approve_card.clone(), true);
                                 }
                             })
                             .child(if pane.bot_action_busy {
                                 "처리 중…"
-                            } else if has_question_options {
-                                "답변 보내기"
                             } else {
                                 "승인"
                             }),
@@ -2064,8 +1931,6 @@ fn render_bot_approval_inbox_card(
                         "응답을 전달하고 있습니다…"
                     } else if pane.gate_blocked {
                         "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
-                    } else if missing_question_choice {
-                        "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
                     } else {
                         "질문과 맥락을 확인한 뒤 선택하세요."
                     }),
@@ -2327,89 +2192,5 @@ mod tests {
 
         state.retain_open(&[stalled]);
         assert!(!state.is_in_flight(&failed.id));
-    }
-
-    #[test]
-    fn spec_approval_and_question_items_are_actionable_and_approvable() {
-        let approval = sample_item("inb-a", "approval", "open");
-        let spec_approval = sample_item("factory:proj-1:item-9", "spec_approval", "open");
-        let question = sample_item("inb-q", "question", "open");
-        let af_question = sample_item("af:proj-1:item-9:question", "question", "open");
-        let message = sample_item("inb-m", "message", "open");
-        let run_failed = sample_item("inb-rf", "run_failed", "open");
-
-        for item in [&approval, &spec_approval, &question] {
-            assert!(item.is_approval());
-            assert!(item.can_approve_deny());
-            assert!(InboxFilter::Approval.matches(item));
-            assert!(item.is_actionable());
-        }
-
-        assert!(af_question.is_approval());
-        assert!(!af_question.can_approve_deny());
-        assert!(!message.is_approval());
-        assert!(!message.can_approve_deny());
-        assert!(!run_failed.is_approval());
-        assert!(!run_failed.can_approve_deny());
-    }
-
-    #[test]
-    fn bot_question_options_require_valid_selection_and_prune_stale_entries() {
-        let card: BotApprovalCard = serde_json::from_value(serde_json::json!({
-            "cardId": "needs_you:run_q1",
-            "approvalId": "needs_you:run_q1",
-            "kind": "question",
-            "botId": "bot-1",
-            "botName": "비서",
-            "runId": "run_q1",
-            "questionOptions": ["  오전 9시 ", "오후 2시", ""],
-            "payloadSha256": "c".repeat(64),
-            "policyEpoch": 1,
-            "source": "needs_you_run"
-        }))
-        .expect("parse card");
-
-        let mut selected = HashMap::new();
-        let (opts, chosen, can_submit) =
-            bot_approval_primary_submit_state(&selected, &card, false, false);
-        assert_eq!(opts, vec!["오전 9시".to_string(), "오후 2시".to_string()]);
-        assert_eq!(chosen, None);
-        assert!(!can_submit);
-
-        selected.insert(card.card_id.clone(), "오전 9시".to_string());
-        let (_, chosen, can_submit) =
-            bot_approval_primary_submit_state(&selected, &card, false, false);
-        assert_eq!(chosen.as_deref(), Some("오전 9시"));
-        assert!(can_submit);
-
-        let (_, _, blocked_submit) =
-            bot_approval_primary_submit_state(&selected, &card, true, false);
-        assert!(!blocked_submit);
-        let (_, _, busy_submit) = bot_approval_primary_submit_state(&selected, &card, false, true);
-        assert!(!busy_submit);
-
-        selected.insert("needs_you:gone".to_string(), "오후 2시".to_string());
-        prune_selected_bot_question_options(&mut selected, &[card.clone()]);
-        assert_eq!(
-            selected.get("needs_you:run_q1").map(String::as_str),
-            Some("오전 9시")
-        );
-        assert!(!selected.contains_key("needs_you:gone"));
-
-        let changed_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
-            "cardId": "needs_you:run_q1",
-            "approvalId": "needs_you:run_q1",
-            "kind": "question",
-            "botId": "bot-1",
-            "botName": "비서",
-            "runId": "run_q1",
-            "questionOptions": ["내일 오전"],
-            "payloadSha256": "c".repeat(64),
-            "policyEpoch": 1,
-            "source": "needs_you_run"
-        }))
-        .expect("parse changed card");
-        prune_selected_bot_question_options(&mut selected, &[changed_card]);
-        assert!(selected.is_empty());
     }
 }
