@@ -1265,15 +1265,23 @@ async fn execute_qa_mobile_devices(
     Ok(json!({ "devices": devices }))
 }
 
+async fn authorize_optional_qa_bot(
+    args: &Value,
+    caller: &McpCaller,
+    ctx: &Batch4HttpContext<'_>,
+) -> Result<Option<String>, DbError> {
+    let requested_bot = parse_optional_bot_id(args)?;
+    resolve_authorized_bot_id(caller, requested_bot, false, ctx).await
+}
+
 async fn execute_qa_mobile_screenshot(
     args: &Value,
     caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
 ) -> Result<McpToolOutput, DbError> {
+    let bot_id_opt = authorize_optional_qa_bot(args, caller, ctx).await?;
     let (platform, id) = require_qa_platform_and_id(args)?;
     mobile::check_id(platform, &id).map_err(qa_error_to_db_error)?;
-    let requested_bot = parse_optional_bot_id(args)?;
-    let bot_id_opt = resolve_authorized_bot_id(caller, requested_bot, false, ctx).await?;
     let target = format!("qa.mobile:{}:{id}", platform.name());
     let canonical_params = json!({
         "platform": platform.name(),
@@ -1331,6 +1339,7 @@ async fn execute_qa_mobile_boot(
     caller: &McpCaller,
     ctx: &Batch4HttpContext<'_>,
 ) -> Result<McpToolOutput, DbError> {
+    let bot_id_opt = authorize_optional_qa_bot(args, caller, ctx).await?;
     let (platform, id) = require_qa_platform_and_id(args)?;
     match platform {
         mobile::Platform::Android => {
@@ -1346,8 +1355,6 @@ async fn execute_qa_mobile_boot(
         }
     }
 
-    let requested_bot = parse_optional_bot_id(args)?;
-    let bot_id_opt = resolve_authorized_bot_id(caller, requested_bot, false, ctx).await?;
     let approval_id_opt = args
         .get("approvalId")
         .and_then(Value::as_str)

@@ -2047,7 +2047,7 @@ async fn handle_mcp_marketplace(
     let b1 = ctx.as_batch1();
 
     if path == "/mcp-marketplace/catalog" && *method == Method::GET {
-        let payload = build_mcp_marketplace_catalog_response();
+        let payload = build_mcp_marketplace_catalog_response(&ctx.state.mcp_remote_catalog);
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -2057,14 +2057,26 @@ async fn handle_mcp_marketplace(
     }
 
     if path == "/mcp-marketplace/refresh-remote" && *method == Method::POST {
-        let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
-        let payload = build_mcp_marketplace_catalog_response();
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &payload,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        return Some(
+            match crate::mcp_marketplace_runtime::refresh_remote_catalog(
+                &ctx.state.mcp_remote_catalog,
+                &body,
+            )
+            .await
+            {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err((code_num, code, msg)) => {
+                    let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                    json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+                }
+            },
+        );
     }
 
     if path == "/mcp-marketplace/installs" && *method == Method::GET {
@@ -2124,7 +2136,7 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let catalog = builtin_mcp_marketplace_catalog();
+        let catalog = effective_mcp_marketplace_catalog(&ctx.state.mcp_remote_catalog);
         let host_kind = detect_mcp_marketplace_host_kind();
         return Some(
             match crate::mcp_marketplace_runtime::build_preview(
@@ -2149,7 +2161,7 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let catalog = builtin_mcp_marketplace_catalog();
+        let catalog = effective_mcp_marketplace_catalog(&ctx.state.mcp_remote_catalog);
         return Some(
             match crate::mcp_marketplace_runtime::run_preview_test(&catalog, &body).await {
                 Ok(result) => {
@@ -4100,13 +4112,32 @@ fn detect_mcp_marketplace_host_kind() -> &'static str {
     }
 }
 
-fn build_mcp_marketplace_catalog_response() -> Value {
-    json!({
-        "entries": builtin_mcp_marketplace_catalog(),
-        "source": "builtin",
-        "currentHostKind": detect_mcp_marketplace_host_kind(),
-        "remoteUpdatedAt": Value::Null,
-    })
+fn effective_mcp_marketplace_catalog(
+    cache: &crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
+) -> Vec<Value> {
+    match cache.snapshot() {
+        Some(cached) => cached.entries,
+        None => builtin_mcp_marketplace_catalog(),
+    }
+}
+
+fn build_mcp_marketplace_catalog_response(
+    cache: &crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
+) -> Value {
+    match cache.snapshot() {
+        Some(cached) => json!({
+            "entries": cached.entries,
+            "source": "remote_cached",
+            "currentHostKind": detect_mcp_marketplace_host_kind(),
+            "remoteUpdatedAt": cached.updated_at_ms,
+        }),
+        None => json!({
+            "entries": builtin_mcp_marketplace_catalog(),
+            "source": "builtin",
+            "currentHostKind": detect_mcp_marketplace_host_kind(),
+            "remoteUpdatedAt": Value::Null,
+        }),
+    }
 }
 
 fn builtin_mcp_marketplace_catalog() -> Vec<Value> {

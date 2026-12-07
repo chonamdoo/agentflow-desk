@@ -370,3 +370,106 @@ async fn bot_library_sorts_by_updated_at_desc_then_id_and_caps_at_fifty() {
 
     h.stop();
 }
+
+#[tokio::test]
+async fn all_bots_library_index_aggregates_sorts_and_caps_at_fifty() {
+    let h = Harness::start("all-bots").await;
+
+    let (st, created_a) = send(
+        h.port,
+        "POST",
+        "/api/bots",
+        Some(&json!({ "slug": "lib-agg-a", "displayName": "Lib Agg Bot A", "kind": "specialist", "role": "ops" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create bot a failed: {created_a}");
+    let bot_a = created_a["bot"]["botId"]
+        .as_str()
+        .expect("botA id")
+        .to_string();
+
+    let (st, created_b) = send(
+        h.port,
+        "POST",
+        "/api/bots",
+        Some(&json!({ "slug": "lib-agg-b", "displayName": "Lib Agg Bot B", "kind": "specialist", "role": "ops" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create bot b failed: {created_b}");
+    let bot_b = created_b["bot"]["botId"]
+        .as_str()
+        .expect("botB id")
+        .to_string();
+
+    h.db()
+        .with_conn(|conn| {
+            let valid_sha = sha256_lower_hex(b"cross-bot-sealed-playbook");
+            conn.execute(
+                "INSERT INTO bot_playbooks (playbook_id, bot_id, name, revision, status, parameters_json, \
+                 steps_json, playbook_sha256, last_dry_run_status, dry_run_revision, approval_id, \
+                 created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 1, 'owner_approved', '{}', '[]', ?4, 'passed', 1, 'appr-agg', 1, ?5)",
+                params![
+                    "pb-agg-b",
+                    bot_b,
+                    "Cross-Bot Sealed App",
+                    valid_sha,
+                    900_000_i64
+                ],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+                 VALUES (?1, 'skill-omit', ?2, ?3, 'owner', 999999)",
+                params![
+                    bot_a,
+                    "0".repeat(40),
+                    sha256_lower_hex(b"skill-omit-tree")
+                ],
+            )?;
+            for i in 0..55_i64 {
+                let target_bot = if i % 2 == 0 { &bot_a } else { &bot_b };
+                let page_id = format!("agg-page-{i:03}");
+                let sha = sha256_lower_hex(page_id.as_bytes());
+                conn.execute(
+                    "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
+                     visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
+                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
+                     VALUES (?1, ?2, 'local-human', ?3, 'page_blocks_v1', 1, 'private', '[]', ?4, ?5, ?5, ?5, ?5, ?5, \
+                     'v1', 1, ?6)",
+                    params![
+                        page_id,
+                        target_bot,
+                        format!("Agg Page {i}"),
+                        format!("pages/agg-page-{i:03}"),
+                        sha,
+                        10_000 + i
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed cross-bot library");
+
+    let (st, library) = send(h.port, "GET", "/api/bots/library", None).await;
+    assert_eq!(st, StatusCode::OK, "all-bots library failed: {library}");
+    let entries = library["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 50, "all-bots index must cap at 50");
+    assert_eq!(library["total"].as_u64(), Some(50));
+    assert_eq!(library["items"].as_array().map(Vec::len), Some(50));
+    for entry in entries {
+        assert_library_entry_contract(entry);
+    }
+    assert_eq!(entries[0]["id"], "pb-agg-b");
+    assert_eq!(entries[0]["botId"], bot_b);
+    assert_eq!(entries[0]["integrity"], "SEALED");
+    assert_eq!(entries[1]["id"], "agg-page-054");
+    assert_eq!(entries[1]["botId"], bot_a);
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["id"] == "skill-omit" || e["id"] == "agg-page-000"),
+        "skills and overflow oldest entries must be excluded: {library}"
+    );
+
+    h.stop();
+}
