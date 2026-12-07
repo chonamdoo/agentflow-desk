@@ -890,6 +890,30 @@ async fn g4_real_interactive_pty_ws_session() {
         let _ = bad_ws.close(None).await;
     }
 
+    let mut shutdown_ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}"),
+        Some(token),
+    )
+    .await
+    .expect("connect shutdown pty");
+    let (_, _, shutdown_pid) = recv_pty_handshake(&mut shutdown_ws).await;
+    assert!(is_pid_alive(shutdown_pid));
+    shutdown_ws
+        .send(Message::Text(
+            json!({
+                "type": "input",
+                "data": "set +H 2>/dev/null || true\ntrap '' HUP TERM\nsleep 60 & printf 'SD%s=%s_%s\\n' \"PID\" \"$!\" \"DONE\"\n"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send shutdown pty command");
+    let shutdown_out =
+        collect_pty_output_until(&mut shutdown_ws, "_DONE", Duration::from_secs(5)).await;
+    let shutdown_grandchild_pid = parse_tagged_pid(&shutdown_out, "SDPID=", "_DONE");
+    assert!(is_pid_alive(shutdown_grandchild_pid));
+
     let (st, shutdown_resp, _) =
         http_req(port, token, Method::POST, "/api/shutdown", Some(json!({}))).await;
     assert_eq!(st, StatusCode::OK);
@@ -898,6 +922,9 @@ async fn g4_real_interactive_pty_ws_session() {
         let status = c.wait().expect("wait server exit");
         assert!(status.success());
     }
+    assert!(wait_for_pid_exit(shutdown_pid, Duration::from_secs(3)).await);
+    assert!(wait_for_pid_exit(shutdown_grandchild_pid, Duration::from_secs(3)).await);
+    drop(shutdown_ws);
     assert!(!lock_home.join("desk.server.lock").exists());
     let _ = fs::remove_dir_all(&temp);
 }

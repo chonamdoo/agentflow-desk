@@ -102,15 +102,7 @@ mod unix_pty {
             }
             let pid = self.pid;
             let tty = self.tty.take();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    terminate_pty_tree_async(pid, tty.as_deref(), &[], &[]).await;
-                });
-            } else {
-                let _ = std::thread::Builder::new()
-                    .name("af-pty-reap".to_string())
-                    .spawn(move || terminate_pty_tree_blocking(pid, tty.as_deref()));
-            }
+            terminate_pty_tree_blocking(pid, tty.as_deref());
         }
     }
 
@@ -664,7 +656,7 @@ mod unix_pty {
 
         let pid = child.id().unwrap_or(0);
         let pty_tty = if pid > 1 { query_pty_tty(pid) } else { None };
-        let mut guard = PtySessionGuard::new(pid, pty_tty.clone());
+        let mut pre_guard = PtySessionGuard::new(pid, pty_tty.clone());
 
         let pty_id = format!("pty-{}", uuid::Uuid::new_v4());
         let opened = control_frame_text(&json!({
@@ -689,11 +681,13 @@ mod unix_pty {
                 &seed_pgids,
             )
             .await;
-            guard.disarm();
+            pre_guard.disarm();
             return;
         }
 
         let (mut pty_read, mut pty_write) = pty.into_split();
+        pre_guard.disarm();
+        let mut guard = PtySessionGuard::new(pid, pty_tty.clone());
         let mut read_buf = [0u8; PTY_READ_BUF_BYTES];
         let mut pending_write: VecDeque<u8> = VecDeque::new();
         let mut pty_write_closed = false;
