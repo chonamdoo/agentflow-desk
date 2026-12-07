@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, McpPreviewServer,
-    ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem, StartSessionRequest,
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
+    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem,
+    StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -36,8 +37,9 @@ use crate::composer::{
     render_attachment_chips, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
-    parse_inline_a2ui_block, render_genui_block,
+    GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler, GenUiLayoutProbe,
+    GenUiRenderContext, GenUiToggleHandler, clear_form_draft_values, parse_inline_a2ui_block,
+    render_genui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -1219,12 +1221,95 @@ pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str)
     }
 }
 
+const DRAFT_A2UI_SCOPE: &str = "__draft__";
+const MAX_THREAD_A2UI_SESSIONS: usize = 64;
+
+fn touch_bounded_session_map<'a, V: Default>(
+    map: &'a mut HashMap<String, V>,
+    order: &mut std::collections::VecDeque<String>,
+    scope: &str,
+) -> &'a mut V {
+    order.retain(|s| s != scope);
+    order.push_back(scope.to_string());
+    if !map.contains_key(scope) {
+        while map.len() >= MAX_THREAD_A2UI_SESSIONS {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if oldest == scope {
+                continue;
+            }
+            map.remove(&oldest);
+        }
+    }
+    map.entry(scope.to_string()).or_default()
+}
+
+fn a2ui_scope_key(session_id: Option<&str>) -> String {
+    session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DRAFT_A2UI_SCOPE)
+        .to_string()
+}
+
+fn format_a2ui_form_reply(
+    title: &str,
+    fields: &[GenUiField],
+    values: &HashMap<String, String>,
+) -> Result<(String, String), String> {
+    let mut lines = Vec::new();
+    let mut summary_parts = Vec::new();
+    for field in fields {
+        let label = {
+            let trimmed = field.label.trim();
+            if trimmed.is_empty() {
+                field.id.as_str()
+            } else {
+                trimmed
+            }
+        };
+        let raw = values
+            .get(&field.id)
+            .map(String::as_str)
+            .unwrap_or(field.value.as_str())
+            .trim();
+        if field.required && raw.is_empty() {
+            return Err(format!("필수 입력 항목을 입력해 주세요: {label}"));
+        }
+        if !raw.is_empty() {
+            lines.push(format!("{label}: {raw}"));
+            summary_parts.push(format!("{label}: {raw}"));
+        }
+    }
+    if lines.is_empty() {
+        return Err("입력된 항목이 없습니다.".to_string());
+    }
+    let summary = summary_parts.join(" · ");
+    let trimmed_title = title.trim();
+    let reply_text = if trimmed_title.is_empty() {
+        lines.join("\n")
+    } else {
+        format!("{trimmed_title}\n{}", lines.join("\n"))
+    };
+    Ok((summary, reply_text))
+}
+
 enum A2UiThreadAction {
     SelectChoice {
+        session_id: Option<String>,
         block_id: String,
         label: String,
     },
+    SubmitForm {
+        session_id: Option<String>,
+        block_id: String,
+        title: String,
+        fields: Vec<GenUiField>,
+        values: HashMap<String, String>,
+    },
     Toggle {
+        session_id: Option<String>,
         block_id: String,
         toggle_id: String,
         enabled: bool,
@@ -1618,11 +1703,15 @@ pub struct ThreadPane {
     pub(crate) pending_stop_after_send: bool,
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
-    submitted_a2ui_labels: HashMap<String, String>,
-    last_a2ui_submit: Option<(String, String)>,
-    a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
+    submitted_a2ui_labels_by_session: HashMap<String, HashMap<String, String>>,
+    a2ui_label_session_order: std::collections::VecDeque<String>,
+    last_a2ui_submit: Option<(String, String, String)>,
+    pub a2ui_toggle_overrides_by_session: HashMap<String, HashMap<String, HashMap<String, bool>>>,
+    a2ui_toggle_session_order: std::collections::VecDeque<String>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
     _a2ui_action_task: gpui::Task<()>,
+    pub a2ui_layout_probe: Option<GenUiLayoutProbe>,
+    pub a2ui_click_probe: Option<GenUiClickProbe>,
     mcp_preview_servers: Vec<McpPreviewServer>,
     resumable_session: Option<ResumableSessionEntry>,
     resuming_recovery: bool,
@@ -1762,11 +1851,15 @@ impl ThreadPane {
             pending_stop_after_send: false,
             working_tick_gen: 0,
             working_tick_task: None,
-            submitted_a2ui_labels: HashMap::new(),
+            submitted_a2ui_labels_by_session: HashMap::new(),
+            a2ui_label_session_order: std::collections::VecDeque::new(),
             last_a2ui_submit: None,
-            a2ui_toggle_overrides: HashMap::new(),
+            a2ui_toggle_overrides_by_session: HashMap::new(),
+            a2ui_toggle_session_order: std::collections::VecDeque::new(),
             a2ui_action_tx,
             _a2ui_action_task: a2ui_action_task,
+            a2ui_layout_probe: None,
+            a2ui_click_probe: None,
             mcp_preview_servers: Vec::new(),
             resumable_session: None,
             resuming_recovery: false,
@@ -2779,9 +2872,15 @@ impl ThreadPane {
         self.loading = false;
         self.error_message = None;
         self.composer_scroll_y = px(0.0);
-        self.submitted_a2ui_labels.clear();
+        self.submitted_a2ui_labels_by_session
+            .remove(DRAFT_A2UI_SCOPE);
+        self.a2ui_label_session_order
+            .retain(|s| s != DRAFT_A2UI_SCOPE);
         self.last_a2ui_submit = None;
-        self.a2ui_toggle_overrides.clear();
+        self.a2ui_toggle_overrides_by_session
+            .remove(DRAFT_A2UI_SCOPE);
+        self.a2ui_toggle_session_order
+            .retain(|s| s != DRAFT_A2UI_SCOPE);
         self.reset_working_tracking();
     }
 
@@ -2807,24 +2906,79 @@ impl ThreadPane {
 
     fn handle_a2ui_action(&mut self, action: A2UiThreadAction, cx: &mut Context<Self>) {
         match action {
-            A2UiThreadAction::SelectChoice { block_id, label } => {
-                if self.is_turn_active() || !self.can_send() {
+            A2UiThreadAction::SelectChoice {
+                session_id,
+                block_id,
+                label,
+            } => {
+                if self.session_id != session_id
+                    || self.session_archived
+                    || self.is_turn_active()
+                    || !self.can_send()
+                    || label.trim().is_empty()
+                {
                     return;
                 }
-                self.submitted_a2ui_labels
-                    .insert(block_id.clone(), label.clone());
-                self.last_a2ui_submit = Some((block_id, label.clone()));
+                let scope = a2ui_scope_key(session_id.as_deref());
+                touch_bounded_session_map(
+                    &mut self.submitted_a2ui_labels_by_session,
+                    &mut self.a2ui_label_session_order,
+                    &scope,
+                )
+                .insert(block_id.clone(), format!("선택 완료 · {label}"));
+                self.last_a2ui_submit = Some((scope, block_id, label.clone()));
                 self.submit_a2ui_reply(label, cx);
             }
+            A2UiThreadAction::SubmitForm {
+                session_id,
+                block_id,
+                title,
+                fields,
+                values,
+            } => {
+                if self.session_id != session_id
+                    || self.session_archived
+                    || self.is_turn_active()
+                    || !self.can_send()
+                {
+                    return;
+                }
+                match format_a2ui_form_reply(&title, &fields, &values) {
+                    Ok((summary, reply_text)) => {
+                        let scope = a2ui_scope_key(session_id.as_deref());
+                        touch_bounded_session_map(
+                            &mut self.submitted_a2ui_labels_by_session,
+                            &mut self.a2ui_label_session_order,
+                            &scope,
+                        )
+                        .insert(block_id.clone(), format!("제출 완료 · {summary}"));
+                        self.last_a2ui_submit = Some((scope, block_id, reply_text.clone()));
+                        self.submit_a2ui_reply(reply_text, cx);
+                    }
+                    Err(msg) => {
+                        self.error_message = Some(msg);
+                        cx.notify();
+                    }
+                }
+            }
             A2UiThreadAction::Toggle {
+                session_id,
                 block_id,
                 toggle_id,
                 enabled,
             } => {
-                self.a2ui_toggle_overrides
-                    .entry(block_id)
-                    .or_default()
-                    .insert(toggle_id, enabled);
+                if self.session_id != session_id || self.session_archived {
+                    return;
+                }
+                let scope = a2ui_scope_key(session_id.as_deref());
+                touch_bounded_session_map(
+                    &mut self.a2ui_toggle_overrides_by_session,
+                    &mut self.a2ui_toggle_session_order,
+                    &scope,
+                )
+                .entry(block_id)
+                .or_default()
+                .insert(toggle_id, enabled);
                 cx.notify();
             }
         }
@@ -3120,9 +3274,7 @@ impl ThreadPane {
             self.session_title = sid.to_string();
             self.session_status = "loading".to_string();
             self.composer_scroll_y = px(0.0);
-            self.submitted_a2ui_labels.clear();
             self.last_a2ui_submit = None;
-            self.a2ui_toggle_overrides.clear();
             self.reset_working_tracking();
         }
         self.loading = true;
@@ -3135,6 +3287,23 @@ impl ThreadPane {
 
     pub fn can_send(&self) -> bool {
         self.send_ready && (self.controls_ready() || self.new_task_draft)
+    }
+
+    fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
+        if self
+            .last_a2ui_submit
+            .as_ref()
+            .is_some_and(|(_, _, text)| text == sent_text)
+            && let Some((scope, block, _)) = self.last_a2ui_submit.take()
+        {
+            if failed {
+                if let Some(labels) = self.submitted_a2ui_labels_by_session.get_mut(&scope) {
+                    labels.remove(&block);
+                }
+            } else {
+                clear_form_draft_values(&scope, &block);
+            }
+        }
     }
 
     pub fn finish_send(
@@ -3190,21 +3359,17 @@ impl ThreadPane {
         if let Some(intent) = &active {
             if failed {
                 self.reset_working_tracking();
-                if self
-                    .last_a2ui_submit
-                    .as_ref()
-                    .is_some_and(|(_, text)| text == &intent.content.text)
-                    && let Some((block, _)) = self.last_a2ui_submit.take()
-                {
-                    self.submitted_a2ui_labels.remove(&block);
-                }
-            } else if self.pending_stop_after_send {
-                self.pending_stop_after_send = false;
-                self.awaiting_turn_confirmation = false;
-                self.working_stopped_by_user = true;
-                self.trigger_stop_or_interrupt(true);
+                self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
-                self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
+                self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
+                if self.pending_stop_after_send {
+                    self.pending_stop_after_send = false;
+                    self.awaiting_turn_confirmation = false;
+                    self.working_stopped_by_user = true;
+                    self.trigger_stop_or_interrupt(true);
+                } else {
+                    self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
+                }
             }
             self.sync_working_timer(cx);
         }
@@ -3535,11 +3700,15 @@ impl ThreadPane {
     fn on_copy_selection(
         &mut self,
         _: &ThreadCopySelection,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(selected) = self.text_selection.borrow().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            return;
+        }
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
             return;
         }
         if let Some(selected) = self.active_composer().selected_text() {
@@ -3550,9 +3719,13 @@ impl ThreadPane {
     fn on_cut_selection(
         &mut self,
         _: &ThreadCutSelection,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         if self.text_selection.borrow().has_selection() {
             return;
         }
@@ -3617,7 +3790,11 @@ impl ThreadPane {
         }
     }
 
-    fn on_select_all(&mut self, _: &ThreadSelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_select_all(&mut self, _: &ThreadSelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         self.active_composer_mut().select_all();
         cx.notify();
     }
@@ -4100,7 +4277,11 @@ impl ThreadPane {
         }
     }
 
-    fn on_paste(&mut self, _: &ComposerPaste, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_paste(&mut self, _: &ComposerPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -5569,10 +5750,15 @@ impl Render for ThreadPane {
                                 mode,
                                 selection,
                                 focus_handle,
+                                a2ui_session_id,
+                                a2ui_scope_key,
                                 submitted_a2ui_labels,
                                 a2ui_toggle_overrides,
                                 a2ui_tx,
                                 can_submit_a2ui,
+                                can_toggle_a2ui,
+                                a2ui_layout_probe,
+                                a2ui_click_probe,
                                 has_later_user_message,
                                 show_unread,
                                 mention_candidates,
@@ -5597,6 +5783,7 @@ impl Render for ThreadPane {
                                     && item.as_ref().is_some_and(|item| {
                                         pane.unread_message_id.as_deref() == Some(item.id.as_str())
                                     });
+                                let scope = a2ui_scope_key(pane.session_id.as_deref());
                                 (
                                     orig_ix,
                                     item,
@@ -5604,10 +5791,23 @@ impl Render for ThreadPane {
                                     pane.theme_mode,
                                     pane.text_selection.clone(),
                                     pane.focus_handle.clone(),
-                                    pane.submitted_a2ui_labels.clone(),
-                                    pane.a2ui_toggle_overrides.clone(),
+                                    pane.session_id.clone(),
+                                    scope.clone(),
+                                    pane.submitted_a2ui_labels_by_session
+                                        .get(&scope)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    pane.a2ui_toggle_overrides_by_session
+                                        .get(&scope)
+                                        .cloned()
+                                        .unwrap_or_default(),
                                     pane.a2ui_action_tx.clone(),
-                                    !pane.is_turn_active() && pane.can_send(),
+                                    !pane.session_archived
+                                        && !pane.is_turn_active()
+                                        && pane.can_send(),
+                                    !pane.session_archived,
+                                    pane.a2ui_layout_probe.clone(),
+                                    pane.a2ui_click_probe.clone(),
                                     has_later_user_message,
                                     show_unread,
                                     pane.mention_candidates.clone(),
@@ -5625,6 +5825,18 @@ impl Render for ThreadPane {
                                 on_open_image_preview,
                                 on_open_loopback_url,
                                 workspace_root,
+                            };
+                            let a2ui_ctx = ThreadA2UiCtx {
+                                session_id: a2ui_session_id,
+                                scope_key: a2ui_scope_key,
+                                submitted_labels: submitted_a2ui_labels,
+                                toggle_overrides: a2ui_toggle_overrides,
+                                tx: a2ui_tx,
+                                can_submit: can_submit_a2ui,
+                                can_toggle: can_toggle_a2ui,
+                                has_later_user_message,
+                                layout_probe: a2ui_layout_probe,
+                                click_probe: a2ui_click_probe,
                             };
                             let evidence_row = ((item.role_kind == ThreadRoleKind::Assistant
                                 && item.meta.as_deref() != Some("작성 중…")
@@ -5657,11 +5869,7 @@ impl Render for ThreadPane {
                                 selection,
                                 focus_handle,
                                 pane_entity.clone(),
-                                &submitted_a2ui_labels,
-                                &a2ui_toggle_overrides,
-                                a2ui_tx,
-                                can_submit_a2ui,
-                                has_later_user_message,
+                                &a2ui_ctx,
                                 &mention_candidates,
                                 &media_callbacks,
                                 &streaming_md_cache,
@@ -6594,6 +6802,19 @@ struct ThreadMediaCallbacks {
     workspace_root: Option<PathBuf>,
 }
 
+struct ThreadA2UiCtx {
+    session_id: Option<String>,
+    scope_key: String,
+    submitted_labels: HashMap<String, String>,
+    toggle_overrides: HashMap<String, HashMap<String, bool>>,
+    tx: async_channel::Sender<A2UiThreadAction>,
+    can_submit: bool,
+    can_toggle: bool,
+    has_later_user_message: bool,
+    layout_probe: Option<GenUiLayoutProbe>,
+    click_probe: Option<GenUiClickProbe>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_thread_item(
     ix: usize,
@@ -6603,11 +6824,7 @@ fn render_thread_item(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
-    submitted_a2ui_labels: &HashMap<String, String>,
-    a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
-    a2ui_tx: async_channel::Sender<A2UiThreadAction>,
-    can_submit_a2ui: bool,
-    has_later_user_message: bool,
+    a2ui_ctx: &ThreadA2UiCtx,
     mention_candidates: &[BotMentionCandidate],
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
@@ -6631,11 +6848,7 @@ fn render_thread_item(
             selection,
             focus_handle,
             pane,
-            submitted_a2ui_labels,
-            a2ui_toggle_overrides,
-            a2ui_tx,
-            can_submit_a2ui,
-            has_later_user_message,
+            a2ui_ctx,
             media_callbacks,
             streaming_md_cache,
             evidence_row,
@@ -6821,11 +7034,7 @@ fn render_assistant_message(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
-    submitted_a2ui_labels: &HashMap<String, String>,
-    a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
-    a2ui_tx: async_channel::Sender<A2UiThreadAction>,
-    can_submit_a2ui: bool,
-    has_later_user_message: bool,
+    a2ui_ctx: &ThreadA2UiCtx,
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
@@ -6959,7 +7168,7 @@ fn render_assistant_message(
                         );
                         continue;
                     }
-                    if let Some(label) = submitted_a2ui_labels.get(&block_id) {
+                    if let Some(status_label) = a2ui_ctx.submitted_labels.get(&block_id) {
                         content = content.child(
                             div()
                                 .w_full()
@@ -6982,12 +7191,12 @@ fn render_assistant_message(
                                 .child(
                                     div()
                                         .text_color(rgb(palette.fg2))
-                                        .child(format!("선택 완료 · {label}")),
+                                        .child(status_label.clone()),
                                 ),
                         );
                         continue;
                     }
-                    if has_later_user_message {
+                    if a2ui_ctx.has_later_user_message {
                         content = content.child(
                             div()
                                 .w_full()
@@ -7007,8 +7216,39 @@ fn render_assistant_message(
                         continue;
                     }
                     if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
-                        let callbacks = if can_submit_a2ui {
-                            let choice_tx = a2ui_tx.clone();
+                        let on_toggle = if a2ui_ctx.can_toggle {
+                            let toggle_tx = a2ui_ctx.tx.clone();
+                            let toggle_session_id = a2ui_ctx.session_id.clone();
+                            Some(
+                                Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
+                                    let _ = toggle_tx.try_send(A2UiThreadAction::Toggle {
+                                        session_id: toggle_session_id.clone(),
+                                        block_id: bid,
+                                        toggle_id,
+                                        enabled,
+                                    });
+                                }) as GenUiToggleHandler,
+                            )
+                        } else {
+                            None
+                        };
+                        let (on_submit_form, on_select_choice) = if a2ui_ctx.can_submit {
+                            let form_tx = a2ui_ctx.tx.clone();
+                            let form_session_id = a2ui_ctx.session_id.clone();
+                            let form_title = a2ui_block.title.clone();
+                            let form_fields = a2ui_block.fields();
+                            let on_submit_form: GenUiFormSubmitHandler =
+                                Arc::new(move |bid: String, values: HashMap<String, String>| {
+                                    let _ = form_tx.try_send(A2UiThreadAction::SubmitForm {
+                                        session_id: form_session_id.clone(),
+                                        block_id: bid,
+                                        title: form_title.clone(),
+                                        fields: form_fields.clone(),
+                                        values,
+                                    });
+                                });
+                            let choice_tx = a2ui_ctx.tx.clone();
+                            let choice_session_id = a2ui_ctx.session_id.clone();
                             let block_for_choice = a2ui_block.clone();
                             let on_select_choice: GenUiChoiceHandler =
                                 Arc::new(move |bid: String, option_id: String| {
@@ -7020,31 +7260,34 @@ fn render_assistant_message(
                                         .filter(|t| !t.is_empty())
                                         .unwrap_or(option_id);
                                     let _ = choice_tx.try_send(A2UiThreadAction::SelectChoice {
+                                        session_id: choice_session_id.clone(),
                                         block_id: bid,
                                         label,
                                     });
                                 });
-                            let toggle_tx = a2ui_tx.clone();
-                            let on_toggle: GenUiToggleHandler =
-                                Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
-                                    let _ = toggle_tx.try_send(A2UiThreadAction::Toggle {
-                                        block_id: bid,
-                                        toggle_id,
-                                        enabled,
-                                    });
-                                });
-                            GenUiCallbacks {
-                                on_submit_form: None,
-                                on_select_choice: Some(on_select_choice),
-                                on_toggle: Some(on_toggle),
-                            }
+                            (Some(on_submit_form), Some(on_select_choice))
                         } else {
-                            GenUiCallbacks::default()
+                            (None, None)
+                        };
+                        let callbacks = GenUiCallbacks {
+                            on_submit_form,
+                            on_select_choice,
+                            on_toggle,
                         };
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
-                        ctx.banner_override =
-                            Some("모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
-                        ctx.toggle_overrides = a2ui_toggle_overrides.get(&block_id);
+                        ctx.scope_key = Some(&a2ui_ctx.scope_key);
+                        ctx.banner_override = Some(match a2ui_block.kind {
+                            GenUiKind::Form => {
+                                "모델이 제안한 입력 카드 · 보내면 대화 메시지로 전송됩니다"
+                            }
+                            GenUiKind::ToggleGroup => {
+                                "모델이 제안한 설정 카드 · 누르면 바로 전환됩니다"
+                            }
+                            _ => "모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다",
+                        });
+                        ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
+                        ctx.layout_probe = a2ui_ctx.layout_probe.clone();
+                        ctx.click_probe = a2ui_ctx.click_probe.clone();
                         content = content.child(render_genui_block(&a2ui_block, &ctx));
                         continue;
                     }
@@ -9154,11 +9397,15 @@ mod tests {
             other => panic!("unexpected view: {other:?}"),
         }
 
-        assert!(parse_inline_a2ui_block(
+        let form = parse_inline_a2ui_block(
             "msg-2:a2ui:0",
             r#"{"kind":"form","title":"대상 입력","fields":[{"id":"repo","label":"저장소","placeholder":"owner/repo"}]}"#,
         )
-        .is_none());
+        .expect("form should parse");
+        assert!(matches!(
+            resolve_genui_view(&form),
+            GenUiResolvedView::Form { .. }
+        ));
 
         let spoofed_choice = parse_inline_a2ui_block(
             "msg-3a:a2ui:0",
@@ -10380,5 +10627,53 @@ mod tests {
             .expect("diff_pane production source");
         assert!(!diff_prod.contains("code_bg = palette.tint_bg(palette.ember)"));
         assert!(!diff_prod.contains("code_bg: palette.tint_bg(palette.ember)"));
+    }
+
+    #[test]
+    fn format_a2ui_form_reply_validates_required_and_formats_ordered_fields() {
+        let fields = vec![
+            GenUiField {
+                id: "repo".to_string(),
+                label: "저장소".to_string(),
+                value: String::new(),
+                placeholder: "owner/repo".to_string(),
+                required: true,
+                field_type: None,
+            },
+            GenUiField {
+                id: "count".to_string(),
+                label: "횟수".to_string(),
+                value: "3".to_string(),
+                placeholder: String::new(),
+                required: false,
+                field_type: Some("integer".to_string()),
+            },
+        ];
+
+        let err = format_a2ui_form_reply("대상 입력", &fields, &HashMap::new())
+            .expect_err("missing required field must be rejected");
+        assert!(err.contains("저장소"), "err={err}");
+
+        let mut values = HashMap::new();
+        values.insert("repo".to_string(), "  octocat/g57-repo ".to_string());
+        values.insert("count".to_string(), "7".to_string());
+        let (summary, reply_text) =
+            format_a2ui_form_reply("대상 입력", &fields, &values).expect("valid reply");
+        assert_eq!(summary, "저장소: octocat/g57-repo · 횟수: 7");
+        assert_eq!(reply_text, "대상 입력\n저장소: octocat/g57-repo\n횟수: 7");
+    }
+
+    #[test]
+    fn bounded_a2ui_session_maps_evict_oldest_entries() {
+        let mut map: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut order = std::collections::VecDeque::new();
+        for idx in 0..(MAX_THREAD_A2UI_SESSIONS + 5) {
+            let sid = format!("sess-{idx}");
+            touch_bounded_session_map(&mut map, &mut order, &sid)
+                .insert("blk".to_string(), sid.clone());
+        }
+        assert_eq!(map.len(), MAX_THREAD_A2UI_SESSIONS);
+        assert!(!map.contains_key("sess-0"));
+        assert!(map.contains_key(&format!("sess-{}", MAX_THREAD_A2UI_SESSIONS + 4)));
     }
 }
