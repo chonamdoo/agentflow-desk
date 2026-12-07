@@ -84,8 +84,12 @@ pub fn apply_slash_skill_pick(
 ) -> (String, usize) {
     let start = floor_char_boundary(text, replace_range.start);
     let end = floor_char_boundary(text, replace_range.end).max(start);
-    let needs_trailing_space = !text[end..].starts_with(char::is_whitespace);
-    let replacement = if needs_trailing_space {
+    let trailing_ws_bytes = text[end..]
+        .chars()
+        .next()
+        .filter(|c| c.is_whitespace())
+        .map_or(0, char::len_utf8);
+    let replacement = if trailing_ws_bytes == 0 {
         format!("/skill:{skill_id} ")
     } else {
         format!("/skill:{skill_id}")
@@ -94,14 +98,8 @@ pub fn apply_slash_skill_pick(
     out.push_str(&text[..start]);
     out.push_str(&replacement);
     out.push_str(&text[end..]);
-    let next_cursor = start
-        + if needs_trailing_space {
-            replacement.len()
-        } else {
-            replacement.len() + 1
-        };
-    let clamped = next_cursor.min(out.len());
-    (out, clamped)
+    let next_cursor = (start + replacement.len() + trailing_ws_bytes).min(out.len());
+    (out, next_cursor)
 }
 
 /// Prepares the composer text and cursor position when the user clicks the `"/ 스킬"` chip.
