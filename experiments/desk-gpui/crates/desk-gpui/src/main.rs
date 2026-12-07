@@ -2661,11 +2661,13 @@ impl DeskApp {
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
         let backend_for_bot_decide = backend.clone();
+        let backend_for_bot_answer = backend.clone();
         let backend_for_attach_retry = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_decide_tx = backend.ui_tx.clone();
         let inbox_dismiss_tx = backend.ui_tx.clone();
         let inbox_bot_decide_tx = backend.ui_tx.clone();
+        let inbox_bot_answer_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
             InboxPane::new(
                 cx,
@@ -2693,6 +2695,12 @@ impl DeskApp {
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
+            .with_bot_question_answer_handler(Arc::new(move |card, selected_option| {
+                let _ = inbox_bot_answer_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
+                    card.card_id.clone(),
+                ));
+                backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
+            }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
             }))

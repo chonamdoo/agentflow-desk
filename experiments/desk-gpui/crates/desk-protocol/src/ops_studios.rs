@@ -176,6 +176,41 @@ enum AutomationRunsWire {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum RunAutomationOutcome {
+    Started {
+        run: AutomationRunRecord,
+        #[serde(rename = "sessionId", default)]
+        session_id: Option<String>,
+    },
+    Queued {
+        run: AutomationRunRecord,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        behind: Vec<String>,
+    },
+    Skipped {
+        run: AutomationRunRecord,
+    },
+    Joined {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    Conflict {
+        #[serde(default)]
+        existing: Vec<Value>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TriggerAutomationRunWire {
+    Envelope(RunAutomationOutcome),
+    Bare(AutomationRunRecord),
+}
+
 /// Canonical project-level Dark Factory autonomy modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1165,7 +1200,7 @@ impl DeskClient {
         &self,
         automation_id: &str,
         project_id: Option<&str>,
-    ) -> Result<AutomationRunRecord, DeskError> {
+    ) -> Result<RunAutomationOutcome, DeskError> {
         let encoded = validate_segment(automation_id, "automation_id")?;
         let url = self
             .config()
@@ -1174,7 +1209,15 @@ impl DeskClient {
             Some(pid) => json!({ "projectId": pid }),
             None => json!({}),
         };
-        self.bots_send_json(Method::POST, url, Some(&body)).await
+        let wire: TriggerAutomationRunWire =
+            self.bots_send_json(Method::POST, url, Some(&body)).await?;
+        Ok(match wire {
+            TriggerAutomationRunWire::Envelope(outcome) => outcome,
+            TriggerAutomationRunWire::Bare(run) => {
+                let session_id = run.session_id.clone();
+                RunAutomationOutcome::Started { run, session_id }
+            }
+        })
     }
 
     /// Lists automation run history via `GET /api/automations/runs`.
@@ -2322,5 +2365,97 @@ mod tests {
             Some("Top-level summary preserved")
         );
         assert_eq!(updated[0].resolved_target(), Some("org/repo#12"));
+    }
+
+    #[test]
+    fn trigger_automation_run_wire_accepts_envelopes_and_bare_run() {
+        let run_json = json!({
+            "id": "run-1",
+            "automationId": "auto-1",
+            "projectId": "proj-1",
+            "status": "running",
+            "triggeredBy": "manual",
+            "startedBy": { "kind": "user" },
+            "purpose": "Daily check",
+            "workKey": "automation:daily",
+            "scope": { "projectId": "proj-1" },
+            "progress": null,
+            "skipReason": null,
+            "sessionId": "sess-1",
+            "issueNumber": null,
+            "startedAt": "2026-12-08T00:00:00Z",
+            "finishedAt": null,
+            "error": null
+        });
+
+        let started: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "started",
+            "run": run_json.clone(),
+            "sessionId": "sess-1"
+        }))
+        .expect("started envelope");
+        assert!(matches!(
+            started,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Started {
+                ref run,
+                session_id: Some(ref sid),
+            }) if run.id == "run-1" && sid == "sess-1"
+        ));
+
+        let queued: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "queued",
+            "run": run_json.clone(),
+            "sessionId": "sess-2",
+            "behind": ["run-0"]
+        }))
+        .expect("queued envelope");
+        assert!(matches!(
+            queued,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Queued {
+                ref session_id,
+                ref behind,
+                ..
+            }) if session_id == "sess-2" && behind == &vec!["run-0".to_string()]
+        ));
+
+        let skipped: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "skipped",
+            "run": { "id": "run-skip", "status": "skipped", "skipReason": "conflict_skip" }
+        }))
+        .expect("skipped envelope");
+        assert!(matches!(
+            skipped,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Skipped { ref run })
+                if run.id == "run-skip"
+        ));
+
+        let joined: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "joined",
+            "sessionId": "sess-1"
+        }))
+        .expect("joined envelope");
+        assert!(matches!(
+            joined,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Joined { ref session_id })
+                if session_id == "sess-1"
+        ));
+
+        let conflict: TriggerAutomationRunWire = serde_json::from_value(json!({
+            "status": "conflict",
+            "existing": [{ "id": "run-1" }]
+        }))
+        .expect("conflict envelope");
+        assert!(matches!(
+            conflict,
+            TriggerAutomationRunWire::Envelope(RunAutomationOutcome::Conflict { ref existing })
+                if existing.len() == 1
+        ));
+
+        let bare: TriggerAutomationRunWire =
+            serde_json::from_value(run_json).expect("bare AutomationRunRecord");
+        assert!(matches!(
+            bare,
+            TriggerAutomationRunWire::Bare(ref run) if run.id == "run-1"
+        ));
     }
 }

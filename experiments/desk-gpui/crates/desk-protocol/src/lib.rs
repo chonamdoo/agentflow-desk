@@ -241,7 +241,7 @@ pub use ops_studios::{
     GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
     GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
     IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, ScorecardParticipantRow, StartThinkSessionRequest,
+    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
     StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
     UpsertGithubIssueRequest,
 };

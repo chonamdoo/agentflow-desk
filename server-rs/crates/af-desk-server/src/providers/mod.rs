@@ -1001,6 +1001,26 @@ impl EffectiveInstructions {
         )
     }
 
+    pub fn load_for_session(
+        data_dir: &Path,
+        project_dir: Option<&Path>,
+        no_comment_policy: bool,
+        outside_checkout: bool,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Self {
+        Self(
+            crate::agent_instructions::load_effective_instructions_for_session(
+                data_dir,
+                project_dir,
+                no_comment_policy,
+                outside_checkout,
+                role,
+                project_id,
+            ),
+        )
+    }
+
     pub(crate) fn empty_for_compat() -> Self {
         Self(None)
     }
