@@ -563,3 +563,96 @@ fn collect_web_repo_calls_scans_web_app() {
     assert!(all_calls.iter().any(|c| c.client == "gpui"));
     assert!(all_calls.iter().any(|c| c.client == "web"));
 }
+
+#[test]
+fn r3_p2_named_options_unknown_init_and_wrapper_extra_calls() {
+    let src = r#"
+async function request(path: string) {
+  await fetch(`/api/items${path}`);
+  await fetch("/api/health-inside-wrapper");
+}
+
+async function multiWrapper(path: string, suffix: string) {
+  await fetch(`/api/multi-a${path}`);
+  await fetch(`/api/multi-b${path}?q=${encodeURIComponent(suffix)}`);
+  await fetch("/api/wrapper-ping", { method: "POST" });
+}
+
+export async function callers(unknownOpts: RequestInit, buildOpts: () => RequestInit) {
+  const deleteOpts: RequestInit = { method: "DELETE" };
+  const noMethodOpts: RequestInit = { credentials: "include" };
+  let reassignedOpts: RequestInit = { method: "DELETE" };
+  reassignedOpts = unknownOpts;
+
+  await fetch("/api/items/del-one", deleteOpts);
+  await fetch("/api/items/spread", { ...deleteOpts, credentials: "include" });
+  await fetch("/api/items/spread-override", { ...deleteOpts, method: "PATCH" });
+  await fetch("/api/items/reassigned-unknown", reassignedOpts);
+  await fetch("/api/unknown-param", unknownOpts);
+  await fetch("/api/unknown-call", buildOpts());
+  await fetch("/api/unknown-spread", { ...unknownOpts });
+  await fetch("/api/omitted-opts");
+  await fetch("/api/named-no-method", noMethodOpts);
+
+  await request("/one");
+  await request("/two");
+  await multiWrapper("/x", "s");
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/r3-p2.ts").expect("extract");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    let count_of = |m: &str, p: &str| pairs.iter().filter(|&&x| x == (m, p)).count();
+
+    assert_eq!(
+        count_of("DELETE", "/api/items/del-one"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/items/del-one"), 0, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("DELETE", "/api/items/spread"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(
+        count_of("PATCH", "/api/items/spread-override"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/omitted-opts"), 1, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("GET", "/api/named-no-method"),
+        1,
+        "pairs={pairs:?}"
+    );
+    for (bad_m, bad_p) in [
+        ("DELETE", "/api/items/reassigned-unknown"),
+        ("GET", "/api/items/reassigned-unknown"),
+        ("GET", "/api/unknown-param"),
+        ("GET", "/api/unknown-call"),
+        ("GET", "/api/unknown-spread"),
+        ("GET", "/api/items/{param}"),
+        ("GET", "/api/multi-a/{param}"),
+        ("GET", "/api/multi-b/{param}"),
+    ] {
+        assert_eq!(
+            count_of(bad_m, bad_p),
+            0,
+            "unexpected ({bad_m}, {bad_p}) in {pairs:?}"
+        );
+    }
+
+    assert_eq!(count_of("GET", "/api/items/one"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("GET", "/api/items/two"), 1, "pairs={pairs:?}");
+    assert_eq!(
+        count_of("GET", "/api/health-inside-wrapper"),
+        1,
+        "pairs={pairs:?}"
+    );
+    assert_eq!(count_of("GET", "/api/multi-a/x"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("GET", "/api/multi-b/x"), 1, "pairs={pairs:?}");
+    assert_eq!(count_of("POST", "/api/wrapper-ping"), 1, "pairs={pairs:?}");
+}
