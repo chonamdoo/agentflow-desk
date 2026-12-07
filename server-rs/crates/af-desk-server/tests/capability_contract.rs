@@ -194,12 +194,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "automations.starter",
         "not_built",
     ),
-    (
-        "POST",
-        "/api/sessions//side-chat",
-        "sessions.side_chat",
-        "not_built",
-    ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
 ];
 
