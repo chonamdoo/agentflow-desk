@@ -116,16 +116,17 @@ mod add_bot_modal {
 }
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    BotSummary, CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode, RoomDetail,
-    RoomSummary, Snapshot,
+    BotSummary, CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode,
+    ResumableSessionEntry, RoomDetail, RoomSummary, Snapshot, UpdateSessionRequest,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityInputHandler,
@@ -170,6 +171,7 @@ impl Drop for ChildGuard {
 
 struct ServerHydratedFixture {
     base_url: String,
+    token: String,
     bot: BotSummary,
     room: RoomSummary,
     room_detail: RoomDetail,
@@ -268,20 +270,71 @@ fn current_head_sha() -> String {
     }
 }
 
+fn resolve_server_bin_path() -> PathBuf {
+    static SERVER_BIN: OnceLock<PathBuf> = OnceLock::new();
+    SERVER_BIN
+        .get_or_init(|| {
+            if let Some(explicit) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty())
+            {
+                let path = PathBuf::from(explicit);
+                assert!(
+                    path.is_file(),
+                    "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+                    path.display()
+                );
+                return path;
+            }
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let repo_root = manifest_dir
+                .join("../../../../")
+                .canonicalize()
+                .expect("canonicalize repo root");
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    let p = PathBuf::from(v);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        repo_root.join(p)
+                    }
+                })
+                .unwrap_or_else(|| repo_root.join("server-rs/target"));
+            let manifest = repo_root.join("server-rs/Cargo.toml");
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = Command::new(cargo)
+                .current_dir(&repo_root)
+                .args([
+                    "build",
+                    "--locked",
+                    "--quiet",
+                    "--manifest-path",
+                    &manifest.display().to_string(),
+                    "--target-dir",
+                    &target_dir.display().to_string(),
+                    "-p",
+                    "af-desk-server",
+                    "--bin",
+                    "af-desk-server",
+                ])
+                .status()
+                .expect("build af-desk-server");
+            assert!(status.success(), "cargo build af-desk-server failed");
+            let exe = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
+            let built = target_dir.join("debug").join(exe);
+            assert!(built.is_file(), "built binary missing: {}", built.display());
+            built
+        })
+        .clone()
+}
+
 fn start_local_desk_server(
     root: &Path,
     data_dir: &Path,
     fake_host_home: &Path,
     token: &str,
 ) -> (String, ChildGuard) {
-    let bin = std::env::var_os("AF_DESK_SERVER_BIN")
-        .filter(|v| !v.is_empty())
-        .expect("AF_DESK_SERVER_BIN must be set to a real af-desk-server binary");
-    assert!(
-        Path::new(&bin).is_file(),
-        "AF_DESK_SERVER_BIN does not point to an existing file: {}",
-        bin.to_string_lossy()
-    );
+    let bin = resolve_server_bin_path();
     let lock_dir = root.join("lock");
     std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
     let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -395,6 +448,7 @@ fn hydrate_from_real_server(
 
         ServerHydratedFixture {
             base_url: base_url.clone(),
+            token: token.to_string(),
             bot,
             room,
             room_detail,
@@ -1040,6 +1094,258 @@ fn verify_thread_composer_surface(
     );
 }
 
+fn http_post_json(base_url: &str, token: &str, path: &str, body: &Value) -> Value {
+    let host_port = base_url
+        .strip_prefix("http://")
+        .unwrap_or(base_url)
+        .trim_end_matches('/');
+    let body_bytes = serde_json::to_vec(body).expect("serialize request body");
+    let mut stream = TcpStream::connect(host_port).expect("connect local af-desk-server");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write HTTP head");
+    stream.write_all(&body_bytes).expect("write HTTP body");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read HTTP response");
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("HTTP response separator");
+    let status_line = head.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains(" 200 ") || status_line.contains(" 201 "),
+        "POST {path} unexpected status={status_line} body={resp_body}"
+    );
+    serde_json::from_str(resp_body).expect("parse JSON response")
+}
+
+struct RecoveryServerTarget<'a> {
+    base_url: &'a str,
+    token: &'a str,
+    repo_root: &'a Path,
+}
+
+fn verify_thread_recovery_dismiss_persistence(
+    server: RecoveryServerTarget<'_>,
+    any_win: AnyWindowHandle,
+    pane: &Entity<ThreadPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let base_url = server.base_url;
+    let token = server.token;
+    let recovery_repo = server.repo_root.join("recovery-repo");
+    std::fs::create_dir_all(&recovery_repo).expect("create recovery repo");
+    let project_resp = http_post_json(
+        base_url,
+        token,
+        "/api/projects",
+        &serde_json::json!({
+            "name": "RecoveryDismissProj",
+            "path": recovery_repo.display().to_string(),
+        }),
+    );
+    let project_id = project_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let s1_resp = http_post_json(
+        base_url,
+        token,
+        "/api/sessions",
+        &serde_json::json!({
+            "projectId": project_id,
+            "role": "agent",
+            "title": "중단된 복구 세션 1",
+            "status": "interrupted",
+            "provider": "claude",
+        }),
+    );
+    let s1_id = s1_resp["sessionId"]
+        .as_str()
+        .expect("s1 sessionId")
+        .to_string();
+
+    let rt = tokio::runtime::Runtime::new().expect("recovery tokio runtime");
+    let client = DeskClient::new(DeskConfig::new(base_url, token).expect("recovery DeskConfig"))
+        .expect("recovery DeskClient");
+    let fetch_entry = |sid: &str| -> ResumableSessionEntry {
+        let list = rt
+            .block_on(client.list_resumable_sessions())
+            .expect("list_resumable_sessions");
+        list.into_iter()
+            .find(|entry| entry.id == sid)
+            .unwrap_or_else(|| {
+                panic!("expected resumable session {sid} in GET /api/sessions/resumable")
+            })
+    };
+
+    let dismiss_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let dismiss_events_cb = Arc::clone(&dismiss_events);
+    pane.update(cx, |p, _| {
+        p.set_recovery_handlers(
+            Arc::new(|_| {}),
+            Arc::new(move |sid| {
+                dismiss_events_cb.lock().expect("dismiss events").push(sid);
+            }),
+        );
+    });
+
+    let base_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let entry_1 = fetch_entry(&s1_id);
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(Some(entry_1.clone()), base_ms, cx);
+    });
+    let map_initial = draw_focused_thread(any_win, pane, probe, cx);
+    if !map_initial.contains_key("thread-restart-recovery") {
+        failures.push(
+            "recovery_dismiss: expected thread-restart-recovery card to render initially"
+                .to_string(),
+        );
+    }
+
+    pane.update(cx, |p, cx| {
+        p.dismiss_resumable_session(cx);
+    });
+    let map_after_dismiss = draw_focused_thread(any_win, pane, probe, cx);
+    if map_after_dismiss.contains_key("thread-restart-recovery") {
+        failures.push(
+            "recovery_dismiss: thread-restart-recovery still rendered after dismiss".to_string(),
+        );
+    }
+    let recorded_dismiss = dismiss_events.lock().expect("dismiss events").clone();
+    if recorded_dismiss != vec![s1_id.clone()] {
+        failures.push(format!(
+            "recovery_dismiss: expected dismiss callback for {s1_id}, got {recorded_dismiss:?}"
+        ));
+    }
+
+    let entry_1_resync = fetch_entry(&s1_id);
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(Some(entry_1_resync.clone()), base_ms + 12_000, cx);
+    });
+    let map_after_resync = draw_focused_thread(any_win, pane, probe, cx);
+    if map_after_resync.contains_key("thread-restart-recovery") {
+        failures.push(
+            "recovery_dismiss: dismissed fingerprint must stay suppressed across server resync"
+                .to_string(),
+        );
+    }
+
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(None, base_ms + 13_000, cx);
+        p.set_resumable_session(Some(entry_1_resync), base_ms + 14_000, cx);
+    });
+    let map_after_thread_switch = draw_focused_thread(any_win, pane, probe, cx);
+    if map_after_thread_switch.contains_key("thread-restart-recovery") {
+        failures.push(
+            "recovery_dismiss: dismissed fingerprint must stay suppressed across None/thread switch"
+                .to_string(),
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(20));
+    rt.block_on(client.update_session(
+        &s1_id,
+        &UpdateSessionRequest {
+            model: Some(Some("sonnet".to_string())),
+            ..Default::default()
+        },
+    ))
+    .expect("update_session to bump updated_at");
+    let entry_1_updated = fetch_entry(&s1_id);
+    if entry_1_updated.updated_at == entry_1.updated_at {
+        failures.push(format!(
+            "recovery_dismiss: expected real server update_session to change updated_at from {}",
+            entry_1.updated_at
+        ));
+    }
+    let updated_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(Some(entry_1_updated.clone()), updated_ms, cx);
+    });
+    let map_after_updated_ts = draw_focused_thread(any_win, pane, probe, cx);
+    if !map_after_updated_ts.contains_key("thread-restart-recovery") {
+        failures.push("recovery_dismiss: expected changed updated_at from real server to re-display recovery card".to_string());
+    }
+
+    let entry_1_updated_repeat = fetch_entry(&s1_id);
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(Some(entry_1_updated_repeat), updated_ms + 12_000, cx);
+    });
+    if pane.update(cx, |p, _| p.tick_recovery_timer(updated_ms + 19_000)) {
+        failures.push("recovery_dismiss: timer must not expire before 20s".to_string());
+    }
+    let expired = pane.update(cx, |p, _| p.tick_recovery_timer(updated_ms + 21_000));
+    if !expired {
+        failures.push(
+            "recovery_dismiss: expected tick_recovery_timer at +21s to expire without reset at +12s"
+                .to_string(),
+        );
+    }
+    let map_after_expiry = draw_focused_thread(any_win, pane, probe, cx);
+    if map_after_expiry.contains_key("thread-restart-recovery") {
+        failures.push("recovery_dismiss: expected expired card not to render".to_string());
+    }
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(Some(entry_1_updated.clone()), updated_ms + 22_000, cx);
+    });
+    let map_after_expiry_resync = draw_focused_thread(any_win, pane, probe, cx);
+    if map_after_expiry_resync.contains_key("thread-restart-recovery") {
+        failures
+            .push("recovery_dismiss: timer expiry must record dismissed fingerprint".to_string());
+    }
+
+    let s2_resp = http_post_json(
+        base_url,
+        token,
+        "/api/sessions",
+        &serde_json::json!({
+            "projectId": project_id,
+            "role": "agent",
+            "title": "새 중단 세션 2",
+            "status": "interrupted",
+            "provider": "claude",
+        }),
+    );
+    let s2_id = s2_resp["sessionId"]
+        .as_str()
+        .expect("s2 sessionId")
+        .to_string();
+    let entry_2 = fetch_entry(&s2_id);
+    let s2_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    pane.update(cx, |p, cx| {
+        p.set_resumable_session(Some(entry_2.clone()), s2_ms, cx);
+    });
+    let map_new_session = draw_focused_thread(any_win, pane, probe, cx);
+    if !map_new_session.contains_key("thread-restart-recovery") {
+        failures.push(
+            "recovery_dismiss: expected newly interrupted session id to display recovery card"
+                .to_string(),
+        );
+    }
+    println!(
+        "RECOVERY_DISMISS_JOURNEY|s1={}@{}|s1_updated={}@{}|s2={}@{}|dismiss_cb={}|timer_preserved=1",
+        s1_id,
+        entry_1.updated_at,
+        s1_id,
+        entry_1_updated.updated_at,
+        s2_id,
+        entry_2.updated_at,
+        recorded_dismiss.len(),
+    );
+}
+
 fn main() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1067,6 +1373,9 @@ fn main() {
         fixture.snapshot.projects.len(),
     );
 
+    let base_url_for_recovery = fixture.base_url.clone();
+    let token_for_recovery = fixture.token.clone();
+    let root_for_recovery = root.clone();
     let fixture_slot = std::cell::RefCell::new(Some(fixture));
     let server_guard_slot = std::cell::RefCell::new(Some(server_guard));
     let head_sha_run = head_sha.clone();
@@ -1177,6 +1486,18 @@ fn main() {
                 cx.notify();
             });
             verify_thread_composer_surface(any_win, &thread_pane, &thread_probe, cx, &mut failures);
+            verify_thread_recovery_dismiss_persistence(
+                RecoveryServerTarget {
+                    base_url: &base_url_for_recovery,
+                    token: &token_for_recovery,
+                    repo_root: &root_for_recovery,
+                },
+                any_win,
+                &thread_pane,
+                &thread_probe,
+                cx,
+                &mut failures,
+            );
         }));
 
         if let Some(mut sg) = server_guard_slot.borrow_mut().take() {
