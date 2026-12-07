@@ -1570,6 +1570,7 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
     let ledger_path = eval_canon.join("rounds-ledger.json");
 
     let mut cmd = tokio::process::Command::new(&runner_bin);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.kill_on_drop(true)
         .env_remove("CI")
         .arg("hill-climb")

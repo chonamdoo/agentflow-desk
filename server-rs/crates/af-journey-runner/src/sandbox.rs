@@ -29,6 +29,7 @@ use crate::schema::{GitRepoFixture, StageSkillFixture};
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
 pub const FORBIDDEN_ENV_PREFIXES: &str = "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_";
+pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 1] = ["AFDESK_VAULT_KEY"];
 pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
@@ -130,7 +131,16 @@ pub fn has_forbidden_env_prefix(key: &str) -> bool {
     })
 }
 
+pub fn is_forbidden_exact_env_key(key: &str) -> bool {
+    FORBIDDEN_EXACT_ENV_KEYS
+        .iter()
+        .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+}
+
 pub fn is_allowed_child_env_key(key: &str) -> bool {
+    if is_forbidden_exact_env_key(key) {
+        return false;
+    }
     ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&key)
         || PROFILE_ENV_KEYS.contains(&key)
         || ALLOWED_CHILD_ENV.split_ascii_whitespace().any(|k| k == key)
@@ -146,6 +156,9 @@ fn join_root_suffix(root: &str, suffix: &str) -> String {
 
 #[inline]
 fn passthrough_slot_index(key: &str) -> Option<usize> {
+    if is_forbidden_exact_env_key(key) {
+        return None;
+    }
     let idx = ALLOWED_PASSTHROUGH_ENV_KEYS
         .iter()
         .position(|allowed| *allowed == key)?;
@@ -1707,5 +1720,22 @@ mod tests {
             r#""no_proxy":"127.0.0.1,localhost,::1"}"#,
         );
         assert_eq!(canonical, expected);
+    }
+
+    #[test]
+    fn sanitized_env_and_child_allowlist_always_scrub_afdesk_vault_key() {
+        let vault_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(!is_allowed_child_env_key("AFDESK_VAULT_KEY"));
+        assert!(!is_allowed_child_env_key("afdesk_vault_key"));
+        let parent_env = vec![
+            ("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned()),
+            ("afdesk_vault_key".to_owned(), vault_key.to_owned()),
+            ("TMPDIR".to_owned(), "/tmp/sbox".to_owned()),
+        ];
+        let extra = vec![("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned())];
+        let map = build_sanitized_server_env(parent_env, &extra, Path::new("/tmp/sbox-root"));
+        assert!(!map.contains_key("AFDESK_VAULT_KEY"));
+        assert!(!map.contains_key("afdesk_vault_key"));
+        assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/sbox"));
     }
 }

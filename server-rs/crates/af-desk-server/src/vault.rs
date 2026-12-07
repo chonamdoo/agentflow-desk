@@ -1,0 +1,94 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub use af_vault::keystore::{
+    EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError, MapEnvLookup,
+    MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
+};
+pub use af_vault::vault::{
+    PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome, VaultEntryMeta,
+    VaultLoadReport, VaultWarning, VaultWarningCode,
+};
+pub use af_vault::{
+    AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE,
+    VaultError, Zeroizing, is_scrubbed_vault_env_key, scrub_vault_env_map, scrub_vault_env_std,
+};
+
+/// Server-scoped secret vault defaulting to memory-only with opt-in AEAD encrypted persistence.
+pub struct ServerVault {
+    inner: SecretVault,
+}
+
+impl ServerVault {
+    /// Creates a server vault using an in-memory fake keystore under test harnesses and OS keyring in production.
+    pub fn new_for_runtime(data_dir: Option<PathBuf>) -> Self {
+        let use_fake_keystore = cfg!(any(test, feature = "test-support"))
+            || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
+        let inner = if use_fake_keystore {
+            SecretVault::new_with_backends(
+                data_dir,
+                Arc::new(InMemoryKeyStore::new()),
+                Arc::new(ProcessEnvLookup),
+            )
+        } else {
+            SecretVault::new_production(data_dir)
+        };
+        Self { inner }
+    }
+
+    /// Creates a server vault with explicit injectable keystore and env lookup backends.
+    pub fn with_backends(
+        data_dir: Option<PathBuf>,
+        keystore: Arc<dyn MasterKeyStore>,
+        env: Arc<dyn EnvLookup>,
+    ) -> Self {
+        Self {
+            inner: SecretVault::new_with_backends(data_dir, keystore, env),
+        }
+    }
+
+    /// Returns the encrypted vault file path if configured.
+    pub fn vault_path(&self) -> Option<&Path> {
+        self.inner.vault_path()
+    }
+
+    /// Loads previously persisted encrypted secrets if the vault file exists.
+    pub fn load_persisted(&self) -> Result<VaultLoadReport, VaultError> {
+        self.inner.load_persisted()
+    }
+
+    /// Stores a secret in memory and persists encrypted only when `mode == PersistenceMode::Remember`.
+    pub fn set_secret(
+        &self,
+        key: &str,
+        value: &str,
+        mode: PersistenceMode,
+    ) -> Result<SecretWriteOutcome, VaultError> {
+        self.inner.set_secret(key, value, mode)
+    }
+
+    /// Retrieves a secret value by key from memory.
+    pub fn get_secret(&self, key: &str) -> Option<Zeroizing<String>> {
+        self.inner.get_secret(key)
+    }
+
+    /// Deletes a secret from memory and encrypted disk storage if persisted.
+    pub fn delete_secret(&self, key: &str) -> Result<bool, VaultError> {
+        self.inner.delete_secret(key)
+    }
+
+    /// Lists configured secret keys and persistence flags without exposing secret values.
+    pub fn list_entries(&self) -> Vec<VaultEntryMeta> {
+        self.inner.list_entries()
+    }
+}
+
+/// Strips `AFDESK_VAULT_KEY` from a `tokio::process::Command` child environment.
+pub fn scrub_child_command_env(cmd: &mut tokio::process::Command) {
+    cmd.env_remove(AFDESK_VAULT_KEY_ENV);
+}
+
+/// Strips `AFDESK_VAULT_KEY` from a `std::process::Command` child environment.
+pub fn scrub_std_command_env(cmd: &mut std::process::Command) {
+    af_vault::scrub_vault_env_std(cmd);
+}

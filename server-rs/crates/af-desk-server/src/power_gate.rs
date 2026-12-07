@@ -562,7 +562,9 @@ impl PowerStateProvider for MacOsPowerStateProvider {
                 .flatten();
             if guard.child.is_none() {
                 let pid = std::process::id().to_string();
-                guard.child = StdCommand::new("/usr/bin/caffeinate")
+                let mut cmd = StdCommand::new("/usr/bin/caffeinate");
+                crate::vault::scrub_std_command_env(&mut cmd);
+                guard.child = cmd
                     .args(["-i", "-s", "-w", &pid])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -600,6 +602,7 @@ impl PowerStateProvider for MacOsPowerStateProvider {
 
 async fn run_command_stdout(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = TokioCommand::new(program);
+    crate::vault::scrub_child_command_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
