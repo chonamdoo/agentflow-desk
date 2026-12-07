@@ -58,8 +58,8 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
           ? client.listProjectSlashCommands(source.projectId, source.provider)
           : Promise.resolve([]);
       }
-      if (source.projectId && source.provider) {
-        return client.listProjectSlashCommands(source.projectId, source.provider);
+      if (source.projectId) {
+        return client.listProjectSlashCommands(source.projectId, source.provider ?? "claude");
       }
       return client.listGlobalSlashCommands
         ? client.listGlobalSlashCommands(source.provider ?? undefined)
@@ -98,7 +98,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         argumentHint: c.argumentHint ?? (isSkill ? "arguments" : undefined),
         group: isSkill ? "skill" : "command",
         icon: isSkill ? ("skill" as const) : ("command" as const),
-        insert: `/${c.name}`,
+        insert: isSkill ? label : `/${c.name}`,
         ...(c.disabledReason ? { disabledReason: c.disabledReason } : {}),
       };
     };

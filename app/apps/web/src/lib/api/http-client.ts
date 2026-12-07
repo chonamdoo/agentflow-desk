@@ -141,14 +141,28 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     onAuthRevoked: (reason) => opts.onUnauthorized?.(reason),
   });
   const enc = encodeURIComponent;
-  // File lists for `@` mentions, by URL, reused for 30 seconds while the user types.
+  const parseFileList = (raw: unknown): SessionFileList => {
+    if (raw && typeof raw === "object" && "entries" in raw && Array.isArray(raw.entries)) {
+      const normalized = raw.entries.map((entry) => {
+        if (!entry || typeof entry !== "object") return entry;
+        const rec = entry as Record<string, unknown>;
+        return {
+          ...rec,
+          kind: rec.kind === "directory" ? "dir" : rec.kind,
+          ...(rec.sizeBytes === undefined && typeof rec.size === "number"
+            ? { sizeBytes: rec.size }
+            : {}),
+        };
+      });
+      return SessionFileList.parse({ ...(raw as Record<string, unknown>), entries: normalized });
+    }
+    return SessionFileList.parse(raw);
+  };
   const fileCache = new Map<string, { at: number; list: SessionFileList }>();
   const mentionsFrom = async (path: string, query: string) => {
     const cached = fileCache.get(path);
     const list =
-      cached && Date.now() - cached.at < 30_000
-        ? cached.list
-        : await get(path, (v) => SessionFileList.parse(v));
+      cached && Date.now() - cached.at < 30_000 ? cached.list : await get(path, parseFileList);
     fileCache.set(path, { at: cached?.list === list ? cached.at : Date.now(), list });
     return rankMentions(list, query);
   };
@@ -308,7 +322,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/sessions/${enc(id)}/git/commit`, req, (v) => GitCommitResponse.parse(v)),
     gitPush: (id, req) =>
       post(`/sessions/${enc(id)}/git/push`, req, (v) => GitPushResponse.parse(v)),
-    listFiles: (id) => get(`/sessions/${enc(id)}/files`, (v) => SessionFileList.parse(v)),
+    listFiles: (id) => get(`/sessions/${enc(id)}/files`, parseFileList),
     readFile: (id, path) =>
       get(`/sessions/${enc(id)}/files/content?path=${enc(path)}`, (v) =>
         SessionFileContent.parse(v),

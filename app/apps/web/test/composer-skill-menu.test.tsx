@@ -157,7 +157,7 @@ describe("composer skill & command menu", () => {
 
     fireEvent.keyDown(box, { key: "Enter" });
     expect(getDraft(useComposerStore.getState(), "skill-menu-test").text).toBe(
-      "/react-best-practices ",
+      "/skill:react-best-practices ",
     );
     expect(onSend).not.toHaveBeenCalled();
   });
