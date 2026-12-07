@@ -339,11 +339,12 @@ pub use types::{
     AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState, CAPABILITIES_SCHEMA,
     CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
-    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse,
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, IngressKind,
-    ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo,
-    ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
-    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, SnapshotFeatures,
+    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo,
+    HealthResponse, HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
+    IngressKind, ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto,
+    ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus,
+    RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, SlashCommand,
+    SlashCommandKind, Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse,
     WsClientMessage, WsServerMessage,
 };
 pub use usage::{

@@ -66,6 +66,8 @@ mod send_recovery_layout;
 mod settings_pane;
 #[path = "../src/setup_view.rs"]
 mod setup_view;
+#[path = "../src/slash_commands.rs"]
+mod slash_commands;
 #[path = "../src/studios_think_pane.rs"]
 mod studios_think_pane;
 #[path = "../src/surface_state.rs"]

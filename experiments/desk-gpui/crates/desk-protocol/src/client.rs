@@ -29,7 +29,8 @@ use crate::sessions::{
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
     DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Session,
-    SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, Snapshot,
+    SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, SlashCommand,
+    Snapshot, StartSideChatRequest, StartSideChatResponse,
 };
 
 #[derive(Serialize)]
@@ -1175,6 +1176,100 @@ impl DeskClient {
 
         let _: serde_json::Value = decode_json_response(response).await?;
         Ok(())
+    }
+
+    /// Calls `POST /api/sessions/:id/compact` to compact a session's conversation.
+    pub async fn compact_session(&self, session_id: &str) -> Result<(), DeskError> {
+        let url = self.session_url(session_id, "compact")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
+    /// Calls `POST /api/sessions/:id/side-chat` to start a read-only side chat beside a session.
+    pub async fn start_side_chat(
+        &self,
+        session_id: &str,
+        req: &StartSideChatRequest,
+    ) -> Result<StartSideChatResponse, DeskError> {
+        let url = self.session_url(session_id, "side-chat")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/sessions/:id/commands` for a session's `/` commands and skills.
+    pub async fn list_session_slash_commands(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SlashCommand>, DeskError> {
+        let url = self.session_url(session_id, "commands")?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/projects/:id/commands?provider=` for a project's `/` commands and skills.
+    pub async fn list_project_slash_commands(
+        &self,
+        project_id: &str,
+        provider: &str,
+    ) -> Result<Vec<SlashCommand>, DeskError> {
+        let clean_pid = project_id.trim();
+        if clean_pid.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "project_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_pid)
+            .push("commands");
+        if !provider.trim().is_empty() {
+            url.query_pairs_mut()
+                .append_pair("provider", provider.trim());
+        }
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/commands` for global `/` commands and skills (Home / projectless drafts).
+    pub async fn list_global_slash_commands(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<Vec<SlashCommand>, DeskError> {
+        let mut url = self.config.http_url("api/commands")?;
+        if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("provider", p);
+        }
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
     }
 
     /// Calls `POST /api/sessions/:id/archive` to archive a session and optionally force-remove its worktree.

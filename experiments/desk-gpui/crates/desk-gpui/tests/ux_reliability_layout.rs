@@ -52,6 +52,8 @@ mod schedule_pane;
 mod selectable_text;
 #[path = "../src/settings_pane.rs"]
 mod settings_pane;
+#[path = "../src/slash_commands.rs"]
+mod slash_commands;
 #[path = "../src/surface_state.rs"]
 mod surface_state;
 #[path = "../src/task_pane.rs"]
