@@ -108,6 +108,14 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
+    ("POST", "/api/automations/import", "automations.import"),
+    (
+        "POST",
+        "/api/automations/import/preview",
+        "automations.import",
+    ),
+    ("POST", "/api/automations/import/link", "automations.import"),
+    ("POST", "/api/automations/reload", "automations.import"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
