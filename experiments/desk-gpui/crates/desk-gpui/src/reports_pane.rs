@@ -573,6 +573,31 @@ impl ReportsPane {
         self.registry = registry;
     }
 
+    #[cfg(feature = "gallery")]
+    pub(crate) fn seed_preview_dates_and_data(
+        &mut self,
+        from_date: String,
+        to_date: String,
+        tz_offset_minutes: i32,
+        report: Option<UsageReportResponse>,
+        breakdown: Option<UsageBreakdownResponse>,
+        limits: Option<UsageLimitsResponse>,
+        budgets: Option<UsageBudgetsResponse>,
+        report_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.from_date = from_date;
+        self.to_date = to_date;
+        self.tz_offset_minutes = tz_offset_minutes;
+        self.report = report;
+        self.breakdown = breakdown;
+        self.limits = limits;
+        self.budgets = budgets;
+        self.report_error = report_error;
+        self.report_loading = false;
+        cx.notify();
+    }
+
     /// Updates project and session lists from the latest snapshot.
     pub fn set_snapshot_context(
         &mut self,

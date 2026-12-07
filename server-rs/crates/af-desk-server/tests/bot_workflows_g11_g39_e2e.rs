@@ -77,6 +77,16 @@ impl TestHarness {
     }
 
     async fn req(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.req_with_token(method, path, Some(TOKEN), body).await
+    }
+
+    async fn req_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let port = self.port();
         let stream = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -90,12 +100,15 @@ impl TestHarness {
         let payload = body
             .map(|v| serde_json::to_vec(&v).expect("serialize body"))
             .unwrap_or_default();
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        if let Some(tok) = token {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        let req = builder
             .body(Full::new(bytes::Bytes::from(payload)))
             .expect("build request");
         let resp = sender.send_request(req).await.expect("send request");
@@ -422,6 +435,137 @@ async fn g11_workflow_definition_crud_dry_run_execute_and_g39_step_trace() {
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
+
+    let (st, ro_wf_created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Readonly Scope Guard",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "gate",
+                        "question": "Approve?",
+                        "outputKey": "ro_answer"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ro_wf_created}");
+    let ro_wf_id = ro_wf_created["workflow"]["workflowId"]
+        .as_str()
+        .expect("ro_wf_id")
+        .to_string();
+    let (st, ro_started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{ro_wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ro_started}");
+    let ro_run_id = ro_started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("ro_run_id")
+        .to_string();
+    let ro_hid = ro_started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("ro_hid")
+        .to_string();
+
+    let (st, pair_code) = h
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pair_code}");
+    let (st, ro_auth) = h
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            None,
+            Some(json!({
+                "code": pair_code["code"],
+                "env": pair_code["environmentId"],
+                "deviceId": "dev-ro-wf",
+                "deviceName": "dev-ro-wf",
+                "platform": "ios"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ro_auth}");
+    let ro_token = ro_auth["sessionToken"]
+        .as_str()
+        .or_else(|| ro_auth["accessToken"].as_str())
+        .or_else(|| ro_auth["token"].as_str())
+        .expect("ro session token");
+
+    let (st, ro_list) = h
+        .req_with_token(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(ro_token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ro_list}");
+    assert_eq!(ro_list["workflows"].as_array().map(Vec::len), Some(1));
+
+    for (method, path, payload) in [
+        (
+            Method::POST,
+            format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Blocked Create",
+                "trigger": { "type": "manual" },
+                "steps": [{ "kind": "check", "stepName": "c1", "predicate": { "stateKey": "k", "op": "exists" } }]
+            })),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/bots/{bot_id}/workflows/{ro_wf_id}"),
+            Some(json!({ "name": "Blocked Patch" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/bots/{bot_id}/workflows/{ro_wf_id}"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/bots/{bot_id}/workflows/{ro_wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        ),
+        (
+            Method::POST,
+            format!("/api/bots/workflows/{ro_run_id}/handoffs/{ro_hid}/complete"),
+            Some(json!({ "output": { "approved": true } })),
+        ),
+    ] {
+        let (st, denied) = h
+            .req_with_token(method.clone(), &path, Some(ro_token), payload)
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "forbidden",
+            "{method} {path}: {denied}"
+        );
+    }
+
+    let (st, still_present) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflows/{ro_wf_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{still_present}");
+    assert_eq!(still_present["workflow"]["name"], "Readonly Scope Guard");
 
     h.shutdown().await;
 }
