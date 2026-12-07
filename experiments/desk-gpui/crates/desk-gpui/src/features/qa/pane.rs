@@ -546,13 +546,13 @@ impl QaPane {
             .id("qa-toggle-remote-pr")
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(10.0))
-            .py(px(5.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX5))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
             .border_color(rgba(palette.line2))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(palette.fg2))
             .cursor_pointer()
@@ -571,7 +571,7 @@ impl QaPane {
             .relative()
             .w_full()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -579,7 +579,7 @@ impl QaPane {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -587,19 +587,19 @@ impl QaPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_step_badge(palette, "1", StatusTone::Done))
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_size(px(14.0))
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(LOCAL_QA_SECTION_TITLE),
@@ -616,15 +616,15 @@ impl QaPane {
                             .id("qa-open-browser")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(14.0))
-                            .py(px(7.0))
+                            .px(px(space::S3_5U))
+                            .py(px(space::legacy::PX7))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .hover(|s| s.shadow(palette.lift_2()))
                             .active(|s| s.shadow(palette.lift_1()))
                             .shadow(palette.lift_1())
                             .text_color(action_fg)
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_open_browser())
@@ -634,32 +634,32 @@ impl QaPane {
             .child(
                 div()
                     .w_full()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg2))
                     .child(LOCAL_QA_SUMMARY),
             )
             .child(
                 div()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(9.0))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(space::legacy::PX3))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child(LOCAL_QA_BOT_TITLE),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(LOCAL_QA_BOT_GUIDE),
                     ),
@@ -675,10 +675,10 @@ impl QaPane {
         div()
             .w_full()
             .flex_shrink_0()
-            .pt(px(4.0))
+            .pt(px(space::S1U))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .child(
                 div()
                     .w_full()
@@ -686,19 +686,19 @@ impl QaPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_step_badge(palette, "2", StatusTone::Idle))
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_size(px(13.5))
+                                    .text_size(px(type_scale::legacy::T13_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(REMOTE_PR_SECTION_TITLE),
@@ -717,7 +717,7 @@ impl QaPane {
             .child(
                 div()
                     .w_full()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(REMOTE_PR_SECTION_SUMMARY),
             )
@@ -728,12 +728,12 @@ impl QaPane {
         let (action_bg, action_fg) = primary_action_style(palette, can_create);
         let pr_hint = remote_pr_hint(self.available_pr_sha.as_deref());
 
-        let mut wrapper = div().w_full().flex().flex_col().gap(px(12.0));
+        let mut wrapper = div().w_full().flex().flex_col().gap(px(space::S3U));
 
         let card = div()
             .relative()
             .w_full()
-            .p(px(24.0))
+            .p(px(space::S6U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -742,7 +742,7 @@ impl QaPane {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .text_size(px(15.0))
@@ -752,16 +752,16 @@ impl QaPane {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("PR이 올라오면 전용 Android 에뮬레이터와 iOS 시뮬레이터에 후보 빌드를 올려 고정 테스트를 실행합니다. 통과해도 머지·완료는 승인되지 않습니다."),
             )
             .child(
                 div()
                     .id("qa-create-request-btn")
-                    .mt(px(6.0))
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .mt(px(space::S1_5U))
+                    .px(px(space::S4U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(action_bg)
                     .when(can_create, |d| {
@@ -771,7 +771,7 @@ impl QaPane {
                     })
                     .shadow(palette.lift_1())
                     .text_color(action_fg)
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .font_weight(FontWeight::SEMIBOLD)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.can_create_remote_pr_request() {
@@ -809,7 +809,7 @@ impl QaPane {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child("커밋은 이 작업의 PR에서 자동으로 고르며 직접 입력하지 않습니다."),
             );
@@ -819,13 +819,13 @@ impl QaPane {
         wrapper.child(
             div()
                 .w_full()
-                .px(px(14.0))
-                .py(px(11.0))
+                .px(px(space::S3_5U))
+                .py(px(space::legacy::PX11))
                 .rounded(px(radius::LG))
                 .bg(transparent())
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
                 .child(pr_hint),
         )
@@ -876,7 +876,7 @@ impl QaPane {
             .flex_1()
             .min_w(px(200.0))
             .max_w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(if is_unknown {
                 transparent()
@@ -893,7 +893,7 @@ impl QaPane {
             .when(!is_unknown, |d| d.shadow(palette.lift_1()))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -902,13 +902,13 @@ impl QaPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_shrink_0()
                             .max_w_full()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(type_scale::legacy::T13))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(platform.display_label()),
@@ -926,7 +926,7 @@ impl QaPane {
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .flex_wrap();
             let req_id_owned = req.request_id.clone();
             for att in &attempts {
@@ -940,8 +940,8 @@ impl QaPane {
                             req.request_id,
                             platform.as_str()
                         )))
-                        .px(px(7.0))
-                        .py(px(2.0))
+                        .px(px(space::legacy::PX7))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::XS))
                         .bg(if selected {
                             rgb(palette.s3)
@@ -955,7 +955,7 @@ impl QaPane {
                             rgba(palette.line)
                         })
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(if selected {
                             rgb(palette.fg)
                         } else {
@@ -979,13 +979,13 @@ impl QaPane {
                 let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
                 card = card.child(
                     div()
-                        .px(px(9.0))
-                        .py(px(5.0))
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(bg)
                         .border_1()
                         .border_color(border)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(cancel_label),
@@ -997,25 +997,25 @@ impl QaPane {
                 card = card.child(
                     div()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(7.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX7))
                         .rounded(px(radius::MD))
                         .bg(palette.tint_bg(palette.refusal))
                         .border_1()
                         .border_color(palette.tint_border(palette.refusal))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(space::S0_5U))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.refusal))
                                 .child(format!("판정 못 함 사유: {}", info.label)),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(info.description),
                         ),
@@ -1027,7 +1027,7 @@ impl QaPane {
             {
                 card = card.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.failed))
                         .child(format!("실패 단계: {step}")),
                 );
@@ -1052,17 +1052,17 @@ impl QaPane {
                 card = card.child(
                     div()
                         .w_full()
-                        .p(px(11.0))
+                        .p(px(space::legacy::PX11))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg3))
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(format!(
                             "기기: {} · {}",
                             binding.device_name, binding.os_version
@@ -1086,9 +1086,9 @@ impl QaPane {
 
             let scoped_artifacts = artifacts_for_attempt(req, platform, att.attempt);
             if !scoped_artifacts.is_empty() {
-                let mut art_list = div().flex().flex_col().gap(px(4.0)).child(
+                let mut art_list = div().flex().flex_col().gap(px(space::S1U)).child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child(format!(
@@ -1132,8 +1132,8 @@ impl QaPane {
                         div()
                             .id(row_id)
                             .w_full()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::XS))
                             .bg(if is_selected {
                                 palette.tint_bg(palette.ember)
@@ -1149,7 +1149,7 @@ impl QaPane {
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .cursor_pointer()
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.fg2))
                             .flex()
                             .items_center()
@@ -1177,7 +1177,11 @@ impl QaPane {
                 card = card.child(art_list);
             }
 
-            let mut actions = div().flex().items_center().gap(px(8.0)).pt(px(4.0));
+            let mut actions = div()
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .pt(px(space::S1U));
             let can_cancel = self.connected
                 && self.capability == QaSessionCapability::Owner
                 && matches!(
@@ -1200,13 +1204,13 @@ impl QaPane {
                             req.request_id,
                             platform.as_str()
                         )))
-                        .px(px(10.0))
-                        .py(px(4.5))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::SM))
                         .bg(danger_bg)
                         .border_1()
                         .border_color(danger_border)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(danger_fg)
                         .cursor_pointer()
@@ -1232,13 +1236,13 @@ impl QaPane {
                             req.request_id,
                             platform.as_str()
                         )))
-                        .px(px(10.0))
-                        .py(px(4.5))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line2))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .cursor_pointer()
@@ -1290,8 +1294,8 @@ impl Render for QaPane {
         let mut node_strip_card = div()
             .relative()
             .w_full()
-            .px(px(14.0))
-            .py(px(11.0))
+            .px(px(space::S3_5U))
+            .py(px(space::legacy::PX11))
             .rounded(px(radius::LG))
             .bg(node_bg)
             .border_1()
@@ -1299,7 +1303,7 @@ impl Render for QaPane {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .w_full()
@@ -1308,19 +1312,19 @@ impl Render for QaPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(space::S2_5U))
                             .min_w(px(140.0))
                             .max_w_full()
                             .flex_grow()
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(node_fg)
                                     .child(node_glyph),
@@ -1331,13 +1335,13 @@ impl Render for QaPane {
                                     .flex_1()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(space::S0_5U))
                                     .child(
                                         div()
                                             .w_full()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(12.5))
+                                            .text_size(px(type_scale::UI))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(node_title),
@@ -1347,7 +1351,7 @@ impl Render for QaPane {
                                             .w_full()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg3))
                                             .child(node_sub),
                                     ),
@@ -1359,8 +1363,8 @@ impl Render for QaPane {
                             .relative()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(11.0))
-                            .py(px(5.0))
+                            .px(px(space::legacy::PX11))
+                            .py(px(space::legacy::PX5))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -1368,7 +1372,7 @@ impl Render for QaPane {
                             .border_1()
                             .border_color(rgba(palette.line2))
                             .shadow(palette.lift_1())
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
@@ -1390,10 +1394,10 @@ impl Render for QaPane {
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child("연결된 기기"),
@@ -1428,11 +1432,11 @@ impl Render for QaPane {
         let show_remote_pr_detail = active_req.is_some() || self.remote_pr_expanded;
         let mut content = div()
             .w_full()
-            .px(px(18.0))
-            .py(px(18.0))
+            .px(px(space::legacy::PX18))
+            .py(px(space::legacy::PX18))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(self.render_local_qa_track(palette));
 
         if show_remote_pr_detail {
@@ -1459,8 +1463,8 @@ impl Render for QaPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(14.0))
-                    .py(px(12.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::S3U))
                     .rounded(px(radius::XL))
                     .bg(rgb(palette.s1))
                     .border_1()
@@ -1469,17 +1473,17 @@ impl Render for QaPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_step_badge(palette, "2", StatusTone::Idle))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(REMOTE_PR_SECTION_TITLE),
@@ -1494,13 +1498,13 @@ impl Render for QaPane {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             content = content.child(
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1527,10 +1531,10 @@ impl Render for QaPane {
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child(format!("{} · {}", req.suite_id, short_sha(&req.commit_sha))),
@@ -1549,7 +1553,7 @@ impl Render for QaPane {
                 .relative()
                 .w_full()
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.s1))
                 .border_1()
@@ -1557,18 +1561,18 @@ impl Render for QaPane {
                 .shadow(palette.lift_1())
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(header_left)
                         .child(
                             div()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .child(format!(
                                     "실행 {} · 검증 {}",
@@ -1579,7 +1583,7 @@ impl Render for QaPane {
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child("전체 판정은 필수 플랫폼 최신 시도의 계산값입니다. 통과해도 머지·완료는 승인되지 않습니다."),
                 );
@@ -1588,25 +1592,25 @@ impl Render for QaPane {
                 summary_card = summary_card.child(
                     div()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S2U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(space::S0_5U))
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(px(type_scale::XS3))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg4))
                                 .child("봇이 쓴 글 (참고용, 판정 입력 아님)"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(note.to_string()),
                         ),
@@ -1624,20 +1628,20 @@ impl Render for QaPane {
                 let rid_discard = req.request_id.clone();
                 let sha = req.payload_sha256.clone();
 
-                let mut btn_row = div().flex().items_center().gap(px(8.0));
+                let mut btn_row = div().flex().items_center().gap(px(space::S2U));
                 if allow_approve {
                     btn_row = btn_row.child(
                         div()
                             .id("qa-approve-btn")
-                            .px(px(14.0))
-                            .py(px(7.0))
+                            .px(px(space::S3_5U))
+                            .py(px(space::legacy::PX7))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .hover(|s| s.shadow(palette.lift_2()))
                             .active(|s| s.shadow(palette.lift_1()))
                             .shadow(palette.lift_1())
                             .text_color(action_fg)
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_approve(rid_approve.clone(), sha.clone()))
@@ -1648,15 +1652,15 @@ impl Render for QaPane {
                     btn_row = btn_row.child(
                         div()
                             .id("qa-discard-btn")
-                            .px(px(12.0))
-                            .py(px(7.0))
+                            .px(px(space::S3U))
+                            .py(px(space::legacy::PX7))
                             .rounded(px(radius::MD))
                             .bg(danger_bg)
                             .border_1()
                             .border_color(danger_border)
                             .hover(|s| s.shadow(palette.lift_2()))
                             .text_color(danger_fg)
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_discard(rid_discard.clone()))
@@ -1669,8 +1673,8 @@ impl Render for QaPane {
                         .relative()
                         .w_full()
                         .flex_shrink_0()
-                        .mt(px(4.0))
-                        .p(px(12.0))
+                        .mt(px(space::S1U))
+                        .p(px(space::S3U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s2))
                         .border_1()
@@ -1679,22 +1683,22 @@ impl Render for QaPane {
                         .items_center()
                         .justify_between()
                         .flex_wrap()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(space::S0_5U))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg2))
                                         .child("승인 요약 · 사람 승인"),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child("승인하면 현재 검증 정보가 고정됩니다. 통과해도 머지·완료는 자동 승인되지 않습니다."),
                                 ),
@@ -1711,7 +1715,7 @@ impl Render for QaPane {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock()
@@ -1746,8 +1750,8 @@ impl Render for QaPane {
             .relative()
             .w_full()
             .flex_shrink_0()
-            .px(px(14.0))
-            .py(px(12.0))
+            .px(px(space::S3_5U))
+            .py(px(space::S3U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1755,19 +1759,19 @@ impl Render for QaPane {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(icon_svg(
                                 IconName::Shield,
                                 13.5,
@@ -1775,7 +1779,7 @@ impl Render for QaPane {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .child(REAL_DEVICE_MANUAL_NOTICE),
@@ -1785,7 +1789,7 @@ impl Render for QaPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
                                 "—",
@@ -1795,13 +1799,13 @@ impl Render for QaPane {
                             .child(
                                 div()
                                     .id("qa-toggle-manual-checklist")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1827,9 +1831,9 @@ impl Render for QaPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .gap(px(space::S2U))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .child(
@@ -1840,11 +1844,11 @@ impl Render for QaPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg))
                                         .child(row.title),
@@ -1854,7 +1858,7 @@ impl Render for QaPane {
                                         .min_w(px(140.0))
                                         .max_w_full()
                                         .flex_1()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(row.reason),
                                 ),
@@ -1863,7 +1867,7 @@ impl Render for QaPane {
                             div()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .child("실기기 확인 필요"),
                         ),
@@ -1876,8 +1880,8 @@ impl Render for QaPane {
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .px(px(14.0))
-                .py(px(10.0))
+                .px(px(space::S3_5U))
+                .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.sunk))
                 .border_1()
@@ -1886,17 +1890,17 @@ impl Render for QaPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg2))
                         .child(QA_EVIDENCE_BOUNDARY_TITLE),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
                         .child(QA_EVIDENCE_BOUNDARY_SUBTITLE),
                 ),
@@ -1928,7 +1932,7 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(space::S1U));
 
     for (ix, link) in links.iter().enumerate() {
         let (fg, bg, border) = match link.status {
@@ -1947,25 +1951,25 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
         if ix > 0 {
             chain_row = chain_row.child(
                 div()
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg4))
                     .child("→"),
             );
         }
         chain_row = chain_row.child(
             div()
-                .px(px(6.0))
-                .py(px(3.0))
+                .px(px(space::S1_5U))
+                .py(px(space::legacy::PX3))
                 .rounded(px(radius::XS))
                 .bg(bg)
                 .border_1()
                 .border_color(border)
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(format!("{} {}", link.step_num, link.label)),
@@ -1973,7 +1977,7 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
                 .child(
                     div()
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(9.5))
+                        .text_size(px(type_scale::legacy::T9_5))
                         .text_color(rgb(palette.fg3))
                         .child(link.detail.clone()),
                 ),
@@ -1982,17 +1986,17 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
 
     div()
         .w_full()
-        .p(px(10.0))
+        .p(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.sunk))
         .border_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .child("검증 단계 (1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조)"),
@@ -2005,13 +2009,13 @@ fn render_step_badge(palette: &'static ThemePalette, step: &'static str, tone: S
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(7.0))
-        .py(px(2.0))
+        .px(px(space::legacy::PX7))
+        .py(px(space::S0_5U))
         .rounded(px(radius::PILL))
         .bg(badge_bg)
         .border_1()
         .border_color(badge_border)
-        .text_size(px(10.5))
+        .text_size(px(type_scale::legacy::T10_5))
         .font_weight(FontWeight::BOLD)
         .text_color(badge_fg)
         .child(step)

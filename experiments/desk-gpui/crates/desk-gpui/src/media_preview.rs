@@ -14,7 +14,7 @@ use gpui::{
 use image::{Frame, ImageFormat, ImageReader, Limits};
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{MONO_FONT_FAMILY, ThemePalette, panel_border, radius, type_scale};
+use crate::theme::{MONO_FONT_FAMILY, ThemePalette, panel_border, radius, space, type_scale};
 
 pub const MAX_LOCAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 8192;
@@ -984,7 +984,7 @@ pub fn render_chat_image_gallery_observed(
         .flex()
         .flex_wrap()
         .items_start()
-        .gap(px(10.0));
+        .gap(px(space::S2_5U));
 
     if let Some(obs) = observer {
         strip = strip.on_children_prepainted(move |children, _, _| {
@@ -1031,7 +1031,7 @@ pub fn render_chat_image_gallery_observed(
                     .bg(rgb(palette.sunk))
                     .border_b_1()
                     .border_color(rgba(palette.border_subtle))
-                    .p(px(6.0))
+                    .p(px(space::S1_5U))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1046,11 +1046,11 @@ pub fn render_chat_image_gallery_observed(
                 let caption = div()
                     .w_full()
                     .min_w_0()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .w_full()
@@ -1068,7 +1068,7 @@ pub fn render_chat_image_gallery_observed(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1083,7 +1083,7 @@ pub fn render_chat_image_gallery_observed(
                                     .max_w_full()
                                     .flex()
                                     .items_center()
-                                    .gap(px(3.0))
+                                    .gap(px(space::legacy::PX3))
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg3))
                                     .child(icon_svg(
@@ -1109,22 +1109,22 @@ pub fn render_chat_image_gallery_observed(
                     .w(px(INLINE_THUMB_CARD_WIDTH_PX))
                     .max_w_full()
                     .min_w_0()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(icon_svg(
                                 IconName::Alert,
                                 12.0,
@@ -1173,7 +1173,7 @@ pub fn render_chat_loopback_links(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0));
+        .gap(px(space::S1_5U));
 
     for (url_ix, item) in urls.iter().enumerate() {
         let chip_id = (id_prefix, message_ix.saturating_mul(32).saturating_add(url_ix));
@@ -1186,15 +1186,15 @@ pub fn render_chat_loopback_links(
             .id(chip_id)
             .flex_shrink_0()
             .max_w_full()
-            .px(px(10.0))
-            .py(px(5.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX5))
             .rounded(px(radius::PILL))
             .bg(palette.tint_bg(palette.running))
             .border_1()
             .border_color(palette.tint_border(palette.running))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .text_size(px(type_scale::XS2))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(palette.running))
@@ -1269,7 +1269,7 @@ pub fn render_image_preview_panel_observed(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(icon_svg(
             IconName::PanelRight,
             14.0,
@@ -1289,8 +1289,8 @@ pub fn render_image_preview_panel_observed(
         header_left = header_left.child(
             div()
                 .flex_shrink_0()
-                .px(px(7.0))
-                .py(px(2.0))
+                .px(px(space::legacy::PX7))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::PILL))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -1303,7 +1303,11 @@ pub fn render_image_preview_panel_observed(
         );
     }
 
-    let mut header_controls = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+    let mut header_controls = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S1U));
     if total > 1 {
         let on_prev = Arc::clone(&callbacks.on_prev);
         let on_next = Arc::clone(&callbacks.on_next);
@@ -1311,8 +1315,8 @@ pub fn render_image_preview_panel_observed(
             .child(
                 div()
                     .id("image-preview-prev")
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -1328,8 +1332,8 @@ pub fn render_image_preview_panel_observed(
             .child(
                 div()
                     .id("image-preview-next")
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -1370,14 +1374,14 @@ pub fn render_image_preview_panel_observed(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(10.0))
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
         .border_b_1()
         .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(header_left)
         .child(header_controls);
 
@@ -1393,7 +1397,7 @@ pub fn render_image_preview_panel_observed(
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line))
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .flex()
             .items_center()
             .justify_center()
@@ -1408,7 +1412,7 @@ pub fn render_image_preview_panel_observed(
         Some((item, Err(err))) => div()
             .w_full()
             .max_w(px(320.0))
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1416,7 +1420,7 @@ pub fn render_image_preview_panel_observed(
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(icon_svg(
                 IconName::Alert,
                 22.0,
@@ -1450,7 +1454,7 @@ pub fn render_image_preview_panel_observed(
         .min_w_0()
         .min_h_0()
         .w_full()
-        .p(px(14.0))
+        .p(px(space::S3_5U))
         .bg(rgb(palette.sunk))
         .flex()
         .items_center()
@@ -1462,14 +1466,14 @@ pub fn render_image_preview_panel_observed(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(12.0))
+        .px(px(space::S3_5U))
+        .py(px(space::S3U))
         .border_t_1()
         .border_color(rgba(palette.line))
         .bg(rgb(palette.s1))
         .flex()
         .flex_col()
-        .gap(px(6.0));
+        .gap(px(space::S1_5U));
 
     if let Some((item, result)) = &loaded_active {
         let filename = match result {
@@ -1504,7 +1508,7 @@ pub fn render_image_preview_panel_observed(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w_0()
@@ -1531,10 +1535,10 @@ pub fn render_image_preview_panel_observed(
         let mut picker_strip = div()
             .w_full()
             .min_w_0()
-            .pt(px(4.0))
+            .pt(px(space::S1U))
             .flex()
             .flex_wrap()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for (ix, item) in gallery.items.iter().enumerate() {
             let selected = ix == active_ix;
             let on_select = Arc::clone(&callbacks.on_select);
@@ -1543,8 +1547,8 @@ pub fn render_image_preview_panel_observed(
                     .id(("image-preview-pill", ix))
                     .flex_shrink_0()
                     .max_w(px(140.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(if selected {
                         rgb(palette.s3)

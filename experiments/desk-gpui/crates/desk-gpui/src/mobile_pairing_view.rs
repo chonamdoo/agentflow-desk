@@ -1980,14 +1980,14 @@ impl MobilePairingView {
         div()
             .id(id)
             .flex_shrink_0()
-            .px(px(10.0))
-            .py(px(5.5))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX5_5))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .hover(|s| s.bg(rgb(palette.s3)))
             .border_1()
             .border_color(rgba(palette.line2))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(palette.fg2))
             .whitespace_nowrap()
@@ -2041,17 +2041,17 @@ impl MobilePairingView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(type_scale::legacy::T13))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child("QR 만료됨"),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child("새 QR을 발급해 주세요"),
             )
@@ -2094,8 +2094,8 @@ impl MobilePairingView {
         let mut comparison_row = div()
             .w_full()
             .min_w_0()
-            .px(px(12.0))
-            .py(px(10.0))
+            .px(px(space::S3U))
+            .py(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -2107,12 +2107,12 @@ impl MobilePairingView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child("휴대폰과 대조할 코드:"),
@@ -2140,20 +2140,20 @@ impl MobilePairingView {
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(danger_fg)
                 .child(ISSUANCE_EXPIRED_NOTICE)
         } else {
             div()
                 .w_full()
                 .min_w_0()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
                 .child("휴대폰에 나온 코드가 같을 때만 연결을 승인하세요.")
         };
@@ -2164,7 +2164,7 @@ impl MobilePairingView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(Self::render_pill_button(
                 SharedString::from("pair-copy-link"),
                 "연결 링크 복사",
@@ -2199,7 +2199,7 @@ impl MobilePairingView {
         div()
             .w_full()
             .min_w_0()
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
             .border_1()
@@ -2207,7 +2207,7 @@ impl MobilePairingView {
             .flex()
             .flex_wrap()
             .items_start()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(qr_slot)
             .child(
                 div()
@@ -2216,7 +2216,7 @@ impl MobilePairingView {
                     .max_w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .w_full()
@@ -2224,7 +2224,7 @@ impl MobilePairingView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
                                 "⏱",
@@ -2242,7 +2242,7 @@ impl MobilePairingView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .child(format!("연결 주소: {}", issuance.host)),
                     )
@@ -2251,7 +2251,7 @@ impl MobilePairingView {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(issuance.scope.label_ko()),
                         )
@@ -2320,7 +2320,7 @@ impl MobilePairingView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -2328,7 +2328,7 @@ impl MobilePairingView {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .w_full()
@@ -2337,24 +2337,24 @@ impl MobilePairingView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(200.0))
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(type_scale::legacy::T13_5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("QR 코드 모바일 페어링"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child("일회용 페어링 코드를 발급해 AgentFlow Mobile 앱에서 즉시 연결합니다."),
                             ),
@@ -2452,14 +2452,14 @@ impl MobilePairingView {
                     div()
                         .w_full()
                         .min_w_0()
-                        .p(px(14.0))
+                        .p(px(space::S3_5U))
                         .rounded(px(radius::LG))
                         .bg(palette.tint_bg(palette.needs))
                         .border_1()
                         .border_color(palette.needs_rim_border())
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .w_full()
@@ -2467,7 +2467,7 @@ impl MobilePairingView {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(status_pill(
                                     palette,
                                     "!",
@@ -2479,7 +2479,7 @@ impl MobilePairingView {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg))
                                 .child(warning_text),
                         )
@@ -2490,7 +2490,7 @@ impl MobilePairingView {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(Self::render_pill_button(
                                     SharedString::from("mobile-copy-sim-link"),
                                     "시뮬레이터용 로컬 링크 복사",
@@ -2594,7 +2594,7 @@ impl MobilePairingView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -2602,20 +2602,20 @@ impl MobilePairingView {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(10.0));
+            .gap(px(space::S2_5U));
 
         if self.network.remote {
             return section
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(type_scale::legacy::T13_5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child("Tailscale 원격 네트워크"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
                         .child("원격 기기에서는 보기만 가능합니다. 연결 설정은 이 Mac에서 직접 변경하세요."),
                 );
@@ -2688,23 +2688,23 @@ impl MobilePairingView {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(200.0))
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
-                                        .text_size(px(13.5))
+                                        .text_size(px(type_scale::legacy::T13_5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
                                         .child("Tailscale 원격 네트워크"),
@@ -2718,7 +2718,7 @@ impl MobilePairingView {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.fg3))
                                 .child(help_text),
                         ),
@@ -2728,7 +2728,7 @@ impl MobilePairingView {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .flex_shrink_0()
                         .child(toggle_btn_wrap)
                         .when(ts_enabled, |row| {
@@ -2761,8 +2761,8 @@ impl MobilePairingView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -2771,12 +2771,12 @@ impl MobilePairingView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(180.0))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .child(probe_label),
                     )
@@ -2785,18 +2785,18 @@ impl MobilePairingView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .flex_shrink_0()
                             .when_some(probe.tailscale_ipv4.as_ref(), |row, ip| {
                                 row.child(
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(2.5))
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX2_5))
                                         .rounded(px(radius::PILL))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .font_family(MONO_FONT_FAMILY)
                                         .text_color(rgb(palette.fg2))
                                         .child(ip.clone()),
@@ -2809,7 +2809,7 @@ impl MobilePairingView {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(palette.badge_colors(StatusTone::Needs).0)
                                 .child(hint),
                         )
@@ -2827,13 +2827,13 @@ impl MobilePairingView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(danger_fg)
                     .child(err_msg),
             );
@@ -2849,15 +2849,15 @@ impl MobilePairingView {
         let mut step = div()
             .w_full()
             .min_w_0()
-            .px(px(12.0))
-            .py(px(10.0))
+            .px(px(space::S3U))
+            .py(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .w_full()
@@ -2866,12 +2866,12 @@ impl MobilePairingView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(180.0))
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(spec.title),
@@ -2887,7 +2887,7 @@ impl MobilePairingView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg2))
                     .child(spec.description),
             );
@@ -2896,11 +2896,11 @@ impl MobilePairingView {
             let mut row = div()
                 .w_full()
                 .min_w_0()
-                .pt(px(2.0))
+                .pt(px(space::S0_5U))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0));
+                .gap(px(space::S2U));
             for action in spec.actions {
                 row = row.child(action);
             }
@@ -2939,7 +2939,7 @@ impl MobilePairingView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
         if ts_enabled {
             header_right = header_right
                 .child(if phone_confirmed {
@@ -2977,7 +2977,7 @@ impl MobilePairingView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -2985,7 +2985,7 @@ impl MobilePairingView {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -2994,24 +2994,24 @@ impl MobilePairingView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(200.0))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(type_scale::legacy::T13_5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("휴대폰 연결 준비 가이드"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child("처음 연결할 때 아래 3단계를 순서대로 확인해 주세요."),
                             ),
@@ -3165,7 +3165,7 @@ impl MobilePairingView {
                     .flex_1()
                     .min_w(px(200.0))
                     .max_w_full()
-                    .p(px(11.0))
+                    .p(px(space::legacy::PX11))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -3178,13 +3178,13 @@ impl MobilePairingView {
                     }))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
                                 "●",
@@ -3198,7 +3198,7 @@ impl MobilePairingView {
                             .when(!addr.label.is_empty(), |row| {
                                 row.child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(addr.label.clone()),
                                 )
@@ -3208,7 +3208,7 @@ impl MobilePairingView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_family(MONO_FONT_FAMILY)
                             .text_color(rgb(palette.fg))
                             .truncate()
@@ -3221,7 +3221,7 @@ impl MobilePairingView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -3229,7 +3229,7 @@ impl MobilePairingView {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -3238,10 +3238,10 @@ impl MobilePairingView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("네트워크 접속 상태"),
@@ -3251,7 +3251,7 @@ impl MobilePairingView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(
                                 palette,
                                 "●",
@@ -3278,7 +3278,7 @@ impl MobilePairingView {
         if addresses.is_empty() {
             section = section.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(format!(
                         "로컬 리스너 포트 {}에서 대기 중입니다. 상단 QR 발급으로 모바일 앱을 바로 연결할 수 있습니다.",
@@ -3322,18 +3322,18 @@ impl MobilePairingView {
             .max_w_full()
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(space::legacy::PX3))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .min_w(px(120.0))
                             .max_w_full()
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(display_name),
@@ -3351,8 +3351,8 @@ impl MobilePairingView {
                     .w_full()
                     .min_w(px(160.0))
                     .max_w_full()
-                    .text_size(px(11.0))
-                    .line_height(px(16.5))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::legacy::LH_16_5))
                     .text_color(rgb(palette.fg3))
                     .child(meta),
             );
@@ -3371,8 +3371,8 @@ impl MobilePairingView {
         let mut row = div()
             .w_full()
             .min_w_0()
-            .px(px(12.0))
-            .py(px(10.0))
+            .px(px(space::S3U))
+            .py(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -3381,7 +3381,7 @@ impl MobilePairingView {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(info_col)
             .when(!self.network.remote, |row| {
                 row.child(
@@ -3437,7 +3437,7 @@ impl MobilePairingView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -3445,7 +3445,7 @@ impl MobilePairingView {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -3454,22 +3454,22 @@ impl MobilePairingView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(type_scale::legacy::T13_5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format!("연결된 기기 ({count})")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child("페어링된 모바일 앱과 원격 세션을 개별 또는 일괄 해제할 수 있습니다."),
                             ),
@@ -3479,13 +3479,13 @@ impl MobilePairingView {
                             div()
                                 .id("mobile-revoke-all-devices")
                                 .flex_shrink_0()
-                                .px(px(10.0))
-                                .py(px(5.5))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5_5))
                                 .rounded(px(radius::MD))
                                 .bg(danger_bg)
                                 .border_1()
                                 .border_color(danger_border)
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(danger_fg)
                                 .whitespace_nowrap()
@@ -3507,13 +3507,13 @@ impl MobilePairingView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2_5U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child("연결된 모바일 또는 원격 기기가 없습니다."),
             );
@@ -3547,22 +3547,22 @@ impl Render for MobilePairingView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px(px(20.0))
-            .py(px(16.0))
+            .px(px(space::S5U))
+            .py(px(space::S4U))
             .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(200.0))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .size(px(32.0))
@@ -3586,16 +3586,16 @@ impl Render for MobilePairingView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(space::S2U))
                                     .child(
                                         div()
-                                            .text_size(px(15.5))
+                                            .text_size(px(type_scale::TITLE))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child("모바일 기기 연결"),
@@ -3613,7 +3613,7 @@ impl Render for MobilePairingView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child("QR 코드 페어링, Tailscale HTTPS, 연결된 모바일 기기를 한곳에서 관리합니다."),
                             ),
@@ -3623,7 +3623,7 @@ impl Render for MobilePairingView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .flex_shrink_0()
                     .child(Self::render_pill_button(
                         SharedString::from("mobile-pairing-refresh"),
@@ -3663,11 +3663,11 @@ impl Render for MobilePairingView {
         let mut body_col = div()
             .w_full()
             .min_w_0()
-            .px(px(20.0))
-            .py(px(16.0))
+            .px(px(space::S5U))
+            .py(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(px(space::S3_5U));
 
         if let Some(err) = self.error_message.as_deref() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -3675,13 +3675,13 @@ impl Render for MobilePairingView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.0))
-                    .py(px(9.0))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.to_string()),
             );
@@ -3692,13 +3692,13 @@ impl Render for MobilePairingView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.0))
-                    .py(px(9.0))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(palette.active_border())
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg))
                     .child(banner.to_string()),
             );
