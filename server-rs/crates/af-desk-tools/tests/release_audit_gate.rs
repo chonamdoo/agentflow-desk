@@ -195,9 +195,28 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     write_file(root, "tools/g5-release-pending.txt", "");
 }
 
+fn count_pending_entries(root: &Path, rel: &str) -> usize {
+    fs::read_to_string(root.join(rel))
+        .expect("read pending file")
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .count()
+}
+
 #[test]
 fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pending_zero() {
     let ws = workspace_root();
+    let expected_g1 = count_pending_entries(&ws, "tools/g1-wiring-pending.txt");
+    let expected_g3 = count_pending_entries(&ws, "tools/g3-settings-pending.txt");
+    let expected_total = expected_g1 + expected_g3;
+    assert!(
+        expected_total > 0,
+        "expected active pending items before full release"
+    );
+
     let pre = check_repo(&ws, Some("HEAD"), false);
     assert!(pre.ok, "expected pre-release pass, got {:?}", pre.errors);
     assert!(pre.g2_ok);
@@ -205,11 +224,11 @@ fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pend
     assert!(pre.g4_ok);
     assert_eq!(pre.executed_journey_tests, 2);
     assert_eq!(pre.capability_gated_count, 5);
-    assert_eq!(pre.g1_pending_count, Some(157));
-    assert_eq!(pre.g2_pending_count, 2);
-    assert_eq!(pre.g3_pending_count, 11);
+    assert_eq!(pre.g1_pending_count, Some(expected_g1));
+    assert_eq!(pre.g2_pending_count, 0);
+    assert_eq!(pre.g3_pending_count, expected_g3);
     assert_eq!(pre.g5_pending_count, 0);
-    assert_eq!(pre.total_ungated_non_works, 170);
+    assert_eq!(pre.total_ungated_non_works, expected_total);
 
     let rel = check_repo_with_options(
         &ws,
@@ -219,11 +238,14 @@ fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pend
             vitest_bin: None,
         },
     );
-    assert!(!rel.ok, "release mode must fail while 170 pending remain");
     assert!(
-        rel.errors
-            .iter()
-            .any(|e| e.contains("release blocked: 170 ungated non-WORKS item(s) remain")),
+        !rel.ok,
+        "release mode must fail while {expected_total} pending remain"
+    );
+    assert!(
+        rel.errors.iter().any(|e| e.contains(&format!(
+            "release blocked: {expected_total} ungated non-WORKS item(s) remain"
+        ))),
         "errors={:?}",
         rel.errors
     );

@@ -298,15 +298,6 @@ pub async fn handle(
         return Some(handle_sign_out(ctx));
     }
 
-    if path == "/mobile/devices" && *method == Method::GET {
-        let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "devices": net["devices"] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if let Some(did) = path.strip_prefix("/mobile/devices/")
         && *method == Method::DELETE
     {
@@ -4053,7 +4044,7 @@ fn is_valid_device_id(did: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn sanitize_network_response(mut net: Value) -> Value {
+pub(crate) fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {
         obj.remove("passwordHash");
     }
@@ -4102,7 +4093,7 @@ fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, Str
     }
 }
 
-fn read_network_json(data_dir: &Path, port: u16) -> Value {
+pub(crate) fn read_network_json(data_dir: &Path, port: u16) -> Value {
     let file = data_dir.join("remote-access.json");
     if let Ok(raw) = fs::read_to_string(file)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)

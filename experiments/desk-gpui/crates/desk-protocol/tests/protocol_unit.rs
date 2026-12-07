@@ -212,6 +212,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         base_branch: None,
         runner_id: None,
         root_thread_id: None,
+        forked_from: None,
         archived_at: None,
         af_run: None,
         created_at: "2026-11-26T09:00:00.000Z".to_string(),
