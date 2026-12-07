@@ -442,6 +442,90 @@ pub struct IncidentRecordEntry {
     pub data: Value,
 }
 
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn entry_from_incident_value(val: &Value) -> Option<IncidentRecordEntry> {
+    let id = non_empty_trimmed_str(val.get("id"))
+        .or_else(|| non_empty_trimmed_str(val.get("draftId")))
+        .or_else(|| non_empty_trimmed_str(val.get("draft_id")))?
+        .to_string();
+    let action = non_empty_trimmed_str(val.get("action"))
+        .unwrap_or_default()
+        .to_string();
+    let updated_at = non_empty_trimmed_str(val.get("updatedAt"))
+        .or_else(|| non_empty_trimmed_str(val.get("updated_at")))
+        .unwrap_or_default()
+        .to_string();
+    let mut data_map = val
+        .get("data")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in [
+        "summary",
+        "title",
+        "description",
+        "body",
+        "target",
+        "projectId",
+        "linkedIssue",
+    ] {
+        if non_empty_trimmed_str(data_map.get(key)).is_none()
+            && let Some(text) = non_empty_trimmed_str(val.get(key))
+        {
+            data_map.insert(key.to_string(), Value::String(text.to_string()));
+        }
+    }
+    Some(IncidentRecordEntry {
+        id,
+        action,
+        updated_at,
+        data: Value::Object(data_map),
+    })
+}
+
+fn merge_incident_record(base: &mut IncidentRecordEntry, extra: &IncidentRecordEntry) {
+    if base.action.trim().is_empty() && !extra.action.trim().is_empty() {
+        base.action = extra.action.clone();
+    }
+    if base.updated_at.trim().is_empty() && !extra.updated_at.trim().is_empty() {
+        base.updated_at = extra.updated_at.clone();
+    }
+    if let Some(extra_obj) = extra.data.as_object() {
+        if !base.data.is_object() {
+            base.data = Value::Object(serde_json::Map::new());
+        }
+        if let Some(base_obj) = base.data.as_object_mut() {
+            for (k, v) in extra_obj {
+                if non_empty_trimmed_str(base_obj.get(k)).is_none() && !v.is_null() {
+                    let is_empty_str = v.as_str().is_some_and(|s| s.trim().is_empty());
+                    if !is_empty_str || !base_obj.contains_key(k) {
+                        base_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl IncidentRecordEntry {
+    pub fn resolved_summary(&self) -> Option<&str> {
+        ["summary", "title", "description", "body", "target"]
+            .into_iter()
+            .find_map(|key| non_empty_trimmed_str(self.data.get(key)))
+            .or_else(|| self.data.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn resolved_target(&self) -> Option<&str> {
+        non_empty_trimmed_str(self.data.get("target"))
+            .or_else(|| non_empty_trimmed_str(self.data.get("linkedIssue")))
+    }
+}
+
 /// Incidents store response returned by `GET /api/af/incidents`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -450,6 +534,91 @@ pub struct IncidentsStoreResponse {
     pub incidents: Vec<Value>,
     #[serde(default)]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
+}
+
+impl IncidentsStoreResponse {
+    pub fn merged_records(&self) -> Vec<IncidentRecordEntry> {
+        let mut by_id = BTreeMap::new();
+        for (key, entry) in &self.drafts {
+            let mut normalized = entry.clone();
+            if normalized.id.trim().is_empty() {
+                normalized.id = key.clone();
+            }
+            if !normalized.id.trim().is_empty() {
+                by_id.insert(normalized.id.clone(), normalized);
+            }
+        }
+        for raw in &self.incidents {
+            let Some(inc_entry) = entry_from_incident_value(raw) else {
+                continue;
+            };
+            match by_id.get_mut(&inc_entry.id) {
+                Some(existing) => merge_incident_record(existing, &inc_entry),
+                None => {
+                    by_id.insert(inc_entry.id.clone(), inc_entry);
+                }
+            }
+        }
+        by_id.into_values().collect()
+    }
+
+    pub fn upsert_record_value(&mut self, val: &Value) {
+        if let Some(entry) = entry_from_incident_value(val) {
+            let id = entry.id.clone();
+            let existing_pos = self.incidents.iter().position(|item| {
+                non_empty_trimmed_str(item.get("id"))
+                    .or_else(|| non_empty_trimmed_str(item.get("draftId")))
+                    .or_else(|| non_empty_trimmed_str(item.get("draft_id")))
+                    == Some(id.as_str())
+            });
+            if let Some(pos) = existing_pos
+                && let Some(inc_entry) = entry_from_incident_value(&self.incidents[pos])
+            {
+                match self.drafts.get_mut(&id) {
+                    Some(existing) => merge_incident_record(existing, &inc_entry),
+                    None => {
+                        self.drafts.insert(id.clone(), inc_entry);
+                    }
+                }
+            }
+            match self.drafts.get_mut(&id) {
+                Some(existing) => {
+                    if !entry.action.trim().is_empty() {
+                        existing.action = entry.action.clone();
+                    }
+                    if !entry.updated_at.trim().is_empty() {
+                        existing.updated_at = entry.updated_at.clone();
+                    }
+                    if let Some(new_obj) = entry.data.as_object() {
+                        if !existing.data.is_object() {
+                            existing.data = Value::Object(serde_json::Map::new());
+                        }
+                        if let Some(old_obj) = existing.data.as_object_mut() {
+                            for (k, v) in new_obj {
+                                if !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty())
+                                {
+                                    old_obj.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    self.drafts.insert(id.clone(), entry);
+                }
+            }
+            let synced_val = self
+                .drafts
+                .get(&id)
+                .and_then(|merged| serde_json::to_value(merged).ok())
+                .unwrap_or_else(|| val.clone());
+            if let Some(pos) = existing_pos {
+                self.incidents[pos] = synced_val;
+            } else {
+                self.incidents.push(synced_val);
+            }
+        }
+    }
 }
 
 /// Response returned by `POST /api/af/incidents/:action`.
@@ -1921,5 +2090,59 @@ mod tests {
                 assert_eq!(sent["input"]["text"], json!("Explore strategy"));
             }
         }
+    }
+
+    #[test]
+    fn incidents_store_merges_drafts_and_incidents_and_resolves_summary() {
+        let mut store = IncidentsStoreResponse {
+            incidents: vec![
+                json!({
+                    "id": "inc-1",
+                    "action": "approve",
+                    "updatedAt": "2026-12-07T01:00:00Z",
+                    "summary": "Top-level summary preserved",
+                    "data": { "target": "org/repo#12" }
+                }),
+                json!({
+                    "id": "inc-2",
+                    "action": "report",
+                    "updatedAt": "2026-12-07T02:00:00Z",
+                    "data": { "summary": "", "title": "Fallback title", "description": "Detail" }
+                }),
+            ],
+            drafts: BTreeMap::from([(
+                "inc-1".to_string(),
+                IncidentRecordEntry {
+                    id: "inc-1".to_string(),
+                    action: "approve".to_string(),
+                    updated_at: "2026-12-07T01:00:00Z".to_string(),
+                    data: json!({ "target": "org/repo#12" }),
+                },
+            )]),
+        };
+
+        let merged = store.merged_records();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0].resolved_summary(),
+            Some("Top-level summary preserved")
+        );
+        assert_eq!(merged[0].resolved_target(), Some("org/repo#12"));
+        assert_eq!(merged[1].id, "inc-2");
+        assert_eq!(merged[1].resolved_summary(), Some("Fallback title"));
+
+        store.upsert_record_value(&json!({
+            "id": "inc-1",
+            "action": "publish",
+            "updatedAt": "2026-12-07T03:00:00Z",
+            "data": { "published": true }
+        }));
+        let updated = store.merged_records();
+        assert_eq!(updated[0].action, "publish");
+        assert_eq!(
+            updated[0].resolved_summary(),
+            Some("Top-level summary preserved")
+        );
+        assert_eq!(updated[0].resolved_target(), Some("org/repo#12"));
     }
 }
