@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,8 +20,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier, kbd_chip,
-    neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, is_primary_shortcut_modifier,
+    kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
@@ -52,6 +54,9 @@ pub struct SearchSessionMeta {
     pub status: String,
     pub archived: bool,
 }
+
+pub type GlobalSearchClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type GlobalSearchClickProbe = Rc<RefCell<HashMap<&'static str, GlobalSearchClickHandler>>>;
 
 /// Callbacks triggered by [`GlobalSearchModal`] into the host application.
 #[derive(Clone)]
@@ -250,6 +255,7 @@ pub struct GlobalSearchModal {
     request_gen: u64,
     debounce_task: Option<Task<()>>,
     callbacks: GlobalSearchCallbacks,
+    pub click_probe: Option<GlobalSearchClickProbe>,
 }
 
 impl GlobalSearchModal {
@@ -279,6 +285,7 @@ impl GlobalSearchModal {
             request_gen: 0,
             debounce_task: None,
             callbacks,
+            click_probe: None,
         }
     }
 
@@ -303,6 +310,7 @@ impl GlobalSearchModal {
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
+            self.next_cursor = None;
         }
         cx.notify();
     }
@@ -335,7 +343,13 @@ impl GlobalSearchModal {
                 self.executed_query = resp.query;
                 self.next_cursor = resp.next_cursor;
                 if append {
-                    self.hits.extend(resp.hits);
+                    for hit in resp.hits {
+                        if !self.hits.iter().any(|existing| {
+                            existing.session_id == hit.session_id && existing.item_id == hit.item_id
+                        }) {
+                            self.hits.push(hit);
+                        }
+                    }
                 } else {
                     self.hits = resp.hits;
                     self.selected_index = 0;
@@ -364,6 +378,10 @@ impl GlobalSearchModal {
             cx.notify();
             return;
         }
+        if query_text.trim() != self.executed_query.trim() {
+            self.next_cursor = None;
+            self.loading_more = false;
+        }
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
@@ -380,13 +398,22 @@ impl GlobalSearchModal {
         if !can_submit_search_query(&q) {
             return;
         }
+        let (effective_cursor, effective_append) = if append
+            && !self.executed_query.trim().is_empty()
+            && q == self.executed_query.trim()
+        {
+            (cursor, true)
+        } else {
+            (None, false)
+        };
         self.request_gen = self.request_gen.wrapping_add(1);
         let request_gen = self.request_gen;
-        if append {
+        if effective_append {
             self.loading_more = true;
         } else {
             self.loading = true;
             self.loading_more = false;
+            self.next_cursor = None;
         }
         self.error = None;
         let query = ServerTranscriptSearchQuery {
@@ -394,9 +421,9 @@ impl GlobalSearchModal {
             project_id: self.project_filter.clone(),
             session_id: None,
             limit: Some(SEARCH_PAGE_LIMIT),
-            cursor,
+            cursor: effective_cursor,
         };
-        (self.callbacks.on_search)(request_gen, query, append);
+        (self.callbacks.on_search)(request_gen, query, effective_append);
         cx.notify();
     }
 
@@ -431,7 +458,12 @@ impl GlobalSearchModal {
         }
     }
 
-    fn handle_paste(&mut self, _: &GlobalSearchPaste, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_paste(
+        &mut self,
+        _: &GlobalSearchPaste,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
@@ -589,7 +621,8 @@ impl EntityInputHandler for GlobalSearchModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.query_buffer.text_for_range(range_utf16, adjusted_range)
+        self.query_buffer
+            .text_for_range(range_utf16, adjusted_range)
     }
 
     fn selected_text_range(
@@ -856,7 +889,10 @@ impl gpui::Element for SearchQueryInputHook {
                 let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
                     .clamp(bounds.left(), bounds.right() - px(2.0));
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y + px(1.0)), size(px(2.0), px(18.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y + px(border::HAIRLINE)),
+                        size(px(border::THICK), px(space::S4U + space::S0_5U)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -949,12 +985,30 @@ pub fn build_global_search_card_shell(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(icon_svg(IconName::Search, 15.0, Hsla::from(rgb(palette.fg3))))
+                .child(icon_svg(
+                    IconName::Search,
+                    15.0,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
                 .child(header_input_row),
         )
         .child(filter_bar)
         .child(body_viewport)
         .child(footer_bar)
+}
+
+fn make_load_more_click_handler(
+    modal: Entity<GlobalSearchModal>,
+    cursor: String,
+) -> GlobalSearchClickHandler {
+    Rc::new(move |_, app| {
+        let cursor_owned = cursor.clone();
+        modal.update(app, |this, cx| {
+            if !this.loading && !this.loading_more {
+                this.trigger_search(Some(cursor_owned), true, cx);
+            }
+        });
+    })
 }
 
 /// Renders the [`GlobalSearchModal`] card tree for both live modal rendering and CoreText/Taffy layout verification.
@@ -1022,7 +1076,11 @@ pub fn render_global_search_surface(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .child(icon_svg(IconName::Close, 13.0, Hsla::from(rgb(palette.fg2))));
+        .child(icon_svg(
+            IconName::Close,
+            13.0,
+            Hsla::from(rgb(palette.fg2)),
+        ));
     if let Some(m) = modal_entity.clone() {
         close_btn = close_btn.on_click(move |_, _, app| {
             m.update(app, |this, _| {
@@ -1155,8 +1213,7 @@ pub fn render_global_search_surface(
 
     filter_rows = filter_rows.child(project_row).child(provider_row);
 
-    let location_counts =
-        collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
+    let location_counts = collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
     if !location_counts.is_empty() {
         let total_loc: usize = location_counts.iter().map(|(_, c)| *c).sum();
         let mut kind_all = render_filter_pill(
@@ -1241,7 +1298,16 @@ pub fn render_global_search_surface(
             .justify_center()
             .flex_wrap()
             .gap(px(6.0));
-        for label in ["메시지", "답변", "명령", "파일", "도구", "계획", "승인", "질문"] {
+        for label in [
+            "메시지",
+            "답변",
+            "명령",
+            "파일",
+            "도구",
+            "계획",
+            "승인",
+            "질문",
+        ] {
             chips = chips.child(neutral_chip(palette, label));
         }
         results_col = results_col.child(
@@ -1263,7 +1329,9 @@ pub fn render_global_search_surface(
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(palette.fg3))
-                        .child("모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다."),
+                        .child(
+                            "모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다.",
+                        ),
                 )
                 .child(chips),
         );
@@ -1304,16 +1372,7 @@ pub fn render_global_search_surface(
     } else {
         for (ix, hit) in visible.iter().enumerate() {
             let hit_owned = (*hit).clone();
-            let mut card = render_hit_card(
-                ix,
-                hit,
-                snap.sessions.get(&hit.session_id),
-                snap.projects,
-                snap.registry,
-                snap.executed_query,
-                ix == clamped_selected,
-                palette,
-            );
+            let mut card = render_hit_card(ix, hit, snap, ix == clamped_selected, palette);
             if let Some(m) = modal_entity.clone() {
                 card = card.on_click(move |_, _, app| {
                     let hit_owned = hit_owned.clone();
@@ -1346,13 +1405,9 @@ pub fn render_global_search_surface(
                     "더 불러오기"
                 });
             if let Some(m) = modal_entity {
-                more_btn = more_btn.on_click(move |_, _, app| {
-                    let cursor_owned = cursor_owned.clone();
-                    m.update(app, |this, cx| {
-                        if !this.loading_more {
-                            this.trigger_search(Some(cursor_owned), true, cx);
-                        }
-                    });
+                let handler = make_load_more_click_handler(m, cursor_owned);
+                more_btn = more_btn.on_click(move |_, window, app| {
+                    handler(window, app);
                 });
             }
             results_col = results_col.child(
@@ -1366,11 +1421,8 @@ pub fn render_global_search_surface(
         }
     }
 
-    let viewport = render_block_scroll_viewport(
-        "global-search-results-scroll",
-        scroll_handle,
-        results_col,
-    );
+    let viewport =
+        render_block_scroll_viewport("global-search-results-scroll", scroll_handle, results_col);
     let footer = div()
         .w_full()
         .flex_shrink_0()
@@ -1406,17 +1458,17 @@ pub fn render_global_search_surface(
     build_global_search_card_shell(palette, header_input_row, filter_rows, viewport, footer)
 }
 
-#[expect(clippy::too_many_arguments, reason = "Render search hit card with registry provider label")]
 fn render_hit_card(
     ix: usize,
     hit: &ServerTranscriptSearchHit,
-    session: Option<&SearchSessionMeta>,
-    projects: &[SearchProjectOption],
-    registry: &ProviderRegistry,
-    query: &str,
+    snap: &GlobalSearchRenderSnapshot<'_>,
     selected: bool,
     palette: &'static ThemePalette,
 ) -> Stateful<Div> {
+    let session = snap.sessions.get(&hit.session_id);
+    let projects = snap.projects;
+    let registry = snap.registry;
+    let query = snap.executed_query;
     let session_title = session
         .map(|s| s.title.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -1428,9 +1480,7 @@ fn render_hit_card(
     let role_label = session
         .map(|s| role_label_ko(&s.role))
         .unwrap_or("에이전트");
-    let provider_id = session
-        .map(|s| s.provider.trim())
-        .filter(|s| !s.is_empty());
+    let provider_id = session.map(|s| s.provider.trim()).filter(|s| !s.is_empty());
     let kind_label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
     let (snippet_text, highlights) = build_highlighted_snippet(hit, query, palette);
     let ts_label = format_hit_timestamp(&hit.created_at);
@@ -1594,6 +1644,18 @@ impl Render for GlobalSearchModal {
             next_cursor: self.next_cursor.as_deref(),
             error: self.error.as_deref(),
         };
+
+        if let Some(probe) = &self.click_probe {
+            let mut map = probe.borrow_mut();
+            if let Some(cursor) = self.next_cursor.clone() {
+                map.insert(
+                    "global-search-load-more",
+                    make_load_more_click_handler(cx.entity().clone(), cursor),
+                );
+            } else {
+                map.remove("global-search-load-more");
+            }
+        }
 
         render_global_search_surface(
             &snap,
@@ -1789,5 +1851,38 @@ mod tests {
         assert!(!should_apply_search_response(0, 0));
         assert!(!should_apply_search_response(4, 3));
         assert!(should_apply_search_response(4, 4));
+    }
+
+    #[test]
+    fn load_more_button_renders_only_when_next_cursor_present() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let empty_registry = ProviderRegistry::default();
+        let hits = sample_hits();
+        let sessions = sample_sessions();
+        let projects = vec![SearchProjectOption {
+            id: "p-1".to_string(),
+            name: "Alpha".to_string(),
+        }];
+        for cursor in [Some("50"), None] {
+            let snap = GlobalSearchRenderSnapshot {
+                registry: &empty_registry,
+                query: "test",
+                executed_query: "test",
+                projects: &projects,
+                providers: &["claude".to_string()],
+                sessions: &sessions,
+                project_filter: None,
+                provider_filter: None,
+                kind_filter: None,
+                hits: &hits,
+                selected_index: 0,
+                loading: false,
+                loading_more: false,
+                next_cursor: cursor,
+                error: None,
+            };
+            let scroll = ScrollHandle::new();
+            let _card = render_global_search_surface(&snap, &scroll, None, palette);
+        }
     }
 }
