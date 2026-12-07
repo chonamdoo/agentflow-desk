@@ -267,6 +267,123 @@ fn format_auto_skills_prompt_section(
     (out, included_indices, any_body_truncated)
 }
 
+/// Formats auto-loaded skills in MCP compact mode: mandatory skills stay inline in full while non-mandatory skills emit compact `<<<skill-mcp …>>>` index entries.
+pub fn format_auto_skills_mcp_compact_section(
+    resolution: &AutoSkillResolution,
+    loaded_receipt: &[LoadedSkillReceiptEntry],
+    byte_budget: usize,
+) -> (String, Vec<usize>, bool) {
+    if byte_budget == 0 || resolution.skills.is_empty() {
+        return (String::new(), Vec::new(), false);
+    }
+    let stacks_text = if resolution.detected_stacks.is_empty() {
+        "none (core baseline)".to_string()
+    } else {
+        resolution
+            .detected_stacks
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let prefix = format!(
+        "{AUTO_SKILLS_SECTION_HEADER}\nDetected stacks: {stacks_text}\nTask kind: {}\n{}Loaded receipt (host-pinned slug@sha256):",
+        resolution.task_kind.as_str(),
+        crate::skill_mcp::SKILL_MCP_INDEX_RULE
+    );
+    if prefix.len() >= byte_budget {
+        return (String::new(), Vec::new(), true);
+    }
+
+    let receipt_lines: Vec<String> = loaded_receipt
+        .iter()
+        .map(|entry| format!("\n- {} ({})", entry.pinned_ref, entry.source))
+        .collect();
+    let max_receipt_bytes: usize = receipt_lines.iter().map(String::len).sum();
+    let body_budget = byte_budget.saturating_sub(prefix.len().saturating_add(max_receipt_bytes));
+    if body_budget < 64 {
+        return (String::new(), Vec::new(), true);
+    }
+
+    let mut bodies = String::new();
+    let mut included_indices = Vec::new();
+    let mut any_body_truncated = false;
+
+    for (idx, skill) in resolution.skills.iter().enumerate() {
+        let remaining = body_budget.saturating_sub(bodies.len());
+        let mandatory = is_mandatory_skill_for_task(&skill.id, resolution.task_kind);
+        let chunk = if mandatory {
+            let header = format!("\n\n### Skill: {}\n", skill.pinned_ref());
+            if remaining <= header.len().saturating_add(32) {
+                any_body_truncated = true;
+                break;
+            }
+            let max_body = remaining.saturating_sub(header.len());
+            let body = if skill.instructions_md.len() <= max_body {
+                skill.instructions_md.as_str().to_string()
+            } else {
+                any_body_truncated = true;
+                let suffix = "\n[truncated to prompt budget]";
+                let avail = max_body.saturating_sub(suffix.len());
+                if avail < 24 {
+                    truncate_utf8_bytes(&skill.instructions_md, max_body).to_string()
+                } else {
+                    format!(
+                        "{}{suffix}",
+                        truncate_utf8_bytes(&skill.instructions_md, avail)
+                    )
+                }
+            };
+            format!("{header}{body}")
+        } else {
+            let companions_owned =
+                crate::skill_mcp::companion_files_for_embedded_release(&skill.id, &skill.version);
+            let companions: Vec<(&str, usize)> = companions_owned
+                .iter()
+                .map(|(rel, bytes)| (rel.as_str(), bytes.len()))
+                .collect();
+            format!(
+                "\n\n{}",
+                crate::skill_mcp::format_skill_mcp_index_entry(
+                    &skill.id,
+                    &skill.sha256,
+                    skill.body_bytes,
+                    &skill.description,
+                    &companions,
+                )
+            )
+        };
+        if bodies.len() + chunk.len() > body_budget {
+            any_body_truncated = true;
+            if mandatory {
+                let allowed = body_budget.saturating_sub(bodies.len());
+                if allowed >= 32 {
+                    bodies.push_str(truncate_utf8_bytes(&chunk, allowed));
+                    included_indices.push(idx);
+                }
+            }
+            break;
+        }
+        bodies.push_str(&chunk);
+        included_indices.push(idx);
+    }
+
+    if included_indices.is_empty() {
+        return (String::new(), Vec::new(), any_body_truncated);
+    }
+
+    let mut out = prefix;
+    for &idx in &included_indices {
+        if let Some(line) = receipt_lines.get(idx) {
+            out.push_str(line);
+        }
+    }
+    out.push_str(&bodies);
+    debug_assert!(out.len() <= byte_budget);
+    (out, included_indices, any_body_truncated)
+}
+
 pub const AUTO_SKILLS_CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 
 pub fn is_class_b_auto_skills_disabled_value(raw: Option<&str>) -> bool {

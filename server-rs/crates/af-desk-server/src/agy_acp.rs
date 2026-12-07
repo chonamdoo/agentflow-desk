@@ -19,8 +19,8 @@ use crate::chat_attachments::{
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
-    ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment, SupportedProvider,
-    TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment, SkillMcpAttachment,
+    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
@@ -135,6 +135,7 @@ pub struct AcpTurnPlan {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
+    pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
 }
@@ -1523,6 +1524,7 @@ struct TurnState<F> {
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    skill_mcp: Option<SkillMcpAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
     active_mode: Option<String>,
@@ -1576,6 +1578,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             readonly_mcp: None,
             session_work_items_mcp: None,
             tool_approval: None,
+            skill_mcp: None,
             session_id: None,
             resumed_session: false,
             active_mode: None,
@@ -1773,6 +1776,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_skill_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
+        self.skill_mcp.as_ref().is_some_and(|sm| {
+            self.matches_allowed_mcp_tool(params, &sm.server_name, &sm.allowed_tool_names)
+        })
+    }
+
     fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
         let mut servers = Vec::new();
         let mut eager = Vec::new();
@@ -1805,6 +1819,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             servers.push(wi.acp_server_entry());
             eager.push(Value::String(wi.server_name.clone()));
+        }
+        if let Some(sm) = &self.skill_mcp
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+        {
+            servers.push(sm.acp_server_entry());
+            eager.push(Value::String(sm.server_name.clone()));
         }
         if eager.is_empty() {
             Ok(json!({ "mcpServers": servers }))
@@ -1971,6 +1992,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 } else if self.is_routing_permission(params)
                     || self.is_readonly_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
+                    || self.is_skill_mcp_permission(params)
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
@@ -3366,6 +3388,7 @@ where
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
     state.tool_approval = request.tool_approval.clone();
+    state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = abs_cwd.display().to_string();
     let timeout = turn_timeout_duration();
@@ -3481,6 +3504,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments,
             extra_readable_dirs: &[],
             cwd: None,
@@ -3506,6 +3530,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
         }
@@ -4152,6 +4177,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
         };
