@@ -40,11 +40,7 @@ fn parse_json_req(raw: String, fallback: Value) -> Value {
 
 pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
     let kind: String = row.get(1)?;
-    let github = if kind == "github" {
-        parse_json_opt(row.get(20)?)
-    } else {
-        None
-    };
+    let github = parse_json_opt(row.get(20)?);
     let remote_warning = parse_json_opt(row.get(21)?);
     Ok(ProjectRecord {
         id: row.get(0)?,
