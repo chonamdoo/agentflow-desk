@@ -9,11 +9,14 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         let _ = writeln!(stderr, "Usage: af-desk-tools <subcommand> [args...]");
         let _ = writeln!(
             stderr,
-            "Subcommands: gen-third-party-notices, gen-ts-contracts, journey, size-speed-gate"
+            "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, size-speed-gate"
         );
         return 2;
     };
     match command.as_str() {
+        "contract-parity-gate" => {
+            af_desk_tools::contract_parity_gate::run_cli(rest, stdout, stderr)
+        }
         "gen-third-party-notices" => {
             af_desk_tools::third_party_notices::run_cli(rest, stdout, stderr)
         }
@@ -24,7 +27,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let _ = writeln!(stdout, "Usage: af-desk-tools <subcommand> [args...]");
             let _ = writeln!(
                 stdout,
-                "Subcommands: gen-third-party-notices, gen-ts-contracts, journey, size-speed-gate"
+                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, size-speed-gate"
             );
             0
         }
@@ -32,7 +35,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let _ = writeln!(stderr, "ERROR: unknown subcommand: {other}");
             let _ = writeln!(
                 stderr,
-                "Subcommands: gen-third-party-notices, gen-ts-contracts, journey, size-speed-gate"
+                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, size-speed-gate"
             );
             2
         }
