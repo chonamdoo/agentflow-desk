@@ -408,67 +408,23 @@ async fn hide_codex_history(
     probe_env: &SetupProbeEnv,
     thread_ids: &[String],
 ) -> Result<(Vec<String>, Vec<String>, Vec<Value>), (StatusCode, &'static str, String)> {
-    let (mut child, mut stdin, mut lines) = spawn_codex_app_server(probe_env).await?;
-    let mut seen = HashSet::new();
-    let unique_ids: Vec<String> = thread_ids
-        .iter()
-        .filter(|id| seen.insert((*id).clone()))
-        .cloned()
-        .collect();
-
-    let outcome = tokio::time::timeout(CODEX_RPC_TIMEOUT, async {
-        initialize_codex_metadata(&mut stdin, &mut lines, false)
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, "provider_history_failed", e))?;
-        let mut hidden = Vec::new();
-        let mut missing = Vec::new();
-        let mut failed = Vec::new();
-        for (idx, thread_id) in unique_ids.iter().enumerate() {
-            let req_id = (idx as i64) + 2;
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "thread/archive",
-                "params": { "threadId": thread_id },
-            });
-            write_jsonrpc_line(&mut stdin, &req)
-                .await
-                .map_err(|(_, msg)| (StatusCode::BAD_GATEWAY, "provider_history_failed", msg))?;
-            let resp = read_json_line_matching(&mut lines, |v| {
-                v.get("id").and_then(Value::as_i64) == Some(req_id)
-            })
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, "provider_history_failed", e))?;
-            if let Some(err_obj) = resp.get("error") {
-                let message = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Failed to archive thread");
-                let lower = message.to_ascii_lowercase();
-                if lower.contains("no rollout found") || lower.contains("thread not found") {
-                    missing.push(thread_id.clone());
-                } else {
-                    let bounded: String = message.chars().take(300).collect();
-                    failed.push(json!({
-                        "resumeToken": thread_id,
-                        "message": bounded,
-                    }));
-                }
-            } else {
-                hidden.push(thread_id.clone());
-            }
-        }
-        Ok((hidden, missing, failed))
-    })
-    .await;
-
-    let _ = child.kill().await;
-    match outcome {
-        Ok(res) => res,
-        Err(_) => Err((
-            StatusCode::GATEWAY_TIMEOUT,
-            "provider_history_timeout",
-            "Timed out hiding Codex history".to_string(),
-        )),
-    }
+    let bin = find_executable(SupportedProvider::Codex.id(), probe_env).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_history_unavailable",
+            "Codex CLI is not installed".to_string(),
+        )
+    })?;
+    let mut cmd = Command::new(&bin);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    apply_probe_command_env(&mut cmd, probe_env);
+    cmd.arg("app-server");
+    let outcome = crate::providers::codex::set_codex_threads_archived(
+        cmd,
+        thread_ids,
+        true,
+        CODEX_RPC_TIMEOUT,
+    )
+    .await?;
+    Ok((outcome.hidden, outcome.missing, outcome.failed))
 }

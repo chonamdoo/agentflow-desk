@@ -637,28 +637,66 @@ async fn providers_history_e2e_covers_preview_hide_and_guards() {
     .expect("mark running");
 
     let archive_log = h.root.join("archived.log");
+    let unarchive_log = h.root.join("unarchived.log");
+    let hidden_flag = h.root.join("th-owned-idle.archived");
     let codex_script = format!(
         r#"#!/bin/sh
+PATH="$PATH:/usr/bin:/bin"
 if [ "$1" = "app-server" ]; then
   while IFS= read -r line; do
+    req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case "$line" in
       *'"method":"initialize"'*)
-        printf '{{"jsonrpc":"2.0","id":1,"result":{{}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "${{req_id:-1}}"
         ;;
       *'"method":"thread/list"'*)
-        printf '{{"jsonrpc":"2.0","id":2,"result":{{"data":[{{"id":"th-owned-idle","preview":"Owned idle thread","updatedAt":1760000100}},{{"id":"th-owned-running","preview":"Owned running thread","updatedAt":1760000200}},{{"id":"th-user-private","preview":"Private user thread","updatedAt":1760000300}}],"nextCursor":null}}}}\n'
+        if [ -f "{hidden_flag}" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"th-owned-running","preview":"Owned running thread","updatedAt":1760000200}},{{"id":"th-user-private","preview":"Private user thread","updatedAt":1760000300}}],"nextCursor":null}}}}\n' "${{req_id:-2}}"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"th-owned-idle","preview":"Owned idle thread","updatedAt":1760000100}},{{"id":"th-owned-running","preview":"Owned running thread","updatedAt":1760000200}},{{"id":"th-user-private","preview":"Private user thread","updatedAt":1760000300}}],"nextCursor":null}}}}\n' "${{req_id:-2}}"
+        fi
         ;;
       *'"method":"thread/archive"'*)
-        printf '%s\n' "$line" >> "{}"
-        printf '{{"jsonrpc":"2.0","id":2,"result":{{}}}}\n'
+        : > "{hidden_flag}"
+        printf '%s\n' "$line" >> "{archive_log}"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "${{req_id:-2}}"
+        ;;
+      *'"method":"thread/unarchive"'*)
+        rm -f "{hidden_flag}"
+        printf '%s\n' "$line" >> "{unarchive_log}"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"th-owned-idle"}}}}}}\n' "${{req_id:-2}}"
         ;;
     esac
   done
+elif [ "$1" = "exec" ] || [ "$2" = "exec" ]; then
+  if [ -f "{hidden_flag}" ]; then
+    printf 'Error: thread/resume: thread/resume failed: session th-owned-idle is archived. Run `codex unarchive th-owned-idle` to unarchive it first. (code -32600)\n' >&2
+    exit 1
+  fi
+  printf '{{"type":"thread.started","thread_id":"th-owned-idle"}}\n'
+  printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"resumed-after-hide-ok"}}}}\n'
+  printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
 fi
 "#,
-        archive_log.display()
+        hidden_flag = hidden_flag.display(),
+        archive_log = archive_log.display(),
+        unarchive_log = unarchive_log.display(),
     );
     write_executable(&h.discovery_bin.join("codex"), &codex_script);
+    h.server.set_test_provider_exec_env(Some(
+        af_desk_server::providers::drivers::TestProviderExecEnv {
+            bin_dir: h.discovery_bin.clone(),
+            home_dir: h.discovery_home.clone(),
+            child_env: std::collections::BTreeMap::from([
+                ("HOME".to_string(), h.discovery_home.display().to_string()),
+                (
+                    "PATH".to_string(),
+                    format!("{}:/usr/bin:/bin", h.discovery_bin.display()),
+                ),
+            ]),
+            stripped_env_prefixes: Vec::new(),
+        },
+    ));
 
     let (status_prev, body_prev) =
         send_req(h.port(), TOKEN, "GET", "/api/providers/codex/history", None).await;
@@ -696,4 +734,69 @@ fi
     assert!(logged.contains("th-owned-idle"));
     assert!(!logged.contains("th-user-private"));
     assert!(!logged.contains("th-owned-running"));
+
+    let (status_after_hide, body_after_hide) =
+        send_req(h.port(), TOKEN, "GET", "/api/providers/codex/history", None).await;
+    assert_eq!(status_after_hide, StatusCode::OK);
+    assert_eq!(
+        body_after_hide["entries"]
+            .as_array()
+            .expect("entries after hide")
+            .len(),
+        0
+    );
+
+    let (status_msg, body_msg) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/sessions/{}/messages", sess_idle.id),
+        Some(r#"{"text":"Continue hidden Codex thread"}"#),
+    )
+    .await;
+    assert_eq!(status_msg, StatusCode::OK, "send message={body_msg}");
+
+    let mut resumed_ok = false;
+    for _ in 0..80 {
+        let sess_now = db.get_session(&sess_idle.id).expect("session");
+        let turns = db.list_turns(&sess_idle.id).expect("turns");
+        if sess_now.status == "idle" && turns.last().is_some_and(|t| t.status == "completed") {
+            assert_eq!(sess_now.resume_token.as_deref(), Some("th-owned-idle"));
+            let items = db.list_items(&sess_idle.id).expect("list items");
+            let items_json = serde_json::to_value(&items).expect("serialize items");
+            assert!(
+                items_json.to_string().contains("resumed-after-hide-ok"),
+                "expected resumed assistant reply, got items={items_json}"
+            );
+            resumed_ok = true;
+            break;
+        }
+        assert!(
+            turns.last().is_none_or(|t| t.status != "failed"),
+            "unexpected turn failure resuming hidden codex thread: {turns:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        resumed_ok,
+        "timed out waiting for resumed hidden codex turn"
+    );
+    let unarch_logged = fs::read_to_string(&unarchive_log).expect("unarchive log");
+    assert!(unarch_logged.contains("th-owned-idle"));
+    assert!(
+        hidden_flag.exists(),
+        "thread should stay re-hidden after turn"
+    );
+    let (status_still_hidden, body_still_hidden) =
+        send_req(h.port(), TOKEN, "GET", "/api/providers/codex/history", None).await;
+    assert_eq!(status_still_hidden, StatusCode::OK);
+    assert_eq!(
+        body_still_hidden["entries"]
+            .as_array()
+            .expect("entries still hidden")
+            .len(),
+        0
+    );
+
+    h.shutdown().await;
 }
