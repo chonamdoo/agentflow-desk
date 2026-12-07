@@ -992,7 +992,7 @@ fn update_bot_chat_message_on_conn(
         None => None,
     };
     let target_rank = i64::from(phase.rank());
-    let updated: Option<(String, String, i64, String, Option<String>, Option<String>)> = conn
+    let updated: Option<UpdatedBotMessageMeta> = conn
         .query_row(
             "UPDATE bot_chat_messages
              SET content = ?2,
@@ -1014,26 +1014,19 @@ fn update_bot_chat_message_on_conn(
                 target_rank
             ],
             |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
+                let saved_phase_raw: String = row.get(3)?;
+                Ok(UpdatedBotMessageMeta {
+                    bot_id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    content_revision: row.get(2)?,
+                    saved_phase: BotMessagePhase::parse(&saved_phase_raw).unwrap_or(phase),
+                    status_code: row.get(4)?,
+                    reason_code: row.get(5)?,
+                })
             },
         )
         .optional()?;
-    let Some((
-        bot_id,
-        conversation_id,
-        content_revision,
-        saved_phase_raw,
-        status_code,
-        saved_reason_code,
-    )) = updated
-    else {
+    let Some(meta) = updated else {
         return Err(DbError::Conflict {
             code: "bot_message_phase_conflict",
             message: format!(
@@ -1042,15 +1035,7 @@ fn update_bot_chat_message_on_conn(
             ),
         });
     };
-    let saved_phase = BotMessagePhase::parse(&saved_phase_raw).unwrap_or(phase);
-    Ok(UpdatedBotMessageMeta {
-        bot_id,
-        conversation_id,
-        content_revision,
-        saved_phase,
-        status_code,
-        reason_code: saved_reason_code,
-    })
+    Ok(meta)
 }
 
 fn invalid_subagent_config(message: impl Into<String>) -> DbError {
