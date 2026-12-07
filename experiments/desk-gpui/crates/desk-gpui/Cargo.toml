@@ -110,3 +110,7 @@ harness = false
 [[test]]
 name = "channels_ops_real_server_journey"
 harness = false
+
+[[test]]
+name = "genui_thread_g57_real_server"
+harness = false

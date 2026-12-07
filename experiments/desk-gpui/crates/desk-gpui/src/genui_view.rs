@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use desk_protocol::genui::{
@@ -12,10 +13,15 @@ use desk_protocol::{
     is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title,
 };
 use gpui::{
-    Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    Styled, div, prelude::*, px, relative, rgb, rgba,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div, Element,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ShapedLine,
+    SharedString, Styled, UTF16Selection, Window, div, point, prelude::*, px, relative, rgb, rgba,
+    size,
 };
 
+use crate::composer::{ComposerBuffer, build_composer_text_runs};
 use crate::evidence_decision_card::{
     GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, build_genui_option_labels,
     can_trigger_manual_triangulation, genui_choice_has_evidence, genui_form_has_evidence,
@@ -26,15 +32,17 @@ use crate::evidence_decision_card::{
 };
 
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, genui, primary_action_style, radius, space,
-    status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, genui, is_primary_shortcut_modifier,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::render_secondary_button;
 
 const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 화면 요소";
 const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
 const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
+const THREAD_FORM_HINT: &str = "보내면 대화 메시지로 전송됩니다";
 const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
+const THREAD_FORM_SUBMITTED_NOTICE: &str = "제출됨 · 대화 메시지로 전송되었습니다";
 pub const GENUI_TABLE_CELL_MIN_WIDTH_PX: f32 = 108.0;
 pub const MAX_GENUI_TABLE_COLUMNS: usize = 16;
 
@@ -61,6 +69,13 @@ pub type GenUiToggleHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
 
 pub type GenUiTriangulateHandler = Arc<dyn Fn(String) + Send + Sync>;
 
+pub type GenUiFormFieldChangeHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
+
+pub type GenUiLayoutProbe = Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>;
+
+pub type GenUiClickProbe =
+    Arc<Mutex<BTreeMap<String, Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>>>;
+
 /// Callbacks wired by the host pane when rendering interactive GenUI blocks.
 #[derive(Clone, Default)]
 pub struct GenUiCallbacks {
@@ -77,6 +92,7 @@ pub struct GenUiRenderContext<'a> {
     pub accent_hex: u32,
     pub callbacks: &'a GenUiCallbacks,
     pub form_values: Option<&'a HashMap<String, String>>,
+    pub on_change_form_field: Option<GenUiFormFieldChangeHandler>,
     pub breakdown_values: Option<&'a HashMap<String, f64>>,
     pub on_submit_typed: Option<GenUiTypedSubmitHandler>,
     pub on_triangulate: Option<GenUiTriangulateHandler>,
@@ -84,6 +100,8 @@ pub struct GenUiRenderContext<'a> {
     pub selected_choice_id: Option<&'a str>,
     pub toggle_overrides: Option<&'a HashMap<String, bool>>,
     pub banner_override: Option<&'a str>,
+    pub layout_probe: Option<GenUiLayoutProbe>,
+    pub click_probe: Option<GenUiClickProbe>,
 }
 
 impl<'a> GenUiRenderContext<'a> {
@@ -100,6 +118,7 @@ impl<'a> GenUiRenderContext<'a> {
             accent_hex: palette.agents[1],
             callbacks,
             form_values: None,
+            on_change_form_field: None,
             breakdown_values: None,
             on_submit_typed: None,
             on_triangulate: None,
@@ -107,6 +126,8 @@ impl<'a> GenUiRenderContext<'a> {
             selected_choice_id: None,
             toggle_overrides: None,
             banner_override: None,
+            layout_probe: None,
+            click_probe: None,
         }
     }
 }
@@ -239,15 +260,21 @@ pub fn breakdown_series_color(palette: &ThemePalette, index: usize) -> u32 {
 }
 
 const MAX_BREAKDOWN_CACHE_ENTRIES: usize = 64;
+const MAX_FORM_CACHE_ENTRIES: usize = 128;
 
-#[derive(Default)]
-struct BreakdownCacheStore {
-    entries: HashMap<(String, String), HashMap<String, f64>>,
+struct ScopedBlockMapStore<V> {
+    entries: HashMap<(String, String), HashMap<String, V>>,
     order: VecDeque<(String, String)>,
     capacity: usize,
 }
 
-impl BreakdownCacheStore {
+impl<V: Clone> Default for ScopedBlockMapStore<V> {
+    fn default() -> Self {
+        Self::new(MAX_BREAKDOWN_CACHE_ENTRIES)
+    }
+}
+
+impl<V: Clone> ScopedBlockMapStore<V> {
     fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
@@ -256,7 +283,7 @@ impl BreakdownCacheStore {
         }
     }
 
-    fn get(&self, scope_key: &str, block_id: &str) -> Option<HashMap<String, f64>> {
+    fn get(&self, scope_key: &str, block_id: &str) -> Option<HashMap<String, V>> {
         self.entries
             .get(&(scope_key.to_string(), block_id.to_string()))
             .cloned()
@@ -277,30 +304,26 @@ impl BreakdownCacheStore {
         self.order.push_back(key.clone());
     }
 
-    fn set_item(&mut self, scope_key: String, block_id: String, item_key: String, value: f64) {
+    fn set_item(&mut self, scope_key: String, block_id: String, item_key: String, value: V) {
         let key = (scope_key, block_id);
         self.touch_key(&key);
         self.entries.entry(key).or_default().insert(item_key, value);
     }
 
-    fn set_snapshot(
-        &mut self,
-        scope_key: String,
-        block_id: String,
-        snapshot: HashMap<String, f64>,
-    ) {
+    fn set_snapshot(&mut self, scope_key: String, block_id: String, snapshot: HashMap<String, V>) {
         let key = (scope_key, block_id);
         self.touch_key(&key);
         self.entries.insert(key, snapshot);
     }
 
-    #[cfg(test)]
     fn remove_block(&mut self, scope_key: &str, block_id: &str) {
         let key = (scope_key.to_string(), block_id.to_string());
         self.entries.remove(&key);
         self.order.retain(|existing| existing != &key);
     }
 }
+
+type BreakdownCacheStore = ScopedBlockMapStore<f64>;
 
 struct BreakdownStateStore {
     drafts: BreakdownCacheStore,
@@ -410,6 +433,53 @@ fn expired_rerequest_store() -> &'static Mutex<BoundedKeySet> {
 fn breakdown_state_store() -> &'static Mutex<BreakdownStateStore> {
     static STORE: OnceLock<Mutex<BreakdownStateStore>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(BreakdownStateStore::new(MAX_BREAKDOWN_CACHE_ENTRIES)))
+}
+
+fn form_state_store() -> &'static Mutex<ScopedBlockMapStore<String>> {
+    static STORE: OnceLock<Mutex<ScopedBlockMapStore<String>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(ScopedBlockMapStore::new(MAX_FORM_CACHE_ENTRIES)))
+}
+
+pub fn set_form_draft_field(scope_key: &str, block_id: &str, field_id: &str, value: &str) {
+    if let Ok(mut guard) = form_state_store().lock() {
+        guard.set_item(
+            scope_key.to_string(),
+            block_id.to_string(),
+            field_id.to_string(),
+            value.to_string(),
+        );
+    }
+}
+
+#[cfg(test)]
+pub fn get_form_draft_values(scope_key: &str, block_id: &str) -> HashMap<String, String> {
+    form_state_store()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(scope_key, block_id))
+        .unwrap_or_default()
+}
+
+pub fn clear_form_draft_values(scope_key: &str, block_id: &str) {
+    if let Ok(mut guard) = form_state_store().lock() {
+        guard.remove_block(scope_key, block_id);
+    }
+}
+
+fn resolve_form_submit_values(
+    scope_key: &str,
+    block_id: &str,
+    rendered_values: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = rendered_values.clone();
+    if let Ok(guard) = form_state_store().lock()
+        && let Some(stored) = guard.get(scope_key, block_id)
+    {
+        for (k, v) in stored {
+            merged.insert(k, v);
+        }
+    }
+    merged
 }
 
 fn extract_numeric_snapshot(numeric_payload: &serde_json::Value) -> HashMap<String, f64> {
@@ -890,6 +960,7 @@ fn render_resolved_genui_view(
             submitted,
         } => render_form_body(
             FormBodySpec {
+                scope_key,
                 block_id,
                 title: &title,
                 subtitle: subtitle.as_deref(),
@@ -1023,9 +1094,6 @@ pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBl
     );
     wire.insert("content".to_string(), content);
     let block = serde_json::from_value::<GenUiBlock>(serde_json::Value::Object(wire)).ok()?;
-    if block.kind == GenUiKind::Form {
-        return None;
-    }
     Some(block.with_agent_input_evidence_normalized())
 }
 
@@ -1064,6 +1132,7 @@ fn render_block_heading(title: &str, subtitle: Option<&str>, palette: &ThemePale
 }
 
 struct FormBodySpec<'a> {
+    scope_key: &'a str,
     block_id: &'a str,
     title: &'a str,
     subtitle: Option<&'a str>,
@@ -1072,12 +1141,569 @@ struct FormBodySpec<'a> {
     submitted: bool,
 }
 
+struct GenUiFormFieldModel {
+    focus_handle: FocusHandle,
+    buffer: ComposerBuffer,
+    scope_key: String,
+    block_id: String,
+    field_id: String,
+    on_change: Option<GenUiFormFieldChangeHandler>,
+    line: Option<ShapedLine>,
+    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+}
+
+impl GenUiFormFieldModel {
+    fn new(
+        focus_handle: FocusHandle,
+        scope_key: String,
+        block_id: String,
+        field_id: String,
+        initial_value: &str,
+        on_change: Option<GenUiFormFieldChangeHandler>,
+    ) -> Self {
+        let mut buffer = ComposerBuffer::new();
+        if !initial_value.is_empty() {
+            buffer.replace_text_in_range(None, &initial_value.replace(['\r', '\n'], " "));
+        }
+        Self {
+            focus_handle,
+            buffer,
+            scope_key,
+            block_id,
+            field_id,
+            on_change,
+            line: None,
+            origin: Point::default(),
+            bounds: Bounds::default(),
+        }
+    }
+
+    fn sync_metadata(
+        &mut self,
+        scope_key: &str,
+        block_id: &str,
+        field_id: &str,
+        external_value: &str,
+        on_change: Option<GenUiFormFieldChangeHandler>,
+        window: &Window,
+    ) {
+        self.scope_key = scope_key.to_string();
+        self.block_id = block_id.to_string();
+        self.field_id = field_id.to_string();
+        self.on_change = on_change;
+        if !self.focus_handle.is_focused(window) && !self.buffer.is_composing() {
+            let normalized = external_value.replace(['\r', '\n'], " ");
+            if self.buffer.text() != normalized {
+                self.buffer.select_all();
+                self.buffer.replace_text_in_range(None, &normalized);
+            }
+        }
+    }
+
+    fn persist_draft(&self) {
+        let current = self.buffer.text().to_string();
+        set_form_draft_field(&self.scope_key, &self.block_id, &self.field_id, &current);
+        if let Some(cb) = &self.on_change {
+            cb(self.block_id.clone(), self.field_id.clone(), current);
+        }
+    }
+
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.buffer.is_composing() {
+            return false;
+        }
+        let ks = &event.keystroke;
+        if is_primary_shortcut_modifier(&ks.modifiers) {
+            match ks.key.as_str() {
+                "a" => {
+                    self.buffer.select_all();
+                    cx.notify();
+                    return true;
+                }
+                "c" => {
+                    if let Some(text) = self.buffer.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+                "x" => {
+                    if let Some(text) = self.buffer.cut_selected() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.persist_draft();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean = text.replace(['\r', '\n'], " ");
+                        self.replace_text_in_range(None, &clean, window, cx);
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        match ks.key.as_str() {
+            "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
+                if ks.modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                true
+            }
+            "enter" => true,
+            "escape" => {
+                window.blur();
+                true
+            }
+            "backspace" => {
+                if self.buffer.backspace() {
+                    self.persist_draft();
+                    cx.notify();
+                }
+                true
+            }
+            "delete" => {
+                if self.buffer.delete() {
+                    self.persist_draft();
+                    cx.notify();
+                }
+                true
+            }
+            "left" => {
+                self.buffer.move_left_with_select(ks.modifiers.shift);
+                cx.notify();
+                true
+            }
+            "right" => {
+                self.buffer.move_right_with_select(ks.modifiers.shift);
+                cx.notify();
+                true
+            }
+            "home" | "up" => {
+                self.buffer.move_home_with_select(ks.modifiers.shift);
+                cx.notify();
+                true
+            }
+            "end" | "down" => {
+                self.buffer.move_end_with_select(ks.modifiers.shift);
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Focusable for GenUiFormFieldModel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for GenUiFormFieldModel {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.buffer.text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.buffer.selected_text_range_utf16(),
+            reversed: self.buffer.is_selection_reversed(),
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.buffer.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = text.replace(['\r', '\n'], " ");
+        self.buffer.replace_text_in_range(range_utf16, &clean);
+        self.persist_draft();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = new_text.replace(['\r', '\n'], " ");
+        self.buffer
+            .replace_and_mark_text_in_range(range_utf16, &clean, new_selected_range);
+        self.persist_draft();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let utf8_ix = self.buffer.range_from_utf16(&range_utf16).end;
+        let x = if let Some(line) = &self.line {
+            self.origin.x + line.x_for_index(utf8_ix)
+        } else {
+            self.bounds.left() + px(space::S3U)
+        };
+        let y = if self.bounds.size.height > Pixels::ZERO {
+            self.origin.y
+        } else {
+            element_bounds.top() + px(space::S2U)
+        };
+        Some(Bounds::new(
+            point(x, y),
+            size(px(space::S3U), px(type_scale::LH_BODY)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let line = self.line.as_ref()?;
+        let utf8_ix = line.closest_index_for_x(point.x - self.origin.x);
+        Some(self.buffer.utf8_to_utf16_offset(utf8_ix))
+    }
+}
+
+struct GenUiFormFieldElement {
+    id: ElementId,
+    scope_key: String,
+    block_id: String,
+    field_id: String,
+    external_value: String,
+    placeholder: String,
+    palette: &'static ThemePalette,
+    on_change: Option<GenUiFormFieldChangeHandler>,
+    layout_probe: Option<GenUiLayoutProbe>,
+    click_probe: Option<GenUiClickProbe>,
+}
+
+struct GenUiFormFieldPrepaint {
+    model: Entity<GenUiFormFieldModel>,
+    focus_handle: FocusHandle,
+    hitbox: Hitbox,
+    line: ShapedLine,
+    origin: Point<Pixels>,
+    selection: Range<usize>,
+    is_focused: bool,
+}
+
+impl IntoElement for GenUiFormFieldElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for GenUiFormFieldElement {
+    type RequestLayoutState = ();
+    type PrepaintState = GenUiFormFieldPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = relative(1.0).into();
+        style.min_size.height = px(genui::FORM_FIELD_MIN_HEIGHT_PX).into();
+        style.size.height = px(genui::FORM_FIELD_MIN_HEIGHT_PX).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let global_id = id.expect("GenUiFormFieldElement requires ElementId");
+        let scope_key = self.scope_key.clone();
+        let block_id = self.block_id.clone();
+        let field_id = self.field_id.clone();
+        let external_value = self.external_value.clone();
+        let on_change = self.on_change.clone();
+        let model = window.with_element_state::<Entity<GenUiFormFieldModel>, _>(
+            global_id,
+            |existing, window| {
+                let entity = match existing {
+                    Some(entity) => {
+                        entity.update(cx, |state, _| {
+                            state.sync_metadata(
+                                &scope_key,
+                                &block_id,
+                                &field_id,
+                                &external_value,
+                                on_change,
+                                window,
+                            );
+                        });
+                        entity
+                    }
+                    None => cx.new(|cx| {
+                        GenUiFormFieldModel::new(
+                            cx.focus_handle().tab_stop(true),
+                            scope_key,
+                            block_id,
+                            field_id,
+                            &external_value,
+                            on_change,
+                        )
+                    }),
+                };
+                (entity.clone(), entity)
+            },
+        );
+        let focus_handle = model.read(cx).focus_handle.clone();
+        window.set_focus_handle(&focus_handle, cx);
+        let is_focused = focus_handle.is_focused(window);
+        let (text, selection, marked) = {
+            let state = model.read(cx);
+            (
+                state.buffer.text().to_string(),
+                state.buffer.selected_range(),
+                state.buffer.marked_range(),
+            )
+        };
+        let is_placeholder = text.is_empty();
+        let display: SharedString = if is_placeholder {
+            if self.placeholder.trim().is_empty() {
+                "입력 대기".into()
+            } else {
+                self.placeholder.clone().into()
+            }
+        } else {
+            text.into()
+        };
+        let runs = build_composer_text_runs(
+            display.len(),
+            is_placeholder,
+            marked.as_ref(),
+            self.palette,
+            false,
+        );
+        let line = window
+            .text_system()
+            .shape_line(display, px(type_scale::BODY), &runs, None);
+        let pad_x = px(space::S3U);
+        let caret_x = if is_placeholder {
+            Pixels::ZERO
+        } else {
+            line.x_for_index(selection.end)
+        };
+        let inner_w = (bounds.size.width - pad_x * 2.0).max(Pixels::ZERO);
+        let scroll_x = if is_focused {
+            (caret_x - inner_w + px(space::S2U)).max(Pixels::ZERO)
+        } else {
+            Pixels::ZERO
+        };
+        let text_origin_y =
+            bounds.top() + (bounds.size.height - px(type_scale::LH_BODY)) * space::legacy::PX0_5;
+        let origin = point(bounds.left() + pad_x - scroll_x, text_origin_y);
+        model.update(cx, |state, _| {
+            state.line = Some(line.clone());
+            state.origin = origin;
+            state.bounds = bounds;
+        });
+        if let Some(probe) = &self.layout_probe
+            && let Ok(mut map) = probe.lock()
+        {
+            map.insert(
+                format!("genui-form-field:{}:{}", self.block_id, self.field_id),
+                bounds,
+            );
+        }
+        if let Some(probe) = &self.click_probe
+            && let Ok(mut map) = probe.lock()
+        {
+            let focus_for_probe = focus_handle.clone();
+            map.insert(
+                format!("genui-form-field:{}:{}", self.block_id, self.field_id),
+                Arc::new(move |window, _cx| {
+                    focus_for_probe.focus(window);
+                    window.refresh();
+                }),
+            );
+        }
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        GenUiFormFieldPrepaint {
+            model,
+            focus_handle,
+            hitbox,
+            line,
+            origin,
+            selection,
+            is_focused,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+        let border_color = if prepaint.is_focused {
+            self.palette.active_border()
+        } else {
+            rgba(self.palette.line)
+        };
+        window.paint_quad(gpui::quad(
+            bounds,
+            px(radius::legacy::R6),
+            rgb(self.palette.sunk),
+            px(border::HAIRLINE),
+            border_color,
+            gpui::BorderStyle::default(),
+        ));
+        if prepaint.is_focused {
+            window.handle_input(
+                &prepaint.focus_handle,
+                ElementInputHandler::new(bounds, prepaint.model.clone()),
+                cx,
+            );
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let text_is_empty = prepaint.model.read(cx).buffer.text().is_empty();
+            let sel_start = if text_is_empty {
+                prepaint.origin.x
+            } else {
+                prepaint.origin.x + prepaint.line.x_for_index(prepaint.selection.start)
+            };
+            let sel_end = if text_is_empty {
+                prepaint.origin.x
+            } else {
+                prepaint.origin.x + prepaint.line.x_for_index(prepaint.selection.end)
+            };
+            if prepaint.is_focused && !prepaint.selection.is_empty() && !text_is_empty {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(
+                        point(sel_start, prepaint.origin.y),
+                        size(sel_end - sel_start, px(type_scale::LH_BODY)),
+                    ),
+                    rgba(self.palette.ime_bg),
+                ));
+            }
+            let _ = prepaint
+                .line
+                .paint(prepaint.origin, px(type_scale::LH_BODY), window, cx);
+            if prepaint.is_focused && prepaint.selection.is_empty() {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(
+                        point(sel_end, prepaint.origin.y),
+                        size(px(border::THICK), px(type_scale::LH_BODY)),
+                    ),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        });
+        let click_hitbox = prepaint.hitbox.clone();
+        let click_focus = prepaint.focus_handle.clone();
+        let click_model = prepaint.model.clone();
+        let click_line = prepaint.line.clone();
+        let click_origin = prepaint.origin;
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble
+                && event.button == MouseButton::Left
+                && click_hitbox.is_hovered(window)
+            {
+                click_focus.focus(window);
+                click_model.update(cx, |state, _| {
+                    if !state.buffer.text().is_empty() {
+                        let utf8_ix =
+                            click_line.closest_index_for_x(event.position.x - click_origin.x);
+                        state.buffer.set_cursor_utf8(utf8_ix);
+                    }
+                });
+                cx.stop_propagation();
+                window.refresh();
+            }
+        });
+        let key_focus = prepaint.focus_handle.clone();
+        let key_model = prepaint.model.clone();
+        window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && key_focus.is_focused(window) {
+                let handled =
+                    key_model.update(cx, |state, cx| state.on_key_down(event, window, cx));
+                if handled {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            }
+        });
+    }
+}
+
 fn render_form_body(
     form: FormBodySpec<'_>,
     evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let FormBodySpec {
+        scope_key,
         block_id,
         title,
         subtitle,
@@ -1086,6 +1712,11 @@ fn render_form_body(
         submitted,
     } = form;
     let palette = ctx.palette;
+    let static_palette = ThemePalette::for_mode(palette.mode);
+    let stored_draft = form_state_store()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(scope_key, block_id));
     let mut container = div()
         .flex()
         .flex_col()
@@ -1106,11 +1737,17 @@ fn render_form_body(
     }
 
     let mut effective_values = HashMap::with_capacity(fields.len());
-    for field in fields {
+    for (idx, field) in fields.iter().enumerate() {
         let value = ctx
             .form_values
             .and_then(|map| map.get(&field.id))
             .cloned()
+            .or_else(|| {
+                stored_draft
+                    .as_ref()
+                    .and_then(|map| map.get(&field.id))
+                    .cloned()
+            })
             .unwrap_or_else(|| field.value.clone());
         effective_values.insert(field.id.clone(), value.clone());
 
@@ -1121,7 +1758,7 @@ fn render_form_body(
         };
         let has_value = !value.trim().is_empty();
         let display_value = if has_value {
-            value
+            value.clone()
         } else if !field.placeholder.trim().is_empty() {
             field.placeholder.clone()
         } else {
@@ -1153,31 +1790,50 @@ fn render_form_body(
             );
         }
 
+        let input_box = if submitted {
+            div()
+                .min_h(px(genui::FORM_FIELD_MIN_HEIGHT_PX))
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .flex()
+                .items_center()
+                .rounded(px(radius::legacy::R6))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::BODY))
+                .text_color(if has_value {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg4)
+                })
+                .child(display_value)
+                .into_any_element()
+        } else {
+            GenUiFormFieldElement {
+                id: ElementId::Name(
+                    format!("genui-form-field-{scope_key}-{block_id}-{idx}-{}", field.id).into(),
+                ),
+                scope_key: scope_key.to_string(),
+                block_id: block_id.to_string(),
+                field_id: field.id.clone(),
+                external_value: value,
+                placeholder: field.placeholder.clone(),
+                palette: static_palette,
+                on_change: ctx.on_change_form_field.clone(),
+                layout_probe: ctx.layout_probe.clone(),
+                click_probe: ctx.click_probe.clone(),
+            }
+            .into_any_element()
+        };
+
         container = container.child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(space::S1_5U))
                 .child(label_row)
-                .child(
-                    div()
-                        .min_h(px(genui::FORM_FIELD_MIN_HEIGHT_PX))
-                        .px(px(space::S3U))
-                        .py(px(space::S1_5U))
-                        .flex()
-                        .items_center()
-                        .rounded(px(radius::legacy::R6))
-                        .bg(rgb(palette.sunk))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(type_scale::BODY))
-                        .text_color(if has_value {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg4)
-                        })
-                        .child(display_value),
-                ),
+                .child(input_box),
         );
     }
 
@@ -1199,21 +1855,37 @@ fn render_form_body(
         });
 
     if can_submit {
+        let scope_owned = scope_key.to_string();
         let block_id_owned = block_id.to_string();
         let values_to_send = effective_values;
         let fields_owned = fields.to_vec();
         let legacy_cb = ctx.callbacks.on_submit_form.clone();
         let typed_cb = ctx.on_submit_typed.clone();
-        submit_btn = submit_btn.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            move |_event, _window, _cx| {
+        let submit_action: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> =
+            Arc::new(move |window, _cx| {
+                let latest_values =
+                    resolve_form_submit_values(&scope_owned, &block_id_owned, &values_to_send);
                 dispatch_form_submit(
                     &block_id_owned,
                     &fields_owned,
-                    &values_to_send,
+                    &latest_values,
                     typed_cb.as_ref(),
                     legacy_cb.as_ref(),
                 );
+                window.refresh();
+            });
+        if let Some(probe) = &ctx.click_probe
+            && let Ok(mut map) = probe.lock()
+        {
+            map.insert(
+                format!("genui-form-submit:{block_id}"),
+                Arc::clone(&submit_action),
+            );
+        }
+        submit_btn = submit_btn.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            move |_event, window, cx| {
+                submit_action(window, cx);
             },
         );
     }
@@ -1228,7 +1900,13 @@ fn render_form_body(
     }
 
     let footer_hint = if submitted {
-        SUBMITTED_NOTICE
+        if ctx.banner_override.is_some() {
+            THREAD_FORM_SUBMITTED_NOTICE
+        } else {
+            SUBMITTED_NOTICE
+        }
+    } else if ctx.banner_override.is_some() {
+        THREAD_FORM_HINT
     } else {
         REVIEW_GATE_HINT
     };
@@ -1247,7 +1925,17 @@ fn render_form_body(
                     .text_color(rgb(palette.fg4))
                     .child(footer_hint),
             )
-            .child(submit_btn),
+            .child(submit_btn)
+            .when_some(ctx.layout_probe.clone(), |el, probe| {
+                let probe_key = format!("genui-form-submit:{block_id}");
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Some(btn_bounds) = children.get(1).copied()
+                        && let Ok(mut map) = probe.lock()
+                    {
+                        map.insert(probe_key.clone(), btn_bounds);
+                    }
+                })
+            }),
     )
 }
 
@@ -2244,10 +2932,22 @@ fn render_toggle_group_body(
             let block_id_owned = block_id.to_string();
             let toggle_id = item.id.clone();
             let next_state = !enabled;
+            let toggle_action: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> =
+                Arc::new(move |_window, _cx| {
+                    cb(block_id_owned.clone(), toggle_id.clone(), next_state);
+                });
+            if let Some(probe) = &ctx.click_probe
+                && let Ok(mut map) = probe.lock()
+            {
+                map.insert(
+                    format!("genui-toggle:{block_id}:{}", item.id),
+                    Arc::clone(&toggle_action),
+                );
+            }
             switch = switch.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
-                move |_event, _window, _cx| {
-                    cb(block_id_owned.clone(), toggle_id.clone(), next_state);
+                move |_event, window, cx| {
+                    toggle_action(window, cx);
                 },
             );
         }
@@ -2275,6 +2975,16 @@ fn render_toggle_group_body(
             .py_2p5()
             .child(label_col)
             .child(switch);
+        if let Some(probe) = ctx.layout_probe.clone() {
+            let probe_key = format!("genui-toggle:{block_id}:{}", item.id);
+            row = row.on_children_prepainted(move |children, _, _| {
+                if let Some(switch_bounds) = children.get(1).copied()
+                    && let Ok(mut map) = probe.lock()
+                {
+                    map.insert(probe_key.clone(), switch_bounds);
+                }
+            });
+        }
         if idx + 1 < toggles.len() {
             row = row.border_b_1().border_color(rgba(palette.line));
         }
@@ -4304,5 +5014,70 @@ mod tests {
 
         let mut col = apply_choice_option_col_min_width(div().flex_1().min_w_0());
         assert_eq!(col.style().min_size.width, Some(px(space::S9U).into()));
+    }
+
+    #[test]
+    fn inline_a2ui_form_parses_and_blocks_spoofed_secret_forms() {
+        let form = parse_inline_a2ui_block(
+            "msg-form:a2ui:0",
+            r#"{"kind":"form","title":"대상 입력","submitLabel":"적용 보내기","fields":[{"id":"repo","label":"저장소","placeholder":"owner/repo","required":true},{"id":"count","label":"횟수","type":"integer","value":"3"}]}"#,
+        )
+        .expect("inline a2ui form should parse");
+        assert_eq!(form.kind, GenUiKind::Form);
+        assert!(matches!(
+            resolve_genui_view(&form),
+            GenUiResolvedView::Form {
+                ref fields,
+                submitted: false,
+                ..
+            } if fields.len() == 2 && fields[0].id == "repo" && fields[1].value == "3"
+        ));
+
+        let secret_form = parse_inline_a2ui_block(
+            "msg-secret-form:a2ui:0",
+            r#"{"kind":"form","title":"설정 입력","fields":[{"id":"api_token","label":"API Token"}]}"#,
+        )
+        .expect("parses wire then degrades via policy gate");
+        assert!(matches!(
+            resolve_genui_view(&secret_form),
+            GenUiResolvedView::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn form_draft_store_scopes_by_session_merges_edits_and_clears_on_submit() {
+        clear_form_draft_values("sess-g57-a", "blk-f1");
+        clear_form_draft_values("sess-g57-b", "blk-f1");
+
+        set_form_draft_field("sess-g57-a", "blk-f1", "repo", "octocat/hello");
+        set_form_draft_field("sess-g57-b", "blk-f1", "repo", "other/repo");
+
+        let vals_a = get_form_draft_values("sess-g57-a", "blk-f1");
+        let vals_b = get_form_draft_values("sess-g57-b", "blk-f1");
+        assert_eq!(
+            vals_a.get("repo").map(String::as_str),
+            Some("octocat/hello")
+        );
+        assert_eq!(vals_b.get("repo").map(String::as_str), Some("other/repo"));
+
+        let mut initial = HashMap::new();
+        initial.insert("repo".to_string(), "".to_string());
+        initial.insert("count".to_string(), "3".to_string());
+        let merged = resolve_form_submit_values("sess-g57-a", "blk-f1", &initial);
+        assert_eq!(
+            merged.get("repo").map(String::as_str),
+            Some("octocat/hello")
+        );
+        assert_eq!(merged.get("count").map(String::as_str), Some("3"));
+
+        clear_form_draft_values("sess-g57-a", "blk-f1");
+        assert!(get_form_draft_values("sess-g57-a", "blk-f1").is_empty());
+        assert_eq!(
+            get_form_draft_values("sess-g57-b", "blk-f1")
+                .get("repo")
+                .map(String::as_str),
+            Some("other/repo")
+        );
+        clear_form_draft_values("sess-g57-b", "blk-f1");
     }
 }
