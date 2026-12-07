@@ -5,12 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{
-    AfState, ComputerStatusDto, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse,
-    ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest, NetworkSettingsResponse,
-    Project, ProjectPatchResult, ProjectSettingsPatch, ProviderInfo, RESPONSE_STYLE_PRESETS,
-    RemoteDevice, ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel,
-    UpdateMode, UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse,
-    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
+    AfState, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableReason, ComputerStatusDto, CustomModelEntry, GitHubConnectionResponse,
+    ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
+    NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch, ProviderInfo,
+    RESPONSE_STYLE_PRESETS, RemoteDevice, ResponseStyleSettings, SecretsListResponse,
+    SettingsDocument, TokenSaverLevel, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
+    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
+    validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -21,6 +23,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::banners::capability_reason_ko;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
@@ -582,7 +585,45 @@ pub(crate) fn computer_helper_badge(available: bool) -> (&'static str, &'static 
     }
 }
 
-pub(crate) fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, bool) {
+pub(crate) fn resolve_pane_capability_state(
+    caps: Option<&Capabilities>,
+    id: CapabilityId,
+) -> Option<CapabilityState> {
+    let caps = caps?;
+    if caps.schema != CAPABILITIES_SCHEMA {
+        return Some(CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::NotBuilt,
+        });
+    }
+    Some(
+        caps.items
+            .get(id.id())
+            .copied()
+            .unwrap_or(CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            }),
+    )
+}
+
+fn pane_capability_unavailable_text(caps: Option<&Capabilities>, id: CapabilityId) -> &'static str {
+    match resolve_pane_capability_state(caps, id) {
+        Some(CapabilityState::Available) => "사용 가능",
+        Some(CapabilityState::Unavailable { reason }) => capability_reason_ko(reason),
+        None => "서버 기능 확인 중",
+    }
+}
+
+fn should_refresh_voice_inventory(caps: Option<&Capabilities>) -> bool {
+    matches!(
+        resolve_pane_capability_state(caps, CapabilityId::VoiceSpeech),
+        Some(CapabilityState::Available)
+    ) || matches!(
+        resolve_pane_capability_state(caps, CapabilityId::VoiceLocalStt),
+        Some(CapabilityState::Available)
+    )
+}
+
+fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, bool) {
     match result {
         Ok(msg) => {
             let trimmed = msg.trim();
@@ -812,6 +853,7 @@ pub struct SettingsPane {
     pub selected_project_id: Option<String>,
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
+    pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
     pub secrets: SecretsListResponse,
@@ -872,6 +914,7 @@ impl SettingsPane {
             selected_project_id: None,
             selected_custom_provider_id: None,
             af_state: None,
+            capabilities: None,
             computer_status: None,
             computer_feedback: None,
             secrets: SecretsListResponse::default(),
@@ -1140,6 +1183,28 @@ impl SettingsPane {
         cx.notify();
     }
 
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            if !self.capability_is_available(CapabilityId::ImagesConnectionTest) {
+                self.image_test_busy = false;
+            }
+            cx.notify();
+        }
+    }
+
+    fn capability_state(&self, id: CapabilityId) -> Option<CapabilityState> {
+        resolve_pane_capability_state(self.capabilities.as_ref(), id)
+    }
+
+    fn capability_is_available(&self, id: CapabilityId) -> bool {
+        matches!(self.capability_state(id), Some(CapabilityState::Available))
+    }
+
+    fn capability_unavailable_text(&self, id: CapabilityId) -> &'static str {
+        pane_capability_unavailable_text(self.capabilities.as_ref(), id)
+    }
+
     /// Triggers initial data fetches relevant to the active tab.
     pub fn refresh_active_tab_data(&self) {
         match self.active_tab {
@@ -1154,7 +1219,9 @@ impl SettingsPane {
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
-                (self.callbacks.on_refresh_voice)();
+                if should_refresh_voice_inventory(self.capabilities.as_ref()) {
+                    (self.callbacks.on_refresh_voice)();
+                }
                 (self.callbacks.on_refresh_secrets)();
             }
             SettingsTab::UpdatesNetwork => {
@@ -3934,6 +4001,21 @@ impl SettingsPane {
                                     status_pill(palette, "○", "비활성", StatusTone::Idle)
                                 }),
                         )
+                        .when_some(
+                            eng.reason
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned),
+                            |d, r| {
+                                d.child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T10_5))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(r),
+                                )
+                            },
+                        )
                         .when_some(eng.default_model.clone(), |d, m| {
                             d.child(
                                 div()
@@ -3947,11 +4029,28 @@ impl SettingsPane {
             }
             img_card = img_card.child(engines_grid);
         }
+        let img_engine_help = self
+            .image_engines
+            .as_ref()
+            .and_then(|r| r.active.as_ref())
+            .and_then(|a| {
+                if let Some(id) = a.engine.as_deref() {
+                    let label = self
+                        .image_engines
+                        .as_ref()
+                        .and_then(|r| r.engines.iter().find(|e| e.id == id))
+                        .map(|e| e.label.as_str())
+                        .unwrap_or(id);
+                    Some(format!("현재 활성 엔진: {label}"))
+                } else {
+                    a.reason.clone()
+                }
+            });
         img_card = img_card
             .child(Self::render_setting_row(
                 palette,
                 "기본 이미지 엔진",
-                None,
+                img_engine_help,
                 {
                     let mut epills = div().flex().flex_wrap().gap(px(space::S1U));
                     for (eid, elabel) in [
@@ -4051,71 +4150,109 @@ impl SettingsPane {
                         cx,
                     )),
             ))
-            .child(Self::render_setting_row(
-                palette,
-                "일일 생성 한도 · 엔진 테스트",
-                Some(format!(
-                    "일일 상한: {}장{}",
-                    ig.daily_cap,
-                    self.image_engines
-                        .as_ref()
-                        .and_then(|r| r.usage.as_ref())
-                        .map(|u| format!(" (오늘 {}장 사용)", u.total))
-                        .unwrap_or_default()
-                )),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(Self::render_action_button(
-                        "settings-img-cap-dec",
-                        "-5",
-                        false,
-                        palette,
-                        |this, _, cx| {
-                            let next = this.settings.image_generation.daily_cap.saturating_sub(5);
-                            this.settings.image_generation.daily_cap = next;
-                            this.dispatch_settings_patch(json!({
-                                "imageGeneration": { "dailyCap": next }
-                            }));
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_action_button(
-                        "settings-img-cap-inc",
-                        "+5",
-                        false,
-                        palette,
-                        |this, _, cx| {
-                            let next = this.settings.image_generation.daily_cap.saturating_add(5);
-                            this.settings.image_generation.daily_cap = next;
-                            this.dispatch_settings_patch(json!({
-                                "imageGeneration": { "dailyCap": next }
-                            }));
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_action_button(
-                        "settings-img-test-run",
-                        if self.image_test_busy {
-                            "테스트 중..."
+            .child({
+                let img_test_avail =
+                    self.capability_is_available(CapabilityId::ImagesConnectionTest);
+                let img_test_reason =
+                    self.capability_unavailable_text(CapabilityId::ImagesConnectionTest);
+                Self::render_setting_row(
+                    palette,
+                    "일일 생성 한도 · 엔진 테스트",
+                    Some(if img_test_avail {
+                        format!(
+                            "일일 상한: {}장{}",
+                            ig.daily_cap,
+                            self.image_engines
+                                .as_ref()
+                                .and_then(|r| r.usage.as_ref())
+                                .map(|u| format!(" (오늘 {}장 사용)", u.total))
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "일일 상한: {}장{} · 연결 테스트: {img_test_reason}",
+                            ig.daily_cap,
+                            self.image_engines
+                                .as_ref()
+                                .and_then(|r| r.usage.as_ref())
+                                .map(|u| format!(" (오늘 {}장 사용)", u.total))
+                                .unwrap_or_default()
+                        )
+                    }),
+                    {
+                        let mut controls = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(Self::render_action_button(
+                                "settings-img-cap-dec",
+                                "-5",
+                                false,
+                                palette,
+                                |this, _, cx| {
+                                    let next =
+                                        this.settings.image_generation.daily_cap.saturating_sub(5);
+                                    this.settings.image_generation.daily_cap = next;
+                                    this.dispatch_settings_patch(json!({
+                                        "imageGeneration": { "dailyCap": next }
+                                    }));
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(Self::render_action_button(
+                                "settings-img-cap-inc",
+                                "+5",
+                                false,
+                                palette,
+                                |this, _, cx| {
+                                    let next =
+                                        this.settings.image_generation.daily_cap.saturating_add(5);
+                                    this.settings.image_generation.daily_cap = next;
+                                    this.dispatch_settings_patch(json!({
+                                        "imageGeneration": { "dailyCap": next }
+                                    }));
+                                    cx.notify();
+                                },
+                                cx,
+                            ));
+                        if img_test_avail {
+                            controls = controls.child(Self::render_action_button(
+                                "settings-img-test-run",
+                                if self.image_test_busy {
+                                    "테스트 중..."
+                                } else {
+                                    "이미지 테스트"
+                                },
+                                true,
+                                palette,
+                                |this, _, cx| {
+                                    if !this
+                                        .capability_is_available(CapabilityId::ImagesConnectionTest)
+                                    {
+                                        return;
+                                    }
+                                    this.image_test_busy = true;
+                                    (this.callbacks.on_test_image_generation)(
+                                        this.selected_project_id.clone(),
+                                    );
+                                    cx.notify();
+                                },
+                                cx,
+                            ));
                         } else {
-                            "이미지 테스트"
-                        },
-                        true,
-                        palette,
-                        |this, _, cx| {
-                            this.image_test_busy = true;
-                            (this.callbacks.on_test_image_generation)(
-                                this.selected_project_id.clone(),
-                            );
-                            cx.notify();
-                        },
-                        cx,
-                    )),
-            ));
+                            controls = controls.child(status_pill(
+                                palette,
+                                "○",
+                                format!("테스트 {img_test_reason}"),
+                                StatusTone::Idle,
+                            ));
+                        }
+                        controls
+                    },
+                )
+            });
         if let Some(res) = &self.image_test_result {
             let msg = if res.ok {
                 format!(
@@ -4145,10 +4282,19 @@ impl SettingsPane {
         col = col.child(img_card);
 
         let voice = self.settings.voice.clone();
+        let voice_speech_avail = self.capability_is_available(CapabilityId::VoiceSpeech);
+        let voice_local_avail = self.capability_is_available(CapabilityId::VoiceLocalStt);
+        let voice_any_avail = voice_speech_avail || voice_local_avail;
+        let voice_speech_reason = self.capability_unavailable_text(CapabilityId::VoiceSpeech);
+        let voice_local_reason = self.capability_unavailable_text(CapabilityId::VoiceLocalStt);
         let mut voice_card = Self::render_section_card(
             palette,
             "음성 받아쓰기 · 읽어주기",
-            Some("받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다."),
+            Some(if voice_any_avail {
+                "받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다."
+            } else {
+                "서버 음성 엔진이 아직 비활성 상태입니다. 아래 설정만 저장되며 서버 음성 조회는 제한됩니다."
+            }),
         );
         let local_models_count = self
             .local_voice
@@ -4160,9 +4306,11 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "받아쓰기 엔진",
-                Some(format!(
-                    "로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지"
-                )),
+                Some(if voice_any_avail {
+                    format!("로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지")
+                } else {
+                    format!("로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}")
+                }),
                 {
                     let mut vpills = div().flex().flex_wrap().gap(px(space::S1U));
                     for (vid, vlabel) in [
@@ -4187,14 +4335,29 @@ impl SettingsPane {
                             cx,
                         ));
                     }
-                    vpills.child(Self::render_action_button(
-                        "settings-voice-refresh",
-                        "음성 목록 새로고침",
-                        false,
-                        palette,
-                        |this, _, _| (this.callbacks.on_refresh_voice)(),
-                        cx,
-                    ))
+                    if voice_any_avail {
+                        vpills.child(Self::render_action_button(
+                            "settings-voice-refresh",
+                            "음성 목록 새로고침",
+                            false,
+                            palette,
+                            |this, _, _| {
+                                if this.capability_is_available(CapabilityId::VoiceSpeech)
+                                    || this.capability_is_available(CapabilityId::VoiceLocalStt)
+                                {
+                                    (this.callbacks.on_refresh_voice)();
+                                }
+                            },
+                            cx,
+                        ))
+                    } else {
+                        vpills.child(status_pill(
+                            palette,
+                            "○",
+                            "서버 음성 기능 제한",
+                            StatusTone::Needs,
+                        ))
+                    }
                 },
             ))
             .child(Self::render_setting_row(
@@ -4398,6 +4561,53 @@ impl SettingsPane {
             .and_then(|u| u.can_restart)
             .unwrap_or(false);
 
+        let self_update_avail = self.capability_is_available(CapabilityId::AppSelfUpdate);
+        let self_update_reason = self.capability_unavailable_text(CapabilityId::AppSelfUpdate);
+        let upd_mode_label = match self
+            .updates
+            .as_ref()
+            .and_then(|u| u.mode)
+            .unwrap_or_else(|| self.settings.updates.effective_mode())
+        {
+            UpdateMode::Off => "끄기",
+            UpdateMode::Notify => "알림",
+            UpdateMode::Auto => "자동 설치",
+        };
+        let upd_source_label = match self.updates.as_ref().and_then(|u| u.source.as_deref()) {
+            Some("desktop") => "데스크톱 앱",
+            Some("packaged") => "패키지",
+            _ => "소스 빌드",
+        };
+        let upd_desc = if let Some(err) = self
+            .updates
+            .as_ref()
+            .and_then(|u| u.error.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 안내: {err}")
+        } else if avail {
+            format!(
+                "새 버전({})을 설치할 수 있습니다. (모드: {upd_mode_label} · 출처: {upd_source_label})",
+                self.updates
+                    .as_ref()
+                    .and_then(|u| u.latest.as_deref())
+                    .unwrap_or("최신")
+            )
+        } else if let Some(checked_at) = self
+            .updates
+            .as_ref()
+            .and_then(|u| u.checked_at.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!(
+                "최신 상태입니다. (모드: {upd_mode_label} · 출처: {upd_source_label} · 확인: {checked_at})"
+            )
+        } else {
+            format!("최신 상태입니다. (모드: {upd_mode_label} · 출처: {upd_source_label})")
+        };
+
         let mut upd_card = Self::render_section_card(
             palette,
             "AgentFlow Desk 업데이트 · 정보",
@@ -4406,20 +4616,11 @@ impl SettingsPane {
         upd_card = upd_card.child(Self::render_setting_row(
             palette,
             format!("현재 버전 v{current_ver}"),
-            Some(if avail {
-                format!(
-                    "새 버전({})을 설치할 수 있습니다.",
-                    self.updates
-                        .as_ref()
-                        .and_then(|u| u.latest.as_deref())
-                        .unwrap_or("최신")
-                )
-            } else {
-                "최신 상태입니다.".to_string()
-            }),
+            Some(upd_desc),
             div()
                 .flex()
                 .flex_wrap()
+                .items_center()
                 .gap(px(space::S1_5U))
                 .child(Self::render_action_button(
                     "settings-upd-check",
@@ -4437,37 +4638,80 @@ impl SettingsPane {
                     |this, _, _| (this.callbacks.on_fetch_update_notes)(None),
                     cx,
                 ))
-                .when(avail, |d| {
+                .when(self_update_avail && avail, |d| {
                     d.child(Self::render_action_button(
                         "settings-upd-install",
                         "지금 업데이트",
                         true,
                         palette,
-                        |this, _, _| (this.callbacks.on_install_update)(),
+                        |this, _, _| {
+                            if this.capability_is_available(CapabilityId::AppSelfUpdate) {
+                                (this.callbacks.on_install_update)();
+                            }
+                        },
                         cx,
                     ))
                 })
-                .when(can_restart, |d| {
+                .when(self_update_avail && can_restart, |d| {
                     d.child(Self::render_action_button(
                         "settings-upd-restart",
                         "재시작",
                         false,
                         palette,
-                        |this, _, _| (this.callbacks.on_restart_update)(),
+                        |this, _, _| {
+                            if this.capability_is_available(CapabilityId::AppSelfUpdate) {
+                                (this.callbacks.on_restart_update)();
+                            }
+                        },
                         cx,
                     ))
                 })
-                .when(can_rollback, |d| {
+                .when(self_update_avail && can_rollback, |d| {
                     d.child(Self::render_action_button(
                         "settings-upd-rollback",
                         "이전 버전 롤백",
                         false,
                         palette,
-                        |this, _, _| (this.callbacks.on_rollback_update)(),
+                        |this, _, _| {
+                            if this.capability_is_available(CapabilityId::AppSelfUpdate) {
+                                (this.callbacks.on_rollback_update)();
+                            }
+                        },
                         cx,
+                    ))
+                })
+                .when(!self_update_avail, |d| {
+                    d.child(status_pill(
+                        palette,
+                        "○",
+                        format!("자체 업데이트 {self_update_reason}"),
+                        StatusTone::Idle,
                     ))
                 }),
         ));
+        if !self_update_avail
+            && let Some(cmd) = self
+                .updates
+                .as_ref()
+                .and_then(|u| u.command.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            upd_card = upd_card.child(
+                div()
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("수동 업데이트 명령: {cmd}")),
+            );
+        }
         if let Some(notes) = &self.update_notes {
             let summary = notes
                 .body
@@ -6380,5 +6624,107 @@ mod tests {
         assert!(!current.is_enabled("agy"));
         assert!(current.is_enabled("claude"));
         assert!(!failover_sync.confirmed.is_enabled("agy"));
+    }
+
+    #[test]
+    fn settings_pane_gates_voice_images_and_updates_capabilities_honestly() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(
+            resolve_pane_capability_state(None, CapabilityId::ImagesConnectionTest),
+            None
+        );
+        assert_eq!(
+            pane_capability_unavailable_text(None, CapabilityId::AppSelfUpdate),
+            "서버 기능 확인 중"
+        );
+        assert!(!should_refresh_voice_inventory(None));
+
+        let unavailable_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::ImagesConnectionTest.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::NotBuilt,
+                    },
+                ),
+                (
+                    CapabilityId::AppSelfUpdate.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::VoiceSpeech.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::NotBuilt,
+                    },
+                ),
+                (
+                    CapabilityId::VoiceLocalStt.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::NotBuilt,
+                    },
+                ),
+            ]),
+        };
+        assert_eq!(
+            pane_capability_unavailable_text(
+                Some(&unavailable_caps),
+                CapabilityId::ImagesConnectionTest
+            ),
+            "미지원 기능"
+        );
+        assert_eq!(
+            pane_capability_unavailable_text(Some(&unavailable_caps), CapabilityId::AppSelfUpdate),
+            "비활성화됨"
+        );
+        assert!(!should_refresh_voice_inventory(Some(&unavailable_caps)));
+
+        let future_schema_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA + 1,
+            items: BTreeMap::from([(
+                CapabilityId::VoiceSpeech.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        assert!(!should_refresh_voice_inventory(Some(&future_schema_caps)));
+
+        let available_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::ImagesConnectionTest.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AppSelfUpdate.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::VoiceSpeech.id().to_string(),
+                    CapabilityState::Available,
+                ),
+            ]),
+        };
+        assert_eq!(
+            resolve_pane_capability_state(
+                Some(&available_caps),
+                CapabilityId::ImagesConnectionTest
+            ),
+            Some(CapabilityState::Available)
+        );
+        assert_eq!(
+            resolve_pane_capability_state(Some(&available_caps), CapabilityId::AppSelfUpdate),
+            Some(CapabilityState::Available)
+        );
+        assert!(should_refresh_voice_inventory(Some(&available_caps)));
+        assert_eq!(
+            resolve_pane_capability_state(Some(&available_caps), CapabilityId::VoiceLocalStt),
+            Some(CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            })
+        );
     }
 }

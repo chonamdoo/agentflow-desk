@@ -16,7 +16,9 @@ const LONG_IMPORT_ERR: &str = "https://registry.internal.example.com/packs/secur
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(BotImportViews, SOURCES;
     "typical", Typical, typical, || sv(&["봇 가져오기 · 큐레이션 팩", "코드 리뷰 봇"]), None;
     "loading", Empty, loading, || sv(&["봇 가져오기 · 큐레이션 팩", "추천 봇 팩 목록을 불러오는 중입니다…"]), None;
+    "paste-empty", Empty, paste_empty, || sv(&["봇 가져오기 · 큐레이션 팩", "설정을 붙여 넣으면 안전 미리보기를 실행할 수 있습니다."]), None;
     "import-preview", Dense, import_preview, || sv(&["봇 가져오기 · 큐레이션 팩", "링크에서 가져오기 (HTTPS 또는 커밋 고정 GitHub blob/raw URL)", "안전 권한 요약 · 보안 감사 봇 팩"]), None;
+    "paste-multiline", Dense, paste_multiline, || sv(&["봇 가져오기 · 큐레이션 팩", "YAML (agents.yaml / skills.yaml), BOT.md 또는 JSON 설정 붙여넣기"]), None;
     "blocked", Blocked, blocked, || sv(&["봇 가져오기 · 큐레이션 팩", "외부 링크가 허용 목록에 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["봇 가져오기 · 큐레이션 팩", LONG_IMPORT_ERR]), None;
 );
@@ -122,5 +124,23 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         m.state.active_tab = AddBotTab::Import;
         m.state.import_state.import_mode = ImportInputMode::Link;
         m.state.import_state.error_message = Some(LONG_IMPORT_ERR.into());
+    })
+}
+
+fn paste_empty(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        m.state.active_tab = AddBotTab::Import;
+        m.state.import_state.import_mode = ImportInputMode::PasteBundle;
+    })
+}
+
+fn paste_multiline(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        m.state.active_tab = AddBotTab::Import;
+        m.state.import_state.import_mode = ImportInputMode::PasteBundle;
+        m.state.import_state.bundle_composer.replace_text_in_range(
+            None,
+            "---\nname: release-audit-bot\nmode: plan\n---\n# Role\nInspect changes.\n",
+        );
     })
 }
