@@ -938,10 +938,11 @@ async fn verify_bot_origin_row(
     provider: SupportedProvider,
     origin: BotOriginAxis,
     write_mode: BotWriteMode,
-    ok_resume: bool,
-    expect_fail: bool,
-    estop: bool,
+    fault: D2aFault,
 ) {
+    let ok_resume = fault == D2aFault::OkResume;
+    let expect_fail = fault == D2aFault::ProviderFail;
+    let estop = fault == D2aFault::EstopActive;
     let bot_id = format!("bot-{tag}");
     create_bot_with_mode(harness, &bot_id, provider, write_mode).await;
     let agy_blocked = is_agy_bot_blocked(provider, origin, write_mode);
@@ -1325,9 +1326,7 @@ async fn matrix_d2a_pairwise_bot_runs_e2e() {
             row.provider,
             row.origin,
             row.write_mode,
-            row.fault == D2aFault::OkResume,
-            row.fault == D2aFault::ProviderFail,
-            row.fault == D2aFault::EstopActive,
+            row.fault,
         )
         .await;
     }
@@ -1790,9 +1789,7 @@ async fn matrix_class_a_safety_pins_e2e() {
                     provider,
                     origin,
                     write_mode,
-                    false,
-                    false,
-                    false,
+                    D2aFault::OkNormal,
                 )
                 .await;
             }
@@ -1804,9 +1801,7 @@ async fn matrix_class_a_safety_pins_e2e() {
                     provider,
                     origin,
                     BotWriteMode::WorkspaceWrite,
-                    false,
-                    false,
-                    true,
+                    D2aFault::EstopActive,
                 )
                 .await;
             }
