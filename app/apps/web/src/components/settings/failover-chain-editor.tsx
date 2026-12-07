@@ -130,9 +130,7 @@ export function FailoverChainEditor() {
         );
         syncStateRef.current = committed;
         setSyncState(committed);
-        if (committed.pending.length === 0) {
-          queryClient.setQueryData(failoverSettingsKey, updated);
-        }
+        queryClient.setQueryData(failoverSettingsKey, updated);
       } catch (error) {
         const rolledBack = rollbackAccountFailoverPatch(syncStateRef.current, seq);
         syncStateRef.current = rolledBack;

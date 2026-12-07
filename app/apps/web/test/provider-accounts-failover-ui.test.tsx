@@ -737,7 +737,7 @@ describe("Provider accounts & quota failover Web UI", () => {
     const baseClient = createMockClient();
     const base = makeAccountsFixture();
     let serverState = defaultProviderFailoverSettingsState();
-    const deferredResolvers: Array<() => void> = [];
+    const deferredActions: Array<(rejectWith?: Error) => void> = [];
     const callOrder: string[] = [];
 
     const updateFailoverSpy = vi.fn(
@@ -746,8 +746,12 @@ describe("Provider accounts & quota failover Web UI", () => {
         patch: { autoSwitchOnLimit?: boolean; backupAccountIds?: string[] },
       ) => {
         callOrder.push(provider);
-        return new Promise<ProviderFailoverSettingsState>((resolve) => {
-          deferredResolvers.push(() => {
+        return new Promise<ProviderFailoverSettingsState>((resolve, reject) => {
+          deferredActions.push((rejectWith) => {
+            if (rejectWith) {
+              reject(rejectWith);
+              return;
+            }
             serverState = {
               ...serverState,
               accountFailover: {
@@ -817,10 +821,10 @@ describe("Provider accounts & quota failover Web UI", () => {
     await waitFor(() => {
       expect(callOrder).toEqual(["claude"]);
     });
-    expect(deferredResolvers).toHaveLength(1);
+    expect(deferredActions).toHaveLength(1);
 
     await act(async () => {
-      deferredResolvers[0]?.();
+      deferredActions[0]?.();
     });
 
     await waitFor(() => {
@@ -831,10 +835,32 @@ describe("Provider accounts & quota failover Web UI", () => {
     expect(
       qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.claude
         .autoSwitchOnLimit,
-    ).toBe(false);
+    ).toBe(true);
 
     await act(async () => {
-      deferredResolvers[1]?.();
+      deferredActions[1]?.(new Error("codex patch failed"));
+    });
+
+    expect(await screen.findByText("codex patch failed")).toBeTruthy();
+    await waitFor(() => {
+      expect(codexToggle.getAttribute("aria-checked")).toBe("false");
+    });
+    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
+    expect(
+      qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.claude
+        .autoSwitchOnLimit,
+    ).toBe(true);
+    expect(
+      qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.codex
+        .autoSwitchOnLimit,
+    ).toBe(false);
+
+    fireEvent.click(codexToggle);
+    await waitFor(() => {
+      expect(callOrder).toEqual(["claude", "codex", "codex"]);
+    });
+    await act(async () => {
+      deferredActions[2]?.();
     });
 
     await waitFor(() => {
