@@ -13,7 +13,14 @@ import { detectTrigger, rankCommands, type Trigger } from "./trigger";
  */
 export type SuggestionSource =
   | { kind: "session"; sessionId: string; sideChatDisabledReason?: string | null }
-  | { kind: "project"; projectId: string; provider: string | null };
+  | { kind: "project"; projectId: string; provider: string | null }
+  | {
+      kind: "role";
+      role: "orchestrator" | "pm";
+      projectId: string | null;
+      provider: string | null;
+      sideChatDisabledReason?: string | null;
+    };
 
 /** Suggestions for the active `@` or `/` trigger at the caret. */
 export function useSuggestions(source: SuggestionSource, text: string, caret: number) {
@@ -23,27 +30,41 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const [active, setActive] = useState(0);
   const sourceKey =
-    source.kind === "session" ? [source.sessionId] : ["project", source.projectId, source.provider];
+    source.kind === "session"
+      ? [source.sessionId]
+      : source.kind === "project"
+        ? ["project", source.projectId, source.provider]
+        : ["role", source.role, source.projectId, source.provider];
 
   const mentions = useQuery({
     queryKey: ["mentions", ...sourceKey, trigger?.kind === "mention" ? trigger.query : null],
     queryFn: () => {
       const query = trigger?.query ?? "";
-      return source.kind === "session"
-        ? client.searchMentions(source.sessionId, query)
-        : client.searchProjectMentions(source.projectId, query);
+      if (source.kind === "session") return client.searchMentions(source.sessionId, query);
+      if (source.kind === "project") return client.searchProjectMentions(source.projectId, query);
+      return source.projectId
+        ? client.searchProjectMentions(source.projectId, query)
+        : Promise.resolve([]);
     },
-    enabled: trigger?.kind === "mention",
+    enabled: trigger?.kind === "mention" && (source.kind !== "role" || Boolean(source.projectId)),
     staleTime: 30_000,
   });
   const commands = useQuery({
     queryKey: ["commands", ...sourceKey],
-    queryFn: () =>
-      source.kind === "session"
-        ? client.listSlashCommands(source.sessionId)
-        : source.provider
+    queryFn: () => {
+      if (source.kind === "session") return client.listSlashCommands(source.sessionId);
+      if (source.kind === "project") {
+        return source.provider
           ? client.listProjectSlashCommands(source.projectId, source.provider)
-          : Promise.resolve([]),
+          : Promise.resolve([]);
+      }
+      if (source.projectId && source.provider) {
+        return client.listProjectSlashCommands(source.projectId, source.provider);
+      }
+      return client.listGlobalSlashCommands
+        ? client.listGlobalSlashCommands(source.provider ?? undefined)
+        : Promise.resolve([]);
+    },
     enabled: trigger?.kind === "command",
     staleTime: 60_000,
   });
@@ -59,7 +80,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
       }));
     }
     const rawCommands: SideChatSlashCommand[] =
-      source.kind === "session"
+      source.kind === "session" || source.kind === "role"
         ? withSideChatCommands(commands.data ?? [], source.sideChatDisabledReason, lang)
         : (commands.data ?? []);
     const ranked = rankCommands(rawCommands, trigger.query);

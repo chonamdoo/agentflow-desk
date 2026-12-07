@@ -3697,6 +3697,12 @@ pub fn infer_session_auto_skills_policy(
 
     let mut pinned_skill_ids = Vec::new();
     let mut seen_pins = HashSet::new();
+    if let Some(slug) =
+        turn_prompt.and_then(crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill)
+        && seen_pins.insert(slug.to_string())
+    {
+        pinned_skill_ids.push(slug.to_string());
+    }
     if let Some(meta) = meta_obj {
         for key in ["pinnedSkills", "skills"] {
             if let Some(arr) = meta.get(key).and_then(Value::as_array) {
@@ -4246,9 +4252,20 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
+    let explicit_slash_skill =
+        crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill(prompt);
+    let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
+        explicit_slash_skill.map(|_| {
+            project_meta
+                .project_path
+                .clone()
+                .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)))
+                .unwrap_or_else(|| data_dir.to_path_buf())
+        })
+    });
     let auto_injection = if options.auto_skills_class_b_off {
         None
-    } else if let Some(dir) = project_meta.skill_scan_dir.clone() {
+    } else if let Some(dir) = skill_scan_dir {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
@@ -4602,7 +4619,60 @@ async fn resolve_handoff_context_for_session(
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
         return Ok((None, 0));
     }
-    load_session_handoff_context_with_floor(db, &session.id, turn_id, structured_reseed).await
+    let (context, floor) =
+        load_session_handoff_context_with_floor(db, &session.id, turn_id, structured_reseed)
+            .await?;
+    if context.is_none()
+        && session.resume_token.is_none()
+        && let Some(forked) = session.forked_from.as_ref()
+        && forked.get("kind").and_then(Value::as_str) == Some("side_chat")
+        && let Some(parent_id) = forked.get("sessionId").and_then(Value::as_str)
+    {
+        let up_to_turn = forked
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let parent_ctx =
+            load_side_chat_parent_handoff_context(db, parent_id, up_to_turn.as_deref()).await?;
+        return Ok((parent_ctx, floor));
+    }
+    Ok((context, floor))
+}
+
+async fn load_side_chat_parent_handoff_context(
+    db: &Arc<DeskDb>,
+    parent_session_id: &str,
+    up_to_turn_id: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    let parent_id = parent_session_id.to_string();
+    let cutoff_turn = up_to_turn_id.map(ToString::to_string);
+    run_db(db, move |d| {
+        let mut turns_raw = d.list_turns(&parent_id)?;
+        if let Some(cutoff) = cutoff_turn.as_deref()
+            && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
+        {
+            turns_raw.truncate(idx + 1);
+        }
+        let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
+        let turns: Vec<_> = turns_raw
+            .into_iter()
+            .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
+            .collect();
+        let mut items_raw = d.list_items(&parent_id)?;
+        if cutoff_turn.is_some() {
+            items_raw.retain(|rec| allowed_turn_ids.contains(&rec.turn_id));
+        }
+        let all_items: Vec<_> = items_raw
+            .into_iter()
+            .map(|record| {
+                json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
+            })
+            .collect();
+        Ok(build_conversation_handoff_context_with_paths(
+            &all_items, &turns, "", false,
+        ))
+    })
+    .await
 }
 
 async fn load_session_handoff_context(

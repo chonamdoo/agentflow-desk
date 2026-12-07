@@ -322,6 +322,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       get(`/projects/${enc(id)}/commands?provider=${enc(provider)}`, (v) =>
         SlashCommandList.parse(v),
       ),
+    listGlobalSlashCommands: (provider) =>
+      get(`/commands${provider ? `?provider=${enc(provider)}` : ""}`, (v) =>
+        SlashCommandList.parse(v),
+      ),
     listProjectChecks: (id) =>
       get(`/projects/${enc(id)}/checks`, (v) => ProjectChecksResponse.parse(v).checks),
     openTerminal: (o) => openTerminalSocket(wsBase, o),

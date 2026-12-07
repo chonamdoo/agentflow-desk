@@ -3,6 +3,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use af_desk_db::project_config::diagnose_project_config;
+use af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID;
+use af_skill_bundle::registry::reviewed_releases;
 use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::Full;
@@ -164,9 +166,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
             let project_path = PathBuf::from(&project.path);
-            let cmds = tokio::task::spawn_blocking(move || read_slash_commands(&project_path))
-                .await
-                .unwrap_or_default();
+            let data_dir = ctx.data_dir.to_path_buf();
+            let cmds = tokio::task::spawn_blocking(move || {
+                read_slash_commands_for_context(Some(&project_path), Some(&data_dir), false)
+            })
+            .await
+            .unwrap_or_default();
             Some(json_response_opts(
                 StatusCode::OK,
                 &cmds,
@@ -176,6 +181,31 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         _ => None,
     }
+}
+
+pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
+    let q = parse_query_map(ctx.raw_query);
+    let project_id = q
+        .get("projectId")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let project_path = if let Some(pid) = project_id {
+        match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+            Ok(project) => Some(PathBuf::from(project.path)),
+            Err(err) => return db_error_response(err, ctx),
+        }
+    } else {
+        None
+    };
+    let data_dir = ctx.data_dir.to_path_buf();
+    let cmds = tokio::task::spawn_blocking(move || {
+        read_slash_commands_for_context(project_path.as_deref(), Some(&data_dir), true)
+    })
+    .await
+    .unwrap_or_default();
+    json_response_opts(StatusCode::OK, &cmds, ctx.csp_host, ctx.skip_csp)
 }
 
 pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static str, String)> {
@@ -291,18 +321,201 @@ fn read_project_checks(project_path: &Path) -> Vec<Value> {
     Vec::new()
 }
 
-pub(super) fn read_slash_commands(root: &Path) -> Vec<SlashCommandEntry> {
+pub(super) fn read_slash_commands_for_context(
+    root: Option<&Path>,
+    data_dir: Option<&Path>,
+    include_bundled: bool,
+) -> Vec<SlashCommandEntry> {
     let mut out = Vec::new();
-    let claude_dir = root.join(".claude");
-    if !is_missing_or_symlink_dir(&claude_dir) {
-        let commands_dir = claude_dir.join("commands");
-        if !is_missing_or_symlink_dir(&commands_dir) {
-            scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
+    if let Some(root) = root {
+        let claude_dir = root.join(".claude");
+        if !is_missing_or_symlink_dir(&claude_dir) {
+            let commands_dir = claude_dir.join("commands");
+            if !is_missing_or_symlink_dir(&commands_dir) {
+                scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
+            }
+            let claude_skills = claude_dir.join("skills");
+            if !is_missing_or_symlink_dir(&claude_skills) {
+                scan_skills_dir(
+                    &claude_skills,
+                    Some(SupportedProvider::Claude.id()),
+                    &mut out,
+                );
+            }
+        }
+        let agents_skills = root.join(".agents").join("skills");
+        if !is_missing_or_symlink_dir(&agents_skills) {
+            scan_skills_dir(
+                &agents_skills,
+                Some(SupportedProvider::Codex.id()),
+                &mut out,
+            );
+        }
+        let af_dir = root.join(".agent-flow");
+        if !is_missing_or_symlink_dir(&af_dir) {
+            let af_skills = af_dir.join("skills");
+            if !is_missing_or_symlink_dir(&af_skills) {
+                scan_skills_dir(&af_skills, None, &mut out);
+            }
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out.dedup_by(|a, b| a.name == b.name);
+    if let Some(dir) = data_dir {
+        scan_data_dir_skills(dir, &mut out);
+    }
+    if include_bundled && let Ok(releases) = reviewed_releases() {
+        for release in releases {
+            if release.release.revoked || release.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+                continue;
+            }
+            if out.len() >= MAX_SLASH_COMMANDS {
+                break;
+            }
+            if release.id.chars().any(char::is_whitespace) {
+                continue;
+            }
+            out.push(SlashCommandEntry {
+                name: release.id.clone(),
+                description: one_line_truncated(
+                    &release.parsed.description,
+                    MAX_SLASH_DESCRIPTION_CHARS,
+                ),
+                kind: "skill",
+                provider: None,
+                argument_hint: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kind.cmp(b.kind)));
+    out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
     out
+}
+
+fn scan_data_dir_skills(data_dir: &Path, out: &mut Vec<SlashCommandEntry>) {
+    let releases_dir = data_dir.join("skills-cache").join("releases");
+    if !is_missing_or_symlink_dir(&releases_dir)
+        && let Ok(read_dir) = fs::read_dir(&releases_dir)
+    {
+        let mut skill_dirs: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+        skill_dirs.sort();
+        for skill_dir in skill_dirs {
+            if out.len() >= MAX_SLASH_COMMANDS {
+                break;
+            }
+            if is_missing_or_symlink_dir(&skill_dir) {
+                continue;
+            }
+            let Some(name) = skill_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                || name.chars().any(char::is_whitespace)
+            {
+                continue;
+            }
+            let Ok(versions) = fs::read_dir(&skill_dir) else {
+                continue;
+            };
+            let mut version_paths: Vec<PathBuf> = versions.flatten().map(|e| e.path()).collect();
+            version_paths.sort();
+            if let Some(latest) = version_paths
+                .into_iter()
+                .rev()
+                .find(|p| !is_missing_or_symlink_dir(p))
+            {
+                let skill_md = latest.join("SKILL.md");
+                if is_regular_non_symlink_file(&skill_md) {
+                    let (description, argument_hint) = read_command_metadata(&skill_md);
+                    out.push(SlashCommandEntry {
+                        name: name.to_string(),
+                        description,
+                        kind: "skill",
+                        provider: None,
+                        argument_hint,
+                    });
+                }
+            }
+        }
+    }
+    let user_skills = data_dir.join("skills");
+    if !is_missing_or_symlink_dir(&user_skills) {
+        scan_skills_dir(&user_skills, None, out);
+    }
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn scan_skills_dir(
+    skills_dir: &Path,
+    provider: Option<&'static str>,
+    out: &mut Vec<SlashCommandEntry>,
+) {
+    let Ok(read_dir) = fs::read_dir(skills_dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= MAX_SLASH_COMMANDS {
+            break;
+        }
+        let Ok(ftype) = entry.file_type() else {
+            continue;
+        };
+        if ftype.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ftype.is_dir() {
+            let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+                continue;
+            };
+            if name.is_empty()
+                || name.starts_with('.')
+                || name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                || name.chars().any(char::is_whitespace)
+            {
+                continue;
+            }
+            let skill_md = path.join("SKILL.md");
+            if is_regular_non_symlink_file(&skill_md) {
+                let (description, argument_hint) = read_command_metadata(&skill_md);
+                out.push(SlashCommandEntry {
+                    name,
+                    description,
+                    kind: "skill",
+                    provider,
+                    argument_hint,
+                });
+            }
+        } else if ftype.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            if stem.is_empty()
+                || stem.starts_with('.')
+                || stem == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                || stem.chars().any(char::is_whitespace)
+            {
+                continue;
+            }
+            let (description, argument_hint) = read_command_metadata(&path);
+            out.push(SlashCommandEntry {
+                name: stem.to_string(),
+                description,
+                kind: "skill",
+                provider,
+                argument_hint,
+            });
+        }
+    }
 }
 
 fn scan_provider_commands_dir(

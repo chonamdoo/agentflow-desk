@@ -943,6 +943,9 @@ pub async fn handle(
                     Err(err) => db_error_response(err, &b1),
                 });
             }
+            if action == "side-chat" && *method == Method::POST {
+                return Some(handle_session_side_chat(ctx, sid).await);
+            }
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
                 let lock = ctx.state.session_lock(&sid);
@@ -1311,6 +1314,165 @@ async fn handle_session_switch_account(
             "accountId": outcome.account_id,
             "autoSwitchOnLimit": outcome.auto_switch_on_limit,
             "turn": turn,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+const SIDE_CHAT_QUESTION_MAX_CHARS: usize = 16_000;
+
+async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !body.is_object() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object",
+        );
+    }
+    let question = match body.get("question") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > SIDE_CHAT_QUESTION_MAX_CHARS {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Side chat question exceeds maximum length",
+                );
+            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Field 'question' must be a string",
+            );
+        }
+    };
+    let turn_id_ref = match body.get("turnId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Field 'turnId' must be a non-empty string",
+            );
+        }
+    };
+
+    let disabled = read_disabled_providers(ctx.data_dir);
+    let sid_create = sid.clone();
+    let question_for_create = question.clone();
+    let turn_id_for_create = turn_id_ref.clone();
+    let create_res = run_db(ctx.db, move |db| {
+        let source = db.get_session(&sid_create)?;
+        let norm_provider = normalize_session_provider_id(&source.provider)
+            .unwrap_or_else(|| source.provider.clone());
+        if is_provider_disabled(&norm_provider, &disabled) {
+            return Err(DbError::Conflict {
+                code: "provider_disabled",
+                message: format!("Provider '{norm_provider}' is disabled in Settings -> Providers"),
+            });
+        }
+        if crate::providers::is_agy_read_only_session_input(
+            &norm_provider,
+            "agent",
+            Some("read_only"),
+            false,
+            false,
+        ) {
+            return Err(agy_ro_conflict_err());
+        }
+        let mut req_body = serde_json::Map::new();
+        req_body.insert("provider".to_string(), Value::String(norm_provider));
+        if let Some(q) = question_for_create {
+            req_body.insert("question".to_string(), Value::String(q));
+        }
+        if let Some(tid) = turn_id_for_create {
+            req_body.insert("turnId".to_string(), Value::String(tid));
+        }
+        db.create_side_chat_session(&sid_create, &Value::Object(req_body))
+    })
+    .await;
+
+    let (mut side_session, mut seq) = match create_res {
+        Ok(pair) => pair,
+        Err(DbError::Conflict { code, .. })
+            if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+        {
+            return crate::providers::agy_read_only_unavailable_response(
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    if let Some(q) = question {
+        let lock = ctx.state.session_lock(&side_session.id);
+        let _guard = lock.lock().await;
+        let child_id = side_session.id.clone();
+        let prompt_for_db = q.clone();
+        let turn_res = run_db(ctx.db, move |db| {
+            let turn_val = db.append_session_turn_message(
+                &child_id,
+                "messages",
+                &json!({ "text": prompt_for_db }),
+            )?;
+            let refreshed = db.get_session(&child_id)?;
+            Ok((refreshed, turn_val))
+        })
+        .await;
+        match turn_res {
+            Ok((refreshed, turn_val)) => {
+                side_session = refreshed;
+                seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
+                let thread_id = turn_val
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&side_session.id)
+                    .to_string();
+                let turn_id = turn_val
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+                    spawn_session_turn(SpawnTurnParams {
+                        db: Arc::clone(ctx.db),
+                        state: Arc::clone(ctx.state),
+                        realtime: Arc::clone(ctx.realtime),
+                        data_dir: ctx.data_dir.to_path_buf(),
+                        session: side_session.clone(),
+                        thread_id,
+                        turn_id,
+                        prompt: q,
+                        attachments: Vec::new(),
+                        is_queued_recovery: false,
+                    });
+                }
+            }
+            Err(err) => return db_error_response(err, &b1),
+        }
+    } else {
+        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    }
+
+    json_response_opts(
+        StatusCode::CREATED,
+        &json!({
+            "sessionId": side_session.id,
+            "session": side_session,
+            "seq": seq
         }),
         ctx.csp_host,
         ctx.skip_csp,
@@ -2251,7 +2413,6 @@ mod tests {
         let data_dir = std::env::temp_dir();
 
         let expected_capabilities = [
-            ("side-chat", "sessions.side_chat"),
             ("review", "sessions.review"),
             ("handoff", "sessions.handoff"),
             ("promote", "sessions.promote"),
@@ -2448,5 +2609,156 @@ mod tests {
             "{}",
             after_idle_compact.effective_prompt
         );
+    }
+
+    #[tokio::test]
+    async fn side_chat_route_creates_readonly_child_without_mutating_parent_turns() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch2::Batch2State;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let (parent, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .expect("create parent session");
+        let _ = db
+            .append_session_turn_message(&parent.id, "messages", &json!({ "text": "active" }))
+            .expect("append running turn");
+        let _ = db
+            .append_session_turn_message(&parent.id, "messages", &json!({ "text": "queued" }))
+            .expect("append queued turn");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let data_dir = std::env::temp_dir();
+
+        let make_ctx = |body: &'static [u8]| Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &data_dir,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "owner",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body,
+        };
+
+        let probe = crate::capability::ProbeCtx::default();
+        let gate_path = format!("/api/sessions/{}/side-chat", parent.id);
+        assert!(
+            crate::capability::gate(&Method::POST, &gate_path, &probe, None, true).is_none(),
+            "sessions.side_chat capability must allow POST /side-chat"
+        );
+
+        let valid_body: &'static [u8] = br#"{"question":"why is test X failing?"}"#;
+        let resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", parent.id),
+            &make_ctx(valid_body),
+        )
+        .await
+        .expect("side-chat route matched");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+        let child_id = parsed["sessionId"].as_str().expect("sessionId").to_string();
+        assert_eq!(parsed["session"]["autonomy"], "read_only");
+        assert!(parsed["session"]["worktreePath"].is_null());
+        assert_eq!(parsed["session"]["forkedFrom"]["sessionId"], parent.id);
+        assert_eq!(parsed["session"]["forkedFrom"]["kind"], "side_chat");
+
+        assert_eq!(db.list_turns(&parent.id).expect("parent turns").len(), 2);
+        assert_eq!(db.list_items(&parent.id).expect("parent items").len(), 2);
+        assert_eq!(db.list_turns(&child_id).expect("child turns").len(), 1);
+        assert_eq!(db.list_items(&child_id).expect("child items").len(), 1);
+
+        let nested_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{child_id}/side-chat"),
+            &make_ctx(valid_body),
+        )
+        .await
+        .expect("nested side-chat route matched");
+        assert_eq!(nested_resp.status(), StatusCode::CONFLICT);
+        let nested_bytes = nested_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let nested_json: Value = serde_json::from_slice(&nested_bytes).expect("json");
+        assert_eq!(nested_json["error"]["code"], "side_chat_nested");
+
+        let (agy_parent, _) = db
+            .create_session(&json!({ "provider": "agy", "cwd": "/tmp/ws" }))
+            .expect("create agy session");
+        let agy_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", agy_parent.id),
+            &make_ctx(valid_body),
+        )
+        .await
+        .expect("agy side-chat route matched");
+        assert_eq!(agy_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let bad_type_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", parent.id),
+            &make_ctx(br#"{"question":123}"#),
+        )
+        .await
+        .expect("invalid question type side-chat route matched");
+        assert_eq!(bad_type_resp.status(), StatusCode::BAD_REQUEST);
+
+        let oversized_vec =
+            serde_json::to_vec(&json!({ "question": "x".repeat(16_385) })).expect("oversized body");
+        let oversized_ctx = Batch3Context {
+            body: &oversized_vec,
+            ..make_ctx(b"{}")
+        };
+        let oversized_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", parent.id),
+            &oversized_ctx,
+        )
+        .await
+        .expect("oversized side-chat route matched");
+        assert_eq!(oversized_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = db
+            .set_session_archived(&parent.id, true)
+            .expect("archive parent");
+        let archived_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/side-chat", parent.id),
+            &make_ctx(valid_body),
+        )
+        .await
+        .expect("archived side-chat route matched");
+        assert_eq!(archived_resp.status(), StatusCode::CONFLICT);
     }
 }

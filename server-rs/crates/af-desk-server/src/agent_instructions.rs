@@ -15,6 +15,7 @@ use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -410,8 +411,89 @@ pub fn resolve_workspace_auto_skills_injection(
     )
 }
 
+fn resolve_local_pinned_skill(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    pin: &str,
+) -> Option<ResolvedAutoSkill> {
+    if pin.is_empty()
+        || pin.len() > 64
+        || !pin
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let roots = [
+        workspace_dir.join(".claude").join("skills"),
+        workspace_dir.join(".agents").join("skills"),
+        workspace_dir.join(".agent-flow").join("skills"),
+        data_dir.join("skills"),
+        data_dir.join("skills-cache"),
+    ];
+    let max_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
+        + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
+    for root in roots {
+        let path = root.join(pin).join("SKILL.md");
+        let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+            continue;
+        };
+        let normalized = raw.replace("\r\n", "\n");
+        let (frontmatter, body) = if let Some(rest) = normalized.strip_prefix("---\n") {
+            if let Some(end) = rest.find("\n---\n") {
+                (&rest[..end], rest[end + 5..].trim().to_string())
+            } else {
+                ("", normalized.trim().to_string())
+            }
+        } else {
+            ("", normalized.trim().to_string())
+        };
+        if body.is_empty() {
+            continue;
+        }
+        let mut name = pin.to_string();
+        let mut description = String::new();
+        for line in frontmatter.lines() {
+            if let Some(v) = line.trim().strip_prefix("name:") {
+                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    name = cleaned.to_string();
+                }
+            } else if let Some(v) = line.trim().strip_prefix("description:") {
+                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    description = cleaned.to_string();
+                }
+            }
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(raw.as_bytes());
+        let sha256 = format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        return Some(ResolvedAutoSkill {
+            id: pin.to_string(),
+            version: "local".to_string(),
+            name,
+            description,
+            sha256,
+            score: u32::MAX,
+            reasons: vec!["owner_pin".to_string()],
+            matched_stacks: Vec::new(),
+            body_bytes: body.len(),
+            instructions_md: body,
+        });
+    }
+    None
+}
+
 pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
-    _data_dir: &Path,
+    data_dir: &Path,
     workspace_dir: &Path,
     policy: &AutoSkillsPolicy,
     class_b_off: bool,
@@ -483,24 +565,27 @@ pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
         if pin.is_empty() || !seen_ids.insert(pin.to_string()) {
             continue;
         }
-        let Some(found) = releases
+        let resolved = if let Some(found) = releases
             .iter()
             .rev()
             .find(|r| !r.release.revoked && r.id == pin)
-        else {
+        {
+            ResolvedAutoSkill {
+                id: found.id.clone(),
+                version: found.release.version.clone(),
+                name: found.parsed.name.clone(),
+                description: found.parsed.description.clone(),
+                sha256: found.release.tree.sha256.clone(),
+                score: u32::MAX,
+                reasons: vec!["owner_pin".to_string()],
+                matched_stacks: Vec::new(),
+                body_bytes: found.parsed.body_bytes,
+                instructions_md: found.parsed.instructions_md.clone(),
+            }
+        } else if let Some(local) = resolve_local_pinned_skill(data_dir, workspace_dir, pin) {
+            local
+        } else {
             continue;
-        };
-        let resolved = ResolvedAutoSkill {
-            id: found.id.clone(),
-            version: found.release.version.clone(),
-            name: found.parsed.name.clone(),
-            description: found.parsed.description.clone(),
-            sha256: found.release.tree.sha256.clone(),
-            score: u32::MAX,
-            reasons: vec!["owner_pin".to_string()],
-            matched_stacks: Vec::new(),
-            body_bytes: found.parsed.body_bytes,
-            instructions_md: found.parsed.instructions_md.clone(),
         };
         candidate_receipts.push(LoadedSkillReceiptEntry::from_resolved(
             &resolved,
