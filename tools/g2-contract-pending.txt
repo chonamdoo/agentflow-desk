@@ -1,2 +1,0 @@
-G2-001	capabilities.ts:CapabilityId:missing:providers.agy_read_only	hand_written_zod_missing_af_protocol_capability_id
-G2-002	host-mode.ts:HostStatusResponse:missing_field:reason	hand_written_zod_missing_af_protocol_optional_field

@@ -58,7 +58,8 @@ test("the browser panel streams a page the session's browser opened", async ({ p
   const project = await projectId(page);
   const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId: project,
-    provider: "fake",
+    role: "agent",
+    provider: "claude",
     purpose: "Browser panel e2e",
     workKey: `task:e2e-browser-${Date.now()}`,
   });
@@ -75,6 +76,7 @@ test("the browser panel streams a page the session's browser opened", async ({ p
   });
 
   await test.step("navigating through the API opens it and frames arrive", async () => {
+    await api(page, "POST", `/sessions/${id}/browser/open`, { url: siteUrl });
     await api(page, "POST", `/sessions/${id}/browser/navigate`, { url: siteUrl });
     await expect(page.getByTestId("browser-panel")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-has-frame", "1", {
@@ -161,7 +163,7 @@ test("editing a memory file previews the diff and writes the file", async ({ pag
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/agents?tab=memory&project=global`);
 
-  await page.locator('[data-config-path=".claude/CLAUDE.md"]').click();
+  await page.locator('[data-config-path="CLAUDE.md"]').click();
   const editor = page.getByTestId("config-file-editor");
   await expect(editor.locator(".cm-content")).toContainText("Keep answers short.");
   await editor.locator(".cm-content").click();

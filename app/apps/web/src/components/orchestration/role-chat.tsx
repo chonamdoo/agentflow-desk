@@ -1,7 +1,7 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowUp, Lock } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
 import {
@@ -10,6 +10,14 @@ import {
   composerPlaceholderKeys,
   isSendKey,
 } from "@/components/composer/composer-box";
+import { parseSideChatDraft } from "@/components/composer/side-chat-command";
+import {
+  SuggestionMenu,
+  suggestionOptionId,
+  suggestionStatus,
+} from "@/components/composer/suggestion-menu";
+import { applyTrigger } from "@/components/composer/trigger";
+import { useSuggestions } from "@/components/composer/use-suggestions";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
@@ -65,11 +73,25 @@ export function StartComposer({
   const client = useClient();
   const project = useProject(projectId);
   const projects = useSnapshotData((s) => s.projects, []);
+  const defaultProvider = useSnapshotData((s) => {
+    const roleProvider = s.settings.providers[role].provider;
+    return (roleProvider !== "auto" ? roleProvider : null) ?? s.runner.providers[0]?.id ?? null;
+  }, null);
   const { t } = useI18n();
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText, addAttachments, clear } = useComposerStore.getState();
-  // The input is captured at submit time: `onMutate` clears the draft before `mutationFn` runs.
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const [caret, setCaret] = useState(0);
+  const listId = useId();
+  const provider = project?.defaultProvider ?? defaultProvider;
+  const sideChatDisabledReason = t("composer.sideChatNeedsReply");
+  const suggestions = useSuggestions(
+    { kind: "role", role, projectId, provider, sideChatDisabledReason },
+    draft.text,
+    caret,
+  );
+  const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const send = useMutation({
     mutationFn: (input: UserInputInit) => client.orchestration.send(role, projectId, input),
@@ -91,7 +113,51 @@ export function StartComposer({
   const canSend = canSendDraft(draft);
   const submit = () => {
     if (!canSend || send.isPending) return;
+    if (parseSideChatDraft(draft.text)) {
+      toast.error(sideChatDisabledReason);
+      return;
+    }
     send.mutate({ text: draft.text.trim(), attachments: toInputAttachments(draft.attachments) });
+  };
+  const pick = (insert: string) => {
+    if (!suggestions.trigger) return;
+    const next = applyTrigger(draft.text, caret, suggestions.trigger, insert);
+    setText(key, next.text);
+    requestAnimationFrame(() => {
+      ref.current?.setSelectionRange(next.caret, next.caret);
+      setCaret(next.caret);
+    });
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (suggestions.open && suggestions.items.length > 0) {
+      const n = suggestions.items.length;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        suggestions.setActive((suggestions.active + 1) % n);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        suggestions.setActive((suggestions.active - 1 + n) % n);
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && unmodified) {
+        e.preventDefault();
+        const s = suggestions.items[suggestions.active];
+        if (s && !s.disabledReason) pick(s.insert);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        suggestions.dismiss();
+        return;
+      }
+    }
+    if (!isSendKey(e)) return;
+    e.preventDefault();
+    submit();
   };
   return (
     <>
@@ -119,11 +185,43 @@ export function StartComposer({
             ? "composer.placeholder.orchestratorEmpty"
             : composerPlaceholderKeys[role],
         )}
-        onKeyDown={(e) => {
-          if (!isSendKey(e)) return;
-          e.preventDefault();
-          submit();
-        }}
+        onKeyDown={onKeyDown}
+        onCaret={setCaret}
+        textareaRef={ref}
+        combobox={
+          suggestions.open
+            ? {
+                listId,
+                open: true,
+                activeId: activeItem && suggestionOptionId(listId, activeItem),
+              }
+            : undefined
+        }
+        menu={
+          <>
+            {suggestions.open && (
+              <SuggestionMenu
+                id={listId}
+                title={suggestions.title}
+                items={suggestions.items}
+                active={suggestions.active}
+                isSlash={suggestions.trigger?.kind === "command"}
+                onHover={suggestions.setActive}
+                onPick={(s) => {
+                  if (!s.disabledReason) pick(s.insert);
+                }}
+              />
+            )}
+            <span role="status" className="sr-only">
+              {suggestionStatus(
+                suggestions.open,
+                suggestions.loading,
+                suggestions.items.length,
+                suggestions.trigger,
+              )}
+            </span>
+          </>
+        }
         options={
           <span className="px-2 text-2xs text-muted-foreground">
             {t("role.firstMessageStarts", {

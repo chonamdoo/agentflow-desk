@@ -3,7 +3,11 @@ import type {
   AfCompositionDetailResponse,
   AfCompositionListResponse,
   AfDeleteCompositionResponse,
+  AfReviewMutationResponse,
+  AfReviewStatusResponse,
   AfSaveCompositionResponse,
+  UpdateAfReviewConfigRequest,
+  UpdateAfReviewFloorRequest,
 } from "@codeden/contracts";
 
 /**
@@ -27,11 +31,14 @@ export interface AfCompositionsApi {
     body: SaveAfCompositionBody,
   ): Promise<AfSaveCompositionResponse>;
   deleteAfComposition(projectId: string, id: string): Promise<AfDeleteCompositionResponse>;
+  getAfReviewStatus(
+    projectId: string,
+    opts?: { refresh?: boolean },
+  ): Promise<AfReviewStatusResponse>;
+  updateAfReviewConfig(req: UpdateAfReviewConfigRequest): Promise<AfReviewMutationResponse>;
+  setAfReviewFloor(req: UpdateAfReviewFloorRequest): Promise<AfReviewMutationResponse>;
 }
 
-// ------------------------------------------------------------------ workbench (§12)
-
-/** A node of the files panel tree, built from `SessionFileList` entries. */
 export interface FileNode {
   name: string;
   path: string;
@@ -46,9 +53,6 @@ export interface MentionCandidate {
   kind: "file" | "dir";
 }
 
-// ------------------------------------------------------------------ live workbench channels
-
-/** Lifecycle of a terminal channel (`/ws/pty` control frames). */
 export type TerminalEvent =
   | { type: "opened"; ptyId: string; attached: boolean }
   | { type: "exited"; exitCode: number | null }

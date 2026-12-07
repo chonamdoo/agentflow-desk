@@ -711,7 +711,7 @@ pub(crate) fn bot_requires_owner_only_chat_on_conn(
     bot_requires_owner_only_chat_with_disabled_on_conn(conn, &disabled, bot_id)
 }
 
-fn bot_flag_on_conn(
+pub(crate) fn bot_flag_on_conn(
     conn: &Connection,
     prefix: &str,
     bot_id: &str,
@@ -810,6 +810,7 @@ impl DeskDb {
             Ok(json!({
                 "bot": bot,
                 "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
+                "toneFile": crate::bot_skills_tone::bot_tone_file_on_conn(conn, id)?,
                 "executionMode": bot["executionMode"],
                 "toolProfile": bot["toolProfile"],
                 "writeMode": bot["writeMode"],

@@ -68,6 +68,8 @@ mod send_recovery_layout;
 mod settings_pane;
 #[path = "../src/setup_view.rs"]
 mod setup_view;
+#[path = "../src/slash_commands.rs"]
+mod slash_commands;
 #[path = "../src/studios_think_pane.rs"]
 mod studios_think_pane;
 #[path = "../src/surface_state.rs"]
@@ -6633,6 +6635,7 @@ fn measure_all_secondary_screens(
                 updated_at: "2026-12-04T00:00:00Z".to_string(),
             }],
             vec![GithubPrRecord {
+                id: Some("p1:42".to_string()),
                 project_id: "p1".to_string(),
                 number: 42,
                 title: "Fix GPUI layouts".to_string(),
@@ -6640,6 +6643,7 @@ fn measure_all_secondary_screens(
                 url: "https://github.com/local/p1/pull/42".to_string(),
                 head_branch: "fix/gpui-layouts".to_string(),
                 base_branch: "main".to_string(),
+                head_sha: Some("abc123def".to_string()),
                 checks: None,
                 session_id: Some("sess-1".to_string()),
                 author: Some("namdoo".to_string()),

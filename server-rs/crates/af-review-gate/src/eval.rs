@@ -1031,9 +1031,14 @@ fn verify_receipt_results_and_score(
                 case_id: res.case_id.clone(),
             });
         }
+        if res.expected_spots_matched > res.expected_spots_total {
+            reasons.push(EvalFailureReason::ReceiptScoreResultsMismatch {
+                which: which.to_string(),
+            });
+        }
         if res.kind != EvalCaseKind::Clean
             && res.blocking_or_major_findings > MAX_DEFECT_CASE_FINDINGS
-            && (res.case_recalled || !res.noise_cap_exceeded)
+            && (res.case_recalled || !res.noise_cap_exceeded || res.expected_spots_matched != 0)
         {
             reasons.push(EvalFailureReason::ReceiptScoreResultsMismatch {
                 which: which.to_string(),

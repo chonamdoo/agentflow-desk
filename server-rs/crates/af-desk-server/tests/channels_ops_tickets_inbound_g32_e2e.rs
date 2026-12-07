@@ -1720,6 +1720,7 @@ async fn g32_local_confirmation_required_on_non_local_ticket_mutation() {
         port: h.port(),
         csp_host: None,
         skip_csp: true,
+        bearer_token: None,
         raw_query: None,
         body: &body,
     };
@@ -1768,6 +1769,7 @@ async fn g32_local_confirmation_required_on_non_local_ticket_mutation() {
         port: h.port(),
         csp_host: None,
         skip_csp: true,
+        bearer_token: None,
         raw_query: None,
         body: &dispatch_body,
     };

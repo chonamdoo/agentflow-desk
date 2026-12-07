@@ -1783,7 +1783,7 @@ fn browser_ops_missing_dependency_response(ctx: &Batch3Context<'_>) -> Response<
     )
 }
 
-fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
+pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
         state: Arc::clone(ctx.state),
@@ -2384,6 +2384,10 @@ async fn handle_rooms_route(
         };
     }
 
+    if let Some(resp) = crate::routes_batch3::room_summary::handle(method, sub, ctx).await {
+        return Some(resp);
+    }
+
     let rest = sub.strip_prefix("/rooms/")?;
     if !rest.contains('/') {
         let rid = rest.to_string();
@@ -2618,10 +2622,11 @@ async fn handle_rooms_route(
                 Ok(v) => {
                     pin_saved_attachments(ctx.db, &room_id, &saved_attachments).await;
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    let queued_only = v["queued"].as_bool() == Some(true);
                     let steered_in_flight = v["steered"].as_bool() == Some(true)
                         && has_active_room_run(ctx.state, &room_id);
                     let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
-                    if should_spawn && !steered_in_flight && has_members {
+                    if should_spawn && !queued_only && !steered_in_flight && has_members {
                         let trigger_content = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
@@ -6867,6 +6872,7 @@ mod tests {
                     port: 0,
                     csp_host: None,
                     skip_csp: true,
+                    bearer_token: None,
                     raw_query: None,
                     body: &body,
                 };
@@ -7029,6 +7035,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: b"{}",
         };
@@ -7154,6 +7161,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: &[],
         };
@@ -7241,6 +7249,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: &[],
         };
