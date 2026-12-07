@@ -367,5 +367,6 @@ fn noop_callbacks() -> HealthStudioCallbacks {
         on_refresh: Arc::new(|_, _| {}),
         on_create_repro_plan: Arc::new(|_| {}),
         on_decide_repro_plan: Arc::new(|_, _| {}),
+        on_start_hill_climb: Arc::new(|_| {}),
     }
 }

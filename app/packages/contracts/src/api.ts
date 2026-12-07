@@ -582,8 +582,14 @@ export const SendMessageRequest = z.object({
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;
 
+export const MessageDeliveryStatus = z.preprocess(
+  (v) => (v === "running" ? "sent" : v),
+  z.enum(["sent", "queued", "steered"]),
+);
+export type MessageDeliveryStatus = z.infer<typeof MessageDeliveryStatus>;
+
 export const SendMessageResponse = z.object({
-  status: z.enum(["sent", "queued", "steered"]),
+  status: MessageDeliveryStatus,
 });
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 

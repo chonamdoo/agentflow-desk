@@ -626,6 +626,7 @@ pub struct TaskListPane {
     sidebar_rendered_layout: Option<SidebarBodyLayout>,
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
+    on_open_search: Option<NavClickHandler>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -669,12 +670,17 @@ impl TaskListPane {
             sidebar_rendered_layout: None,
             callbacks,
             on_select_health_studio: None,
+            on_open_search: None,
             layout_probe: None,
         }
     }
 
     pub fn set_on_select_health_studio(&mut self, handler: NavClickHandler) {
         self.on_select_health_studio = Some(handler);
+    }
+
+    pub fn set_on_open_search(&mut self, handler: NavClickHandler) {
+        self.on_open_search = Some(handler);
     }
 
     fn sidebar_reveal_key(&self) -> Option<SidebarRevealKey> {
@@ -1149,7 +1155,7 @@ impl gpui::Element for SidebarFilterHook {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let display: SharedString = if self.text.is_empty() {
-            "검색".into()
+            "목록 필터".into()
         } else {
             self.text.clone().into()
         };
@@ -1539,8 +1545,22 @@ impl Render for TaskListPane {
                                     Hsla::from(rgb(palette.fg3)),
                                 ))
                         } else {
-                            kbd_chip(palette, crate::theme::SHORTCUT_SEARCH_HINT)
-                                .id("tasks-filter-kbd")
+                            let on_open_search = self.on_open_search.clone();
+                            kbd_chip(
+                                palette,
+                                format!("전체 {}", crate::theme::SHORTCUT_SEARCH_HINT),
+                            )
+                            .id("tasks-filter-kbd")
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(handler) = on_open_search.as_ref() {
+                                        handler();
+                                    }
+                                },
+                            )
                         }),
                 );
 

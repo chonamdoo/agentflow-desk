@@ -98,6 +98,53 @@ actions!(
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchJumpAnchor {
+    session_id: String,
+    thread_id: String,
+    anchor_item_id: String,
+}
+
+pub fn find_jump_anchor_row_index(
+    items: &[ThreadItemView],
+    item_thread_ids: &HashMap<String, String>,
+    target_thread_id: &str,
+    target_item_id: &str,
+) -> Option<(usize, String)> {
+    let tid = target_thread_id.trim();
+    let iid = target_item_id.trim();
+    let visible: Vec<(usize, &ThreadItemView)> = items
+        .iter()
+        .filter(|item| is_visible_thread_item(item))
+        .enumerate()
+        .collect();
+    if !iid.is_empty() {
+        let hook_id = format!("hooks-{iid}");
+        if !tid.is_empty()
+            && let Some((ix, item)) = visible.iter().find(|(_, it)| {
+                (it.id == iid || it.id == hook_id)
+                    && item_thread_ids.get(&it.id).map(String::as_str) == Some(tid)
+            })
+        {
+            return Some((*ix, item.id.clone()));
+        }
+        if let Some((ix, item)) = visible
+            .iter()
+            .find(|(_, it)| it.id == iid || it.id == hook_id)
+        {
+            return Some((*ix, item.id.clone()));
+        }
+    }
+    if !tid.is_empty()
+        && let Some((ix, item)) = visible
+            .iter()
+            .find(|(_, it)| item_thread_ids.get(&it.id).map(String::as_str) == Some(tid))
+    {
+        return Some((*ix, item.id.clone()));
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadItemView {
     pub id: String,
     pub badge: String,
@@ -1636,6 +1683,8 @@ pub struct ThreadPane {
     pub session_archived: bool,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
+    item_thread_ids: HashMap<String, String>,
+    pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
     pub composer: ComposerBuffer,
     pub pending_attachments: Vec<ComposerAttachment>,
@@ -1789,6 +1838,8 @@ impl ThreadPane {
             session_archived: false,
             items: Vec::new(),
             selected_item_id: None,
+            item_thread_ids: HashMap::new(),
+            pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
             composer: ComposerBuffer::new(),
             pending_attachments: Vec::new(),
@@ -3255,6 +3306,7 @@ impl ThreadPane {
             self.session_archived = false;
             self.unread_message_id = None;
             self.items.clear();
+            self.item_thread_ids.clear();
             self.pending_approvals.clear();
             self.folded_approvals.clear();
             self.reset_transcript_search();
@@ -3512,6 +3564,52 @@ impl ThreadPane {
         if !was_same_session {
             self.list_state.reset(self.visible_item_count());
         }
+        self.apply_pending_jump_anchor();
+    }
+
+    pub fn set_item_thread_ids(&mut self, map: HashMap<String, String>) {
+        self.item_thread_ids = map;
+    }
+
+    pub fn request_jump_to_item(
+        &mut self,
+        session_id: String,
+        thread_id: String,
+        anchor_item_id: String,
+    ) -> Option<usize> {
+        self.pending_jump_anchor = Some(SearchJumpAnchor {
+            session_id: session_id.clone(),
+            thread_id,
+            anchor_item_id,
+        });
+        if self.displayed_session_id.as_deref() == Some(session_id.as_str()) {
+            self.apply_pending_jump_anchor()
+        } else {
+            None
+        }
+    }
+
+    fn apply_pending_jump_anchor(&mut self) -> Option<usize> {
+        let matches_session = self
+            .pending_jump_anchor
+            .as_ref()
+            .is_some_and(|a| self.displayed_session_id.as_deref() == Some(a.session_id.as_str()));
+        if !matches_session {
+            return None;
+        }
+        let anchor = self.pending_jump_anchor.take()?;
+        let (visible_ix, matched_id) = find_jump_anchor_row_index(
+            &self.items,
+            &self.item_thread_ids,
+            &anchor.thread_id,
+            &anchor.anchor_item_id,
+        )?;
+        if self.search_open {
+            self.reset_transcript_search();
+        }
+        self.selected_item_id = Some(matched_id);
+        self.list_state.scroll_to_reveal_item(visible_ix);
+        Some(visible_ix)
     }
 
     fn reset_transcript_search(&mut self) {
@@ -10754,6 +10852,7 @@ mod tests {
                 placeholder: "owner/repo".to_string(),
                 required: true,
                 field_type: None,
+                ..Default::default()
             },
             GenUiField {
                 id: "count".to_string(),
@@ -10762,6 +10861,7 @@ mod tests {
                 placeholder: String::new(),
                 required: false,
                 field_type: Some("integer".to_string()),
+                ..Default::default()
             },
         ];
 
@@ -10905,5 +11005,56 @@ mod tests {
             &format!("sess-{last_idx}"),
             &format!("2026-12-07T00:00:{last_idx:02}Z")
         ));
+    }
+
+    #[test]
+    fn find_jump_anchor_row_index_resolves_thread_and_item_with_fallbacks_g38() {
+        let items = vec![
+            ThreadItemView {
+                id: "item-1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "first".to_string(),
+                meta: None,
+                file_evidence: None,
+            },
+            ThreadItemView {
+                id: "item-2".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "second".to_string(),
+                meta: None,
+                file_evidence: None,
+            },
+            ThreadItemView {
+                id: "item-3".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "third in thread B".to_string(),
+                meta: None,
+                file_evidence: None,
+            },
+        ];
+        let mut thread_ids = HashMap::new();
+        thread_ids.insert("item-1".to_string(), "thr-a".to_string());
+        thread_ids.insert("item-2".to_string(), "thr-a".to_string());
+        thread_ids.insert("item-3".to_string(), "thr-b".to_string());
+
+        assert_eq!(
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "item-3"),
+            Some((2, "item-3".to_string()))
+        );
+        assert_eq!(
+            find_jump_anchor_row_index(&items, &thread_ids, "", "item-2"),
+            Some((1, "item-2".to_string()))
+        );
+        assert_eq!(
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "hidden-item"),
+            Some((2, "item-3".to_string()))
+        );
+        assert_eq!(
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing"),
+            None
+        );
     }
 }
