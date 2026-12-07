@@ -1133,5 +1133,60 @@ final class BotMessagePhasePolicyTests: XCTestCase {
             existingMessages: [deferredUser, deferredPending]
         )
         XCTAssertEqual(soleTurnCleared?.messages, [])
+
+        XCTAssertFalse(
+            BotMessageMergePolicy.isTerminalEvent(
+                BotChatMessageEvent(botId: "bot-1", conversationId: "conv-1", messageId: "m-p", phase: .pending, isFinal: false)
+            )
+        )
+        XCTAssertFalse(
+            BotMessageMergePolicy.isTerminalEvent(
+                BotChatMessageEvent(botId: "bot-1", conversationId: "conv-1", messageId: "m-p2", phase: .pending, isFinal: nil)
+            )
+        )
+        XCTAssertFalse(
+            BotMessageMergePolicy.isTerminalEvent(
+                BotChatMessageEvent(botId: "bot-1", conversationId: "conv-1", messageId: "m-u", phase: .unknown, isFinal: true)
+            )
+        )
+        let sameSeqUser = BotChatMessage(
+            messageId: "m-same-u",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 5,
+            role: .user,
+            content: "동일 seq 유저",
+            phase: .done,
+            isFinal: true
+        )
+        let sameSeqPending = BotChatMessage(
+            messageId: "m-same-a",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 5,
+            role: .assistant,
+            content: "생각 중…",
+            phase: .pending,
+            isFinal: false
+        )
+        let sameSeqResult = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(conversationId: "conv-1", messages: [olderDone]),
+            existingMessages: [olderDone, sameSeqUser, sameSeqPending]
+        )
+        XCTAssertEqual(sameSeqResult?.messages.map(\.messageId), ["m-old", "m-same-a", "m-same-u"])
+
+        let sameSeqUserInIncoming = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(conversationId: "conv-1", messages: [olderDone, sameSeqUser]),
+            existingMessages: [olderDone, sameSeqUser, sameSeqPending]
+        )
+        XCTAssertEqual(sameSeqUserInIncoming?.messages.map(\.messageId), ["m-old", "m-same-u"])
     }
 }

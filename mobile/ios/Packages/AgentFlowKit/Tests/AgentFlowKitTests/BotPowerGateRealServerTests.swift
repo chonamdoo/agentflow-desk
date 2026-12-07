@@ -1,0 +1,536 @@
+import AgentFlowAGUI
+@testable import AgentFlowData
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Foundation
+import XCTest
+
+private final class RealServerTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [String: String] = [:]
+
+    func saveToken(_ token: String, forKey key: String) throws {
+        lock.lock()
+        tokens[key] = token
+        lock.unlock()
+    }
+
+    func loadToken(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokens[key]
+    }
+
+    func deleteToken(forKey key: String) {
+        lock.lock()
+        tokens.removeValue(forKey: key)
+        lock.unlock()
+    }
+}
+
+private struct RealServerStubSigner: BiometricSigner {
+    var isHardwareSecureEnclaveAvailable: Bool { true }
+    func existingPublicKey() -> String? { nil }
+    func createKeyIfNeeded() throws -> String { "stub-key" }
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("sig") }
+}
+
+private final class RealAfDeskServerHandle {
+    let baseURL: URL
+    let token: String
+    let homeDir: URL
+    let gateDir: URL
+    let holdingFile: URL
+    let releaseFile: URL
+    let powerStateFile: URL
+    private let rootDir: URL
+    private let process: Process
+
+    private init(
+        baseURL: URL,
+        token: String,
+        rootDir: URL,
+        homeDir: URL,
+        gateDir: URL,
+        holdingFile: URL,
+        releaseFile: URL,
+        powerStateFile: URL,
+        process: Process
+    ) {
+        self.baseURL = baseURL
+        self.token = token
+        self.rootDir = rootDir
+        self.homeDir = homeDir
+        self.gateDir = gateDir
+        self.holdingFile = holdingFile
+        self.releaseFile = releaseFile
+        self.powerStateFile = powerStateFile
+        self.process = process
+    }
+
+    static func start(serverBinPath: String, migrationsDir: URL) throws -> RealAfDeskServerHandle {
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory.appendingPathComponent("af-ios-410-\(UUID().uuidString)", isDirectory: true)
+        let homeDir = rootDir.appendingPathComponent("home", isDirectory: true)
+        let userHomeDir = rootDir.appendingPathComponent("user-home", isDirectory: true)
+        let afStateDir = rootDir.appendingPathComponent("af-state", isDirectory: true)
+        let gateDir = rootDir.appendingPathComponent("gate", isDirectory: true)
+        try fm.createDirectory(at: homeDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: userHomeDir.appendingPathComponent(".claude", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: userHomeDir.appendingPathComponent(".codex", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: afStateDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: gateDir, withIntermediateDirectories: true)
+        try "# Test\n".write(
+            to: userHomeDir.appendingPathComponent(".claude/CLAUDE.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let tokenFile = homeDir.appendingPathComponent("install-token")
+        try (token + "\n").write(to: tokenFile, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenFile.path)
+
+        let holdingFile = gateDir.appendingPathComponent("holding")
+        let releaseFile = gateDir.appendingPathComponent("release")
+        let powerStateFile = rootDir.appendingPathComponent("power-state.json")
+        try #"{"darkWake":false,"settled":true,"epoch":1}"#.write(
+            to: powerStateFile,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let providerBin = rootDir.appendingPathComponent("fake-provider.sh")
+        let providerScript = """
+        #!/bin/sh
+        set -eu
+        INPUT=$(cat 2>/dev/null || true)
+        ALL="$* $INPUT"
+        emit() {
+          TEXT="$1"
+          case "$*" in
+            *exec*)
+              printf '{"type":"thread.started","thread_id":"ios-410-thread"}\\n'
+              printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"%s"}}\\n' "$TEXT"
+              printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\\n'
+              ;;
+            *)
+              printf '{"type":"result","subtype":"success","session_id":"ios-410-session","result":"%s"}\\n' "$TEXT"
+              ;;
+          esac
+        }
+        case "$ALL" in
+          *AFTER_RETRACT_SURVIVES*)
+            emit "FOLLOWUP_COMPLETED"
+            exit 0
+            ;;
+          *HOLD_TURN_MARKER*)
+            : > "\(holdingFile.path)"
+            while [ ! -f "\(releaseFile.path)" ]; do
+              sleep 0.05
+            done
+            emit "HOLD_COMPLETED"
+            exit 0
+            ;;
+          *)
+            emit "SEED_COMPLETED"
+            exit 0
+            ;;
+        esac
+        """
+        try providerScript.write(to: providerBin, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: providerBin.path)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: serverBinPath)
+        process.arguments = [
+            "--host", "127.0.0.1",
+            "--port", "0",
+            "--token-file", tokenFile.path,
+            "--lock-home", homeDir.path,
+            "--data-dir", homeDir.path,
+            "--migrations-dir", migrationsDir.path
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = userHomeDir.path
+        env["CODEDEN_HOME"] = homeDir.path
+        env["AGENT_FLOW_STATE_ROOT"] = afStateDir.path
+        env["AFDESK_TEST"] = "1"
+        env["AFDESK_TEST_POWER_STATE_FILE"] = powerStateFile.path
+        env["AFDESK_TEST_PROVIDER_BIN"] = providerBin.path
+        env["XDG_DATA_HOME"] = rootDir.appendingPathComponent("xdg-data").path
+        env["XDG_CONFIG_HOME"] = rootDir.appendingPathComponent("xdg-config").path
+        env["XDG_STATE_HOME"] = rootDir.appendingPathComponent("xdg-state").path
+        env["XDG_CACHE_HOME"] = rootDir.appendingPathComponent("xdg-cache").path
+        process.environment = env
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        try process.run()
+
+        let deadline = Date().addingTimeInterval(20)
+        var collected = Data()
+        var discoveredPort: Int?
+        let handle = stdoutPipe.fileHandleForReading
+        while Date() < deadline {
+            if !process.isRunning {
+                let errText = String(data: stderrPipe.fileHandleForReading.availableData, encoding: .utf8) ?? ""
+                try? fm.removeItem(at: rootDir)
+                throw NSError(
+                    domain: "RealAfDeskServerHandle",
+                    code: Int(process.terminationStatus),
+                    userInfo: [NSLocalizedDescriptionKey: "af-desk-server exited early: \(errText)"]
+                )
+            }
+            let chunk = handle.availableData
+            if !chunk.isEmpty {
+                collected.append(chunk)
+                if let text = String(data: collected, encoding: .utf8) {
+                    for line in text.split(whereSeparator: \.isNewline) {
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard trimmed.hasPrefix("{"),
+                              let data = trimmed.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let port = obj["port"] as? Int,
+                              port > 0 else {
+                            continue
+                        }
+                        discoveredPort = port
+                        break
+                    }
+                }
+            }
+            if discoveredPort != nil { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        guard let port = discoveredPort,
+              let baseURL = URL(string: "http://127.0.0.1:\(port)") else {
+            process.terminate()
+            try? fm.removeItem(at: rootDir)
+            throw NSError(
+                domain: "RealAfDeskServerHandle",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for af-desk-server ready port"]
+            )
+        }
+
+        return RealAfDeskServerHandle(
+            baseURL: baseURL,
+            token: token,
+            rootDir: rootDir,
+            homeDir: homeDir,
+            gateDir: gateDir,
+            holdingFile: holdingFile,
+            releaseFile: releaseFile,
+            powerStateFile: powerStateFile,
+            process: process
+        )
+    }
+
+    func stop() async {
+        var req = URLRequest(url: baseURL.appendingPathComponent("/api/shutdown"))
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(#"{"stopRunner":true}"#.utf8)
+        _ = try? await URLSession.shared.data(for: req)
+
+        let deadline = Date().addingTimeInterval(5)
+        while process.isRunning && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        try? FileManager.default.removeItem(at: rootDir)
+    }
+}
+
+final class BotPowerGateRealServerTests: XCTestCase {
+    private func repoRootFromTestFile() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private static func postJSON(url: URL, token: String, body: [String: Any]) async throws -> [String: Any] {
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        XCTAssertLessThan(status, 300, "POST \(url.path) failed with HTTP \(status): \(String(data: data, encoding: .utf8) ?? "")")
+        let decoded = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return decoded ?? [:]
+    }
+
+    @MainActor
+    private func fetchViaProductionEffect(
+        botId: String,
+        conversationId: String?,
+        botRepo: any BotRepository,
+        reducer: BotsReducer,
+        state: inout BotsState
+    ) async throws {
+        let loadResult = reducer.reduce(state: state, intent: .loadBotMessages(botId: botId, conversationId: conversationId))
+        state = loadResult.state
+        let generation = state.chatLoadGenerationByBotId[botId]
+        var capturedIntent: BotsIntent?
+        await AppStores.handleFetchBotMessagesEffect(
+            botId: botId,
+            conversationId: conversationId,
+            generation: generation,
+            botRepo: botRepo,
+            notifyIfUnauthorized: { _ in },
+            dispatch: { intent in
+                capturedIntent = intent
+            }
+        )
+        let intent = try XCTUnwrap(capturedIntent)
+        state = reducer.reduce(state: state, intent: intent).state
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeout: TimeInterval = 15.0,
+        description: String,
+        condition: @escaping @MainActor () async throws -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if try await condition() {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("Timed out waiting for: \(description)")
+    }
+
+    @MainActor
+    func testReal410ServerWsRetractionTriggersProductionFetchAndPrunesOnlyPendingPair() async throws {
+        guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawServerBin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: rawServerBin) else {
+            return XCTFail("AFDESK_SERVER_BIN must point to an executable #410 af-desk-server binary")
+        }
+
+        let migrationsDir = repoRootFromTestFile()
+            .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: migrationsDir.path),
+            "Migrations directory missing at \(migrationsDir.path)"
+        )
+
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: rawServerBin,
+            migrationsDir: migrationsDir
+        )
+        let tokenStore = RealServerTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: server.baseURL.absoluteString,
+            label: "Real410PowerGate",
+            baseURL: server.baseURL
+        )
+
+        try await profileStore.saveProfile(profile, bearerToken: server.token)
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let botRepo = LiveAgentFlowRepository(
+            apiClient: AgentFlowAPIClient(),
+            profileStore: profileStore,
+            signer: RealServerStubSigner()
+        )
+        let realtimeClient = LiveDeskRoomRealtimeClient(profileStore: profileStore)
+        let streamClient = URLSessionAgUiStreamClient()
+        let viewModel = BotLiveStreamViewModel(
+            client: streamClient,
+            progressClient: realtimeClient,
+            profileStore: profileStore
+        )
+        defer {
+            viewModel.disconnect()
+        }
+
+        do {
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/setup/complete"),
+                token: server.token,
+                body: [:]
+            )
+            let createdBot = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots"),
+                token: server.token,
+                body: [
+                    "displayName": "iOS Power Gate Real Bot",
+                    "role": "Real server retraction verifier",
+                    "kind": "assistant",
+                    "autonomyLevel": 1
+                ]
+            )
+            let botId = try XCTUnwrap(
+                ((createdBot["bot"] as? [String: Any])?["botId"] as? String)
+                    ?? (createdBot["botId"] as? String)
+            )
+
+            let createdRoutine = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots/\(botId)/routines"),
+                token: server.token,
+                body: [
+                    "title": "실서버 전원 회수 루틴",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "23:59",
+                    "timezone": "Asia/Seoul",
+                    "promptMd": "DEFER_ROUTINE_PROMPT",
+                    "paused": true
+                ]
+            )
+            let routineId = try XCTUnwrap(
+                (createdRoutine["routine"] as? [String: Any])?["routineId"] as? String
+            )
+
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots/\(botId)/messages"),
+                token: server.token,
+                body: ["content": "OLDER_HISTORY_SEED"]
+            )
+
+            let reducer = BotsReducer()
+            var botsState = reducer.reduce(state: BotsState(), intent: .selectBot(botId)).state
+            try await waitUntil(description: "SEED_COMPLETED in initial bot messages") {
+                try await self.fetchViaProductionEffect(
+                    botId: botId,
+                    conversationId: botsState.chatConversationIdByBotId[botId],
+                    botRepo: botRepo,
+                    reducer: reducer,
+                    state: &botsState
+                )
+                let msgs = botsState.chatMessagesByBotId[botId] ?? []
+                return msgs.contains(where: { $0.content.contains("OLDER_HISTORY_SEED") })
+                    && msgs.contains(where: { $0.content.contains("SEED_COMPLETED") && $0.phase == .done })
+            }
+
+            let convId = try XCTUnwrap(botsState.chatConversationIdByBotId[botId])
+            viewModel.updateActiveConversationId(convId)
+            viewModel.reconcileStream(with: botsState.chatMessagesByBotId[botId] ?? [], conversationId: convId)
+            viewModel.connect(botId: botId, runId: nil)
+
+            try await waitUntil(description: "AgUi stream connection established") {
+                viewModel.sessionState.connectionStatus == .connected
+            }
+            try await Task.sleep(for: .milliseconds(250))
+
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots/\(botId)/messages"),
+                token: server.token,
+                body: ["content": "HOLD_TURN_MARKER"]
+            )
+            try await waitUntil(description: "gate/holding marker file created") {
+                FileManager.default.fileExists(atPath: server.holdingFile.path)
+            }
+
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots/\(botId)/routines/\(routineId)/run"),
+                token: server.token,
+                body: ["prompt": "DEFER_ROUTINE_PROMPT"]
+            )
+
+            try await waitUntil(description: "DEFER_ROUTINE_PROMPT pending pair loaded in iOS state") {
+                try await self.fetchViaProductionEffect(
+                    botId: botId,
+                    conversationId: convId,
+                    botRepo: botRepo,
+                    reducer: reducer,
+                    state: &botsState
+                )
+                let msgs = botsState.chatMessagesByBotId[botId] ?? []
+                return msgs.contains(where: { $0.content.contains("DEFER_ROUTINE_PROMPT") })
+                    && msgs.contains(where: { $0.phase == .pending })
+            }
+
+            let preRetractMessages = botsState.chatMessagesByBotId[botId] ?? []
+            viewModel.reconcileStream(with: preRetractMessages, conversationId: convId)
+            let pendingAssistant = try XCTUnwrap(
+                preRetractMessages.last(where: { $0.role == .assistant && $0.phase == .pending })
+            )
+            XCTAssertTrue(viewModel.sessionState.activeChatMessageIds.contains(pendingAssistant.messageId))
+            let revisionBeforeRetract = viewModel.sessionState.botChatRevision
+
+            try #"{"darkWake":true,"settled":true,"epoch":1}"#.write(
+                to: server.powerStateFile,
+                atomically: true,
+                encoding: .utf8
+            )
+            try "go\n".write(to: server.releaseFile, atomically: true, encoding: .utf8)
+
+            try await waitUntil(description: "real server WS retraction event increments botChatRevision and records terminal event") {
+                viewModel.sessionState.botChatRevision > revisionBeforeRetract
+                    && viewModel.sessionState.lastTerminalBotChatMessage?.messageId == pendingAssistant.messageId
+                    && viewModel.sessionState.lastTerminalBotChatMessage?.phase == .pending
+                    && viewModel.sessionState.lastTerminalBotChatMessage?.isFinal == true
+            }
+
+            try await fetchViaProductionEffect(
+                botId: botId,
+                conversationId: convId,
+                botRepo: botRepo,
+                reducer: reducer,
+                state: &botsState
+            )
+            let postRetractMessages = botsState.chatMessagesByBotId[botId] ?? []
+            viewModel.reconcileStream(with: postRetractMessages, conversationId: convId)
+
+            XCTAssertTrue(postRetractMessages.contains(where: { $0.content.contains("OLDER_HISTORY_SEED") }))
+            XCTAssertTrue(postRetractMessages.contains(where: { $0.content.contains("SEED_COMPLETED") }))
+            XCTAssertTrue(postRetractMessages.contains(where: { $0.content.contains("HOLD_TURN_MARKER") }))
+            XCTAssertTrue(postRetractMessages.contains(where: { $0.content.contains("HOLD_COMPLETED") }))
+            XCTAssertFalse(postRetractMessages.contains(where: { $0.content.contains("DEFER_ROUTINE_PROMPT") }))
+            XCTAssertFalse(postRetractMessages.contains(where: { $0.phase == .pending }))
+            XCTAssertFalse(postRetractMessages.contains(where: { $0.phase == .failed || $0.content.contains("실행 실패") }))
+            XCTAssertTrue(viewModel.sessionState.activeChatMessageIds.isEmpty)
+            XCTAssertTrue(BotChatPollPolicy.activeMessageIds(in: postRetractMessages).isEmpty)
+
+            try #"{"darkWake":false,"settled":true,"epoch":1}"#.write(
+                to: server.powerStateFile,
+                atomically: true,
+                encoding: .utf8
+            )
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots/\(botId)/messages"),
+                token: server.token,
+                body: ["content": "AFTER_RETRACT_SURVIVES"]
+            )
+            try await waitUntil(description: "FOLLOWUP_COMPLETED arrives after retraction") {
+                try await self.fetchViaProductionEffect(
+                    botId: botId,
+                    conversationId: convId,
+                    botRepo: botRepo,
+                    reducer: reducer,
+                    state: &botsState
+                )
+                let msgs = botsState.chatMessagesByBotId[botId] ?? []
+                return msgs.contains(where: { $0.content.contains("FOLLOWUP_COMPLETED") && $0.phase == .done })
+            }
+        } catch {
+            await server.stop()
+            try? await profileStore.deleteProfile(id: profile.id)
+            throw error
+        }
+
+        await server.stop()
+        try? await profileStore.deleteProfile(id: profile.id)
+    }
+}
